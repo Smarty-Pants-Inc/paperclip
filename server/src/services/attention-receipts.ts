@@ -14,11 +14,12 @@ import {
 import {
   ATTENTION_RECEIPT_DAYS,
   ATTENTION_RECEIPT_OUTCOMES,
-  ATTENTION_SOURCE_KINDS,
+  ATTENTION_RECEIPT_SOURCE_KINDS,
   type AttentionAudience,
   type AttentionHandledDetails,
   type AttentionReceipt,
   type AttentionReceiptOutcome,
+  type AttentionReceiptSourceKind,
   type AttentionSourceKind,
   type BudgetScopeType,
 } from "@paperclipai/shared";
@@ -270,17 +271,18 @@ export function readAttentionHandledDetails(details: unknown): AttentionHandledD
   const sourceId = readString(record.sourceId);
   const actorUserId = readString(record.actorUserId);
   if (!outcome || !(ATTENTION_RECEIPT_OUTCOMES as readonly string[]).includes(outcome)) return null;
-  if (!sourceKind || !(ATTENTION_SOURCE_KINDS as readonly string[]).includes(sourceKind)) return null;
+  if (!sourceKind || !(ATTENTION_RECEIPT_SOURCE_KINDS as readonly string[]).includes(sourceKind)) return null;
   if (!sourceId || !actorUserId) return null;
   return {
     outcome: outcome as AttentionReceiptOutcome,
-    sourceKind: sourceKind as AttentionSourceKind,
+    sourceKind: sourceKind as AttentionReceiptSourceKind,
     sourceId,
     issueId: readString(record.issueId),
     title: readString(record.title),
     actorUserId,
     reason: readString(record.reason),
     transferredToUserId: readString(record.transferredToUserId),
+    text: readString(record.text),
   };
 }
 
@@ -376,6 +378,7 @@ export function attentionReceiptService(db: Db) {
           sourceId: receipt.sourceId,
           title: receipt.title,
           reason: receipt.reason ?? null,
+          ...(receipt.text ? { text: receipt.text } : {}),
           actorUserId: receipt.actorUserId,
           transferredToUserId: receipt.transferredToUserId ?? null,
           issue: issueRow && issueHref

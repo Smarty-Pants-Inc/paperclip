@@ -183,6 +183,28 @@ const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 const SCHEDULE_CANCELLED_BY_OTHER = "cancelled_by_other";
 const SCHEDULE_CANCELLED_BY_OTHER_TEXT = "Cancelled by someone else.";
 
+/** Plain words for a refusal reason, shown only to the schedule's author, never the target or its owner. */
+function scheduleRefusalPlainReason(reason: string): string {
+  switch (reason) {
+    case SCHEDULE_AUTHOR_ACCESS_LOST:
+      return "you no longer have access to where it was going";
+    case SCHEDULE_CONVERSATION_REFUSED:
+      return "you can no longer post in that conversation";
+    case SCHEDULE_AUTHOR_MISSING:
+      return "its author is no longer available";
+    default:
+      return "it could not be delivered";
+  }
+}
+
+function scheduleRefusalReceiptText(reason: string): string {
+  return `Your scheduled post was not sent: ${scheduleRefusalPlainReason(reason)}. Its schedule has ended.`;
+}
+
+function scheduleRefusalAgentMessage(scheduleId: string, reason: string): string {
+  return `Your scheduled post was not sent. Schedule ${scheduleId} was refused (${reason}). Its schedule has ended.`;
+}
+
 function serializeScheduleRow(
   row: typeof scheduledBoardPosts.$inferSelect,
   cursor?: string,
@@ -1584,6 +1606,16 @@ export interface ScheduledPostWakeup {
   authorUserId: string | null;
 }
 
+/** The generic wake owed to an agent author when its series is refused. No target, owner or explanation. */
+export interface ScheduledPostRefusalWakeup {
+  companyId: string;
+  agentId: string;
+  scheduleId: string;
+  reason: string;
+  idempotencyKey: string;
+  paperclipAgentMessage: { text: string };
+}
+
 /**
  * The denial, if any, for delivering one occurrence of a scheduled post into a person's chat with their primary agent,
  * decided as the post's author. A worker must have scheduled for this chat's person; peer contact
@@ -1710,23 +1742,68 @@ async function scheduledPostAuthorAccessRefusal(
 }
 
 /** Cancels the series at its first refusal: nothing posted or woken, a company-activity record carrying a reason code only. */
-async function refuseOccurrence(tx: DbOrTx, row: typeof scheduledBoardPosts.$inferSelect, now: Date, reason: string) {
-  await tx.insert(activityLog).values({
-    companyId: row.companyId,
-    actorType: "system",
-    actorId: "scheduler",
-    agentId: row.authorAgentId ?? null,
-    action: "schedule.occurrence_refused",
-    entityType: "scheduled_board_post",
-    entityId: row.id,
-    // Company activity: a reason code only. The target, whose it is and the explanation stay out of it, since every
-    // member can read company activity and the target may be private.
-    details: { reason },
-  });
+async function refuseOccurrence(
+  tx: DbOrTx,
+  row: typeof scheduledBoardPosts.$inferSelect,
+  now: Date,
+  reason: string,
+): Promise<ScheduledPostRefusalWakeup | null> {
+  const [existing] = await tx
+    .select({ id: activityLog.id })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, row.companyId),
+      eq(activityLog.entityType, "scheduled_board_post"),
+      eq(activityLog.entityId, row.id),
+      eq(activityLog.action, "schedule.occurrence_refused"),
+    ))
+    .limit(1);
+  let firstRefusal = false;
+  if (!existing) {
+    firstRefusal = true;
+    await tx.insert(activityLog).values({
+      companyId: row.companyId,
+      actorType: "system",
+      actorId: "scheduler",
+      agentId: row.authorAgentId ?? null,
+      action: "schedule.occurrence_refused",
+      entityType: "scheduled_board_post",
+      entityId: row.id,
+      // Company activity: a reason code only. The target, whose it is and the explanation stay out of it, since every
+      // member can read company activity and the target may be private. A person author's For you receipt rides on the
+      // same row: handledForUserId names the author, and the generic sentence names no target, owner or explanation.
+      details: {
+        reason,
+        ...(row.authorUserId
+          ? {
+              handledForUserId: row.authorUserId,
+              receipt: {
+                outcome: "schedule_refused",
+                sourceKind: "scheduled_post",
+                sourceId: row.id,
+                issueId: null,
+                title: null,
+                actorUserId: "scheduler",
+                text: scheduleRefusalReceiptText(reason),
+              },
+            }
+          : {}),
+      },
+    });
+  }
   await tx
     .update(scheduledBoardPosts)
     .set({ status: "cancelled", updatedAt: now })
     .where(eq(scheduledBoardPosts.id, row.id));
+  if (!firstRefusal || !row.authorAgentId) return null;
+  return {
+    companyId: row.companyId,
+    agentId: row.authorAgentId,
+    scheduleId: row.id,
+    reason,
+    idempotencyKey: `schedule:${row.id}:refused`,
+    paperclipAgentMessage: { text: scheduleRefusalAgentMessage(row.id, reason) },
+  };
 }
 
 /**
@@ -1747,11 +1824,12 @@ export function createScheduledBoardPostsWorker(
   db: Db,
   opts: {
     onWakeAssignee?: (wake: ScheduledPostWakeup) => Promise<void>;
+    onWakeAuthor?: (wake: ScheduledPostRefusalWakeup) => Promise<void>;
     /** The deployment this worker runs in: an authenticated one grants no local board, whatever a record says. */
     deploymentMode?: DeploymentMode;
   } = {},
 ) {
-  const heartbeat = opts.onWakeAssignee ? null : heartbeatService(db);
+  const heartbeat = opts.onWakeAssignee || opts.onWakeAuthor ? null : heartbeatService(db);
   let cachedNextDueMs: number | null = null;
 
   async function refreshNextDueAt(): Promise<number | null> {
@@ -1792,6 +1870,7 @@ export function createScheduledBoardPostsWorker(
             executedCount: 0,
             events: [] as BoardEventView[],
             wakeups: [] as ScheduledPostWakeup[],
+            refusalWakeups: [] as ScheduledPostRefusalWakeup[],
           };
         }
 
@@ -1804,6 +1883,7 @@ export function createScheduledBoardPostsWorker(
         const now = new Date();
         const events: BoardEventView[] = [];
         const wakeups: ScheduledPostWakeup[] = [];
+        const refusalWakeups: ScheduledPostRefusalWakeup[] = [];
 
         for (const row of dueRows) {
           const scheduleActor = row.authorAgentId
@@ -1846,7 +1926,8 @@ export function createScheduledBoardPostsWorker(
               : await scheduledPostAuthorAccessRefusal(tx, row, { issue, channel: null }, opts.deploymentMode)
                 ?? (await scheduledPostConversationRefusal(tx, row, issue) ? SCHEDULE_CONVERSATION_REFUSED : null);
             if (refusalReason) {
-              await refuseOccurrence(tx, row, now, refusalReason);
+              const refusalWake = await refuseOccurrence(tx, row, now, refusalReason);
+              if (refusalWake) refusalWakeups.push(refusalWake);
               continue;
             }
 
@@ -1930,7 +2011,8 @@ export function createScheduledBoardPostsWorker(
             // that is nobody, or whose access to the channel cannot be proven, cancels the series at this occurrence.
             const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
             if (channelRefusal) {
-              await refuseOccurrence(tx, row, now, channelRefusal);
+              const refusalWake = await refuseOccurrence(tx, row, now, channelRefusal);
+              if (refusalWake) refusalWakeups.push(refusalWake);
               continue;
             }
 
@@ -2076,7 +2158,7 @@ export function createScheduledBoardPostsWorker(
           await advanceSeries(tx, row, now, true);
         }
 
-        return { executedCount: dueRows.length, events, wakeups };
+        return { executedCount: dueRows.length, events, wakeups, refusalWakeups };
       });
 
       for (const ev of committed.events) {
@@ -2118,6 +2200,40 @@ export function createScheduledBoardPostsWorker(
           logger.warn(
             { err, scheduleId: wake.scheduleId, issueId: wake.issueId },
             "Failed to wake assignee for scheduled issue monitor",
+          );
+        }
+      }
+
+      for (const wake of committed.refusalWakeups) {
+        try {
+          if (opts.onWakeAuthor) {
+            await opts.onWakeAuthor(wake);
+          } else if (heartbeat) {
+            await heartbeat.wakeup(wake.agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "scheduled_post_refused",
+              payload: {
+                scheduleId: wake.scheduleId,
+                reason: wake.reason,
+              },
+              idempotencyKey: wake.idempotencyKey,
+              requestedByActorType: "system",
+              requestedByActorId: "scheduler",
+              contextSnapshot: {
+                scheduleId: wake.scheduleId,
+                wakeReason: "scheduled_post_refused",
+                paperclipAgentMessage: {
+                  text: wake.paperclipAgentMessage.text,
+                  source: "scheduled_post_refused",
+                },
+              },
+            });
+          }
+        } catch (err) {
+          logger.warn(
+            { err, scheduleId: wake.scheduleId, agentId: wake.agentId },
+            "Failed to tell a scheduled post's agent author that its series was refused",
           );
         }
       }

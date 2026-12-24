@@ -61,6 +61,7 @@ export const ATTENTION_RECEIPT_OUTCOME_TEXT: Record<AttentionReceiptOutcome, str
   transferred: "Transferred",
   kept_paused: "Kept paused",
   limit_raised: "Limit raised",
+  schedule_refused: "Scheduled post not sent",
 };
 
 /**

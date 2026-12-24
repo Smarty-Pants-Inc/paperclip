@@ -194,6 +194,7 @@ function receiptUserLabel(userId: string | null | undefined, userLabelMap?: Read
  * @scott", "Withdrawn by @scott", "Transferred to @riley by @scott".
  */
 export function attentionReceiptLine(receipt: AttentionReceipt, userLabelMap?: ReadonlyMap<string, string> | null) {
+  if (receipt.text?.trim()) return receipt.text.trim();
   return attentionReceiptText({
     outcome: receipt.outcome,
     actorLabel: receiptUserLabel(receipt.actorUserId, userLabelMap),

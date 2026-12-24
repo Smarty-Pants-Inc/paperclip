@@ -523,10 +523,23 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(row(scheduleId).status, "the member's one-time schedule is cancelled at its first refusal").toBe("cancelled");
     expect.soft(await commentsIn(memberChat, "A reminder"), "nothing posted").toBe(0);
     expect.soft(wakes, "nothing woken for it").not.toContain(scheduleId);
-    // The company's activity records only that the occurrence was refused: no chat, no person, no explanation; and no failure.
+    // The company's activity records only that the occurrence was refused: a reason code, the author's private
+    // receipt, and no chat, target or explanation; and no failure.
     const refused = await server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.occurrence_refused")));
-    expect(refused.map(r => r.details), "a reason code only").toEqual([{ reason: "conversation_write_refused" }]);
+    expect(refused.map(r => r.details), "a reason code plus the author's private receipt, no target").toEqual([{
+      reason: "conversation_write_refused",
+      handledForUserId: member,
+      receipt: {
+        outcome: "schedule_refused",
+        sourceKind: "scheduled_post",
+        sourceId: scheduleId,
+        issueId: null,
+        title: null,
+        actorUserId: "scheduler",
+        text: "Your scheduled post was not sent: you can no longer post in that conversation. Its schedule has ended.",
+      },
+    }]);
     expect.soft(await server.db.select({ id: activityLog.id }).from(activityLog)
       .where(and(eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.failed"))), "no failure for the schedule").toHaveLength(0);
     // control: the owner's post is delivered
@@ -785,8 +798,22 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       expect.soft(await commentsIn(memberChat, message), `${message}: the occurrence is not delivered`).toBe(1);
       expect.soft(after.status, `${message}: the series is cancelled at its first refusal`).toBe("cancelled");
       expect.soft(await records(id, "schedule.failed"), `${message}: no failure for the series`).toHaveLength(0);
-      expect.soft((await records(id, "schedule.occurrence_refused")).map(r => r.details), `${message}: a reason code only`)
-        .toEqual([{ reason: "conversation_write_refused" }]);
+      expect.soft((await records(id, "schedule.occurrence_refused")).map(r => r.details), `${message}: a reason code and the human author's private receipt only`)
+        .toEqual([id === memberSeries
+          ? {
+              reason: "conversation_write_refused",
+              handledForUserId: member,
+              receipt: {
+                outcome: "schedule_refused",
+                sourceKind: "scheduled_post",
+                sourceId: memberSeries,
+                issueId: null,
+                title: null,
+                actorUserId: "scheduler",
+                text: "Your scheduled post was not sent: you can no longer post in that conversation. Its schedule has ended.",
+              },
+            }
+          : { reason: "conversation_write_refused" }]);
     }
     // The chat stops being protected: the cancelled series is not delivered again; a new series delivers.
     await mainAgent(owner);
@@ -823,8 +850,20 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     await tick();
     expect.soft(await commentsIn("A series from before"), "not posted into a private chat its author cannot read").toBe(0);
     expect.soft(wakes, "nothing woken").toHaveLength(0);
-    expect.soft((await records(made!.id, "schedule.occurrence_refused")).map(r => r.details), "refused once, a reason code only")
-      .toEqual([{ reason: "author_access_lost" }]);
+    expect.soft((await records(made!.id, "schedule.occurrence_refused")).map(r => r.details), "refused once, a reason code and the human author's private receipt")
+      .toEqual([{
+        reason: "author_access_lost",
+        handledForUserId: member,
+        receipt: {
+          outcome: "schedule_refused",
+          sourceKind: "scheduled_post",
+          sourceId: made!.id,
+          issueId: null,
+          title: null,
+          actorUserId: "scheduler",
+          text: "Your scheduled post was not sent: you no longer have access to where it was going. Its schedule has ended.",
+        },
+      }]);
     expect.soft(await records(made!.id, "schedule.failed"), "no failure for the series").toHaveLength(0);
     expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series is cancelled at its first refusal").toBe("cancelled");
     // control: the chat is open again, and the member may read it: a new series is delivered

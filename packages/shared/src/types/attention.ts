@@ -25,6 +25,14 @@ export const ATTENTION_SOURCE_KINDS = [
 
 export type AttentionSourceKind = (typeof ATTENTION_SOURCE_KINDS)[number];
 
+/** What a For you receipt can be about. A schedule refusal is private to its author, not a card source. */
+export const ATTENTION_RECEIPT_SOURCE_KINDS = [
+  ...ATTENTION_SOURCE_KINDS,
+  "scheduled_post",
+] as const;
+
+export type AttentionReceiptSourceKind = (typeof ATTENTION_RECEIPT_SOURCE_KINDS)[number];
+
 export type AttentionSubjectKind =
   | "approval"
   | "decision"
@@ -453,6 +461,7 @@ export const ATTENTION_RECEIPT_OUTCOMES = [
   "transferred",
   "kept_paused",
   "limit_raised",
+  "schedule_refused",
 ] as const;
 export type AttentionReceiptOutcome = (typeof ATTENTION_RECEIPT_OUTCOMES)[number];
 
@@ -467,7 +476,7 @@ export const ATTENTION_RECEIPT_DAYS = 7;
  */
 export interface AttentionHandledDetails {
   outcome: AttentionReceiptOutcome;
-  sourceKind: AttentionSourceKind;
+  sourceKind: AttentionReceiptSourceKind;
   sourceId: string;
   issueId: string | null;
   /** The card title when the person acted. */
@@ -477,6 +486,8 @@ export interface AttentionHandledDetails {
   reason?: string | null;
   /** For `transferred`: who got the card. */
   transferredToUserId?: string | null;
+  /** Private sentence to show instead of a verb, for a schedule refusal. */
+  text?: string | null;
 }
 
 /**
@@ -490,10 +501,12 @@ export interface AttentionReceipt {
   /** Inbox dismissal key; dismissing it hides the receipt for you. */
   dismissalKey: string;
   outcome: AttentionReceiptOutcome;
-  sourceKind: AttentionSourceKind;
+  sourceKind: AttentionReceiptSourceKind;
   sourceId: string;
   title: string | null;
   reason: string | null;
+  /** Private sentence shown instead of the outcome verb, for a schedule refusal. */
+  text?: string | null;
   actorUserId: string;
   transferredToUserId: string | null;
   issue: { id: string; identifier: string | null; title: string; href: string } | null;
