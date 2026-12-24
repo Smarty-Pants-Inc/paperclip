@@ -1318,12 +1318,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         END
         ELSE 0
       END`;
-      // Cheap scalar exclusions run inside each unpriced candidate branch so
-      // zero-token metered rows are dropped before UNION deduplication and before
-      // probing heartbeat_runs for lost-receipt exemptions.
+      // Match the zero-token exemption in budget-exposure before UNION and
+      // the more expensive probes for lost run receipts.
       const unpricedCheapFilterExpr = sql`ce.cost_cents <= 0
         AND NOT (
           ce.billing_type IN ('metered_api', 'api', 'subscription')
+          AND NOT (ce.usage_kind = 'prompt_injection' AND ce.biller <> 'openrouter')
           AND ce.input_tokens = 0
           AND ce.cached_input_tokens = 0
           AND ce.output_tokens = 0
