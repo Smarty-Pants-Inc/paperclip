@@ -337,6 +337,10 @@ pub trait CommandExecutor {
 
     fn execute(&mut self, command: &Command) -> Result<CommandExecution, DurableRunnerError>;
 
+    /// Fork: `stop` is raised when the controller ends the start that the next command runs. A provider start inside
+    /// that command then ends, and the command fails. An executor that cannot do that ignores it.
+    fn watch_for_stop(&mut self, _stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+
     fn observe_recovery_state(&mut self, _state: &DurableState) -> Result<(), DurableRunnerError> {
         Ok(())
     }
@@ -628,6 +632,11 @@ fn run_durable_runner_session<E: CommandExecutor>(
             executor.defer_parked_acpx_restore()?;
         }
     }
+    // Bind listener mode or resolve dial mode before processing commands. Dial
+    // reconnects retain the same validated addresses so DNS cannot redirect a
+    // retry after the trust decision.
+    // Fork: moved up, before the event below: a start that finds its port taken must leave no event that nobody receives.
+    let mut endpoint = RunnerTransportEndpoint::new(&config.connect_url, &config.run_id)?;
     if recovered && state.warm_transition.is_none() {
         state.reconnect_count = state.reconnect_count.saturating_add(1);
         state.record_diagnostic("runner restored its durable identity after process recovery");
@@ -643,10 +652,6 @@ fn run_durable_runner_session<E: CommandExecutor>(
     let mut notifications =
         crate::runtime_notifications::RuntimeNotifications::bind(&config.state_dir).ok();
     let mut task_memory = crate::task_memory::TaskMemoryMonitor::new();
-    // Bind listener mode or resolve dial mode before processing commands. Dial
-    // reconnects retain the same validated addresses so DNS cannot redirect a
-    // retry after the trust decision.
-    let mut endpoint = RunnerTransportEndpoint::new(&config.connect_url, &config.run_id)?;
     let mut bootstrap_ticket = Some(bootstrap_ticket);
     let mut lease: Option<LeaseCredential> = None;
     let mut authenticated_once = false;
@@ -1010,8 +1015,17 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             #[cfg(unix)]
             admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
-            let (result, lifecycle) =
-                process_command(&mut state, &store, &config, &mut executor, &command)?;
+            // Fork: see process_command_watching_for_stop.
+            let (result, lifecycle) = process_command_watching_for_stop(
+                &mut transport,
+                &connection,
+                next_authority.is_none(),
+                &mut state,
+                &store,
+                &config,
+                &mut executor,
+                &command,
+            )?;
             let next_authority = next_authority.filter(|_| completed_attachment(&result));
             if let Some(durable_lifecycle) = lifecycle.durable_state() {
                 persist_lifecycle_before_command_delivery(
@@ -1373,8 +1387,17 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     )?;
                     #[cfg(unix)]
                     admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
-                    let (result, lifecycle) =
-                        process_command(&mut state, &store, &config, &mut executor, &command)?;
+                    // Fork: see process_command_watching_for_stop.
+                    let (result, lifecycle) = process_command_watching_for_stop(
+                        &mut transport,
+                        &connection,
+                        next_authority.is_none(),
+                        &mut state,
+                        &store,
+                        &config,
+                        &mut executor,
+                        &command,
+                    )?;
                     let next_authority = next_authority.filter(|_| completed_attachment(&result));
                     if let Some(durable_lifecycle) = lifecycle.durable_state() {
                         persist_lifecycle_before_command_delivery(
@@ -2496,6 +2519,60 @@ fn commit_executor_events<E: CommandExecutor>(
         acknowledged?;
     }
     Ok(())
+}
+
+/// Fork: starting a provider can take as long as the controller waits, and until it ended the Runner read nothing, so a
+/// person's stop waited for it and was then enforced by a kill, which left a conversation nobody could go on with. While a
+/// cold command runs that starts a provider, the connection is read on, and a `start_stop` that names exactly this command
+/// ends the start: the command fails, and the commands behind it (the controller sends one at a time) follow as always.
+/// Reading ahead decides nothing else (see `AuthenticatedTransport::hold_until_closed`), and the message counts only after
+/// the same checks as in the loop.
+#[allow(clippy::too_many_arguments)]
+fn process_command_watching_for_stop<E: CommandExecutor>(
+    transport: &mut AuthenticatedTransport,
+    connection: &ConnectionMetadata,
+    cold: bool,
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    config: &DurableRunnerConfig,
+    executor: &mut E,
+    command: &Command,
+) -> Result<(StoredCommandResult, CommandLifecycle), DurableRunnerError> {
+    #[cfg(unix)]
+    if cold && matches!(command.command_type.as_str(), "run.attach" | "session.open") {
+        if let Ok((done, running)) = std::io::pipe() {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            executor.watch_for_stop(stop.clone());
+            let identity = state.clone();
+            let outcome = thread::scope(|scope| {
+                scope.spawn(|| {
+                    transport.hold_until_closed(&done, |message| {
+                        let ends_this = message.get("kind").and_then(Value::as_str)
+                            == Some("start_stop")
+                            && message
+                                .pointer("/payload/commandId")
+                                .and_then(Value::as_str)
+                                == Some(command.command_id.as_str())
+                            && validate_control_identity(message, &identity, Some(connection))
+                                .is_ok();
+                        if ends_this {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        ends_this
+                    });
+                });
+                // The end of the command, also by a panic, closes this side and with it the reading.
+                let _running = running;
+                process_command(state, store, config, executor, command)
+            });
+            // A command that starts nothing (it is sent again, or refused) leaves its signal with the executor, and a stop
+            // can still have raised it. The next start is another command's: it gets a signal that nobody raises.
+            executor.watch_for_stop(std::sync::Arc::default());
+            return outcome;
+        }
+    }
+    let _ = (transport, connection, cold);
+    process_command(state, store, config, executor, command)
 }
 
 fn process_command<E: CommandExecutor>(
