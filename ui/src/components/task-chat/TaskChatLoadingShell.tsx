@@ -17,17 +17,11 @@ export function TaskChatLoadingShell({ mobile, streamlined }: {
       "mx-auto flex min-h-0 w-full max-w-(--tc-shell-max-w) flex-1 flex-col gap-6 overflow-hidden px-4 pt-3",
       streamlined && "md:px-0",
     )}>
-      <div className="flex shrink-0 flex-col gap-1">
-        <div className="flex h-6 items-center gap-1">
-          <Skeleton className="size-4 rounded-full" />
-          <Skeleton className="h-4 w-12" />
-          <Skeleton className="h-4 w-24" />
-        </div>
-        <div className={cn("flex flex-col justify-center", mobile && "min-h-(--sz-44px)")}>
-          <div data-slot="task-loading-title" className="text-base font-semibold leading-5">
-            <Skeleton className="h-5 w-4/5" />
-          </div>
-          <Skeleton className="h-4 w-3/5" />
+      {/* Fork: the shape of the thin title card. */}
+      <div className={cn("flex h-10 shrink-0 items-center gap-2", mobile && "h-11")}>
+        <Skeleton className="size-6 shrink-0 rounded-full" />
+        <div data-slot="task-loading-title" className="min-w-0 flex-1 text-base font-semibold leading-5">
+          <Skeleton className="h-5 w-4/5" />
         </div>
       </div>
       <Skeleton className="h-16 w-3/4 shrink-0" />
