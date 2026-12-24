@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
@@ -21,7 +21,7 @@ const ANSWERED_CARD = sql`(card.kind = 'ask_user_questions' and card.status = 'a
  * - the card is this run's, made by this agent through `request_human_input`, and its receipt names the tool call
  *   (`callId`); the run has that call's `dynamicToolCall` `item.started` event;
  * - the card is in the run's own chat;
- * - the input is the run's opening; or it is a steered message whose entry into the turn (its `userMessage`
+ * - the input is the run's wake message, or, while the card waits, any message that opened the run; or it is a steered message whose entry into the turn (its `userMessage`
  *   `item.started`, keyed to its acknowledgement) has a lower seq than that tool call: the model read it before it asked.
  *   An answered card takes up only the message it is bound to (`source_comment_id`); a card that still waits holds every
  *   such message, so no run starts for one before the card is answered or closed.
@@ -41,6 +41,7 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
       -- Only a card in the run's own chat.
       and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId')
       and (${input.commentId} = own.context_snapshot->>'wakeCommentId'
+        or (card.status = 'pending' and ${runOpenedWith(input.commentId, sql`own`)})
         or ((card.status = 'pending' or card.source_comment_id::text = ${input.commentId}) and exists (select 1 from heartbeat_run_events entered
           where entered.company_id = own.company_id and entered.run_id = own.id and entered.event_type = 'item.started'
             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
@@ -101,16 +102,16 @@ export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: st
 }
 
 /** Give the run's opening back as one normal deferred request (the run consumed its own wake). */
-async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentId: string; userId: string;
+async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentIds: string[]; userId: string;
   now: Date; extra?: Record<string, unknown> }) {
-  const { issueId, commentId } = input;
+  const { issueId, commentIds } = input, commentId = commentIds.at(-1)!;
   const [wake] = await tx.insert(agentWakeupRequests).values({
     companyId: input.companyId, agentId: input.agentId, source: "on_demand", triggerDetail: "manual",
     reason: "issue_commented", status: "deferred_issue_execution", requestedAt: input.now,
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+      commentId, wakeCommentId: commentId, wakeCommentIds: commentIds,
     } },
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
@@ -248,7 +249,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         if (message) wakeId = await releaseOpening(tx, { companyId: scope.companyId, agentId: run.agentId, runId: run.id, issueId: issueId!,
-          commentId, userId: String(record(hold.opening).userId), now, extra });
+          commentIds: [commentId], userId: String(record(hold.opening).userId), now, extra });
       } else if (!wakeId && typeof hold.queueId === "string") {
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }
@@ -410,23 +411,25 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const done: string[] = [];
     let held = false;
     // The opening wake was consumed by this run, not cancelled by the steer. Retain its history and
-    // create one normal deferred request for the still-owed opening under the same run lock.
-    // While the turn's own card still waits (ownCardTakingUpSql), the opening waits on it instead: no run starts before the
-    // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
-    // (restoreHeldOnClosedCards).
+    // create one normal deferred request for the still-owed openings under the same run lock.
+    // While the turn's own card still waits (ownCardTakingUpSql), they wait on it instead: no run starts before the person
+    // answers, the answer's wake carries the turn on, and they come back once if that card closes unanswered (restoreHeldOnClosedCards).
     const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
-    if (opening && !released[opening.commentId] && !holds[opening.commentId]) {
-      const card = await ownCardTakingUp(tx, input.companyId, run.id, opening.commentId, "pending");
+    const returned: string[] = [];
+    for (const commentId of opening?.commentIds ?? []) {
+      if (released[commentId] || holds[commentId]) continue;
+      const card = await ownCardTakingUp(tx, input.companyId, run.id, commentId, "pending");
       if (card) {
-        holds[opening.commentId] = { cardId: card.id, covers: card.covers, issueId: opening.issueId, generation, at: now.toISOString(),
-          opening: { userId: opening.userId } };
+        holds[commentId] = { cardId: card.id, covers: card.covers, issueId: opening!.issueId, generation, at: now.toISOString(),
+          opening: { userId: opening!.userId } };
         held = true;
-      } else {
-        const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
-          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now });
-        released[opening.commentId] = { wakeId, at: now.toISOString() };
-        done.push(opening.commentId);
-      }
+      } else returned.push(commentId);
+    }
+    if (returned.length) {
+      const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
+        issueId: opening!.issueId, commentIds: returned, userId: opening!.userId, now });
+      for (const commentId of returned) released[commentId] = { wakeId, at: now.toISOString() };
+      done.push(...returned);
     }
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;

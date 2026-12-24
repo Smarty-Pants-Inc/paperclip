@@ -194,7 +194,7 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
     const payload = await buildPaperclipWakePayload({ db, ...scope, runId: winner.id, contextSnapshot: context });
     expect(payload?.comments.map(comment => comment.id)).toEqual(expected);
     if (scenario === "message during carried opening") {
-      const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId,
+      const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, driverKind: "pi_rpc",
         startedAt: new Date(), contextSnapshot: { ...context, paperclipWake: payload } })
         .where(eq(heartbeatRuns.id, winner.id)).returning();
       const [issue] = await db.update(issues).set({ executionRunId: winner.id }).where(eq(issues.id, issueId)).returning();
@@ -205,12 +205,14 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
       await deliverConversationComments(db, issue, service.wakeup);
       const user = { actorType: "user", actorId: actor, agentId: null, agentApiKeyId: null, runId: null } as const;
       const board = await readBoardQueuedComments({ executor: db, issue, activeRun: await service.getRunIssueControl(run.id), actor: user });
-      expect.soft(board.entries[0]).toMatchObject({ automaticHold: "next_run", comment: { id: later.id } });
-      expect.soft(board.steeringDisposition).toBe("unsupported");
-      expect.soft(await findAutomaticSteeringHead(db, issue, run, false)).toBeNull();
+      expect.soft(board.entries[0]).toMatchObject({ comment: { id: later.id } });
+      expect.soft(board.entries[0]?.automaticHold).toBeUndefined();
+      expect.soft(await findAutomaticSteeringHead(db, issue, run, false)).toMatchObject({ commentId: later.id });
+      // The Steer clears the queue checks and reaches delivery, which only the missing live session refuses.
       const steer = createBoardQueuedCommentSteering(db, { requireQueueHead: true });
       await expect(steer({ issue, actor: user, targetRunId: run.id, queueId: board.queueId!,
-        revision: board.revision, commentId: later.id })).rejects.toMatchObject({ code: "queued_response_requires_fresh_session" });
+        revision: board.revision, commentId: later.id })).rejects.toMatchObject({ name: "NativeSessionSteeringError",
+        code: "steering_temporarily_unavailable", message: "The active native session is not attached." });
       const reload = createDb(postgres.connectionString);
       try {
         const [saved] = await reload.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, board.queueId!));
