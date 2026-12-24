@@ -78,7 +78,7 @@ describeEmbeddedPostgres("a conversation an earlier Runner marked for a check", 
     for (const name of kept) expect(await readFile(join(root, name), "utf8")).toBe("March");
   }, 280_000);
 
-  boxIt("is refused and left alone by an earlier server, and a message gets a new one from the next", async () => {
+  boxIt("is refused by an earlier server, which goes on from the save made before the mark", async () => {
     await t.say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "").toBe("succeeded");
@@ -93,18 +93,17 @@ describeEmbeddedPostgres("a conversation an earlier Runner marked for a check", 
     await t.say("And April.");
     expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "runner_harness_state_mismatch" });
     for (let n = 0; n < 2; n += 1) await pass();
-    // It waits for a person: nothing was opened, sent or changed.
-    expect(await task()).toBe("blocked");
-    expect((await t.opens()).map(open => open.event)).toEqual(["start"]);
+    // Nobody has to write: the task goes on in its conversation, from the save made before the mark, in a folder of the same
+    // name. The marked files stay as they are.
+    expect(await task()).toBe("done");
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "resume"]);
+    expect(await t.heard("And April.")).toBe(1);
     expect(await readFile(path!, "utf8")).toBe(closed);
     server.old = false;
-    for (let n = 0; n < 2; n += 1) await pass();
-    expect(await task()).toBe("blocked");
     await t.say("And May.");
     await t.drain();
-    for (let n = 0; n < 4 && await task() !== "done"; n += 1) await pass();
     expect(await task()).toBe("done");
-    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
+    expect((await t.runs()).map(run => run.nativeSessionId)).toEqual(Array(4).fill(first!.nativeSessionId));
     expect([await t.heard("And April."), await t.heard("And May.")]).toEqual([1, 1]);
     expect(await readFile(path!, "utf8")).toBe(closed);
   }, 280_000);

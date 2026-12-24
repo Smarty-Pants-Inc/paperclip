@@ -227,6 +227,7 @@ export function buildNativeContinuationPrompt(input: {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(savedFolderNotice ? { savedFolderNotice } : {}),
+    ...(wake.filesNotBroughtOver ? { taskFiles: wake.filesNotBroughtOver } : {}),
     // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
     ...(finishedCalls ? { finishedCalls } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),

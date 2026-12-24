@@ -1,19 +1,27 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { type EnvironmentRetryScope, type PluginEnvironmentLeaseObservation, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
+import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
+import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { isDamagedSave } from "./native-runtime/native-harness-object.js";
+import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, verifyDurableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { saveIsReadByStart } from "./native-runtime/unread-saved-conversation.fork.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
+import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
+import { noteRunWaitsForComputer } from "./run-startup-stage.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -198,15 +206,22 @@ export async function reusableSandboxReplacementPlan(input: {
     eq(executionWorkspaceSnapshots.status, "committed"),
   ));
   if (!snapshot) return null;
+  // Fork: a spent export: the result exists, but this box could not return its
+  // files. Never send the next turn there again. Keep the disk, whatever else
+  // was saved of that turn; restore only the committed workspace. The mark says
+  // so too, also when the files were recovered just now.
+  if (input.unretiredOwnerRunId && (readReplaceBeforeReuseMarker(lease.metadata)?.refusedSave
+    || await spentExport(db, lease, input.unretiredOwnerRunId))) return "keep";
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
+  // Fork: this start goes on without the saved conversation, which nothing opens. It needs the saved files only. The sandbox can
+  // hold the only copy of that conversation: it is kept.
+  if (!input.unretiredOwnerRunId && await goesOnWithoutConversation(db, input)) return "keep";
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
+  // Fork: the start reads the save itself, and waits for it. Until then this sandbox can hold the only copy.
+  if (backup === "unread") return "keep";
   if (backup === "unsaved_owner") {
-    // Fork: a spent export is not a warm close still paying. The result
-    // exists but this box could not return it. Never send the next turn
-    // there again. Keep the disk; restore only the committed workspace.
-    if (input.unretiredOwnerRunId && await spentExport(db, lease, input.unretiredOwnerRunId)) return "keep";
     // Fork: give this writer two close windows, not a new window per
     // attempt. With committed files, leave its disk intact for collection.
     const deadline = warmSaveDeadline(lease);
@@ -258,7 +273,10 @@ export function warmSaveDeadline(lease: EnvironmentLease) {
 // need a current publication from the writer whose retirement failed.
 export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease, ownerId?: string | null) {
   const verified = lease.providerLeaseId && await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
-    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId });
+    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })
+    // Fork: a damaged save is none. Any other failed look says nothing against it.
+    .catch((error: unknown) => { if (isDamagedSave(error)) return false; if (!ownerId && saveIsReadByStart(error)) return "unread" as const; throw error; });
+  if (verified === "unread") return verified;
   if (ownerId) {
     const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
       issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
@@ -276,6 +294,124 @@ export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease
     }
   }
   return verified ? "current" : "unavailable";
+}
+
+/**
+ * Fork: whether a sandbox no longer exists. A wake that answers "expired" does not say so: a provider also gives that answer for
+ * a sandbox that is there and only fails a check, with its newest turn and files in it. Only the provider's own look at this very
+ * sandbox counts, and only "destroyed". Another answer, an error or none means that nobody knows.
+ */
+export async function sandboxSeenDestroyed(lease: { providerLeaseId: string | null },
+  look: () => PluginEnvironmentLeaseObservation | undefined | Promise<PluginEnvironmentLeaseObservation | undefined>): Promise<boolean> {
+  if (!lease.providerLeaseId) return false;
+  const seen = await Promise.resolve().then(look).catch(() => undefined);
+  return seen?.providerLeaseId === lease.providerLeaseId && seen.state === "destroyed";
+}
+
+/**
+ * Fork: whether the store holds a save of this task's conversation that opens, also one of an earlier turn: then it goes on from there (last-saved-turn.fork.ts).
+ * It is asked for the task that starts. The last lease of its sandbox can be that of another task in the same folder.
+ */
+export async function anySaveOpens(db: Db, task: { companyId: string; issueId: string | null }): Promise<boolean> {
+  const storage = durableNativeHarnessStorage();
+  if (!task.issueId || !storage) return false;
+  const saves = await db.select({ scopeDigest: nativeHarnessBackups.scopeDigest, manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups)
+    .where(and(eq(nativeHarnessBackups.companyId, task.companyId), eq(nativeHarnessBackups.issueId, task.issueId), eq(nativeHarnessBackups.status, "current")));
+  for (const save of saves) {
+    if (await verifyDurableNativeHarnessBackup({ db, storage, companyId: task.companyId, ...save })
+      .catch(error => { if (isDamagedSave(error)) return false; throw error; })) return true;
+  }
+  return false;
+}
+
+/**
+ * Fork: whether the last turn of each of these conversations can be opened without the sandbox that made these saves. It is asked
+ * for that very save, or for a later one of the same conversation, which went on elsewhere. A good save of another conversation
+ * of the task says nothing about it.
+ */
+export async function lastTurnsOpen(db: Db, lease: Pick<EnvironmentLease, "companyId" | "providerLeaseId">, turns: { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]): Promise<boolean> {
+  const notDamaged = (error: unknown) => { if (isDamagedSave(error)) return false; throw error; };
+  const storage = durableNativeHarnessStorage();
+  for (const { stamp, lastTurn } of turns) {
+    if (await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId, stamp, providerLeaseId: lease.providerLeaseId! }).catch(notDamaged)) continue;
+    const [newer] = storage ? await db.select({ manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, lease.companyId),
+      eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.status, "current"), gt(nativeHarnessBackups.createdAt, lastTurn))) : [];
+    if (!newer || newer.manifestSha256 === stamp.manifestSha256 || !await verifyDurableNativeHarnessBackup({ db, storage: storage!, companyId: lease.companyId,
+      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256 }).catch(notDamaged)) return false;
+  }
+  return true;
+}
+
+/** Fork: how long a sandbox is asked for what only it holds of a conversation while its provider does not say that it is gone, and how often. */
+export const onlyCopyWait = { ms: 10 * 60_000, everyMs: 60_000 };
+const WAITS_FOR_ONLY_COPY = "waitsForOnlyCopy";
+
+/**
+ * Fork: the start itself waits, as a run does whose sandbox stops answering in the middle of its turn: failed starts, one a minute,
+ * would hold back every automatic run of the company. The time counts from the first try of the first start that found the sandbox so,
+ * and a server that starts again goes on with it; after a Stop the next message has all of it again. The answer is the sandbox when
+ * it is back, "destroyed", or "over": the time is, or the need for it. A wait that ends in any other way, as with a Stop, leaves a
+ * sandbox that nobody goes on with, and one of the wakes can have started it.
+ */
+export async function waitForOnlyCopy<Back extends object>(db: Db, input: Parameters<typeof askForOnlyCopy<Back>>[1]): Promise<Back | "destroyed" | "over"> {
+  try { return await askForOnlyCopy(db, input); }
+  catch (error) {
+    await oweStopAfterWake(db, input.lease);
+    throw error;
+  } finally { noteRunWaitsForComputer(input.runId, false); }
+}
+
+/**
+ * The receipt of an earlier stop says nothing about a sandbox that was woken since. Without it the lease is like that of any other
+ * sandbox that nobody uses: the ordinary idle expiry stops it, keeps its disk and writes a new receipt, and a message before that
+ * finds the sandbox as before. Nothing is written over a lease that a cleanup, a replacement or another run has taken.
+ */
+async function oweStopAfterWake(db: Db, lease: EnvironmentLease): Promise<void> {
+  await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "retained", updatedAt: new Date(),
+    metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'` })
+    .where(and(predecessor(lease, lease.companyId), eq(environmentLeases.status, "released"),
+      sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
+      sql`not (${environmentLeases.metadata} ?| array['reusableLeaseSuccessor', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`))
+    .returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+}
+
+async function askForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string; askedSince: number; isStillNeeded?: () => Promise<boolean>;
+  ask: () => Promise<Back | null>; isDestroyed: () => Promise<boolean> }): Promise<Back | "destroyed" | "over"> {
+  const { lease, runId } = input, mark = lease.metadata?.[WAITS_FOR_ONLY_COPY] as { runId?: unknown; since?: unknown; by?: unknown } | undefined;
+  const [before] = typeof mark?.by === "string" ? await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, mark.by))) : [];
+  let since = mark && mark.runId === lease.heartbeatRunId && before?.status !== "cancelled" ? Date.parse(String(mark.since)) : Number.NaN;
+  if (!Number.isFinite(since)) since = input.askedSince;
+  if (mark?.by !== runId || Date.parse(String(mark.since)) !== since) {
+    await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [WAITS_FOR_ONLY_COPY]:
+      { runId: lease.heartbeatRunId, since: new Date(since).toISOString(), by: runId } })}::jsonb` }).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id)));
+  }
+  const waits = async () => (await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, lease.companyId),
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))))[0];
+  const tell = async (state: "not_responding" | "back") => {
+    const run = await waits();
+    noteRunWaitsForComputer(runId, state === "not_responding");
+    if (run) await appendHeartbeatRunEvent(db, { companyId: lease.companyId, agentId: run.agentId, runId, eventType: "native.runner_connection", stream: "system",
+      level: state === "back" ? "info" : "warn", message: state === "back" ? "The agent’s computer is back. Your agent is continuing where it left off."
+        : `The agent’s computer isn’t responding. Waiting up to ${onlyCopyWait.ms / 60_000} minutes for it to come back, then your agent continues on a new one.`,
+      payload: state === "back" ? { state } : { state, waitMinutes: onlyCopyWait.ms / 60_000, thenElsewhere: true } });
+  };
+  const end = since + onlyCopyWait.ms;
+  if (Date.now() < end) await tell("not_responding");
+  while (Date.now() < end) {
+    for (const next = Math.min(end, Date.now() + onlyCopyWait.everyMs); Date.now() < next;) {
+      await delay(Math.min(5_000, next - Date.now()));
+      if (!await waits()) throw new Error("The run was stopped while it waited for its sandbox.");
+    }
+    if (await input.isDestroyed()) return "destroyed";
+    if (input.isStillNeeded && !await input.isStillNeeded()) return "over";
+    const back = await input.ask().catch(() => null);
+    if (back) {
+      await tell("back");
+      return back;
+    }
+  }
+  return "over";
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
@@ -306,18 +442,78 @@ async function markOnly(db: Db, lease: EnvironmentLease, companyId: string, mark
 }
 
 /**
+ * Fork: the sandbox an earlier run of the task gave up before its new one was refused. It is marked, so nobody wakes it, and
+ * no lease came after it. The next new sandbox is its replacement and goes on from its save.
+ */
+export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: string; environmentId: string; agentId: string;
+  executionWorkspaceId: string | null; issueId: string | null }): Promise<{ id: string } | null> {
+  const [last] = await db.select({ id: environmentLeases.id, awaiting: sql<boolean>`${reusableSandboxRetiredSql()}
+      and ${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null` })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, scope.companyId), eq(environmentLeases.environmentId, scope.environmentId),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"), sql`${environmentLeases.metadata}->>'agentId' = ${scope.agentId}`,
+      scope.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
+        : and(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.issueId, scope.issueId!)),
+      isNotNull(environmentLeases.providerLeaseId)))
+    .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id)).limit(1);
+  return last?.awaiting ? { id: last.id } : null;
+}
+
+/**
+ * Fork: that sandbox holds the only copy of a turn, so this run tries it once more before the task goes on without it. The mark
+ * stays and names the run: the cleanup leaves the sandbox alone while that run works, and owes it a stop as before when the run
+ * ends without it. The mark goes with the write that hands the sandbox over to the run. Never while a cleanup works on it (the
+ * claim of a server that is gone counts until its time is over), nor one that is destroyed, has a replacement, or whose save was
+ * opened in another sandbox: the conversation has gone on there.
+ */
+export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
+  const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+    status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
+    metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
+      - ${SANDBOX_STOP_AND_RETAIN_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
+      - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
+      - 'pendingCleanupRetryCapWarned')`,
+  }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
+    reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
+    sql`(coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
+      or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+        then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
+    sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
+    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${SUPERSEDED_REUSABLE_SANDBOX_KEY}::text])`,
+    sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+  return back ? { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata } : null;
+}
+
+/** Fork: name the new lease on a predecessor that was marked before anybody asked for one. Only an absent name is filled in. */
+export async function nameReusableSandboxReplacement(input: { db: Db; lease: EnvironmentLease; companyId: string;
+  replacementLeaseId: string }): Promise<boolean> {
+  const key = REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, marker = sql`${environmentLeases.metadata}->${key}`;
+  const [named] = await input.db.update(environmentLeases).set({
+    metadata: sql`case when ${marker}->>'disposition' = 'retire' and ${marker}->>'replacementLeaseId' is null
+      then jsonb_set(${environmentLeases.metadata}, array[${key}, 'replacementLeaseId']::text[], to_jsonb(${input.replacementLeaseId}::text))
+      else ${environmentLeases.metadata} end`,
+  }).where(and(predecessor(input.lease, input.companyId), sql`${environmentLeases.metadata} ? ${key}`)).returning({ id: environmentLeases.id });
+  return Boolean(named);
+}
+
+/**
  * Retire a preserved lease after its replacement lease is recorded. The old
  * sandbox is not destroyed here: a provider that cannot start it may also be
  * slow to delete it, and that must not delay this run's first turn. The
  * `pending_cleanup` row hands the destroy to the existing cleanup sweep. The
  * write is guarded, so another owner's lease receives only the marker.
+ * Fork: a wake that ran the sandbox owes its stop also when no replacement
+ * comes, so that caller retires it first, without a replacement's name.
  */
 export async function retireReplacedReusableSandboxLease(input: {
   db: Db;
   lease: EnvironmentLease;
   companyId: string;
   heartbeatRunId: string;
-  replacementLeaseId: string;
+  replacementLeaseId?: string;
+  /** It was asked to destroy the sandbox, and its provider gave no receipt. The cleanup asks again. */
+  destroyUnconfirmed?: boolean;
+  /** No save of its conversation opens, whatever its lease says of one: the cleanup only ever stops it (replacedSandboxUnsaved). */
+  onlyCopy?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -325,6 +521,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   // Fork: even a destroy can become a stop-only release. Never resume this predecessor.
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(), disposition: "retire",
+    ...(input.onlyCopy ? { onlyCopy: true } : {}),
   } };
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
@@ -339,8 +536,8 @@ export async function retireReplacedReusableSandboxLease(input: {
       else '{}'::jsonb end`,
   }).where(and(
     predecessor(lease, input.companyId),
-    reusableSandboxNotKeptAfterReplacementSql(),
-    inArray(environmentLeases.status, ["released", "retained"]),
+    reusableSandboxFreeForSql(input.heartbeatRunId),
+    inArray(environmentLeases.status, input.destroyUnconfirmed ? ["expired", "pending_cleanup"] : ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
       SELECT 1 FROM ${heartbeatRuns}

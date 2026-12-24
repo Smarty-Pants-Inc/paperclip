@@ -1,12 +1,16 @@
-import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq, gt, inArray, isNotNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { savedWithStopOwed } from "../stop-owed-after-save.fork.js";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
+import { turnWasSent } from "./turn-was-sent.fork.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 
 /** Durable run events that prove a provider session did work in a run. */
@@ -47,6 +51,9 @@ export function nativeHarnessBackupManifestSha256(manifestBytes: Buffer | string
  * checkpointed state, so restoring the backup continues the same session. The
  * source is claimed as superseded first, so it is never resumed with that
  * older state after the restored lease moves on.
+ *
+ * Fork: a source that this very start has seen destroyed is the fourth. The start has already decided to go on without the turn that was in
+ * it, and says so (last-saved-turn.fork.ts). So work after the backup is no reason to refuse, and nothing can resume that sandbox.
  */
 export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: {
   companyId: string;
@@ -56,9 +63,17 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   manifestSha256: string;
   /** The allocation the backup restores into. Its own missing state never proves a retired source. */
   targetProviderLeaseId?: string | null;
+  /** Fork: only answer whether a restore would be allowed now, before any run exists for it. Claims nothing. */
+  readOnly?: boolean;
 }): Promise<boolean> {
   if (!input.manifest.sourceProviderLeaseId || input.manifest.normalizedSessionId !== input.normalizedSessionId
     || input.manifest.sourceProviderLeaseId === input.targetProviderLeaseId) return false;
+  const back = await readLastSavedTurnPin(db, input.currentRunId);
+  if (back?.sandbox === "destroyed") {
+    const [lost] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.heartbeatRunId, back.lostRunId), eq(environmentLeases.providerLeaseId, input.manifest.sourceProviderLeaseId))).limit(1);
+    if (lost) return true;
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const leases = await db.select().from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId),
@@ -72,9 +87,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const predecessors = retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id));
     if (!predecessors) return false;
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
-    // Done retires the reusable lease even when the provider stops rather than destroys the sandbox.
+    // Done, Cancelled, or a destroy after the turn, retires the reusable lease even when the provider stops rather than destroys the sandbox.
     const obsoleteStopped = lease.status === "expired"
-      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done"].includes(lease.failureReason ?? "")
+      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(lease.failureReason ?? "")
       && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
       && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
@@ -113,6 +128,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     // A released lease can still be selected for resume; only a retired one is final.
     const idleSource = !destroyed && !obsoleteStopped && !await settledRestoreHoldRetiresSource(db, lease);
     if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input)) return false;
+    // Fork: this run has decided to go on without these turns, and says so (last-saved-turn.fork.ts). Work of any other turn still counts.
+    const givenUp = (await readLastSavedTurnPin(db, input.currentRunId))?.missingRunIds ?? [];
     // Provider work recorded after the checkpoint means the destroyed sandbox
     // held newer state than this backup. Restoring would silently rewind it.
     const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
@@ -121,12 +138,12 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         eq(heartbeatRunEvents.companyId, input.companyId),
         eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-        ne(heartbeatRuns.id, input.currentRunId),
+        notInArray(heartbeatRuns.id, [input.currentRunId, ...givenUp]),
         inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
     if (later.length) return false;
-    if (!idleSource) return true;
+    if (!idleSource || input.readOnly) return true;
     if (await supersedeIdleWarmSource(db, lease, input)) return true;
     // Retry once only if a background stop-only settlement (pending_cleanup ->
     // released) raced the CAS on the first read.
@@ -193,6 +210,34 @@ async function priorRestoreClaimStillHolds(
 }
 
 /**
+ * Fork: whether the conversation can be opened in another sandbox as its last saved run left it, as the records stand now: that is
+ * still the session's current save, and the sandbox it was made in allows the restore. Changes nothing. False when in doubt.
+ * `writerRunId` can be a start that crashed while it opened the conversation. It has no save of its own, and the one before it holds
+ * everything. After a turn that was sent and cut it does not, also when nothing of that turn's work was ever recorded here.
+ */
+export async function savedConversationOpensElsewhere(db: Db, input: { companyId: string; issueId: string; writerRunId: string; sessionId: string }): Promise<boolean> {
+  const current = await db.select({ runId: nativeHarnessBackups.runId, scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256, runCreatedAt: heartbeatRuns.createdAt })
+    .from(nativeHarnessBackups).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, nativeHarnessBackups.companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId)))
+    .where(and(eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, input.issueId),
+      eq(nativeHarnessBackups.status, "current"), eq(heartbeatRuns.nativeSessionId, input.sessionId)));
+  const own = current.filter(save => save.runId === input.writerRunId), saves = own.length ? own : current;
+  if (saves.length !== 1) return false;
+  // Without one of its own, only starts that fell before they sent a turn may lie between that save and now, whatever they fell of.
+  if (!own.length && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.nativeSessionId, input.sessionId), ne(heartbeatRuns.id, saves[0]!.runId), gt(heartbeatRuns.createdAt, saves[0]!.runCreatedAt),
+    isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt),
+    or(eq(heartbeatRuns.status, "succeeded"), turnWasSent()))).limit(1)).length) return false;
+  const leases = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
+      sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${saves[0]!.manifest}`));
+  const stamp = leases.map(lease => lease.providerLeaseId ? readNativeHarnessBackupStamp(lease.stamp, lease.providerLeaseId) : null)
+    .find(value => value !== null && value.sessionScopeSha256 === saves[0]!.scope && value.normalizedSessionId === input.sessionId);
+  if (!stamp) return false;
+  return retiredSourceAuthorizesNativeBackupRestore(db, { companyId: input.companyId, currentRunId: randomUUID(), normalizedSessionId: input.sessionId,
+    manifest: stamp, manifestSha256: stamp.manifestSha256, readOnly: true });
+}
+
+/**
  * A warm reusable lease whose run has ended and that no run holds. Its sandbox
  * may still be running, but only a run does provider work there, and the
  * caller's later-work check proves none did after the backup. A pending
@@ -213,8 +258,20 @@ async function idleWarmSourceRetiresBackup(
     && !hasNativeWorkspaceExportResume(lease)
     && lease.metadata?.pendingCleanupInFlight !== true
     && Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup");
+  // Fork: it was given up for another sandbox and waits to be removed. No start gets it any more, however long that takes, but
+  // one: the run that tries the only copy of a turn once more. Until that run has ended the conversation is opened nowhere else.
+  const replacedPending = lease.status === "pending_cleanup"
+    && !hasNativeWorkspaceExportResume(lease)
+    && lease.metadata?.pendingCleanupInFlight !== true
+    && reusableSandboxRetired(lease);
+  const triedBy = (lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { triedBy?: unknown } | undefined)?.triedBy;
+  if (typeof triedBy === "string" && triedBy !== input.currentRunId) {
+    const [trying] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, triedBy))).limit(1);
+    if (trying && !TERMINAL_SOURCE_RUN_STATUSES.has(trying.status)) return false;
+  }
   if (lease.leasePolicy !== "reuse_by_environment"
-    || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending)
+    || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending && !replacedPending)
     || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId
     // A restore hold or a pending shutdown settlement still protects the files; reuse skips these too.
     || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)
@@ -234,11 +291,15 @@ async function idleWarmSourceRetiresBackup(
  */
 async function settledRestoreHoldRetiresSource(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
   const marker = lease.metadata?.workspaceRestoreRecovery as { schema?: unknown; runId?: unknown } | undefined;
-  if (lease.leasePolicy !== "retain_on_failure" || lease.status !== "released" || !lease.heartbeatRunId
+  // Fork: its files are saved and only the second stop is owed; the confirmed stop before that save counts for the conversation.
+  const stopOwed = lease.status === "pending_cleanup" && await savedWithStopOwed(db, lease);
+  if (lease.leasePolicy !== "retain_on_failure" || lease.status !== "released" && !stopOwed || !lease.heartbeatRunId
     || marker?.schema !== LEGACY_WORKSPACE_RECOVERY_SCHEMA || marker.runId !== lease.heartbeatRunId) return false;
   // Provider expiry cannot revive the allocation; it only makes the source
   // more final. Every other stop-and-retain receipt check stays strict.
-  if (!hasConfirmedSandboxStopAndRetain({ ...lease, expiresAt: null })) return false;
+  if (!stopOwed && !hasConfirmedSandboxStopAndRetain({ ...lease, expiresAt: null })) return false;
   // Includes the dirty remote writer source (`preparedRemoteWorkspaceSource`).
-  return !await nativeWorkspaceExportPendingForLease(db, lease);
+  // Fork: files that were given up and are held there for a person do not bind the conversation. Restoring its saved state
+  // into another sandbox changes nothing in this one, which stays stopped with those files.
+  return !await nativeWorkspaceExportPendingForLease(db, lease, { destructive: false });
 }
