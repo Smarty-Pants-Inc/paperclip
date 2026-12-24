@@ -130,10 +130,10 @@ import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
-import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
+import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_INLINE_BYTES, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes, releaseStaleRunnerApiCaptureReservations } from "./runner-api-capture-retention.js";
-import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
@@ -482,6 +482,16 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+// Only the served tool accepts a larger page. Keep the catalog and wire validator strict.
+function boundedApiRead(value: unknown): unknown {
+  const request = record(value);
+  const page = record(request.responseText);
+  const limit = page.limitBytes;
+  if (typeof request.operationId !== "string" || !request.operationId.startsWith("GET ")
+    || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit <= RUNNER_API_INLINE_BYTES) return value;
+  return { ...request, responseText: { ...page, limitBytes: RUNNER_API_INLINE_BYTES } };
+}
+
 function apiToolResult(value: unknown) {
   const { operationId, ...response } = record(value);
   return { ...response, apiOperationId: operationId };
@@ -811,6 +821,16 @@ export class PaperclipRunnerToolAuthority {
               : descriptor.inputSchema,
         };
       });
+    const api = definitions.find(tool => tool.name === "call_api");
+    if (api) {
+      api.inputSchema = structuredClone(api.inputSchema);
+      const properties = record(record(api.inputSchema).properties);
+      const page = record(properties.responseText);
+      page.description = "GET only: read a UTF-8 page of JSON or text as a string in result.data. Offsets and limits are bytes. Continue at result.responseText.nextOffsetBytes until null. Prefer a saved artifact for a stable snapshot. New live responses have a 1 GiB capture limit and a 4 GiB per-run budget.";
+      const limit = record(record(page.properties).limitBytes);
+      delete limit.maximum;
+      limit.description = `Larger requests return at most ${RUNNER_API_INLINE_BYTES} bytes. When reduced, result.responseText.limitBytes gives the applied limit.`;
+    }
     const hire = definitions.find(tool => tool.name === "hire_agent");
     if (hire && this.binding.hireProvider !== "pi_rpc") {
       hire.description = "Create a persistent native Runner teammate with an identity and persona. The teammate reports to the caller and inherits the caller's native runtime; provider, adapter, environment, and credential settings are selected by Paperclip and are never caller-supplied here. Reuse a suitable teammate from list_agents when possible.";
@@ -954,7 +974,7 @@ export class PaperclipRunnerToolAuthority {
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
       let validated: ReturnType<typeof validateRunnerApiCall>;
       try {
-        validated = validateRunnerApiCall(request, {
+        validated = validateRunnerApiCall(boundedApiRead(request), {
           ...this.binding, issueIdentifier: context.issue.identifier, workMode: context.issue.workMode,
         });
       } catch (error) {
@@ -1125,8 +1145,8 @@ export class PaperclipRunnerToolAuthority {
     tool: string;
     callId: string;
     arguments: unknown;
-  }): Promise<unknown> {
-    return asAgentCall(() => this.#execute(call));
+  }, signal?: AbortSignal): Promise<unknown> {
+    return asAgentCall(() => this.#execute(call, { signal }));
   }
 
   async #grokAttachmentResult<T>(
@@ -1144,7 +1164,7 @@ export class PaperclipRunnerToolAuthority {
 
   async #execute(
     call: { tool: string; callId: string; arguments: unknown },
-    options?: { forceScriptReadOnly?: boolean },
+    options?: { forceScriptReadOnly?: boolean; signal?: AbortSignal },
   ): Promise<unknown> {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
@@ -1259,9 +1279,9 @@ export class PaperclipRunnerToolAuthority {
       if (call.tool === "save_api_response") {
         // Saving is a separate read tool so call_api's write path carries no
         // read-only options; the shared client still enforces GET-only export.
-        return apiToolResult(await this.#callApi(call.callId, { ...input, saveResponse: true } as RunnerApiCall, bound));
+        return apiToolResult(await this.#callApi(call.callId, { ...input, saveResponse: true } as RunnerApiCall, bound, options?.signal));
       }
-      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input), bound), bound.companyPrefix));
+      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input), bound, options?.signal), bound.companyPrefix));
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
@@ -1573,7 +1593,7 @@ export class PaperclipRunnerToolAuthority {
         // PRP reserves operationId/callId for semantic result identity. The
         // HTTP operation is metadata, including in previously saved receipts;
         // exposing it as operationId makes the runner reject a valid response.
-        return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context), context.companyPrefix));
+        return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context, options?.signal), context.companyPrefix));
       }
       case "get_task_context": {
         // Label values and structured output shown here can later be removed by a same-channel handoff
@@ -2018,12 +2038,13 @@ export class PaperclipRunnerToolAuthority {
     return JSON.stringify([context.run.responsibleUserId, this.#apiScope(context)]);
   }
 
-  async #callApi(callId: string, value: unknown, preBound?: CallApiBoundContext): Promise<unknown> {
+  async #callApi(callId: string, value: unknown, preBound?: CallApiBoundContext, signal?: AbortSignal): Promise<unknown> {
     // A dispatcher that has just bound this run passes its context; binding
     // again before any I/O would only repeat the same authority reads.
     const bound = preBound ?? await this.#boundContext();
     const context = { ...this.binding, issueIdentifier: bound.issue.identifier, workMode: bound.issue.workMode };
-    const { input, operation } = validateRunnerApiCall(value, context);
+    const request = boundedApiRead(value);
+    const { input, operation } = validateRunnerApiCall(request, context);
     const assertAvailable = () => {
       if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) {
         throw new Error("paperclip_runner_tool_not_advertised");
@@ -2057,9 +2078,12 @@ export class PaperclipRunnerToolAuthority {
         readFile: (file) => this.#readApiFile(file),
         // Fork: a run that may not read saved files itself gets no page from one either.
         ...(this.binding.firstPartyOnly ? {} : { savedAnswers: { answers: this.#savedAnswers, caller: () => caller } }),
-        ...this.#responseCaptureIo("runner.call_api"),
+        ...this.#responseCaptureIo("runner.call_api", signal),
       });
       await this.#assertDotApiFileAccess(operation.path, input);
+      if (request !== value && "responseText" in result && result.responseText) {
+        return { ...result, responseText: { ...result.responseText, limitBytes: RUNNER_API_INLINE_BYTES } };
+      }
       return result;
     };
     if (readOnlyApiMethod(operation.method)) return execute(undefined, bound);
@@ -2672,12 +2696,13 @@ export class PaperclipRunnerToolAuthority {
       && (this.binding.executionTargetKind === "remote" ? Boolean(this.binding.installRemoteArtifact) : process.platform === "linux");
   }
 
-  #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
+  #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool", signal?: AbortSignal): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
     let reservationId: string | undefined;
     let storageAttempted = false;
     return {
       reserveResponseCapture: async (wait, resultBytes) => {
         // Fork: an assigned tool has already run when its result is saved, so it waits for its slot.
+        if (wait && signal) wait = { ...wait, signal: AbortSignal.any([wait.signal, signal]) };
         const reservation = await this.#reserveApiResponseCapture(wait, resultBytes);
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
@@ -2767,7 +2792,10 @@ export class PaperclipRunnerToolAuthority {
     const release = completedBytes !== undefined
       ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
       : wait
-      ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
+      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
+          this.binding.companyId, AbortSignal.any([wait.signal, this.#scriptAbortController.signal, signal]),
+          () => { waited = true; }, undefined, { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes },
+        ))
       : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
     let cleanupFailing = false;
@@ -5571,7 +5599,7 @@ export class PaperclipRunnerToolAuthority {
     if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
     if (name === "call_api") {
       if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) return false;
-      const validated = validateRunnerApiCall(args, {
+      const validated = validateRunnerApiCall(boundedApiRead(args), {
         ...this.binding,
         workMode: "standard",
       });
@@ -5816,7 +5844,7 @@ export class PaperclipRunnerToolAuthority {
             tool: innerTool,
             callId: `${baseCallId}:step:${stepSeq}`,
             arguments: innerArgs,
-          });
+          }, signal);
         },
       });
     } catch (error) {
