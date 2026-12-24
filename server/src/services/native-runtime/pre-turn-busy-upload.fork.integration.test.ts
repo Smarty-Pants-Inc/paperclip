@@ -14,7 +14,7 @@ import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
-  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -72,6 +72,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   /** The server's own periodic work, with every wait it recorded already over. */
   async function pass(due?: Map<string, number>, stopBeforeDelivery = false) {
     const last = (await t.runs()).at(-1)!;
+    // File recovery works in real time and has half an hour. Let it end before the clock moves on, or the task gives it up.
+    await expect.poll(async () => (await t.holds()).filter(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "running").length,
+      { timeout: 30_000 }).toBe(0);
     // A pass can observe a save still running and set the next check relative
     // to its supplied clock. Advance to that deadline, not the previous pass.
     const signIn = last.errorCode === "runner_ingress_startup_failed";
@@ -306,7 +309,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   boxIt.each(["upload in chat without input", "upload in chat and comment", "upload after earlier crash and comment",
     "upload with unverified folder and card", "upload and agent comment",
     "upload and Retry racing the save may begin anew", "sign-in and Retry racing the save may begin anew",
-    "upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
+    "upload without input", "upload with unverified folder copied first, without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
     "upload without a copy and without input", "sign-in and comment", "sign-in and Retry", "upload and card", "sign-in and card",
     "upload and other person", "upload and other person's card", "upload and accept", "upload and reject", "refused read and comment"] as const)(
     "file recovery runs first during the wait: %s", async shape => {
@@ -377,6 +380,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
+    const copied = shape === "upload with unverified folder copied first, without input";
     const racing = shape.endsWith("may begin anew");
     const retry = racing || shape.endsWith("Retry");
     if (readFailed) {
@@ -416,6 +420,20 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         return call.call(manager, plugin, method, ...args);
       };
     }
+    if (copied) {
+      // File recovery can look a moment before the interruption's own hold names this start. It then puts a copy of the
+      // refused folder aside, and sees the hold only afterwards.
+      const own = sql`${issueRecoveryActions.sourceIssueId} = ${t.issueId} and ${issueRecoveryActions.cause} = 'native_session_interrupted'`;
+      const hidden = await t.db.update(issueRecoveryActions).set({ kind: "not_yet_seen" }).where(own).returning();
+      expect(hidden).toHaveLength(1);
+      type Call = (plugin: string, method: string, ...args: unknown[]) => Promise<unknown>;
+      const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+      manager.call = async (plugin, method, ...args) => {
+        if ((await t.holds()).some(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state === "exhausted"))
+          await t.db.update(issueRecoveryActions).set({ kind: "active_run_watchdog" }).where(own);
+        return call.call(manager, plugin, method, ...args);
+      };
+    }
     // Let the file worker run on each side of the interruption's hand-off.
     for (const minute of readFailed ? [60, 65, 70, 75, 80, 85, 90] : [2, 5, 12, 18, 32]) {
       // A rescued folder may return on the same computer. Reads work again after the second start.
@@ -445,6 +463,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       if (runs.at(-1)?.status === "succeeded") break;
     }
     const completed = (await t.runs()).at(-1)!;
+    if (copied) expect(await t.db.select({ phase: workspaceOperations.phase, status: workspaceOperations.status }).from(workspaceOperations)
+      .where(eq(workspaceOperations.heartbeatRunId, failed.id))).toContainEqual({ phase: "workspace_recovery_quarantine", status: "succeeded" });
     if (file) {
       const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
       expect(await readFile(wordPath(completed), "utf8")).toBe("March");
@@ -748,6 +768,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const binding = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
     expect(await preTurnFailure(t.db, binding)).toHaveProperty("retiredLeases");
     const workspaceId = (last.runnerProfileJson!.remoteWorkspace as { workspaceId: string }).workspaceId;
+    // A copy that file recovery only read is no change. Its record must say so: one that says nothing counts as a change.
+    for (const [what, metadata, released] of [["read", { applied: false }, true], ["applied", { applied: true }, false],
+      ["silent", {}, false], ["empty", null, false]] as const) {
+      const rollback = new Error(what);
+      await expect(t.db.transaction(async tx => {
+        await tx.insert(workspaceOperations).values({ companyId: t.companyId, issueId: t.issueId, heartbeatRunId: binding.runId,
+          executionWorkspaceId: workspaceId, phase: "workspace_recovery_quarantine", status: "succeeded", finishedAt: new Date(), metadata });
+        expect(await releaseUnchangedRemoteWorkspaceWriterById(tx, { ...binding, workspaceId, retiredAttachmentOnly: true }) !== null, what).toBe(released);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
     for (const changed of ["files", "lease", "stop", "other task"]) {
       const rollback = new Error(changed);
       await expect(t.db.transaction(async tx => {

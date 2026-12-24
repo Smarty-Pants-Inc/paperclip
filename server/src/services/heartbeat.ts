@@ -10,6 +10,7 @@ import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-set
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
+import { startInOwnScope } from "./outside-run-scope.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
 import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
@@ -2196,7 +2197,9 @@ export function heartbeatService(
       claim?: typeof heartbeatRuns.$inferSelect;
     } = {},
   ) {
-    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
+    // Fork: a run inherits nothing of what woke it. Inside a live run's own server call, every transaction of the new run
+    // would lock the row of the calling run's lease until its commit, its preparation for as long as that takes.
+    const execution = startInOwnScope(() => withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
       activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
       try { await runInRunAttemptScope(() => executeRunAttempt(runId, runOptions)); }
       finally {
@@ -2204,7 +2207,7 @@ export function heartbeatService(
         if (remaining) activeRunEntryScopes.set(runId, remaining);
         else activeRunEntryScopes.delete(runId);
       }
-    }));
+    })));
     return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
@@ -4014,7 +4017,7 @@ export function heartbeatService(
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
-        if (!admission.admitted) throw conflict(admission.reason);
+        if (!admission.admitted) throw admission.withdrawn ? new NativeCancellationPendingRecoveryError() : conflict(admission.reason);
       };
       // A fresh Runner gets the environment only after the gate, once its box is up (seconds on a stopped box).
       // Run the same fence again just before it is spawned: a change committed since the gate supersedes

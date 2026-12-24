@@ -1,3 +1,4 @@
+import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -367,6 +368,12 @@ const resolvedHoldHintsStatements = preparedStatements((db: Db, shape: DeferredS
     .prepare(`heartbeat_resolved_hold_hints_${shape}`),
 );
 
+// Recovery can clear the task's execution pointer before the saved wake
+// drains. Use the same binding as admission, including column-only runs.
+const noActiveRunOnDeferredTask = sql`not exists (select 1 from ${heartbeatRuns}
+  where ${heartbeatRuns.companyId} = ${issues.companyId} and ${boundRunIssueIdSql()} = ${issues.id}::text
+    and ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry'))`;
+
 function settledHoldWakesQuery(db: Db, scope: HoldReadScope, cutoff: HoldReadCutoff) {
   return db.select({ wake: agentWakeupRequests, issue: issues,
     holdId: issueRecoveryActions.id,
@@ -393,11 +400,7 @@ function settledHoldWakesQuery(db: Db, scope: HoldReadScope, cutoff: HoldReadCut
       sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') = 'execution_recovery'`,
       sql`not exists (select 1 from issue_recovery_actions open_hold where open_hold.company_id = ${issues.companyId}
         and open_hold.source_issue_id = ${issues.id} and open_hold.status in ('active', 'escalated'))`,
-      sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
-        WHERE live_issue_run.company_id = ${issues.companyId}
-          AND (live_issue_run.context_snapshot->>'issueId' = ${issues.id}::text
-            OR live_issue_run.native_issue_id = ${issues.id})
-          AND live_issue_run.status IN ('queued', 'running', 'scheduled_retry'))`,
+      noActiveRunOnDeferredTask,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id), desc(issueRecoveryActions.createdAt)).limit(50);
 }
@@ -572,11 +575,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
-      sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
-        WHERE live_issue_run.company_id = ${issues.companyId}
-          AND (live_issue_run.context_snapshot->>'issueId' = ${issues.id}::text
-            OR live_issue_run.native_issue_id = ${issues.id})
-          AND live_issue_run.status IN ('queued', 'running', 'scheduled_retry'))`,
+      noActiveRunOnDeferredTask,
       shape[2] === "t" ? gte(agentWakeupRequests.requestedAt, columnPlaceholder("cutoff", agentWakeupRequests.requestedAt)) : undefined,
     ))
     .orderBy(asc(agentWakeupRequests.updatedAt))
@@ -599,8 +598,7 @@ const deferredLatestIssueRunStatement = preparedStatement<any, Db>((db) =>
     .from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${sql.placeholder("issueId")}`,
-      or(isNull(heartbeatRuns.nativeIssueId), sql`${heartbeatRuns.nativeIssueId}::text = ${sql.placeholder("issueId")}`),
+      eq(boundRunIssueIdSql(), sql.placeholder("issueId")),
     ))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(1)
@@ -2105,6 +2103,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const batch1Ms = Date.now() - batch1StartMs;
     const batch2StartMs = Date.now();
+    // Fork: a server asks its own memory below whether it is still putting the task's last run away. Here it asks for every other server.
+    const settlingElsewhere = issueId ? await predecessorSettlingElsewhere(db, run, issueId) : null;
+    if (settlingElsewhere) {
+      logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
+        reason: "predecessor_settling_on_another_server", predecessorRunId: settlingElsewhere.id },
+      "claimQueuedRun: queued run declined at the issue execution claim");
+      return null;
+    }
     const reusePrefetchedIssueReads = Boolean(issueId && issueId === initialIssueId);
     const prefetchedIssueGatesClear = Boolean(
       reusePrefetchedIssueReads &&
@@ -3717,11 +3723,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
-              sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
-                WHERE live_issue_run.company_id = ${issues.companyId}
-                  AND (live_issue_run.context_snapshot->>'issueId' = ${issues.id}::text
-                    OR live_issue_run.native_issue_id = ${issues.id})
-                  AND live_issue_run.status IN ('queued', 'running', 'scheduled_retry'))`,
+              noActiveRunOnDeferredTask,
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
@@ -3748,8 +3750,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             sourceVersion: sql<string>`${heartbeatRuns}.xmin::text`,
           }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, wake.companyId),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueIdStr}`,
-            or(isNull(heartbeatRuns.nativeIssueId), sql`${heartbeatRuns.nativeIssueId}::text = ${issueIdStr}`),
+            eq(boundRunIssueIdSql(), issueIdStr),
           )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
       if (!wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const touchNow = new Date();
@@ -6694,7 +6695,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   inArray(heartbeatRuns.status, [
                     ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
                   ]),
-                  sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+                  eq(boundRunIssueIdSql(), issue.id),
                 ),
               )
               .orderBy(
