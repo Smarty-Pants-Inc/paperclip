@@ -27,6 +27,8 @@ import { resolveEnvironmentExecutionTarget } from "./environment-execution-targe
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { confirmSandboxRecoveryRestart, hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, settleAbsentSandbox, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { requestSandboxAbsenceProof } from "./sandbox-absence-proof.js";
+import { judgeSandboxAbsence, listedSandbox, takeBackDestroyedReceipt } from "./lost-sandbox.fork.js";
+import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { TRANSIENT_WORKSPACE_PREPARATION_CODES } from "./failed-preparation-retry.js";
@@ -48,6 +50,7 @@ import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { brokenOffFailure, markBrokenOffOwed, recordBrokenOffTurn } from "./native-runtime/broken-off-turn.fork.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -56,6 +59,7 @@ const sandboxDiskFull = /No space left on device|Disk quota exceeded/i;
 export const SANDBOX_DISK_FULL_RECOVERY_CAUSE = { label: "sandbox_disk_full", code: "ENOSPC", status: null } as const;
 export const GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE = { label: "git_operation_in_progress", code: null, status: null } as const;
 export const UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE = { label: "unsupported_git_setting", code: null, status: null } as const;
+export const UNREADABLE_FILE_RECOVERY_CAUSE = { label: "unreadable_file", code: null, status: null } as const;
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
 type StopEvidenceSource = Omit<Source, "actionId"> & { actionId?: string };
@@ -289,17 +293,34 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
     };
     let observing = Promise.resolve();
     let cacheReclaimUnconfirmed = false;
+    /** Fork: the sandbox that the provider says no longer exists. */
+    let absent: { environment: Environment; lease: EnvironmentLease } | null = null;
     const observer = setInterval(() => { observing = observing.then(observeActive).catch(() => undefined); }, 15_000);
     try {
       await observeActive();
       const inspected = await inspectWorkspaceRecoverySource(db, input);
       let sourceUnavailable = false;
       for (const source of inspected.sources) {
-        const { lease, environment, remoteCwd } = source;
+        const { environment, remoteCwd } = source;
+        let { lease } = source;
+        /** Fork: a provider also says "destroyed" of a sandbox that it can't find, and with a wrong key it finds none. Where its list can be
+         * asked, that word is no more than an answer to a resume: `judgeSandboxAbsence` decides. True: it can't be asked. False: its list has the sandbox. */
+        const destroyed = async (gone: typeof lease) => {
+          const asked = { environmentRuntime: input.environmentRuntime, environment: environment as unknown as Environment, lease: gone as EnvironmentLease };
+          const listed = await listedSandbox(asked, gone.providerLeaseId!);
+          if (listed === "never asked") return true;
+          if (listed === "active" || listed === "stopped") return false;
+          absent = asked;
+          throw new RetainedSandboxAbsentError();
+        };
         if (hasRemoteTerminationReceipt(lease)
           && (lease.metadata?.remoteExecutionTermination as Record<string, unknown> | undefined)?.state === "destroyed") {
-          sourceUnavailable = true;
-          continue;
+          const back = await destroyed(lease) ? null : await takeBackDestroyedReceipt(db, lease);
+          if (!back) {
+            sourceUnavailable = true;
+            continue;
+          }
+          lease = back;
         }
         if (lease.provider === "daytona" && lease.providerLeaseId) {
           const absence = await requestSandboxAbsenceProof({ companyId: input.companyId, issueId: input.issueId, runId: input.runId, leaseId: lease.id,
@@ -328,13 +349,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
             if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
-            const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
-              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
-              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
-            if (!prepared) return null;
+            const claim = { pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 };
+            // Fork: one write to the lease. A second one would lock the rows it refers to, and wait there for a writer that waits for this lease.
+            if (!hasStopOnlyCleanup(fresh)) return fresh.status === "released"
+              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh, claim)
+              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh, undefined, undefined, claim);
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
-              ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
+              ${JSON.stringify(claim)}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -350,6 +371,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           // The provider confirmed the sandbox is gone: its files cannot be read.
           if ((settled.metadata?.remoteExecutionTermination as Record<string, unknown> | undefined)?.state === "destroyed") {
+            // Fork: the list still has it. The next try takes this receipt back.
+            if (!await destroyed(settled)) throw new SystemRecoveryFailure("provider_unavailable", "retry_transient");
             sourceUnavailable = true;
             continue;
           }
@@ -366,12 +389,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             eq(environmentLeases.id, lease.id))).for("update");
           if (!fresh || !hasRemoteTerminationReceipt(fresh) || fresh.providerLeaseId !== lease.providerLeaseId)
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
-          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
+          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 });
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
-          })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
-          return claimed;
+          return pending;
         });
         let renewal = Promise.resolve();
         const keepalive = setInterval(() => { renewal = renewal.then(async () => {
@@ -383,6 +404,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         try {
           const opened = await input.environmentRuntime.resumeWorkspaceRecoveryLease({ source: input,
             leaseId: cleanupLease.id, environmentId: environment.id, ownership }).catch(error => {
+              if (error instanceof RetainedSandboxAbsentError) absent = { environment: environment as unknown as Environment, lease: cleanupLease as EnvironmentLease };
               throw sandboxDiskFull.test((error as Error | undefined)?.message ?? "")
                 ? new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy") : error;
             });
@@ -483,6 +505,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
+          // Fork: the files are safe. The sandbox is still open, so the conversation of the turn that broke off is recorded, too.
+          // When that fails it stays owed (broken-off-turn-work.fork.ts); it never takes the files down with it.
+          await recordBrokenOffTurn({ db, companyId: input.companyId, runId: input.runId, providerLeaseId: lease.providerLeaseId!, remoteCwd,
+            runner: target.runner, assertHeld: ownership.assertHeld }).catch(async error => {
+            logger.warn({ runId: input.runId, reason: brokenOffFailure(error) }, "the conversation of a turn that broke off could not be recorded; it is tried again");
+            await markBrokenOffOwed(db, input, brokenOffFailure(error)).catch(() => undefined);
+          });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
@@ -546,8 +575,16 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const gitOperationInProgress = saveRestCause === "git_operation_in_progress";
       // The same files refuse the same Git setting on every try: rest at once and name it.
       const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
-      const failure = error instanceof SystemRecoveryFailure ? error
-        : diskFull || gitOperationInProgress || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
+      // So does a file whose rights keep the save from reading it.
+      const unreadableFile = saveRestCause === "unreadable_file";
+      // Asked while the claim still holds. If the questions themselves fail, the answer counts as any other passing fault.
+      const gone = absent as { environment: Environment; lease: EnvironmentLease } | null;
+      const absence = gone && await judgeSandboxAbsence(db, { ...input, ...gone, tried: current! }).catch(askError => {
+        logger.warn({ err: askError, runId: input.runId }, "Could not judge a provider's answer that a sandbox no longer exists");
+        return null;
+      });
+      const failure = absence ? absence.failure : error instanceof SystemRecoveryFailure ? error
+        : diskFull || gitOperationInProgress || gitSettingRefusal || unreadableFile ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
         : classifyWorkspaceRestoreFailure(error) === "restore_invalid_metadata"
           ? new SystemRecoveryFailure("snapshot_verification_failed", "service_required")
         : classification.code === "workspace_sync_out_unsafe_archive"
@@ -562,21 +599,24 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const generic = !(error instanceof SystemRecoveryFailure) && failure.retryClass === "retry_transient"
         && (failure.code === "provider_unavailable" || failure.code === "export_interrupted");
       const databaseTransient = generic && transientDatabaseFailure(error);
-      const cause = databaseTransient ? { label: "database_transient", code: null, status: null }
+      const cause = absence ? absence.cause : databaseTransient ? { label: "database_transient", code: null, status: null }
         : diskFull
         ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE }
         : gitOperationInProgress
           ? { ...GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE }
         : gitSettingRefusal
           ? { ...UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE }
+        : unreadableFile
+          ? { ...UNREADABLE_FILE_RECOVERY_CAUSE }
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
-      const failed = failSystemRecovery(current!, failure, {
+      const failed = failSystemRecovery(absence ? absence.tried : current!, failure, {
         immediate: databaseTransient && current!.retriesUsed === 0,
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),
         ...(cause ? { cause } : {}),
         ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
+        ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt, notBefore: absence.notBefore } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
