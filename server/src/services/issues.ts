@@ -16392,7 +16392,8 @@ export function issueService(db: Db) {
           ? retryNativeChatReviewPresentation(append)
           : actor.agentId && actor.runId && !actor.userId
             ? retryTransientLockContention(append)
-            : append();
+            // Fork: a person's too. The end of the run before can hold what this write waits for, and PostgreSQL then ends one of the two.
+            : retryDeadlockVictim(append);
       }
       // For caller-owned transactions that have not locked the issue row yet,
       // acquire the privacy-tree lock before issueQuery.for("update") so all
