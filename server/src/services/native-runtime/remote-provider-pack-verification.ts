@@ -113,7 +113,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     canonicalProviderPackJson(manifest),
     "utf8",
   ).toString("base64");
-  const checkTime = (attempt: number) => Math.max(limitMs, sandbox && attempt > 1 ? COLD_PACK_CHECK_MS : PACK_CHECK_MS);
+  const checkTime = (attempt: number) => sandbox && attempt > 1 ? COLD_PACK_CHECK_MS : PACK_CHECK_MS;
   const verifyScript = (readFor: number | null) => [
     ...(sealKey ? [PROVIDER_PACK_IDENTITY_FUNCTION, "let identityBefore=null;try{identityBefore=packIdentity(process.argv[1])}catch{}"] : []),
     "const fs=require('node:fs')",
