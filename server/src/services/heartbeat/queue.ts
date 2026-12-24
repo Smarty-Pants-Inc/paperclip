@@ -2583,19 +2583,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
         ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
         .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-      if (!previous?.finishedAt) return;
+      const newer = previous?.finishedAt ? gt(issueComments.createdAt, previous.finishedAt) : sql`false`;
       const rows = await tx.select({ id: issueComments.id }).from(issueComments)
         .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
         .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
-          gt(issueComments.createdAt, previous.finishedAt),
-          // A saved wake owns its delivery or refusal. Only a missing wake or a daily
-          // limit skip for this worker can leave the message for the check to pick up.
-          sql`not exists (select 1 from ${agentWakeupRequests} w
+          // At enqueue the limit is on the wake. At claim the skipped wake keeps its
+          // old reason; the limit is on its cancelled, never-started run. Only this
+          // explicit proof can carry a message from before the previous turn ended.
+          // Every other wake still owns its delivery or refusal.
+          sql`(select (${newer} or count(cut.id) > 0) and coalesce(bool_and(
+              w.agent_id is not distinct from ${run.agentId} and w.status = 'skipped'
+              and (cut.id is not null or coalesce(w.reason, '') in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit'))
+            ), true)
+            from ${agentWakeupRequests} w
+            left join ${heartbeatRuns} cut on cut.company_id = w.company_id and cut.agent_id = w.agent_id
+              and cut.id = w.run_id and cut.wakeup_request_id = w.id
+              and cut.status = 'cancelled' and cut.started_at is null
+              and cut.error_code in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit')
+              and cut.context_snapshot->>'issueId' = ${issueId}
+              and cut.context_snapshot->'wakeCommentIds' ? ${issueComments.id}::text
             where w.company_id = ${run.companyId} and w.payload->>'issueId' = ${issueId}
               and (w.payload->>'commentId' = ${issueComments.id}::text
-                or w.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text)
-              and (w.agent_id is distinct from ${run.agentId} or w.status <> 'skipped'
-                or coalesce(w.reason, '') not in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit')))`,
+                or w.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text))`,
           isNull(issues.conversationAgentId), eq(issueComments.authorUserId, claimed.responsibleUserId),
           sql`coalesce(${issueComments.authorType}, 'user') = 'user'`, eq(issueComments.origin, "comment"),
           isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.derivedCreatedByRunId),
