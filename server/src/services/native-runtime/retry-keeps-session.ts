@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, exists, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -25,12 +25,13 @@ function keptSessionOnRetry(context: Record<string, unknown> | null) {
 
 /** A failed-turn continuation gets a new context, not its parent's Retry marker, and a continuation promoted from a
  * deferred wake has no retryOfRunId. Its parent is the run of the applied status decision whose delivered retry effect
- * created this continuation's wake intent. Only allow the exception when this continuation lost its process, its own
- * backup is current, and that same-session parent did not already keep the session on a person's Retry. */
+ * created this continuation's wake intent. A crash before open keeps the prior checkpoint; process loss during
+ * a turn instead requires a current backup from that turn. Both need a parent that did not already keep on Retry. */
 async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string): Promise<boolean> {
   const intentId = record(run.contextSnapshot).nativeStatusWakeIntentId;
   if (typeof intentId !== "string" || !run.nativeSessionId) return false;
-  const [lost] = RUNNER_PROCESS_LOST_CODES.has(run.errorCode ?? "") ? [{ id: run.id }]
+  const unopened = crashedBeforeAnyTurn(run);
+  const [lost] = unopened || RUNNER_PROCESS_LOST_CODES.has(run.errorCode ?? "") ? [{ id: run.id }]
     : await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
       eq(heartbeatRunEvents.eventType, "turn.failed"),
@@ -50,12 +51,19 @@ async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$infe
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, statusDecisions.companyId), eq(heartbeatRuns.id, statusDecisions.runId),
       eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, issueId),
       eq(heartbeatRuns.nativeSessionId, run.nativeSessionId)))
-    .innerJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.companyId, run.companyId),
-      eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.runId, run.id),
-      eq(nativeHarnessBackups.status, "current")))
     .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, intentId),
+      unopened ? undefined : exists(tx.select({ id: nativeHarnessBackups.runId }).from(nativeHarnessBackups).where(and(
+        eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.issueId, issueId),
+        eq(nativeHarnessBackups.runId, run.id), eq(nativeHarnessBackups.status, "current")))),
       eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"))).limit(1);
   return parent?.context != null && !keptSessionOnRetry(parent.context);
+}
+
+/** Fork: a run whose Pi never opened the saved conversation ran no turn, so the chain's one resume is still unused. A second
+ * crash in a row on this session still goes to the board (firstPiCrashSession). */
+function crashedBeforeAnyTurn(run: typeof heartbeatRuns.$inferSelect): boolean {
+  const stage = record(record(run.resultJson).providerCrash).failedStage;
+  return run.errorCode === "native_provider_process_crashed" && (stage === "initialize" || stage === "thread_open");
 }
 
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
@@ -93,9 +101,7 @@ export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<
   if (isPiChatStartupModelRejection(source, source.driverKind, await readPiChatTerminalAttempt(tx, source))) return false;
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
-  // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
-  // continuation ended by process loss with its session backup current; a lost process does not show the session
-  // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
+  // Process loss and an unopened second try still need proof from the applied retry effect and its parent.
   if (keptSessionOnRetry(source.contextSnapshot)) return false;
   if (await isFailedTurnContinuationRun(tx, source, input.issueId)
       && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
