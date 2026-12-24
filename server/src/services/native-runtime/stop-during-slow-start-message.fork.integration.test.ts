@@ -292,7 +292,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   boxIt.each([["after three seconds", "the same"], ["never", "a new"]] as const)("is heard when the message comes before the stopped start's server lets go of it, which it does %s", async (letsGo, conversation) => {
     await stopAtTheMove(held => slowStart("the same", "is whole", held));
     await allEnded();
-    const held = (leaseOwner: string | null) => t.db.update(nativeRunFinalizations).set({ leaseOwner, leaseExpiresAt: leaseOwner && new Date(Date.now() + 300_000) })
+    const held = (leaseOwner: string | null) => t.db.update(nativeRunFinalizations).set({ leaseOwner, leaseExpiresAt: leaseOwner ? new Date(Date.now() + 300_000) : null })
       .where(eq(nativeRunFinalizations.runId, slow)).then(() => undefined);
     await held("the server that ran it");
     const released = letsGo === "never" ? null : new Promise(done => setTimeout(done, 3_000)).then(() => held(null));
