@@ -26,7 +26,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
-import { submitsNoTaskOpening } from "../execution-continuation.js";
+import { isMonitorTurn, submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
@@ -35,7 +35,7 @@ import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaiti
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
-import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, recordedSwarmRequestSql, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -2567,8 +2567,57 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     let issueExecutionBoundInClaimTx = false;
     let wakeupAlreadyClaimedInTx = false;
+    // Claim the check's pending questions under the same task lock as a comment write.
+    // A saved comment can precede its notification or have missed admission at a daily limit.
+    // Use ordinary wake input so the contract, compact turn and delivery receipt agree.
+    async function takeMonitorQuestions(tx: Db, claimed: typeof heartbeatRuns.$inferSelect) {
+      if (run.startedAt || !issueId || !claimed.responsibleUserId) return;
+      const reason = readNonEmptyString(claimed.contextSnapshot?.wakeReason);
+      const retry = claimed.retryOfRunId && claimed.contextSnapshot?.source === "issue.monitor";
+      if (!reason || !isMonitorTurn(reason, retry ? "issue_monitor_due" : null)) return;
+      // No receipt is not evidence of a new request. A prior worker may have answered
+      // from history, published a reply before failing, or returned input on Stop.
+      // But no turn can have answered a message written after it ended, regardless
+      // of its outcome or who ran it. Without a known end, infer nothing.
+      const [previous] = await tx.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
+        ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
+        .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (!previous?.finishedAt) return;
+      const rows = await tx.select({ id: issueComments.id }).from(issueComments)
+        .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
+        .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
+          gt(issueComments.createdAt, previous.finishedAt),
+          // A saved wake owns its delivery or refusal. Only a missing wake or a daily
+          // limit skip for this worker can leave the message for the check to pick up.
+          sql`not exists (select 1 from ${agentWakeupRequests} w
+            where w.company_id = ${run.companyId} and w.payload->>'issueId' = ${issueId}
+              and (w.payload->>'commentId' = ${issueComments.id}::text
+                or w.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text)
+              and (w.agent_id is distinct from ${run.agentId} or w.status <> 'skipped'
+                or coalesce(w.reason, '') not in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit')))`,
+          isNull(issues.conversationAgentId), eq(issueComments.authorUserId, claimed.responsibleUserId),
+          sql`coalesce(${issueComments.authorType}, 'user') = 'user'`, eq(issueComments.origin, "comment"),
+          isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.derivedCreatedByRunId),
+          isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+          isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`,
+          sql`not ${recordedSwarmRequestSql(run.companyId, sql`${issueComments}`)}`))
+        .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+      if (!rows.length) return;
+      const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId,
+        agentId: run.agentId, commentIds: rows.map(row => row.id) });
+      const admitted = queuedCommentIdsFromRunContext(claimed.contextSnapshot);
+      const retained = admitted.filter(id => !delivered.has(id));
+      const pending = rows.map(row => row.id).filter(id => !delivered.has(id) && !admitted.includes(id));
+      if (!pending.length && retained.length === admitted.length) return;
+      claimed.contextSnapshot = withQueuedCommentIdsInRunContext(claimed.contextSnapshot, [...pending, ...retained]);
+      await tx.update(heartbeatRuns).set({ contextSnapshot: claimed.contextSnapshot })
+        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, claimed.id)));
+    }
+
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
       if (!claimedRun || !issueId || !ownsIssue) return;
+      await takeMonitorQuestions(tx, claimedRun);
       // Release and the bounded scheduler can insert a retry directly, without wakeup().
       // Bind that retry at its first claim, before preparation can replace a saved session.
       const inherited = claimedRun.contextSnapshot?.preTurnRetrySession;
@@ -2977,6 +3026,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   : Promise.resolve(),
               ]);
               if (!claimedRun) throw new StaleClaimRollback();
+              if (bindIssueExecution) await takeMonitorQuestions(tx as unknown as Db, claimedRun);
               if (claimsWakeupInTx) wakeupAlreadyClaimedInTx = true;
               if (bindIssueExecution) issueExecutionBoundInClaimTx = true;
               if (!lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
