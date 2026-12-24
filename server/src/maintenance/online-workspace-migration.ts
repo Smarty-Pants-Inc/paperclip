@@ -1,3 +1,5 @@
+// First: the 1Password provider's token leaves the environment before this program starts any process.
+import "../secrets/onepassword-token-startup.js";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";

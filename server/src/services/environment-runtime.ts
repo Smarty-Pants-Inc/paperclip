@@ -40,6 +40,7 @@ import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.
 import {
   isRetryablePluginTaskCleanupReason,
   PluginRunnerTaskCleanupPendingError,
+  pluginRunnerTaskCleanupError,
 } from "./plugin-runner-task-cleanup-pending-error.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
@@ -168,7 +169,7 @@ import {
   resolvePluginExecuteRpcTimeoutMs,
   resumePluginEnvironmentLease,
 } from "./plugin-environment-driver.js";
-import { collectSecretRefPaths, readConfigValueAtPath } from "./json-schema-secret-refs.js";
+import { collectSecretRefPaths, isUuidSecretRef, parseSecretRefBindingObject, readConfigValueAtPath } from "./json-schema-secret-refs.js";
 import { buildWorkspaceRealizationRecordFromDriverInput } from "./workspace-realization.js";
 import {
   createSandboxOrphanCleanupSpool,
@@ -1092,8 +1093,26 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
  */
 const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
 
+/**
+ * Fork: the setting that holds the sandbox provider's own access key. A new value of the same secret says who asks the provider,
+ * not which sandbox it is, so the latest version of that one secret does not count. Which secret the setting names does: another
+ * one can be another account, where the sandbox does not exist.
+ */
+const PROVIDER_ACCESS_KEY_CONFIG_KEY = "apiKey";
+
 /** A lease fingerprint, and the one a lease saved before the Runner lifecycle keys left it carries. */
-type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & { legacyFingerprint: string };
+type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & {
+  legacyFingerprint: string;
+  /**
+   * Fork: the same without the version of the provider's access key. It decides for a lease that has it. The fingerprint with
+   * the version is saved beside it in its old form, so a server from before still knows the sandbox.
+   */
+  anyKeyVersion: string;
+  /** Fork: both older forms, as they were with another version of the same access key. Null without such a key. */
+  withKeyVersion: ((version: Pick<EffectiveRunConfigSecretVersionMetadata, "version" | "providerVersionRef">) => string[]) | null;
+  /** Fork: the candidate leases without `anyKeyVersion` that differ in the version of the access key alone. */
+  leasesOfAnotherKeyVersion?: ReadonlySet<string>;
+};
 
 async function buildReusableSandboxLeaseFingerprint(input: {
   db: Db;
@@ -1130,7 +1149,7 @@ async function buildReusableSandboxLeaseFingerprint(input: {
   ]);
   const lifecycleFree = { ...input.providerConfig };
   for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
-  const fingerprint = (providerConfig: Record<string, unknown>) => createEffectiveRunConfigFingerprints({
+  const fingerprint = (providerConfig: Record<string, unknown>, secrets = secretMetadata) => createEffectiveRunConfigFingerprints({
     lease: {
       companyId: input.companyId,
       environment: {
@@ -1145,11 +1164,46 @@ async function buildReusableSandboxLeaseFingerprint(input: {
       provider: input.provider,
       providerPlugin: input.providerPlugin ?? null,
       providerConfig,
-      secrets: secretMetadata,
+      secrets,
     },
-    secretManifest: secretMetadata,
+    secretManifest: secrets,
   }).leaseFingerprint;
-  return { ...fingerprint(lifecycleFree), legacyFingerprint: fingerprint(input.providerConfig).fingerprint };
+  const accessKey = secretMetadata.find(secret => secret.configPath === PROVIDER_ACCESS_KEY_CONFIG_KEY);
+  const withKey = (config: Record<string, unknown>, change: Partial<EffectiveRunConfigSecretVersionMetadata>) => fingerprint(
+    config,
+    secretMetadata.map(secret => secret === accessKey ? { ...secret, outcome: "success", ...change } : secret),
+  ).fingerprint;
+  const asBefore = fingerprint(lifecycleFree);
+  return {
+    ...asBefore,
+    legacyFingerprint: fingerprint(input.providerConfig).fingerprint,
+    anyKeyVersion: accessKey ? withKey(lifecycleFree, { version: "any", providerVersionRef: null }) : asBefore.fingerprint,
+    withKeyVersion: accessKey ? version => [lifecycleFree, input.providerConfig].map(config => withKey(config, version)) : null,
+  };
+}
+
+/**
+ * Fork: which of these leases a server from before saved under another version of the provider's access key, and nothing else
+ * differs. Such a lease has only the fingerprint with that version in it. Without this a new key would end the sandbox of every
+ * task that had no turn between the update and the new key. So the fingerprint is built again for each version of the secret.
+ */
+async function leasesOfAnotherKeyVersion(db: Db, input: {
+  companyId: string; accessKey: unknown; leases: readonly EnvironmentLease[]; leaseFingerprint: ReusableSandboxLeaseFingerprint;
+}): Promise<ReadonlySet<string>> {
+  const { fingerprint, legacyFingerprint, withKeyVersion } = input.leaseFingerprint, { accessKey } = input;
+  const secretId = parseSecretRefBindingObject(accessKey)?.secretId
+    ?? (typeof accessKey === "string" && isUuidSecretRef(accessKey.trim()) ? accessKey.trim() : null);
+  if (!secretId || !withKeyVersion) return new Set();
+  const asked = input.leases.flatMap((lease) => {
+    const scope = lease.metadata?.reusableSandboxLease;
+    const saved = isRecord(scope) && !scope.leaseFingerprintOfAnyKeyVersion ? readLeaseFingerprint(scope.leaseFingerprint) : null;
+    return saved && saved !== fingerprint && saved !== legacyFingerprint ? [{ id: lease.id, saved }] : [];
+  });
+  if (asked.length === 0) return new Set();
+  const versions = await db.select({ version: companySecretVersions.version, providerVersionRef: companySecretVersions.providerVersionRef })
+    .from(companySecretVersions).innerJoin(companySecrets, eq(companySecrets.id, companySecretVersions.secretId))
+    .where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, secretId))).orderBy(desc(companySecretVersions.version));
+  return new Set(asked.filter(({ saved }) => versions.some(version => withKeyVersion(version).includes(saved))).map(({ id }) => id));
 }
 
 function buildReusableSandboxLeaseScope(input: {
@@ -1161,7 +1215,7 @@ function buildReusableSandboxLeaseScope(input: {
   adapterType: string | null;
   provider: string;
   config: Record<string, unknown>;
-  leaseFingerprint?: EffectiveRunConfigFingerprint | null;
+  leaseFingerprint?: ReusableSandboxLeaseFingerprint | null;
   providerMetadata?: Record<string, unknown> | null;
 }): Record<string, unknown> | null {
   // Chat tasks need not have a project workspace. Their task + agent identity
@@ -1188,7 +1242,8 @@ function buildReusableSandboxLeaseScope(input: {
       config: input.config,
     }),
     ...(input.leaseFingerprint
-      ? { leaseFingerprint: serializeLeaseFingerprint(input.leaseFingerprint) }
+      ? { leaseFingerprint: serializeLeaseFingerprint(input.leaseFingerprint),
+          leaseFingerprintOfAnyKeyVersion: input.leaseFingerprint.anyKeyVersion }
       : {}),
     ...(remoteCwd ? { remoteCwd } : {}),
     ...(workspaceSentinel ? { workspaceSentinel } : {}),
@@ -1196,7 +1251,7 @@ function buildReusableSandboxLeaseScope(input: {
 }
 
 function reusableSandboxLeaseScopeMatches(input: {
-  lease: Pick<EnvironmentLease, "metadata">;
+  lease: Pick<EnvironmentLease, "id" | "metadata">;
   companyId: string;
   environmentId: string;
   executionWorkspaceId: string | null;
@@ -1224,10 +1279,14 @@ function reusableSandboxLeaseScopeMatches(input: {
 
   const expectedLeaseFingerprint = input.leaseFingerprint?.fingerprint ?? null;
   if (expectedLeaseFingerprint) {
+    if (scope.leaseFingerprintOfAnyKeyVersion) {
+      return scope.leaseFingerprintOfAnyKeyVersion === input.leaseFingerprint?.anyKeyVersion;
+    }
     const storedLeaseFingerprint = readLeaseFingerprint(scope.leaseFingerprint);
     if (storedLeaseFingerprint) {
       return storedLeaseFingerprint === expectedLeaseFingerprint
-        || storedLeaseFingerprint === input.leaseFingerprint?.legacyFingerprint;
+        || storedLeaseFingerprint === input.leaseFingerprint?.legacyFingerprint
+        || input.leaseFingerprint?.leasesOfAnotherKeyVersion?.has(input.lease.id) === true;
     }
     if (!input.allowLegacyRuntimeFingerprint) return false;
   }
@@ -2297,7 +2356,10 @@ function createSandboxEnvironmentDriver(
         if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
         return {
-          leaseFingerprint: fingerprintResult.value,
+          leaseFingerprint: { ...fingerprintResult.value, leasesOfAnotherKeyVersion: await leasesOfAnotherKeyVersion(db, {
+            companyId: input.companyId, accessKey: params.providerConfig[PROVIDER_ACCESS_KEY_CONFIG_KEY],
+            leases: candidatesResult.value, leaseFingerprint: fingerprintResult.value,
+          }) },
           reusableCandidateLeases: candidatesResult.value,
         };
       };
@@ -2318,7 +2380,8 @@ function createSandboxEnvironmentDriver(
                 pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
               }
               if (!pinnedSnapshotId) {
-                throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+                throw Object.assign(new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`),
+                  { code: "sandbox_snapshot_qualification_required" });
               }
             }
           }
@@ -4484,14 +4547,11 @@ function createPluginEnvironmentDriver(
           reason: pendingCleanup[0]!.failureReason ?? "pending_cleanup",
         }) as Record<string, unknown>;
         const reason = typeof diagnostic.reason === "string" ? diagnostic.reason : "pending_cleanup";
-        const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
-        if (isRetryablePluginTaskCleanupReason(reason)) {
-          throw new PluginRunnerTaskCleanupPendingError({
-            message,
-            cleanupDiagnostic: diagnostic,
-          });
-        }
-        throw Object.assign(new Error(message), { cleanupDiagnostic: diagnostic });
+        throw pluginRunnerTaskCleanupError({
+          message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+          reason,
+          cleanupDiagnostic: diagnostic,
+        });
       }
       const candidates = warm || perTurnHarness
         ? rawCandidates.filter((lease) => lease.status === "retained" && lease.metadata?.pluginId === plugin.id)

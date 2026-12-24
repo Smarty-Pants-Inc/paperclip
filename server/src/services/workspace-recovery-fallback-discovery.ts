@@ -164,7 +164,8 @@ export function interruptionOwnsRetiredAttach() {
       and (sibling.status in ('active', 'escalated') or (sibling.status = 'cancelled'
         and sibling.evidence->>'supersedingRecoveryActionId' = ${issueRecoveryActions.id}::text
         and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'
-        and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'workspace_recovery_owns_restore'
+        -- A check during the save and one just after it belong to the same hand-off.
+        and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in ('saved_work_recovery_running', 'workspace_recovery_owns_restore')
         and case when jsonb_typeof(${issueRecoveryActions.evidence}#>'{freshContinuationCheck,nextCheckAt}') = 'number'
           then (${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::numeric
             > extract(epoch from now() - interval '15 minutes') * 1000 else false end)))

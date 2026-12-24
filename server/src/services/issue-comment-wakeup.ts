@@ -1,25 +1,13 @@
-import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, statusDecisions, type Db, type issues } from "@paperclipai/db";
-import { readProviderFailure } from "@paperclipai/shared";
-import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
+import type { Db, issues } from "@paperclipai/db";
+import { refusedTextStandsForAgents } from "./native-runtime/refused-conversation.fork.js";
 
-// Fork: only the applied first-request refusal owns this block. The same
-// provider event after work has started can have a different decision.
-export async function policyRefusalBlocksAgentComment(db: Pick<Db, "select">, issue: Pick<typeof issues.$inferSelect,
-  "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" | "assigneeAgentId" | "conversationAgentId">) {
-  if (issue.status !== "blocked" || issue.conversationAgentId || !issue.assigneeAgentId || !issue.lastStatusDecisionId) return false;
-  const [source] = await db.select({ failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'` })
-    .from(statusDecisions).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, statusDecisions.runId))
-    .where(and(
-      eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.companyId, issue.companyId),
-      eq(statusDecisions.issueId, issue.id), eq(statusDecisions.applicationState, "applied"),
-      eq(statusDecisions.toStatus, "blocked"), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL),
-      sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${String(issue.statusVersion)}`,
-      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
-      eq(heartbeatRuns.agentId, issue.assigneeAgentId), eq(heartbeatRuns.runtimeMode, "native"),
-      eq(heartbeatRuns.status, "failed"), sql`${heartbeatRuns.resultJson}->>'finalizationReasonCode' = ${PROVIDER_POLICY_REFUSAL}`,
-    ));
-  return isPiPolicyRefusal(readProviderFailure(source?.failure));
+// Fork: no agent's comment starts a refused conversation again, whoever holds the task now and why: that hold can change, and the
+// refused text still stands in the conversation. A person's comment does, and so does an agent's after a turn that worked or for another model.
+export async function policyRefusalBlocksAgentComment(db: unknown, issue: Pick<typeof issues.$inferSelect,
+  "id" | "companyId" | "status" | "lastStatusDecisionId" | "assigneeAgentId" | "conversationAgentId"> & Partial<Pick<typeof issues.$inferSelect, "assigneeAdapterOverrides">>) {
+  // A task without a status decision has had no refused turn.
+  if (issue.status === "todo" || issue.status === "in_progress" || !issue.lastStatusDecisionId) return false;
+  return refusedTextStandsForAgents(db as Db, issue);
 }
 
 export function shouldWakeAssigneeForIssueComment(input: {

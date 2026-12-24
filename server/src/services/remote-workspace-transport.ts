@@ -34,6 +34,10 @@ async function transferArchive(target: RemoteWorkspaceTarget, direction: "syncIn
   return target.runner![direction]!(operations, { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
 }
 
+// Fork: a branch the task worked on before is taken as the remote has it now. Without it there, nothing changes.
+const checkoutPushedBranchScript = String.raw`if(input.pushedBranch){await git(['check-ref-format','--branch',input.pushedBranch]);
+ if(await git(['rev-parse','--verify','--quiet','refs/remotes/origin/'+input.pushedBranch+'^{commit}']).then(()=>true,()=>false))
+  await git(['checkout','-B',input.pushedBranch,'--track','refs/remotes/origin/'+input.pushedBranch]);}`;
 const checkoutConfiguredRefScript = String.raw`if(input.ref){const remoteRef=input.ref.replace(/^refs\/heads\//,'');
  const selected=await git(['rev-parse','--verify','--end-of-options',input.ref+'^{commit}'])
    .catch(()=>git(['rev-parse','--verify','--end-of-options','refs/remotes/origin/'+remoteRef+'^{commit}']));
@@ -95,6 +99,9 @@ const SANDBOX_PREPARE_DISK_FULL =
 const SANDBOX_PREPARE_GIT_AUTH_FAILED =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=auth_failed(?: |$)/;
 
+const SANDBOX_PREPARE_GIT_REFUSED =
+  /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=clone(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=(?:auth_failed|repository_not_found)(?: |$)/;
+
 const SANDBOX_PREPARE_GIT_NETWORK_FAILED =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=network(?: |$)/;
 
@@ -117,6 +124,21 @@ export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
     current = current.cause;
   }
   return false;
+}
+
+/** Fork: the remote itself answered that it doesn't let this clone in, or doesn't have the repository. No network fault. */
+export function isRemoteWorkspaceCloneRefusedError(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_REFUSED.test(current.message)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
+/** Fork: a repository that the saved folder should hold isn't in it. */
+export function isRepositoryNotInSaveError(error: unknown): boolean {
+  return error instanceof RemoteWorkspaceOperationError && /; remote_workspace_repository_failed: stage=inspect reason=repository_missing(?: |$)/.test(error.message);
 }
 
 export function isRemoteWorkspaceGitNetworkFailedError(error: unknown): boolean {
@@ -614,6 +636,7 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
    stage='checkout_ref';
    ${checkoutConfiguredRefScript}
    if(input.branchName)await git(['checkout','-B',input.branchName]);
+   ${checkoutPushedBranchScript}
   }
   stage='configure';await fs.mkdir(path.join(staged,'.git','info'),{recursive:true,mode:0o700});
   await fs.appendFile(path.join(staged,'.git','info','exclude'),'\n/.paperclip-runtime/\n/.paperclip-repositories/\n');
@@ -643,6 +666,8 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
 export async function prepareRemoteWorkspaceDirectory(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; source: RemoteWorkspaceSource; resolveGitAuth: GitRemoteAuthProvider;
   preparationIdentity: string; reportCreated?: boolean; onCloneRequired?: () => void;
+  /** Fork: the branch to stand on when the remote has it. */
+  pushedBranch?: string;
 }): Promise<true | undefined> {
   if (input.source.kind === "git") {
     const prior = JSON.parse(await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
@@ -657,6 +682,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}),
+      ...(input.pushedBranch ? { pushedBranch: input.pushedBranch } : {}),
       ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env);
   const result = JSON.parse(output) as { cwd: string; created?: unknown };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
@@ -776,6 +802,8 @@ export async function prepareRemoteRepository(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null;
   pinnedCommit?: string; restoreBranch?: string | null; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
   stagedClone?: string; beforeClone?: () => Promise<void>;
+  /** Fork: the branch to stand on when the remote has it. */
+  pushedBranch?: string;
 }) {
   const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
@@ -802,6 +830,7 @@ export async function prepareRemoteRepository(input: {
       await git(['check-ref-format','--branch',input.restoreBranch]);
       await git(['checkout','-B',input.restoreBranch,input.pinnedCommit]);
     }
+    ${checkoutPushedBranchScript}
     stage='publish';await fs.rename(staged,root);
    }finally{await fs.rm(staged,{recursive:true,force:true});}}
   const git=async args=>(await exec('git',['-c','core.hooksPath=/dev/null','-C',root,...args],opts)).stdout.trim();
