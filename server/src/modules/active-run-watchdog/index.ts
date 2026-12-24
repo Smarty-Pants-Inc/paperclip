@@ -1,8 +1,10 @@
 import { registerActiveRunSilenceWork } from "./adapters/deadline-work.js";
 import type { Db } from "@paperclipai/db";
+import type { StalledTurnLimits } from "./domain/policy.js";
 import {
   createPostgresWatchdogAdapter,
   parsePreloadedRunOutputSilenceState,
+  readStalledTurnProgress,
   singlePassRunOutputSilenceSql,
 } from "./adapters/postgres.js";
 import { createProcessAdapter } from "./adapters/process.js";
@@ -20,6 +22,8 @@ export type ActiveRunWatchdogConfig = {
   suspicionThresholdMs: number;
   criticalThresholdMs: number;
   continueRearmMs: number;
+  /** Fork: how long a turn may make no provider progress. Without them a stalled run is only reported. */
+  stalledTurnLimits?: StalledTurnLimits;
 };
 
 /**
@@ -38,12 +42,13 @@ export function createActiveRunWatchdog(db: Db, config: ActiveRunWatchdogConfig)
   });
 
   const scanSilentActiveRuns = createScanSilentActiveRuns({ reader: postgresAdapter, foldSourceResolvedRun,
-    suspicionThresholdMs: config.suspicionThresholdMs });
+    suspicionThresholdMs: config.suspicionThresholdMs, stalledTurnLimits: config.stalledTurnLimits });
 
   return {
     registerSilenceWork: (coordinator: Parameters<typeof registerActiveRunSilenceWork>[1], canRun: () => boolean,
       scan = scanSilentActiveRuns, enabled = async () => true) => registerActiveRunSilenceWork(db, coordinator, { reader: postgresAdapter,
-        scan, enabled, suspicionThresholdMs: config.suspicionThresholdMs }, canRun),
+        scan, enabled, suspicionThresholdMs: config.suspicionThresholdMs,
+        stalledTurnLimits: config.stalledTurnLimits }, canRun),
     buildRunOutputSilence: createBuildRunOutputSilence({
       reader: postgresAdapter,
       suspicionThresholdMs: config.suspicionThresholdMs,
@@ -68,11 +73,14 @@ export type ActiveRunWatchdog = ReturnType<typeof createActiveRunWatchdog>;
 export type {
   RunOutputSilenceSummary,
   ScanSilentActiveRunsResult,
+  StopStalledRun,
   WatchdogDecisionActor,
   WatchdogDecisionRecord,
 } from "./application/types.js";
 export { WatchdogDecisionApplicationError } from "./application/types.js";
+export { stalledTurnDueAt, stalledTurnLimits, type StalledTurnLimits } from "./domain/policy.js";
 export {
+  readStalledTurnProgress,
   parsePreloadedRunOutputSilenceState,
   singlePassRunOutputSilenceSql,
   type BuildRunOutputSilencesOptions,

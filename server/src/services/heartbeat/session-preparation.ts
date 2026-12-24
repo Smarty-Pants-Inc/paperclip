@@ -1,5 +1,5 @@
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isNativeSessionId } from "../native-runtime/index.js";
+import { isNativeSessionId, stalledSettingsWriter } from "../native-runtime/native-session-resume.js";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, projectWorkspaces, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON, type AiConnectionBinding, type AiRuntimeConnectionBinding, type ConnectionInstructionsSnapshot } from "@paperclipai/shared";
@@ -334,8 +334,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // closed list and the reasons). The exact-match replays below are asked only when this rule does not keep the session.
   const account = { managed: managedAiRuntime !== undefined, routing: runtimeConfig.managedAiRouting, env: runtimeConfig.env, manifest: secretManifest };
   if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
+  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  const previousRunId = parseObjectValue(context.explicitUserContinuation).previousRunId;
+  const stalledWriterId = piSession && settingsDiffer && conversationKeepRuleIsOn() && taskSessionCredentialCompatible &&
+    !earlyResetTaskSession && !explicitResume && issueRef && taskSession?.lastRunId && isNativeSessionId(taskSessionId) &&
+    typeof previousRunId === "string" && previousRunId !== taskSession.lastRunId
+    ? await stalledSettingsWriter(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+      currentRunId: run.id, beforeCreatedAt: run.createdAt, normalizedSessionId: taskSessionId, previousRunId,
+      pointerId: taskSession.id, lastRunId: taskSession.lastRunId }) : undefined;
   const keepRule = piSession && taskSession ? await decideConversationKeep(db, {
-    companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer,
+    companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer, stalledWriterId,
     storedModel: storedModel ?? null, configuredModel: configuredModel ?? null,
     sameModelRule: piModelMaySwitch || (storedModel ?? null) === (configuredModel ?? null),
     // The person and the managed account are decided there, word for word as before. Without its yes this rule keeps nothing.
@@ -370,7 +378,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const expandedMetadata = await Promise.all(expandedWriters.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)));
   const storedFingerprintDiffers = differsFromRouting && !expandedMetadata.some(candidate => candidate.fingerprint === storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
-  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
   const priorSources = taskSession?.sessionParamsJson?.__paperclipConnectionSources as Record<string, string> | undefined;
   const legacySourceRunId = taskSession?.sessionParamsJson?.__paperclipConnectionSourceRunId ?? taskSession?.lastRunId;

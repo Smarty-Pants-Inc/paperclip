@@ -23,7 +23,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { sameModelRoute } from "../heartbeat/model-route.fork.js";
-import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart, RUN_STALLED_CODE } from "./kept-restart-source.fork.js";
 import { archiveWorkAt, lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
@@ -459,6 +459,20 @@ type NativeSessionResumeSelection = {
 };
 
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
+
+/** A cancelled stall can own the latest turn without publishing the task row. For the settings rule's
+ * person check only, prove that this receiver gets that turn, not merely a run named in wake context.
+ * Selection still checks the pin again before actually resuming. */
+export async function stalledSettingsWriter(db: Db, input: NativeSessionResumeSelection & {
+  currentRunId: string; previousRunId: string; pointerId: string; lastRunId: string;
+}): Promise<string | undefined> {
+  const source = await selectNativeSessionResumeBarrier(db, input, []);
+  if (!source?.supersededByFreshContinuation || source.id !== input.previousRunId ||
+      source.status !== "cancelled" || source.errorCode !== RUN_STALLED_CODE) return;
+  const pin = await readKeptRestart(db, input, source);
+  if (pin && !pin.stage && pin.pointerId === input.pointerId && pin.lastRunId === input.lastRunId &&
+      pin.writerId === source.id) return source.id;
+}
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
   if (!isNativeSessionId(input.normalizedSessionId)) {

@@ -268,6 +268,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableManagedSandboxOnly: parsed.data.enableManagedSandboxOnly ?? false,
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
+      enableStalledRunStop: parsed.data.enableStalledRunStop ?? false,
       enableIsolatedWorkspacesByDefault: parsed.data.enableIsolatedWorkspacesByDefault ?? false,
       enableStreamlinedLeftNavigation: parsed.data.enableStreamlinedLeftNavigation ?? true,
       enableStreamlinedUi: parsed.data.enableStreamlinedUi ?? true,
@@ -763,6 +764,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
             delete nextExperimental[key];
           }
         }
+      }
+      // Do not turn this build's opt-in default into an explicit choice on an unrelated save.
+      const storedSwitch = (current.experimental as Record<string, unknown> | null)?.enableStalledRunStop;
+      if (typeof patch.enableStalledRunStop !== "boolean" && typeof storedSwitch !== "boolean") {
+        delete nextExperimental.enableStalledRunStop;
       }
       // The links guard is a column of its own (below), written only by a save that names it.
       delete nextExperimental.enablePrimaryAgentLinks;

@@ -82,6 +82,7 @@ import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publi
 import { resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
 import { issueService } from "../issues.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { seedInterruptedTurn } from "../../__tests__/helpers/stalled-turn-replay.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { recoveryService } from "../recovery/service.js";
 import {
@@ -116,6 +117,20 @@ import {
 
 describe("native external-chat response wait", () => {
   useExternalChatWaitHarness();
+
+  it.each(["agent", "fallback"])("reconciles a stalled external turn: %s response wake", async source => {
+    const fixture = await seedWaitTurn("github", [], {}, true);
+    const { companyId, issueId, runId, port, terminal } = fixture;
+    const fallback = await seedInterruptedTurn(db, fixture);
+    await port.completeRun({ result: source === "agent" ? fixture.result : fallback("external-chat-wait-v1", "response"),
+      terminal, callerResultId: `wait-result-${runId}` });
+    await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId,
+      phase: "workspace_finalize", status: "succeeded" });
+    await reconcileNativeFinalizations(db, [runId]);
+    const decisions = await db.select({ reason: statusDecisions.reasonCode }).from(statusDecisions)
+      .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId), eq(statusDecisions.runId, runId)));
+    expect(decisions).toEqual([{ reason: source === "agent" ? "external_chat_response_waiting" : "live_continuation_registered" }]);
+  });
 
   async function seedAnsweredChatTurn(
     provider: "telegram" | "discord" | "slack" = "telegram",

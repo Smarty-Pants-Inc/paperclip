@@ -212,6 +212,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
+  run_stalled: "provider_error",
   provider_session_open_rejected: "provider_error",
   native_provider_startup_rejected: "provider_error",
   paperclip_runner_provider_failed: "provider_error",
