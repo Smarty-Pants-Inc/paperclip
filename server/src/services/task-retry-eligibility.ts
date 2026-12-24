@@ -8,7 +8,7 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
 ];
-const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
+export const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed"; // Fork: also read by legacy-execution-recovery.ts
 /** A conversation's completion-report turn that the heartbeat cancels before dispatch because the report it was woken
  * for is no longer current (ChatCompletionSupersededError). It began no work, so it is never the task's attempt: the
  * conversation keeps showing its own latest turn, not a failed one with Retry. Only the pre-dispatch cancel records this
