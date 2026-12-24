@@ -203,4 +203,67 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     t.provider.refuse = () => false;
     await expectSameConversation(first);
   }, 280_000);
+
+  boxIt("keeps the conversation when the provider ended the turn and this server gave the box of the other one up", async () => {
+    t.provider.destroyOnlyStops = true;
+    const other = await t.otherServer();
+    await t.cutNextTurn();
+    const saying = t.say("Check March.", {}, other.wakeup);
+    // The other server stands still between the end of its run and the release of the box, with no transaction open.
+    const inTransaction = async () => (await t.db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+      where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`)).length > 0;
+    await expect.poll(async () => {
+      if ((await t.runs())[0]?.status !== "cancelled") return false;
+      other.child.kill("SIGSTOP");
+      if (!await inTransaction()) return true;
+      other.child.kill("SIGCONT");
+      return false;
+    }, { timeout: 60_000, interval: 1 }).toBe(true);
+    const [first] = await t.runs();
+    expect(first!.resultJson?.cancellation).toMatchObject({ source: "unknown", expected: false });
+    expect(await saves(), "the ended turn is saved").toEqual([{ runId: first!.id, status: "current" }]);
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    expect(await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first!.id))).toMatchObject([{
+      status: "expired", failureReason: "paperclip_runner_destroy_after_turn", metadata: { remoteExecutionTermination: { state: "stopped" } } }]);
+    other.child.kill("SIGCONT");
+    await saying;
+    // The next run is the server's own; the person's message comes after it.
+    const [, next] = await t.drain();
+    expect.soft(next, next?.error ?? "the server's own next run").toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+    await expectSameConversation(first!);
+  }, 280_000);
+
+  /** A first turn that the provider ended by itself, and then the release a server's sweep makes for such a run. */
+  async function cutTurnGivenUp() {
+    t.provider.destroyOnlyStops = true;
+    await t.cutNextTurn();
+    await t.say("Check March.");
+    await expect.poll(async () => (await t.runs())[0]?.status, { timeout: 60_000 }).toBe("cancelled");
+    const [first] = await t.runs();
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
+      .releaseRunLeases(first!.id, "expired", () => undefined, "destroy");
+    return first!;
+  }
+
+  boxIt("opens the saved conversation in no other box while the provider cannot confirm the stop", async () => {
+    let refused = 0;
+    t.provider.destroyRefused = () => ++refused > 0;
+    await cutTurnGivenUp();
+    expect(refused, "the provider was asked").toBeGreaterThan(0);
+    await t.say(WORDS);
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "runner_harness_state_mismatch" });
+    expect((await t.opens()).map(open => open.event), "opened in its own box only").toEqual(["start"]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 280_000);
+
+  boxIt("keeps the box of a turn that the provider ended when only that box holds the turn", async () => {
+    let refused = 0;
+    t.provider.refuse = transfer => isSave(transfer) && ++refused > 0;
+    const first = await cutTurnGivenUp();
+    expect(refused, "the save was refused").toBeGreaterThan(0);
+    expect(await saves()).toEqual([]);
+    t.provider.refuse = () => false;
+    await expectSameConversation(first);
+    expect(t.boxes.size, "still the first box").toBe(1);
+  }, 280_000);
 });
