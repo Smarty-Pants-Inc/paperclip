@@ -91,6 +91,20 @@ setInterval(() => {
   process.stdout.write(JSON.stringify({ id, method: "item/tool/call", params: { threadId: thread, turnId, callId: id, ...call } }) + "\\n");
 }, 25).unref();
 setInterval(() => { for (const entry of waiting.splice(0)) unless(entry.name, entry.go); }, 25).unref();
+// The provider cuts the endless turn off by itself: it ends as an interrupted one, and not by a person's Stop.
+let unsaid;
+setInterval(() => {
+  if (!turn || !existsSync(shared + "/cut-turn")) return;
+  renameSync(shared + "/cut-turn", shared + "/turn-cut");
+  if (!unsaid) {
+    stopping = "cut";
+    child.stdin.write(JSON.stringify({ id: "cut-off", method: "turn/interrupt", params: { threadId: "codex-thread-1", turnId: turn } }) + "\\n");
+    return;
+  }
+  unsaid.params.turn.status = "interrupted";
+  process.stdout.write(JSON.stringify(unsaid).replaceAll("codex-thread-1", thread) + "\\n");
+  endless = false; stopping = undefined; unsaid = undefined;
+}, 25).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "turn/started") turnId = frame.params.turn.id;
@@ -104,6 +118,8 @@ function told(line) {
     appendFileSync(shared + "/ends-held", frame.method + "\\n");
     return;
   }
+  if (frame.id === "cut-off") return;
+  if (endless && !stopping && frame.method === "turn/completed") unsaid = frame;
   // An endless turn has begun, and never says that it ended.
   if (stopping && frame.method === "turn/completed") {
     // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off.
@@ -593,6 +609,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     /** While on, a turn begins and then goes on without an end. */
+    /** The provider ends the endless turn by itself, as cut off. */
+    cutTurn: () => writeFile(join(shared, "cut-turn"), ""),
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
     answersStop: () => writeFile(join(shared, "answers-stop"), ""),

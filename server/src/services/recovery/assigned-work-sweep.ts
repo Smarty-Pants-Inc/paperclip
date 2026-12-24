@@ -138,7 +138,7 @@ function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "ass
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & {
   issueId: string;
-  workspaceHolderId?: string | null;
+  workspaceHolderId?: string | null; missedStop?: boolean;
   workspaceWaiterId?: string | null;
   startedAt?: Date | null;
 };
@@ -398,6 +398,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               and r.result_json#>>'{configurationIncomplete,reason}' = 'shared_realization_unsupported'
               and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
               then r.result_json#>>'{configurationIncomplete,holderRunId}' end as "workspaceHolderId",
+            r.status = 'cancelled' and (exists (select 1 from person_stop_receipts stop where stop.run_id = r.id)
+              or coalesce(r.result_json->'personStopPresses', '[]'::jsonb) not in ('[]'::jsonb, 'null'::jsonb)) as "missedStop",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
               'executionRecovery', r.result_json->'executionRecovery',
               'providerFailure', r.result_json->'providerFailure',
@@ -717,7 +719,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed"))),
+            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")
+            // Fork: a Stop that met a turn which its provider was just cutting off by itself. The run ends as cancelled by nobody, and the Stop keeps
+            // its mark, or when it found no turn any more only its receipt or, with several servers, its press.
+            || (latest.status === "cancelled" && (personStopOutcome(latest.resultJson) === "confirmed" || latest.missedStop === true)))),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

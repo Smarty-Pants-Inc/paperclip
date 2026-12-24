@@ -129,5 +129,6 @@
   "server/src/services/native-runtime/stopped-box-is-not-asked-again.fork.integration.test.ts",
   "server/src/services/native-runtime/long-task-short-turn.fork.integration.test.ts",
   "server/src/services/native-runtime/cut-off-start-goes-on.fork.integration.test.ts",
-  "server/src/services/native-runtime/new-pack-in-kept-sandbox.fork.integration.test.ts"
+  "server/src/services/native-runtime/new-pack-in-kept-sandbox.fork.integration.test.ts",
+  "server/src/services/native-runtime/stop-then-cut-stays-stopped.fork.integration.test.ts"
 ]
