@@ -210,5 +210,6 @@
   "server/src/services/heartbeat/late-failure-session.fork.integration.test.ts",
   "server/src/services/native-runtime/native-closed-task-wait.fork.integration.test.ts",
   "server/src/services/native-runtime/waiting-run-leaves-sandbox.fork.integration.test.ts",
-  "server/src/services/native-runtime/second-refused-upload.fork.integration.test.ts"
+  "server/src/services/native-runtime/second-refused-upload.fork.integration.test.ts",
+  "server/src/services/native-runtime/stop-during-save.fork.integration.test.ts"
 ]
