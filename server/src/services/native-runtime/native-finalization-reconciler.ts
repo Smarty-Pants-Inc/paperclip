@@ -9,7 +9,7 @@ import {
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
 } from "./native-restart-recovery.js";
-import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
+import { endRefusedOwnerWaitAtBound, endWaiterOfClosedTask, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import type { RecoverableScanLease } from "../instance-scan-lease.js";
@@ -240,9 +240,9 @@ export async function claimNativeSessionResumptions(input: {
         return false;
       }
       // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
-      const endRefusedWaiterAtBound = async () => {
+      const endRefusedWaiterAtBound = async (closed = false) => {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        const ended = closed ? await endWaiterOfClosedTask(tx, { run, coordinator, now }) : await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
         if (!ended) return false;
         endedRunningRun = true;
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
@@ -301,7 +301,7 @@ export async function claimNativeSessionResumptions(input: {
         // keeps its own revalidation and its own end when obsolete.
         const stallNotice = issue.status === "blocked" && run.contextSnapshot?.wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON;
         if (admission.refused !== "stopped" && (!stallNotice || admission.refused === "task_status")
-          && await endRefusedWaiterAtBound()) return false;
+          && await endRefusedWaiterAtBound(admission.closed)) return false;
         waiterRefused = onlyWaited;
         return false;
       }
@@ -566,6 +566,12 @@ export async function claimNativeSessionResumptions(input: {
         nativePhaseUpdatedAt: now,
         updatedAt: now,
       }).where(eq(heartbeatRuns.id, row.run.id));
+      // Fork: a person's comment opens the finished task again, as the release of a run does it (reopenIssue in wake-queue).
+      if (admission.reopens) {
+        await issueService(tx as unknown as Db).updateForCompany(issue.id, run.companyId, { status: "todo", executionState: null }, tx);
+        await logActivityAfterCommit(tx, { companyId: run.companyId, actorType: "system", actorId: "heartbeat", agentId: run.agentId, runId: run.id,
+          action: "issue.updated", entityType: "issue", entityId: issue.id, details: { status: "todo", reopened: true, reopenedFrom: issue.status, source: "deferred_comment_wake" } });
+      }
       await restoreNativeSessionExecution(tx as unknown as Db, { issue, run, agentName: agent.name, now });
       return true;
     }).catch((error: unknown) => {

@@ -11,6 +11,7 @@ import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { readStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { startsAfterItsWait } from "./native-blocked-comment-wait.fork.js";
+import { readWaitingComment } from "./native-comment-wait-task-changed.fork.js";
 
 export async function restoreNativeSessionExecution(db: Db, input: {
   issue: Pick<typeof issues.$inferSelect, "id" | "executionRunId">;
@@ -44,7 +45,9 @@ function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
 }
 
 type NativeSessionResumptionAdmissionInput = {
-  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "executionRunId" | "checkoutRunId" | "assigneeAgentId">;
+  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "executionRunId" | "checkoutRunId" | "assigneeAgentId">
+    // Fork: only a run that waited for another server is asked who finished its task.
+    & { completedAt?: Date | null };
   run: typeof heartbeatRuns.$inferSelect;
   coordinator: typeof nativeRunFinalizations.$inferSelect;
 };
@@ -58,7 +61,7 @@ export async function readNativeSessionResumptionAgent(db: Db, input: NativeSess
 export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSessionResumptionAdmissionInput,
   // Fork: set for a run that has only waited so far, the time of this look. Then its own wake decides, as when it started.
   waitedAt: Date | null = null):
-  Promise<{ agent: typeof agents.$inferSelect; stallNotice: boolean } | { refused: string; obsoleteSince?: number }> {
+  Promise<{ agent: typeof agents.$inferSelect; stallNotice: boolean; reopens?: true } | { refused: string; obsoleteSince?: number; closed?: true }> {
   const { issue, run, coordinator } = input;
   if (issue.companyId !== run.companyId || issue.id !== run.nativeIssueId ||
       coordinator.companyId !== run.companyId || coordinator.issueId !== issue.id || coordinator.runId !== run.id) return { refused: "task_binding" };
@@ -77,7 +80,9 @@ export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSes
   if (issue.assigneeAgentId !== run.agentId && !await getNativeReviewAssignment(db, {
     companyId: run.companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
   })) return { refused: "agent_not_assignee" };
-  if (await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return { refused: "pause_hold" };
+  // Fork: a comment's run goes on under the pause that stood when it was let in, as it would have started with one server.
+  const comment = waitedAt && !stall ? await readWaitingComment(db, issue, run) : null;
+  if (!comment?.pause && await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return { refused: "pause_hold" };
   if (!stall && !(await issueService(db).getDependencyReadiness(issue.id, db)).isDependencyReady
       && !await startsByItsWake()) return { refused: "dependencies_not_ready" };
   const [competing] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -90,5 +95,10 @@ export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSes
   if (competing) return { refused: "competing_run" };
   if (nativeSessionResumptionStopped(run, coordinator)) return { refused: "stopped" };
   if (stall && !stall.current) return { refused: "obsolete_blocker_stall", obsoleteSince: stall.since };
-  return { agent, stallNotice: stall !== null };
+  // Fork: last, so a pause, another run and a Stop still win. A comment that nobody can read any more starts nothing, nor does one on a
+  // task that was closed for good: that run ends now, as the closing ends a run at work.
+  if (comment?.gone) return { refused: "comment_deleted" };
+  if (comment?.task === "not_known_yet") return { refused: "task_status" };
+  if (comment?.task === "closed") return { refused: "issue_terminalized", closed: true };
+  return { agent, stallNotice: stall !== null, ...(comment?.task === "reopens" ? { reopens: true as const } : {}) };
 }

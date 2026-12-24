@@ -1,5 +1,5 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { agentWakeupRequests, issueComments, type Db, type heartbeatRuns, type issues, type nativeRunFinalizations } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { agentWakeupRequests, type Db, type heartbeatRuns, type issues, type nativeRunFinalizations } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { allowsIssueInteractionWake, deriveCommentId, readRunStartDecision } from "../../modules/run-dispatch/index.js";
@@ -7,6 +7,7 @@ import { startsPastOpenDependency } from "../heartbeat/queued-dependency-start.f
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, isVerifiedIssueTreeControlInteractionWake } from "../issue-tree-control.js";
 import { issueService } from "../issues.js";
 import { carriedOwnerWait } from "./native-blocker-stall-resume.fork.js";
+import { readWaitingComment } from "./native-comment-wait-task-changed.fork.js";
 import { WARM_OWNER_HANDOVER_TIMEOUT_MS, waiterDidNoWork, waiterStopRecorded } from "./native-controller-recovery.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 
@@ -41,9 +42,8 @@ export async function startsAfterItsWait(tx: Db, task: Task, run: Run, owner: Ow
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.runId, run.id),
     eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "claimed"))).for("update");
   if (wake?.payload?.issueId !== task.id || !await waiterDidNoWork(tx, run)) return false;
-  // A deleted comment retains its row. Recheck even after a hand-back.
-  if (commentId && !(await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
-    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, task.id), isNull(issueComments.deletedAt)))).length) return false;
+  // A deleted comment retains its row. Recheck even after a hand-back. The run goes on while one of the comments that it carries still stands.
+  if (commentId && (await readWaitingComment(tx, task, run)).gone) return false;
   if (!(await issueService(tx).getDependencyReadiness(task.id, tx)).isDependencyReady && !await startsPastOpenDependency(tx, run, task.id)) return false;
   return (await readRunStartDecision(tx, { companyId: run.companyId, runId: run.id, now }))?.stale === false;
 }

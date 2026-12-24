@@ -11,6 +11,7 @@ import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
 import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
+import { requestedRunCancellation } from "../run-cancellation.js";
 import { carriedOwnerWait } from "./native-blocker-stall-resume.fork.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { handBackRefusedWaiterMessages, messagesOwed, taskGoesOnByItself } from "./refused-waiter-handback.js";
@@ -295,6 +296,23 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
     ...(typeof failure === "string" ? { contextSnapshot: { ...run.contextSnapshot, [RESUME_PREPARATION_EXHAUSTED_KEY]: true } } : {}) })
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
     .returning();
+  if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  await settleWaiterEnd(tx, ended, coordinator.issueId, now);
+  return ended;
+}
+
+/** The task was closed for good after the comment that this run carries: it ends now, without the ten minutes and without blaming the
+ * other server. The comment goes back in line, and is offered again only once somebody opens the task. */
+export async function endWaiterOfClosedTask(tx: WaiterTx, input: { run: WaiterRun; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date }): Promise<WaiterRun | null> {
+  const { run, coordinator, now } = input, code = "issue_terminalized", reason = "Not started: the task was closed after this message";
+  if (waiterStopRecorded(run) || !await waiterDidNoWork(tx, run)) return null;
+  await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null,
+    recoveryState: null, failureCode: code, updatedAt: now, failureDetail: { originalFailureCode: code, message: reason, providerSessionEstablished: false,
+      providerEventsExist: false, waitingForOwner: record(coordinator.failureDetail).waitingForOwner } }).where(eq(nativeRunFinalizations.runId, run.id));
+  const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, errorCode: code, error: reason, nativePhase: "terminal_failure",
+    nativePhaseUpdatedAt: now, updatedAt: now, executionStatusDeliveryId: randomUUID(),
+    resultJson: { ...run.resultJson, stopReason: code, cancellation: requestedRunCancellation({}, reason) } })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"))).returning();
   if (!ended) throw new Error("native_refused_owner_wait_run_changed");
   await settleWaiterEnd(tx, ended, coordinator.issueId, now);
   return ended;
