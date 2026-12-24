@@ -12,7 +12,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
-import { emptyStartupStop } from "../native-runtime/startup-stop-release.fork.js";
+import { emptyStartupStopLeftTaskOpen } from "../native-runtime/startup-stop-release.fork.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
@@ -1287,7 +1287,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // A message saved after an empty startup Stop has no hold to retire.
     // Re-enter ordinary admission below with its own author and context.
     const releasedStartup = currentRun && coordinator && !coordinator.leaseOwner && !coordinator.resultId &&
-      !activeRunExecutions.has(run.id) && await emptyStartupStop(db, run, issueId);
+      !activeRunExecutions.has(run.id) && await emptyStartupStopLeftTaskOpen(db, run, issueId);
     const stoppedNativeContinuation = (stoppedNativeExecution || releasedStartup) &&
       !(await getExecutionBlocker(db, run.companyId, issueId));
     // A confirmed Stop of a cancelled preparation left no provider work to reconcile.

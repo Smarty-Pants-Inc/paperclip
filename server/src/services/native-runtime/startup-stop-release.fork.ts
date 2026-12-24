@@ -1,5 +1,5 @@
-import { and, desc, eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
@@ -24,6 +24,16 @@ function undispatchedPersonStop(run: Source, issueId: string): boolean {
 /** Release only: the empty start has no work to reconcile. */
 export async function emptyStartupStop(db: Db, run: Source, issueId: string | undefined) {
   return !!issueId && undispatchedPersonStop(run, issueId) && !await hasNativeProviderOrRunnerEvidence(db, run);
+}
+
+/** For a message saved after the Stop. The empty start left its task open. A
+ * blocked or closed task holds another decision, and that one has its own rules
+ * for the messages that wait. */
+export async function emptyStartupStopLeftTaskOpen(db: Db, run: Source, issueId: string) {
+  if (!await emptyStartupStop(db, run, issueId)) return false;
+  const [open] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId),
+    eq(issues.id, issueId), inArray(issues.status, ["todo", "in_progress", "in_review"])));
+  return !!open;
 }
 
 /** A checkpoint can arrive after release. Recheck work at admission, under

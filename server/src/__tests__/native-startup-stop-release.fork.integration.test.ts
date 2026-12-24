@@ -3,7 +3,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db,
+  issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
@@ -251,6 +251,58 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id)));
     expect(promoted).toMatchObject({ reason: "issue_execution_promoted", runId: runs[0]!.id });
   }, 120_000);
+
+  // The system keeps a stopped run's remote files under a hold of its own. Once
+  // they are saved, it goes through the messages that waited.
+  it.each([
+    { status: "in_progress", starts: 1 }, { status: "blocked", starts: 0 },
+  ] as const)("a message saved after the Stop starts $starts run(s) on a task that is $status", async ({ status, starts }) => {
+    const { db } = h;
+    const cause = "native_continuation_requires_reconciliation";
+    const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat } = await seed({ stamped: true }, cause);
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
+    const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    if (status === "blocked") await db.update(issues).set({ status, blockedTransitionAt: new Date() }).where(task);
+    const [{ statusVersion } = { statusVersion: 0 }] = await db.select({ statusVersion: issues.statusVersion }).from(issues).where(task);
+    const saveId = randomUUID();
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause, status: "resolved", outcome: "blocked",
+      ownerType: "system", returnOwnerAgentId: workerId, resolvedAt: new Date(), fingerprint: `native-workspace:${runId}`,
+      nextAction: "Keep the saved files.", evidence: { runId, automaticRecovery: { runId, replay: "blocked", policy: "preserve_without_replay_v1" },
+        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3, sourceRunId: runId,
+          generationId: randomUUID(), attemptId: randomUUID(), attempts: 1, retriesUsed: 0, revision: 3, state: "complete", phase: "reconcile_effects",
+          preservationOperationIds: [saveId], failure: null, intentId: null, deadlineAt: null, nextAttemptAt: null,
+          firstFailureAt: null, freshAttemptRunId: null, providerCooldownAt: null },
+        workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "recovered", stage: "saving_receipts", attempt: 1, attemptLimit: 6, requestIds: [], retryable: true },
+        ...(status === "blocked" ? { nativeFailureBlock: { runId, statusVersion } } : {}) },
+    }).returning();
+    await db.insert(workspaceOperations).values({ id: saveId, companyId, issueId, heartbeatRunId: runId, phase: "workspace_recovery",
+      status: "succeeded", finishedAt: new Date(), metadata: { recoveryActionId: hold!.id, storage: "remote_workspace" } });
+    await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId, phase: "workspace_finalize",
+      status: "succeeded", finishedAt: new Date(), metadata: { owningService: "workspace_recovery", preservationOperationIds: [saveId] } });
+    const createdAt = new Date(pressedAt.getTime() + 500);
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId: userId, body: "Check the revision.", createdAt,
+    }).returning();
+    const commentId = comment!.id;
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId: workerId, requestedByActorType: "user", requestedByActorId: userId, requestedAt: createdAt,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+      payload: { issueId, commentId, mutation: "comment", executionWait: { recoveryActionId: hold!.id, reason: "workspace_repair_required" },
+        _paperclipWakeContext: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+          source: "issue.comment", wakeReason: "issue_commented" } },
+    });
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    for (let pass = 0; pass < 2; pass++) await heartbeat.resumeRemoteStopComments(run!);
+    await heartbeat.drainActiveRunExecutions();
+    const carried = (await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)))).filter(row => row.context?.wakeCommentId === commentId);
+    expect(carried).toHaveLength(starts);
+    if (!starts) expect(await db.select({ status: issues.status, statusVersion: issues.statusVersion }).from(issues).where(task))
+      .toEqual([{ status, statusVersion }]);
+  });
 
   it.each<Stop & { name: string }>([
     ...receipts.filter(stop => !stop.dispatched), { name: "deadline", pending: true, deadline: true },
