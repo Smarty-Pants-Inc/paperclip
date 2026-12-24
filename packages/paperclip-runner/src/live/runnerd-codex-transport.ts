@@ -11435,7 +11435,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
       // A connected Runner reports its own end: probe only while it cannot,
       // or once its exit result is committed. A closed socket is not that proof.
-      if (!this.#runnerExitCommitted && (this.#core?.activeRunnerConnectionCount() ?? 0) > 0) return;
+      if (!this.#runnerExitCommitted && (this.#core?.activeRunnerConnectionCount() ?? 0) > 0) {
+        // Fork: its authenticated connection verifies it. The window begins anew when that breaks, however long ago it was adopted.
+        unverifiedSince = null;
+        return;
+      }
       checking = true;
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {
