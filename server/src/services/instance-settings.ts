@@ -249,6 +249,9 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
       // Fork: see model-after-refusal.fork.ts.
       ...(listedCompanies.length ? { modelAfterRefusal: Object.fromEntries(listedCompanies) } : {}),
+      // Fork: absent => offered. An explicit false stays: it wins over the operator's default.
+      ...(parsed.data.planModeHidden === undefined ? {} : { planModeHidden: parsed.data.planModeHidden }),
+      ...(parsed.data.skillCommandsHidden === undefined ? {} : { skillCommandsHidden: parsed.data.skillCommandsHidden }),
     };
   }
   return {

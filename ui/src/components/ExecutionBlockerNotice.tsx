@@ -1,3 +1,4 @@
+import { historyCutStopCopy } from "@/lib/history-cut-copy.fork";
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
@@ -302,9 +303,12 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     ? [withRecoveryWindow(blocker.workspaceRecovery.message), recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved
   // input or other facts that accompanied it.
-  const repairText = repairStatus === "recovered" && repairStateText
+  const recoveredText = repairStatus === "recovered" && repairStateText
     ? [repairStateText, unshownStatusText(statusSentences(repairSource).filter(sentence => !isWaitingCopy(sentence)).join(" "), repairStateText)].filter(Boolean).join(" ")
     : repairStateText ?? repairSource;
+  // Fork: nobody is asked for a message that they have sent already and that waits here.
+  const repairText = repairStatus === "recovered" && (blocker?.savedMessageCount ?? 0) > 0
+    ? statusSentences(recoveredText).filter(sentence => sentence !== "Send a message to continue.").join(" ") : recoveredText;
   // Preserve the existing capability fence. A legacy wait sentence may select
   // the calm presentation, but it cannot remove or authorize a Retry.
   const repairRecoveryOwned = workspaceRepairRequired && (repairStatus === "queued" || repairStatus === "recovering"
@@ -561,6 +565,19 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
   const retryIn = formatRetryIn(presentation?.nextRetryAt);
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
+  if (!optimistic && !presentation?.retryWait && presentation?.historyCutStop && presentation.state === "failed") {
+    const { title, text } = historyCutStopCopy(presentation.historyCutStop);
+    return statusCopy(`${title}. ${text}`, <div className={cn(!compact && "pt-4", className)}>
+      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-foreground"
+        : "flex flex-col items-start gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground sm:flex-row sm:items-center"}>
+        {!compact && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
+        <span className="min-w-0 flex-1"><span className="block font-medium">{title}</span><span className="block break-words">{text}</span></span>
+        {/* In an outside chat a Retry would start a new conversation; the text names the way that does not. */}
+        {retryRunAllowed && presentation.historyCutStop.place !== "outside_chat" && <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0"
+          disabled={retryWaiting || observedRunPending} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+      </div>
+    </div>);
+  }
   if (!optimistic && !presentation?.retryWait && presentation?.configurationLimitFailure && presentation.state === "failed") {
     const skillsHref = presentation.configurationLimitFailure.manageSkills !== false
       ? deriveAgentSkillsHref(agentConfigHref)

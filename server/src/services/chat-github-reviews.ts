@@ -2117,7 +2117,7 @@ export function githubChatReviewService(
             const checkName = resolveGitHubReviewCheckName(
               review.policySnapshot.checkName,
             );
-            type NamedCheckRun = GitHubReviewCheckRun & { name?: string };
+            type NamedCheckRun = GitHubReviewCheckRun & { name?: string; output?: { summary?: string | null } };
             const checkBinding = {
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
@@ -2125,30 +2125,38 @@ export function githubChatReviewService(
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
             };
-            const checks = await api.request<{ check_runs: NamedCheckRun[] }>(
-              `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
-            );
+            // filter=all: a newer run of the same name must not hide this assessment's own.
+            const listChecks = async (query: string) => (await api.request<{ check_runs: NamedCheckRun[] }>(
+              `/commits/${review.headSha}/check-runs?${query}&filter=all`,
+            )).check_runs;
+            const named = await listChecks(`check_name=${encodeURIComponent(checkName)}&per_page=100`);
             const { allowBoardMetadata } = await currentHead(review.headSha);
-            const target = githubReviewCheckTarget(checkBinding, allowBoardMetadata, checks.check_runs);
-            const { externalId, nonPrivateDetailsUrl } = target;
-            let check: NamedCheckRun | undefined = target.check;
-            // If checkName was changed after an in_progress check was already
-            // posted (and before review.checkId was saved), locate that exact
-            // unfinished check run by external_id so it is completed rather
-            // than orphaned. Ignore already-completed checks from prior
-            // attempts so a repeat review publishes under the new checkName.
-            if (!check && !review.checkId) {
-              const allChecks = await api.request<{ check_runs: NamedCheckRun[] }>(
-                `/commits/${review.headSha}/check-runs?per_page=100`,
-              );
-              check = githubReviewCheckTarget(checkBinding, allowBoardMetadata,
-                allChecks.check_runs.filter((item) => item.status !== "completed")).check;
+            const { externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget(checkBinding, allowBoardMetadata, []);
+            // Only two checks may be rewritten: the one carrying this assessment's
+            // marker (its write landed but the reply was lost) and an unfinished
+            // one. GitHub sends no event when a completed check is rewritten with
+            // the same conclusion, so an earlier completed check is left as it
+            // was and this assessment gets a new one.
+            const writableCheck = (runs: NamedCheckRun[]) =>
+              runs.find((item) => String(item.app?.id) === checkBinding.appId
+                && item.output?.summary?.includes(publicationMarker)) ??
+              githubReviewCheckTarget(checkBinding, allowBoardMetadata,
+                runs.filter((item) => item.status !== "completed")).check;
+            let listed = named;
+            let check: NamedCheckRun | undefined = writableCheck(named);
+            // checkName may have changed after the check was posted, so look
+            // under every name too.
+            if (!check) {
+              const allChecks = await listChecks("per_page=100");
+              listed = [...named, ...allChecks];
+              check = writableCheck(allChecks);
             }
+            // A saved ID that neither list shows can only be judged as before.
+            const savedCheckId = review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+              ? Number(review.checkId)
+              : null;
             const existingCheckId =
-              check?.id ??
-              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
-                ? Number(review.checkId)
-                : null);
+              check?.id ?? (listed.some((item) => item.id === savedCheckId) ? null : savedCheckId);
             const effectiveCheckName = check?.name ?? checkName;
             // Persist a recovered check's ID before sending the completion
             // PATCH so a lost response on retry still targets this exact check
@@ -2186,7 +2194,7 @@ export function githubChatReviewService(
                   title: assessment.complete
                     ? `${assessment.score}/5`
                     : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
+                  summary: `${renderSummary(allowBoardMetadata, !allowBoardMetadata)}\n\n${publicationMarker}`,
                 },
               },
             });
