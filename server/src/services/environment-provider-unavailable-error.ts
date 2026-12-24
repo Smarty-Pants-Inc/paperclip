@@ -22,7 +22,11 @@ export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unava
 type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error";
 type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason;
   /** The provider said it starts no sandbox before this time (ISO 8601). */
-  unavailableUntil?: string };
+  unavailableUntil?: string;
+  /** The provider opted this refusal into the short bounded retry budget. */
+  retryable?: true;
+  /** Optional provider-declared retry delay in whole milliseconds. */
+  retryAfterMs?: number };
 
 /**
  * The longest provider-declared wait honoured in one step: a day window plus
@@ -72,10 +76,16 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
     if (httpStatus !== undefined || errorCode !== undefined) {
       const unavailableUntil = boundedProviderUnavailableUntil(envelope?.unavailableUntil);
       return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}),
-        ...(unavailableUntil ? { unavailableUntil } : {}) };
+        ...(unavailableUntil ? { unavailableUntil } : {}),
+        ...(envelope?.retryable === true ? { retryable: true as const,
+          ...(envelope.retryAfterMs !== undefined ? { retryAfterMs: envelope.retryAfterMs } : {}) } : {}) };
     }
     // A definite non-transient status is authoritative for this layer.
     if (typeof statusValue === "number" && statusValue >= 400) return null;
+    if (envelope?.retryable === true) {
+      return { retryable: true as const,
+        ...(envelope.retryAfterMs !== undefined ? { retryAfterMs: envelope.retryAfterMs } : {}) };
+    }
   }
   return null;
 }
@@ -203,13 +213,16 @@ export class EnvironmentProviderUnavailableError extends Error {
   readonly environmentName: string;
   /** When the provider said it starts sandboxes again; the wait lane continues the run then. */
   readonly unavailableUntil: string | null;
+  /** The provider opted this refusal into the short bounded retry budget. */
+  readonly providerRetryable: boolean;
   /** Read by the setup-failure path and shown on the task as the reason. */
   readonly providerFailure: ProviderFailure;
   readonly #input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown };
 
   constructor(input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown }) {
     const status = input.evidence.httpStatus !== undefined ? `HTTP ${input.evidence.httpStatus}`
-      : input.evidence.errorCode ?? (input.evidence.reason ? REASON_LABELS[input.evidence.reason] : undefined);
+      : input.evidence.errorCode ?? (input.evidence.reason ? REASON_LABELS[input.evidence.reason]
+        : input.evidence.retryable ? "retryable refusal" : undefined);
     super(status
       ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
       : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
@@ -220,6 +233,7 @@ export class EnvironmentProviderUnavailableError extends Error {
     this.environmentId = input.environmentId ?? null;
     this.environmentName = input.environmentName;
     this.unavailableUntil = input.evidence.unavailableUntil ?? null;
+    this.providerRetryable = input.evidence.retryable === true;
     const providerCode = input.evidence.errorCode ?? (input.evidence.httpStatus === undefined ? input.evidence.reason : undefined);
     this.providerFailure = {
       schema: "paperclip.provider-failure.v1",

@@ -50,6 +50,11 @@ function time(value: unknown): string | null {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
+/** The provider opted this refusal into the short bounded retry budget, so it never promotes to the long wait lane. */
+export function environmentProviderRetryable(run: WaitRun): boolean {
+  return record(record(run.resultJson).environmentProvider).retryable === true;
+}
+
 function failedEnvironment(run: WaitRun): { environmentId: string; environmentName: string | null; unavailableUntil: string | null } | null {
   const provider = record(record(run.resultJson).environmentProvider);
   if (typeof provider.environmentId !== "string" || !UUID.test(provider.environmentId)) return null;

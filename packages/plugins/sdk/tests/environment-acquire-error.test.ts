@@ -105,6 +105,23 @@ describe("environment acquisition refusal diagnostics", () => {
       acquisitionDiagnostic: { phase: "anything", elapsedMs: 1, budgetMs: 2 } }))).toBeNull();
   });
 
+  it("carries the provider's closed retryable hint and delay across the real acquire RPC", async () => {
+    const retryableTrue = await acquire(Object.assign(new Error("capacity paused for private-account"),
+      { retryable: true, retryAfterMs: 30_000 }));
+    expect(readEnvironmentAcquireErrorDiagnostic(retryableTrue)).toEqual({ retryable: true, retryAfterMs: 30_000 });
+    expect(JSON.stringify(retryableTrue.data)).not.toContain("private-account");
+    const retryableFalse = await acquire(Object.assign(new Error("policy refused"), { retryable: false }));
+    expect(readEnvironmentAcquireErrorDiagnostic(retryableFalse)).toEqual({ retryable: false });
+  });
+
+  it("reads retryable only as a closed property, never from message text or unvalidated values", async () => {
+    const messageOnly = await acquire(new Error("retryable: true creator_logins_box_refused (reason: not_waitable)"));
+    expect(messageOnly.data).toBeUndefined();
+    expect(readEnvironmentAcquireErrorDiagnostic(messageOnly)).toBeNull();
+    const invalid = await acquire(Object.assign(new Error("x"), { statusCode: 403, retryable: "true", retryAfterMs: -1 }));
+    expect(readEnvironmentAcquireErrorDiagnostic(invalid)).toEqual({ httpStatus: 403 });
+  });
+
   it("rejects forged or out-of-range envelopes", () => {
     const forged = (data: unknown) => Object.assign(new Error("x"), { data });
     expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "other", providerDiagnostic: { httpStatus: 502 } }))).toBeNull();
