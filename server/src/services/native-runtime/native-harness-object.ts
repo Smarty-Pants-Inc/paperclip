@@ -29,6 +29,9 @@ type Binding = NativeHarnessObjectBinding;
 type Reference = NativeHarnessObjectReference;
 
 export function fail(reason: string): never { throw new Error(`native_harness_storage_${reason}`); }
+/** Fork: this copy itself is damaged or gone, so another try reads the same. An outage of the storage is neither. */
+export const isDamagedSave = (error: unknown): boolean => error instanceof Error && ((error as { status?: unknown }).status === 404
+  || /^native_harness_storage_(?:hash_mismatch|size_mismatch|reference_invalid|binding_mismatch|plaintext_mismatch)$/.test(error.message));
 export const aad = (binding: Binding) => Buffer.from(JSON.stringify([SCHEMA, binding.companyId, binding.scopeDigest, binding.id]));
 
 export function reference(row: Row): Reference {
