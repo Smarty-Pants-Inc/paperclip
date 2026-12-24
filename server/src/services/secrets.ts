@@ -819,6 +819,9 @@ export type RuntimeSecretManifestEntry = {
     versionId: string;
     versionSelector: number | "latest";
     binding: ReturnType<typeof runtimeSecretBindingConfiguration> | null;
+    // Fork: a company secret that holds a word list and nothing confidential. A person marks it with
+    // providerMetadata.wordList: true on the secret itself. Its bindings still resolve, but register no output masks.
+    wordList?: true;
   };
   outcome: "success" | "failure";
   errorCode?: string | null;
@@ -2302,6 +2305,8 @@ function createSecretService(db: Db | DbTransaction) {
             versionId: versionRow.id,
             versionSelector: version,
             binding: binding ? runtimeSecretBindingConfiguration(binding) : null,
+            // Fork: carry the classification read with this value, not the rest of the provider metadata.
+            ...(secret.scope === "company" && secret.providerMetadata?.wordList === true ? { wordList: true } : {}),
           },
           outcome: "success",
         },
