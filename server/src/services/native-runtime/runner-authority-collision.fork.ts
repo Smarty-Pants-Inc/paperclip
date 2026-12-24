@@ -8,7 +8,7 @@ import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { startEndedByStop } from "./stopped-start-proof.fork.js";
+import { startEndedByStop, startStoppedWithoutNote } from "./stopped-start-proof.fork.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
@@ -111,7 +111,7 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
 /** Fork: a person's Stop ended the start of the run before this one, before there was a session. Its Runner stopped in order: it was told
  * to open the conversation, to drain and to suspend, and nothing else. The conversation is as the run before it left it. Require that very
  * run, directly before this one, on the same Runner, lease and session, without a turn, an event of work or a result. */
-async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRecoveryIdentity, live: Record<string, unknown>, ended = startEndedByStop) {
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId || typeof live.runId !== "string") return null;
   const { companyId, agentId, issueId } = execution.binding, runId = live.runId;
   const [before] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
@@ -119,7 +119,7 @@ async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRe
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
       ne(heartbeatRuns.id, execution.binding.runId))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (before?.id !== runId) return null;
-  const stopped = await startEndedByStop(db, { companyId, agentId, issueId, normalizedSessionId: prior.normalizedSessionId, runId });
+  const stopped = await ended(db, { companyId, agentId, issueId, normalizedSessionId: prior.normalizedSessionId, runId });
   if (!stopped || stopped.runnerInstanceId !== prior.runnerInstanceId) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor) return null;
@@ -135,7 +135,11 @@ async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRe
   // A close that was asked for twice drains twice.
   if (sent.length < 3 || !sent.every((command, index) => {
     const receipt = commands[String(command.commandId)], type = index === 0 ? "run.attach" : index === sent.length - 1 ? "runner.suspend" : "runner.drain";
-    return command.type === type && command.status === (index === 0 ? "failed" : "completed") && Number(command.controllerSeq) === index + 1
+    // The Runner can also have opened the saved conversation before it was told to end. It then says so, and that no turn is under way in it.
+    const opened = receipt?.result as { status?: unknown; activeProviderTurnId?: unknown } | undefined;
+    const over = index > 0 ? command.status === "completed" : command.status === "failed"
+      || command.status === "completed" && opened?.status === "resumed" && opened.activeProviderTurnId === null;
+    return over && command.type === type && Number(command.controllerSeq) === index + 1
       && receipt?.commandType === type && receipt.controllerSeq === index + 1 && receipt.status === command.status;
   })) return null;
   return identity;
@@ -171,6 +175,11 @@ export async function stateBeforeStoppedStart(input: StoppedStartLook): Promise<
 
 const provedStoppedStart = async ({ live, prior, current }: StoppedStartLook) =>
   live.runId !== prior.runId && live.lifecycle === "suspended" && await stoppedStartIdentity(current, prior, live) !== null;
+
+/** Fork: the server let go of a stopped start while it launched its Runner, so it never noted how that one stopped. The Runner says it itself, by the state it
+ * left in its place: this very start's, suspended, and nothing done but what a start and its end ask for. */
+export const startSuspendedInOrder = async ({ live, prior, current }: Omit<StoppedStartLook, "runner" | "stateDirectory">): Promise<boolean> =>
+  live.runId !== prior.runId && live.lifecycle === "suspended" && await stoppedStartIdentity(current, prior, live, startStoppedWithoutNote) !== null;
 
 /** Fork: the same as a question, before the start chooses its conversation. Null: the sandbox gave no answer. */
 export async function conversationBehindStoppedStart(input: StoppedStartLook): Promise<boolean | null> {

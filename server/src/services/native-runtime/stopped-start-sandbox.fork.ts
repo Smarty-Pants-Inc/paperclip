@@ -4,9 +4,11 @@ import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } fro
 import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { remoteRunnerStateDirectory } from "./native-session-executor.js";
-import { conversationBehindStoppedStart, putBackStateSetAside } from "./runner-authority-collision.fork.js";
+import { logger } from "../../middleware/logger.js";
+import { conversationBehindStoppedStart, putBackStateSetAside, startSuspendedInOrder } from "./runner-authority-collision.fork.js";
+import { recordStartEndedByStop } from "./stopped-follower.js";
 import { personStoppedStart } from "./stopped-start.fork.js";
-import { runBeforeStoppedStarts, startEndedByStop, startStoppedBeforeRunner } from "./stopped-start-proof.fork.js";
+import { runBeforeStoppedStarts, startEndedByStop, startStoppedBeforeRunner, startStoppedWithoutNote } from "./stopped-start-proof.fork.js";
 
 const LETS_GO_WITHIN_MS = 15_000;
 
@@ -39,12 +41,16 @@ export async function sandboxKeptConversation(db: Db, input: { companyId: string
   if (before?.status !== "cancelled") return null;
   if (before.driverKind === "pi_rpc" && before.sessionId === sessionId && personStoppedStart(before)) await letGo(db, companyId, before.id);
   const selection = { companyId, agentId: binding.agentId, issueId, normalizedSessionId: sessionId, currentRunId: runId, beforeCreatedAt: createdAt };
-  const didNothing = async (from: Db, start: Parameters<typeof startEndedByStop>[1]) => await startEndedByStop(from, start) ?? await startStoppedBeforeRunner(from, start);
+  // A start whose Runner was asked for something, while nothing says how it stopped. Then the sandbox is asked.
+  const asked = async (start: Parameters<typeof startEndedByStop>[1]) => (await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: start.runId }))?.workCommandIds.length;
+  const unnoted = await startStoppedWithoutNote(db, { ...selection, runId: before.id }), askSandbox = unnoted !== null && Boolean(await asked({ ...selection, runId: before.id }));
+  const didNothing = async (from: Db, start: Parameters<typeof startEndedByStop>[1]) => await startEndedByStop(from, start) ?? await startStoppedBeforeRunner(from, start)
+    ?? (askSandbox && start.runId === before.id ? unnoted : null);
   const stopped = await didNothing(db, { ...selection, runId: before.id }), noted = stopped?.resultJson?.providerStartEndedByStop === true;
   if (!noted) {
-    // Nothing says that its Runner stopped in order. When that was asked to open the conversation, nobody opens it from what is left there.
+    // Nothing says that its Runner stopped in order. When that was asked to open the conversation, only the sandbox can say it.
     if (before.driverKind !== "pi_rpc" || before.sessionId !== sessionId || !personStoppedStart(before)) return null;
-    if ((await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: before.id }))?.workCommandIds.length) return false;
+    if (!askSandbox && await asked({ ...selection, runId: before.id })) return false;
   }
   // Without an earlier run there is no conversation to go on with.
   const { run } = await runBeforeStoppedStarts(db, selection, didNothing);
@@ -54,6 +60,7 @@ export async function sandboxKeptConversation(db: Db, input: { companyId: string
   const header = await loadNativeRunnerCheckpointHeader(db, { companyId, issueId, runId: run.id });
   const prior = header ? inspectDurablePrpCheckpointHeader(header) : null;
   const proved = stopped && prior?.runId === run.id ? prior : null;
+  if (askSandbox && !proved) return false;
   if (typeof lease?.metadata?.remoteCwd !== "string" || noted && !proved) return null;
   const stateDirectory = remoteRunnerStateDirectory(lease.metadata.remoteCwd, sessionId);
   const { runner } = target, look = () => runner.execute({ command: "node", args: ["-e", `
@@ -63,6 +70,8 @@ process.stdout.write(!stat ? 'none' : stat.isFile() && stat.size <= 16777216 ? f
 `, `${stateDirectory}/runner-state.json`], bypassSession: true, timeoutMs: 10_000 }).then(read => read.exitCode === 0 && !read.timedOut ? read.stdout : null).catch(() => null);
   let read = await look();
   if (read === null) return null;
+  // Its Runner can still be on its way: an empty place says nothing of a start that asked for one.
+  if (askSandbox && read === "none") return false;
   if (read === "none") {
     // The start itself can't go on from an empty place. It fails, and the message would not be heard.
     const put = proved && await putBackStateSetAside({ runner, stateDirectory, prior: proved });
@@ -70,10 +79,19 @@ process.stdout.write(!stat ? 'none' : stat.isFile() && stat.size <= 16777216 ? f
     if (read === null || read === "none") return put === "back";
   }
   // Without the note a state in the place is for the start itself to judge.
-  if (!noted || !proved) return null;
+  if (!noted && !askSandbox || !proved) return null;
   let live: Record<string, unknown>;
   try { live = JSON.parse(Buffer.from(read, "base64").toString("utf8")) as Record<string, unknown>; } catch { return false; }
-  if (live?.runId === proved.runId) return true;
+  // The conversation's own state there, and a Runner asked for since that wrote none: nobody knows where that one is.
+  if (live?.runId === proved.runId) return !askSandbox;
+  if (askSandbox) {
+    if (!await startSuspendedInOrder({ prior: proved, live: live ?? {}, current: { db, execution: { binding, provider: { kind: "pi_rpc" }, session: { normalizedSessionId: sessionId } } } })) return false;
+    // What the Runner says of itself is what the server would have noted. Every later step of this start asks for that note.
+    if (!await recordStartEndedByStop(db, { companyId, runId: before.id }).then(() => true, err => {
+      logger.warn({ err, runId, stoppedRunId: before.id }, "a stopped start that its sandbox shows in order could not be noted");
+      return false;
+    })) return false;
+  }
   return conversationBehindStoppedStart({ runner, stateDirectory, prior: proved, live: live ?? {},
     current: { db, execution: { binding, provider: { kind: "pi_rpc" }, session: { normalizedSessionId: sessionId } } } });
 }

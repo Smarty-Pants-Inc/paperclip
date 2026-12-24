@@ -181,6 +181,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
 
   // Two servers see the stopped run at the same moment. One has begun to take in its files before the other gives the task back: then the task keeps
   // a second hold, which nothing but a message ends. The page asks for one.
+  // On a busy machine the second server can take longer to start than the 45 seconds that Pi's opening may last. The start then fails before the Stop.
   boxIt("goes on in the same conversation when the other server begins to take in the files before the task is given back", async () => {
     await slowStart("the same", "is whole");
     await t.otherServer({ sharesWork: true });
@@ -285,6 +286,58 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(t.owner).write("Only April, please.");
       await heardOnce("Only April, please.", "the same");
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", ...times === "twice" ? ["cancelled"] : [], "succeeded"]);
+    }, 500_000);
+
+  // The Stop comes while the order to launch the start's Runner is under way, or just after that Runner wrote its first state. By then the server has let
+  // go of the start, so it never notes how the Runner stopped. The Runner itself says so: its own state lies in the place, suspended in order.
+  boxIt.each([["goes on in the same conversation", "the order to launch its Runner is under way", "the server that has the files takes the message"],
+    ["goes on in the same conversation", "the order to launch its Runner is under way", "a server without files takes the message"],
+    ["goes on in the same conversation", "its Runner writes its first state", "the server that has the files takes the message"],
+    ["goes on in the same conversation", "its Runner writes its first state", "a server without files takes the message"],
+    // Nothing but that word lets it go on: another state, or one that did more, and somebody else's message begin a new conversation.
+    ["begins a new conversation", "its Runner writes its first state", "that state isn't suspended"], ["begins a new conversation", "its Runner writes its first state", "that state has done one thing more"],
+    ["begins a new conversation", "its Runner writes its first state", "another person writes"]] as const)(
+    "%s when the Stop comes while %s: %s", async (goesOn, when, who) => {
+      let go = () => {}, reached = false;
+      const told = new Promise<void>(done => { go = done; });
+      await slowStart("the same", "is whole", () => {
+        t.provider.around = async (args, run) => {
+          if (reached || args[2] !== "paperclip-runner-launch") return run();
+          if (when.startsWith("the order")) { reached = true; await told; return run(); }
+          const result = await run();
+          await expect.poll(async () => (await runnerStates()).place.length, { timeout: 10_000, interval: 50 }).toBe(1);
+          reached = true; await told;
+          return result;
+        };
+        return () => reached;
+      });
+      const stopped = as(t.owner).stop();
+      // The Stop is on record, but nobody confirms it before the order is answered.
+      await expect.poll(async () => (await t.runs()).at(-1)!.resultJson?.startupCancellation, { timeout: 30_000 }).toBeTruthy();
+      go();
+      expect((await stopped).status).toBe(200);
+      let other: Awaited<ReturnType<Task["otherServer"]>> | null = null;
+      if (who.startsWith("a server without files")) {
+        const end = endWork;
+        endWork = async () => {};
+        await end();
+        other = await t.otherServer({ sharesWork: true });
+      }
+      let writer = t.owner;
+      if (who.startsWith("that state")) {
+        await allEnded();
+        const path = (await runnerStates()).place[0]!, state = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+        expect(state).toMatchObject({ runId: slow, lifecycle: "suspended" });
+        await writeFile(path, JSON.stringify({ ...state, ...(who.endsWith("suspended") ? { lifecycle: "ready" } : { lastControllerCommandSeq: Number(state.lastControllerCommandSeq) + 1 }) }));
+      }
+      if (who === "another person writes") {
+        writer = randomUUID();
+        await t.db.insert(authUsers).values({ id: writer, name: "Blake", email: `${writer}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: writer, principalType: "user", status: "active", membershipRole: "owner" });
+      }
+      if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(writer).write("Only April, please.");
+      await heardOnce("Only April, please.", goesOn.startsWith("goes on") ? "the same" : "a new");
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
     }, 500_000);
 
   // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes

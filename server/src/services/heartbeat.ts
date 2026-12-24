@@ -9,7 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { freshAfterUnfinishedRun, freshAskedFor } from "./native-runtime/last-saved-turn-pin.fork.js";
+import { freshAfterUnfinishedRun, freshAskedFor, onlyAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -3890,15 +3890,23 @@ export function heartbeatService(
       }
       // Fork: the run before was a start that a person's Stop ended. The conversation goes on only from a sandbox that shows it whole.
       const openedSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
-      if (acquired && issueId && openedSessionId && !run.nativeSessionId && !context.requireSameSession && !context.forceFreshSession) {
+      if (acquired && issueId && openedSessionId && !run.nativeSessionId && !context.requireSameSession && (!context.forceFreshSession || onlyAfterUnfinishedRun(context))) {
         const { sandboxKeptConversation } = await import("./native-runtime/stopped-start-sandbox.fork.js");
-        if (await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,
+        const kept = await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,
           createdAt: run.createdAt, target: preparedWorkspace.executionTarget }).catch(err => {
           logger.warn({ err, runId: run.id }, "could not tell whether the sandbox kept the conversation behind a stopped start");
           return null;
-        }) === false) {
+        });
+        const { previousRunId, wakeCommentId } = context;
+        if (!context.forceFreshSession && kept === false) {
           delete context.preTurnRetrySession;
           freshAskedFor(context);
+          preparedSession = await prepareSession();
+        } else if (context.forceFreshSession && kept === true && typeof previousRunId === "string" && typeof wakeCommentId === "string" && run.responsibleUserId
+          && await (await import("./native-runtime/stopped-follower.js")).personStartupStopDidNoProviderWork(db, { companyId: agent.companyId, runId: previousRunId, userId: run.responsibleUserId, commentId: wakeCommentId })) {
+          // The message was let in before anybody had asked the sandbox. By now it is proved that the stopped start did nothing.
+          delete context.preTurnRetrySession;
+          delete context.forceFreshSession;
           preparedSession = await prepareSession();
         }
       }
