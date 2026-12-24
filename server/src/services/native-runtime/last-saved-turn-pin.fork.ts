@@ -5,7 +5,12 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" };
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" | "save_lost";
+  /** With "save_lost" (earlier-save.fork.ts): the save that this run opens, when it was made, and the hours of the turns that are missing from it. */
+  backupId?: string; savedAt?: string; missingFrom?: string; missingTo?: string };
+/** Which turns are missing, by their hours. */
+const missingTurns = ({ answers, missingFrom, missingTo }: Pick<LastSavedTurnPin, "answers" | "missingFrom" | "missingTo">) =>
+  `${answers === 1 ? "last turn" : `last ${answers} turns`}${missingFrom && missingTo ? ` (from ${missingFrom} to ${missingTo})` : ""}`;
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
@@ -34,6 +39,11 @@ export function mergeFreshSession(merged: Record<string, unknown>, ...wakes: Rec
   if (fresh.length && !fresh.every(onlyAfterUnfinishedRun)) freshAskedFor(merged);
 }
 
+/** Whether what the sandbox of this run holds is left behind: a turn that was cut, or a state that didn't open when the last save was lost. */
+export async function leavesSandboxStateBehind(db: Pick<Db, "select">, runId: string): Promise<boolean> {
+  return ["restarted", "save_lost"].includes((await readLastSavedTurnPin(db, runId))?.sandbox ?? "");
+}
+
 /** One line for the agent, before the messages that it was never shown in this conversation. */
 export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string): Promise<string | null> {
   const pin = await readLastSavedTurnPin(db, runId);
@@ -41,6 +51,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
   if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
     + "its files are in your folder and may be half done. Look at them before you go on.";
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
+  if (pin.sandbox === "save_lost") return `You go on from the saved copy of this conversation from ${pin.savedAt}: the last copy is missing or damaged in the file storage. `
+    + (pin.answers ? `Your ${missingTurns(pin)} ${one ? "is" : "are"} missing from this conversation, and you don't remember ${one ? "it" : "them"}. The files and comments of ${one ? "that turn" : "those turns"} are there: `
+      + `read them first, before you do any of that work again. What was said in ${one ? "it" : "them"} and since then is in the messages of this turn, your own answers included.` : "No turn came after it.");
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
     : `${one ? "it was" : "they were"} not saved, and the sandbox with ${one ? "it" : "them"} can't be reached right now`;
   return `You don't remember ${turns} in this conversation: ${why}. `
@@ -52,7 +65,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
  * is gone, so it only says what is true of both. `answeredAt`: when something else was written since the one
  * answer, it is named by its time. The page shows that in the reader's own zone (ui: notice-time.fork.ts).
  */
-export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
+export function lastSavedTurnPersonNotice({ answers, sandbox, savedAt, ...hours }: Pick<LastSavedTurnPin, "answers" | "sandbox" | "savedAt" | "missingFrom" | "missingTo">, answeredAt: Date | null = null): string {
+  if (sandbox === "save_lost") return `The last saved copy of this conversation is missing or damaged in the file storage. Your agent goes on with its memory from ${savedAt}.`
+    + (answers ? ` The ${missingTurns({ answers, ...hours })} ${answers === 1 ? "is" : "are"} missing from it; the files and comments are there, and your agent reads them first.` : "");
   if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;

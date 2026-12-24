@@ -102,5 +102,6 @@
   "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
   "server/src/services/native-runtime/suspended-runner-lets-go.fork.integration.test.ts",
   "server/src/services/native-runtime/ended-after-stop.fork.integration.test.ts",
-  "server/src/services/native-runtime/unread-save-keeps-conversation.fork.integration.test.ts"
+  "server/src/services/native-runtime/unread-save-keeps-conversation.fork.integration.test.ts",
+  "server/src/services/native-runtime/earlier-save-goes-on.fork.integration.test.ts"
 ]
