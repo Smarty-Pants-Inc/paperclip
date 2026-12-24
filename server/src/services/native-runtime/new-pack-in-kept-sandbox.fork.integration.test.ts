@@ -15,6 +15,11 @@ const isDelete = (command: string) => /^sh -c rm -rf -- \S+\/provider-pack.$/.te
 const isCheck = (command: string) => command.includes("/provider-pack/") && command.includes("packIdentity");
 /** A look at the saved conversation: the Runner has written it, and the provider has its own file of it. */
 const isLook = (command: string) => /^sh -c test -f \S+\/runner-state\.json. && test -f \S+ && base64 < \S+$/.test(command);
+/** The read of the Runner's own state after that look, and the move of it out of the way of the next Runner. */
+const isStateRead = (command: string) => /^sh -c test -f (\S+\/runner-state\.json.) && base64 < \1$/.test(command);
+const isStateMove = (command: string) => command.includes(" paperclip-runner-authority-archive ");
+/** Whether the sandbox has the tools to unpack. */
+const isProbe = (command: string) => command.startsWith("sh -c command -v zstd ");
 
 describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk", () => {
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -41,11 +46,16 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
 
   /** The first look after the new pack is the one that prepares the run. */
   const isFirstLook = (command: string) => isLook(command) && limits(isUnpacking).length > 0 && limits(isLook).length === 1;
+  /** The first one behind the pack. Before the pack the same read looks for the Runner of the last run, and later ones watch the new Runner. */
+  const isStateReadBehindThePack = (command: string) => isStateRead(command) && limits(isUnpacking).length > 0 && limits(isStateRead).length === 2;
   boxIt.each([
     ["the delete of the old pack needs 180 seconds", isDelete, 180],
     ["the unpacking of the new one needs 200", isUnpacking, 200],
     ["a check of the pack needs 90", isCheck, 90],
     ["the look at the saved conversation needs 30", isFirstLook, 30],
+    ["the look for tar and zstd needs 30", isProbe, 30],
+    ["the read of the Runner's state needs 30", isStateReadBehindThePack, 30],
+    ["the move of that state needs 30", isStateMove, 30],
   ] as const)("goes on in the same conversation when %s", async (_name, which, seconds) => {
     let met = 0;
     slow = command => {
@@ -66,12 +76,14 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     await t.say(WORDS, {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
+    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000], [60_000]]);
     // The next message in the same sandbox finds its pack there. Only the check of it keeps the longer limit.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
+    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [10_000], [10_000]]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
