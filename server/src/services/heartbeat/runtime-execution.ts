@@ -44,6 +44,7 @@ import {
   fingerprintFinalizeWorkspaceBranchValidation,
   attachPaperclipSessionMetadataToSessionParams,
 } from "./workspaces.js";
+import { resolveStableAgentSystemPromptCwd } from "../isolated-task-directory.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
@@ -991,6 +992,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   process.env,
                   executionWorkspace.cwd,
                 ),
+                // Pi renders <cwd> from the process cwd (the task directory). Keep
+                // the prompt cwd agent-stable while the process stays in the task
+                // workspace; the task directory is stated in the first user message.
+                PAPERCLIP_SYSTEM_PROMPT_CWD: resolveStableAgentSystemPromptCwd({
+                  companyId: agent.companyId,
+                  agentId: agent.id,
+                }),
                 ...buildAgentIdentityEnv(agentIdentity),
                 ...(input.instructions.instructionCopy && isAgentDirectoryCopy(input.instructions.instructionCopy) ? { AGENT_HOME: input.instructions.instructionCopy.executionRoot } : {}),
                 ...(nativeMcpServer

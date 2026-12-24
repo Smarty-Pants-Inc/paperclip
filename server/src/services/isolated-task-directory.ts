@@ -36,6 +36,25 @@ export function shouldUseIsolatedTaskDirectory(input: {
     && !hasExplicitWorkspaceStrategy(input.workspaceStrategies);
 }
 
+/**
+ * Stable, task-independent cwd rendered into the agent's system prompt. It uses
+ * the isolated-workspaces shape (company / agent instead of company / issue)
+ * so it is agent-scoped, task-independent, and the same length as a default
+ * isolated task directory. The task's real directory is still the process cwd
+ * and is stated in the first user message.
+ */
+export function resolveStableAgentSystemPromptCwd(input: {
+  companyId: string;
+  agentId: string;
+}): string {
+  for (const value of [input.companyId, input.agentId]) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(value)) {
+      throw new Error("Invalid stable agent system-prompt cwd identity");
+    }
+  }
+  return path.join(resolvePaperclipInstanceRoot(), "isolated-workspaces", input.companyId, input.agentId);
+}
+
 /** Stable across turns, separate from project roots and shared agent homes. */
 export async function materializeIsolatedTaskDirectory(input: {
   companyId: string;

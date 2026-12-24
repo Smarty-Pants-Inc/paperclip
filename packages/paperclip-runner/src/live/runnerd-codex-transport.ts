@@ -9,6 +9,7 @@ import { confirmAntigravityProbeNativeRetirement } from "../drivers/acpx/antigra
 import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../drivers/acpx/grok-web-search.js";
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
+import { writePiStableSystemCwdExtension } from "./pi-stable-system-cwd.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
@@ -5008,6 +5009,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ]);
     }
     mkdirSync(this.#root, { recursive: true, mode: 0o700 });
+    if (options.provider === "pi_rpc" && options.runnerFilesystemRoot === undefined
+      && options.prpIdentity?.normalizedSessionId) {
+      const stablePromptCwd = options.environment?.PAPERCLIP_SYSTEM_PROMPT_CWD?.trim();
+      if (stablePromptCwd) {
+        writePiStableSystemCwdExtension({
+          runtimeDirectory: options.piRuntimeDirectory ?? this.#root,
+          normalizedSessionId: options.prpIdentity.normalizedSessionId,
+          stableCwd: stablePromptCwd,
+        });
+      }
+    }
     this.#evidence = {
       runnerPid: null,
       runnerProcessGroupId: null,
