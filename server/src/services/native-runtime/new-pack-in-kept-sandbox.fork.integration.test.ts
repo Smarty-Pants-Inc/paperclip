@@ -1,7 +1,7 @@
 // Fork: a conversation goes on in the sandbox it had, and the server has a newer provider pack for it. The sandbox deletes the old
 // pack, unpacks the new one and then reads the saved conversation, all on one slow disk. Real queue, PostgreSQL, executor, Runner,
 // tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
-import { cp, mkdir, readdir, readFile, readlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -142,31 +142,41 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect(limits(command => isStateRead(command) || isLook(command) || isStateMove(command)).filter(limit => limit > 10_000)).toEqual([]);
   }, 240_000);
 
-  boxIt("takes the new pack that lies ready in the sandbox, although the old one can't be deleted in the command's time", async () => {
-    const [box] = [...t.boxes.values()], ready = box!.outside(READY);
+  boxIt.each([
+    ["the last Runner still waits", false],
+    ["the last Runner died while it waited", true],
+  ] as const)("takes the new pack that lies ready in the sandbox, although the old one can't be deleted in the command's time: %s", async (_name, died) => {
+    const [box] = [...t.boxes.values()], ready = box!.outside(READY), first = (await t.runs())[0]!;
     await cp(process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH!, ready, { recursive: true });
     // The sandbox's own `rm` needs 12 seconds for a pack, as on a disk that is still coming back.
-    const tools = join(fixture.current.runtimeRoot, "slow-rm");
+    const tools = join(fixture.current.runtimeRoot, `slow-rm-${died}`);
     await mkdir(tools, { recursive: true });
-    await writeFile(join(tools, "rm"), `#!/bin/sh\ncase "$*" in *provider-pack*) sleep 12;; esac\nexec /usr/bin/rm "$@"\n`, { mode: 0o755 });
-    // Three minutes pass quickly here. The test only notes that they were asked for.
-    await writeFile(join(tools, "sleep"), `#!/bin/sh\n[ "$1" = 180 ] || exec /usr/bin/sleep "$@"\necho "$1" >> ${tools}/waited\nexec /usr/bin/sleep 1\n`, { mode: 0o755 });
+    await writeFile(join(tools, "rm"), `#!/bin/sh\ncase "$*" in *provider-pack*) /usr/bin/sleep 12;; esac\nexec /usr/bin/rm "$@"\n`, { mode: 0o755 });
     // An earlier delete was cut when the sandbox was stopped.
     const old = (await readdir(box!.outside("/box"), { recursive: true })).find(name => name.endsWith(".paperclip-runtime/paperclip-runner/provider-pack"))!;
     await mkdir(box!.outside(`/box/${old}.old-before`));
+    if (died) {
+      box!.crashRunner();
+      await expect.poll(() => box!.runners(), { timeout: 20_000 }).toBe(0);
+    }
+    const openWhenDeleted: number[] = [];
+    slow = async command => {
+      if (command.includes("provider-pack.old-") && command.includes("rm -rf")) openWhenDeleted.push((await t.opens()).length);
+      return 0;
+    };
     const path = process.env.PATH;
     process.env.PATH = `${tools}:${path}`;
     try {
       await t.say(WORDS, {});
-      const runs = await t.drain();
-      expect(runs.at(-1)!.status, runs.at(-1)!.error ?? "second turn").toBe("succeeded");
+      const runs = await t.drain(), last = runs.at(-1)!;
+      expect(last.status, last.error ?? "second turn").toBe("succeeded");
       expect([limits(isProbe), limits(isUnpacking), limits(isDelete)], "nothing is uploaded, unpacked or waited for").toEqual([[], [], []]);
-      expect([runs.length, await t.heard(WORDS), (await t.opens()).map(open => open.event), t.boxes.size]).toEqual([2, 1, ["start", "resume"], 1]);
-      // It works from the ready one, and nothing of the old one stays. Its delete begins later, when the conversation is open.
-      const kept = orders.map(order => /(\/\S+\/paperclip-runner)\/provider-pack\//.exec(order.command)?.[1]).find(Boolean)!;
-      expect(await readlink(box!.outside(`${kept}/provider-pack`))).toBe(READY);
-      await expect.poll(async () => (await readdir(box!.outside(kept))).filter(name => name.startsWith("provider-pack")), { timeout: 30_000 }).toEqual(["provider-pack"]);
-      expect(await readFile(join(tools, "waited"), "utf8")).toBe("180\n");
+      expect([runs.length, await t.heard(WORDS), t.boxes.size, last.nativeSessionId]).toEqual([2, 1, 1, first.nativeSessionId]);
+      expect((await t.turns()).map(turn => turn.before), "the model knows the turn before").toEqual([0, 1]);
+      // It works from the ready one, and nothing of the old one stays. Its delete begins when the conversation is open.
+      expect(await readlink(box!.outside(`/box/${old}`))).toBe(READY);
+      expect(openWhenDeleted).toEqual([(await t.opens()).length]);
+      await expect.poll(async () => (await readdir(join(box!.outside(`/box/${old}`), ".."))).filter(name => name.startsWith("provider-pack")), { timeout: 30_000 }).toEqual(["provider-pack"]);
     } finally { process.env.PATH = path; }
   }, 240_000);
 

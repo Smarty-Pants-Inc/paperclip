@@ -242,7 +242,7 @@ import {
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt, stopToCome, untilStopped } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
-import { isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, linkReadyPackCommand, packCheckLimitMs, packReplacementLimitMs, startCommandLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
+import { deleteLastPacksCommand, isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, linkReadyPackCommand, packCheckLimitMs, packReplacementLimitMs, startCommandLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -25725,6 +25725,8 @@ async function createRunnerdBackendWithinSessionClaim(
   let startsInKeptSandbox = remoteTarget !== null && isKeptSandbox(remoteTarget);
   // Fork: this start also put a new pack into it. Only then may the move of the last Runner's state take longer: it changes files, so a Stop waits for it.
   let newPackInKeptSandbox = false;
+  // Fork: this start linked a pack that lay ready. The last one waits beside this place under another name.
+  let linkedPackRoot: string | null = null;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -25963,6 +25965,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       activeRemoteProviderPackRoot = prepared.root;
       newPackInKeptSandbox = prepared.source === "uploaded" && isKeptSandbox(remoteTarget); // Fork
+      if (prepared.source === "preinstalled" && isKeptSandbox(remoteTarget)) linkedPackRoot = prepared.root; // Fork
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -28620,7 +28623,16 @@ async function createRunnerdBackendWithinSessionClaim(
     priorAuthorityEpoch.revoke();
   }
   sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
+  /** Fork: the conversation is open, so the pack that this start put aside may go. Nobody waits for it, and a failure only leaves the folder. */
+  const deletePackPutAside = () => {
+    const target = linkedPackRoot;
+    linkedPackRoot = null;
+    if (!target || !remoteTarget || !remoteCommandRunner) return;
+    void remoteCommandRunner.execute({ command: "sh", args: ["-c", deleteLastPacksCommand(target)], cwd: remoteTarget.remoteCwd,
+      bypassSession: true, timeoutMs: 10_000 }).catch(() => undefined);
+  };
   const recordAdmittedProviderPack = async (session: NativeSession, identity: Parameters<NativeSessionBackend["openSession"]>[0]["identity"], retained: boolean) => {
+    deletePackPutAside();
     if (retained && remoteTarget && requiresRemoteProviderPack) {
       const sourceRunId = input.remoteWarmRecovery?.identity.runId ?? durableIdentity?.runId;
       if (typeof sourceRunId === "string" && sourceRunId) {

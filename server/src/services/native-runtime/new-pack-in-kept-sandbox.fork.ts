@@ -28,16 +28,19 @@ export const startCommandLimitMs = (keptSandbox: boolean): number => keptSandbox
 
 const quoted = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
 
-/** How long the delete of the last pack waits: until then the start has opened its conversation, and that reads from the same disk. */
-const DELETE_LAST_PACK_AFTER_S = 180;
-
 /** Puts a link to a pack that lies ready in the sandbox where the last pack was. That one has thousands of files, and on a disk that is
  * still coming back their delete took longer than this command may: the ready pack was then uploaded once more. So the last pack only
- * gets another name here, and is deleted later, behind the command, with whatever an earlier delete left when its sandbox was stopped. */
+ * gets another name here. {@link deleteLastPacksCommand} deletes it, once the conversation is open. */
 export function linkReadyPackCommand(ready: string, target: string): string {
-  const place = quoted(target), aside = quoted(`${target}.old-${randomUUID()}`);
-  const later = `sh -c 'sleep ${DELETE_LAST_PACK_AFTER_S}; exec rm -rf -- "$@"' sh ${quoted(`${target}.old-`)}* </dev/null >/dev/null 2>&1 &`;
+  const place = quoted(target);
   return `umask 077; mkdir -p ${quoted(posix.dirname(target))} && `
-    + `if [ -e ${place} ] || [ -L ${place} ]; then mv -- ${place} ${aside} || exit 1; fi; ln -s ${quoted(ready)} ${place} || exit 1; `
-    + `if command -v setsid >/dev/null 2>&1; then (setsid ${later}); else (${later}); fi`;
+    + `if [ -e ${place} ] || [ -L ${place} ]; then mv -- ${place} ${quoted(`${target}.old-${randomUUID()}`)} || exit 1; fi; ln -s ${quoted(ready)} ${place}`;
+}
+
+/** Deletes what {@link linkReadyPackCommand} put aside, with whatever an earlier delete left when its sandbox was stopped. It goes on behind
+ * the command. Never before the new Runner is up: the start first makes sure that nothing of a dead Runner is left in the sandbox, and a
+ * process that nobody knows would stop it there; and the opening of the conversation reads from the same slow disk. */
+export function deleteLastPacksCommand(target: string): string {
+  const rest = `rm -rf -- ${quoted(`${target}.old-`)}* </dev/null >/dev/null 2>&1 &`;
+  return `if command -v setsid >/dev/null 2>&1; then (setsid ${rest}); else (${rest}); fi`;
 }
