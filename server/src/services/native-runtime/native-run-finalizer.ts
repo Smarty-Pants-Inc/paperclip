@@ -25,6 +25,7 @@ import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.
 import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { answeredCancelledTask, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { findLatestFinalAgentMessage } from "../latest-final-agent-message.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -1335,7 +1336,7 @@ async function recoverCommittedNativeChatResponseInScope(
               sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${run.nativeSessionId}`) : undefined,
             sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${accepted.turnId}`,
             sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
-            currentConversation || taskCancelled
+            currentConversation
               ? inArray(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}'`, ["final", "unknown"])
               : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
           )).orderBy(desc(heartbeatRunEvents.seq)).limit(200);
@@ -1345,7 +1346,8 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
-        let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
+        // On a cancelled task the live path can still post after this one: both read the answer in the same way.
+        let finalAgentMessage = taskCancelled ? await findLatestFinalAgentMessage(tx, input) : selectHeartbeatRunFinalAgentMessage({
           candidates: rows.flatMap((row) => {
             const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
             return candidate ? [candidate] : [];
