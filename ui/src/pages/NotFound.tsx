@@ -43,6 +43,7 @@ export function NotFoundPage({ scope = "global", requestedPrefix }: NotFoundPage
           <div>
             <h1 className="text-xl font-semibold">{title}</h1>
             <p className="text-sm text-muted-foreground">{description}</p>
+            <p className="text-xs text-muted-foreground">Gate canary marker 7d41c2e9</p>
           </div>
         </div>
 
