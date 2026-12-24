@@ -1040,6 +1040,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       typeof rebindNativeSessionCheckpoint
     > = null;
     const persistedProfile = persistedRunnerProfile;
+    // Also for a run started again on its saved input: it can open a new conversation too. The Runner asks for the handoff
+    // only then, never for a conversation it recovered.
+    // The handoff masks its own text with the same strict union (native-session-handoff.ts).
+    getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
     if (persistedNativeExecutionInput) {
       nativeExecution = persistedNativeExecutionInput;
       toolRefreshOnResume = persistedProfile.nativeToolRefreshOnResume === true;
@@ -1190,8 +1194,6 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // planningContext.sha256 below stays the stored plan's receipt.
       const storedPlanMarkdown = pinnedPlan?.body ?? "";
       const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
-      // The handoff masks its own text with the same strict union (native-session-handoff.ts).
-      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
