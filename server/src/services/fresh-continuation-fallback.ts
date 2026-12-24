@@ -1721,14 +1721,20 @@ export async function continueBackedOffTaskForPersonInput(tx: Db, input: { compa
  * way is excluded (it is checked again by its owner and here afterwards).
  */
 export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
+  const savedWorkState = sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`;
+  const sourceFinishedAt = sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
+      and source.id = ${sourceRunKey(heldRunIdSql())})`;
   return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
     .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
-    // Newest interruption first: the most recent work is the work someone is waiting for.
-    .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
-      and source.id = ${sourceRunKey(heldRunIdSql())})`),
+    // Fork: finished saves first, the longest wait first, so that a burst cannot pass a task that is ready to go on.
+    // Saves still under way come last: their check starts nothing.
+    // Otherwise newest interruption first: the most recent work is the work someone is waiting for.
+    .orderBy(sql`case when ${savedWorkState} = 'complete' then 0 when ${savedWorkState} in ('scheduled', 'running', 'awaiting_evidence') then 2 else 1 end`,
+      sql`case when ${savedWorkState} = 'complete' then ${sourceFinishedAt} end`,
+      desc(sourceFinishedAt),
       asc(issueRecoveryActions.id))
     .limit(limit);
 }
@@ -1806,6 +1812,8 @@ export async function continueHeldExecutions(db: Db, now = new Date(), limit = B
         return decided;
       }));
       if (result.kind === "continued") continued += 1;
+      // Fork: a recovery still under way started no run, so its check gives its place in the minute back.
+      else if (result.kind === "exact_recovery_pending" && times.includes(now.getTime())) times.splice(times.indexOf(now.getTime()), 1);
     } catch (error) {
       logger.warn({ err: error, recoveryActionId: candidate.id }, "Fresh continuation of a held task deferred");
       await recordFreshContinuationCheck(db, { companyId: candidate.companyId, actionId: candidate.id },
