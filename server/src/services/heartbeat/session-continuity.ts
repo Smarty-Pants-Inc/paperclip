@@ -6,6 +6,7 @@ import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
+import { stalledConversationOfSomeoneElse } from "../native-runtime/kept-restart-source.fork.js";
 import { logger } from "../../middleware/logger.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
 import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
@@ -86,8 +87,10 @@ export async function describeFreshSessionSelection(db: Db, input: {
     && typeof session.credentialIdentityResetReason === "string" ? [session.credentialIdentityResetReason] : [])[0];
   const resetRecorded = recorded.some(session => session.credentialIdentityResetRunId === run.id
     ? credentialResetReason === undefined : (session.reset === true && !reportedResetReason));
+  // Fork: the message that ended a stalled run's hold came from someone else than the person of that conversation.
+  const otherPersonReason = input.hasCheckpoint ? null : await stalledConversationOfSomeoneElse(db, run);
   if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
-      profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
+      profile.continuityBreak || result.continuityBreak || (resetRecorded && !otherPersonReason)) return null;
   // Bootstrap/harness-ready evidence used by the selector is not proof that
   // a provider conversation opened. Only an actual own-run session receipt is.
   const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -188,7 +191,7 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
   const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
     issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
-  return { freshWithPriorConversation: true, reason: unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  return { freshWithPriorConversation: true, reason: otherPersonReason ?? unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

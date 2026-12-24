@@ -1,4 +1,6 @@
+import { settleAnsweredCrashStarts } from "./native-runtime/crash-start-returned.fork.js";
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -10,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
@@ -18,7 +21,7 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, not, notInArray, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
@@ -89,6 +92,9 @@ import {
   savedWorkspaceForRunCondition, systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "./execution-control-deadline.js";
+import { hasNativeProviderOrRunnerEvidence, isUnacknowledgedPersonRunOnlyStop } from "./native-runtime/pre-provider-person-stop.js";
+import { readPendingNativeRunStop } from "./native-runtime/native-cancellation-request.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -845,7 +851,7 @@ export async function deliverReconciledExecutions(
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
             // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
-            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : freshAfterUnfinishedRun({})), // Fork: nobody asked for it.
             ...(fresh?.refusedBackup ? { refusedBackupSourceRunId: decision.runId } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
@@ -976,6 +982,8 @@ export function unresolvedExecutionDispositions(db: Db, limit: number, now = new
                 and not ${laterTaskRunFollowsSql()}))))`,
         sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        // Fork: a stalled run's hold waits for a person. Settled here, it would leave a Blocked task that nothing explains or continues.
+        notInArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]),
         // A fresh continuation that backed off is checked again when due.
         freshContinuationCheckDue(now),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
@@ -1214,6 +1222,7 @@ export async function settleUnrecoverableExecutions(
   });
   await settleCommittedResultNativeTerminalHolds(db, now);
   await handOffAgedNativeTerminalHolds(db, now);
+  await settleAnsweredCrashStarts(db, now); // Fork
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await unresolvedExecutionDispositions(db, 25, now);
@@ -1271,6 +1280,7 @@ export async function settleUnrecoverableExecutions(
           !action ||
           action.evidence.runId !== runId ||
           !["active", "escalated"].includes(action.status) ||
+          (STALL_HOLD_CAUSES as readonly string[]).includes(action.cause) ||
           (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
           !["failed", "timed_out", "interrupted", "cancelled"].includes(
             run.status,
@@ -1356,6 +1366,27 @@ export async function settleUnrecoverableExecutions(
           }
           if (fresh.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
             freshLimitReached = true;
+          }
+          // Ours (fork). A person's run-only Stop that was never acknowledged and left no
+          // provider or Runner evidence has nothing to reconcile: the control deadline,
+          // not the release path, ended the run. Leave the task in progress with no hold or card.
+          if (fresh.kind === "person_owned" && fresh.reason === "stopped_on_request"
+              && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
+              && run.errorCode === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
+              && isUnacknowledgedPersonRunOnlyStop(run)
+              && await readPendingNativeRunStop(tx as unknown as Db, run)
+              && !await hasNativeProviderOrRunnerEvidence(tx as unknown as Db, run)) {
+            const note = "The run stopped on a person's request before any provider work; there is nothing to reconcile.";
+            await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",
+              resolvedAt: now, updatedAt: now, nextAction: note, resolutionNote: note,
+              wakePolicy: null, monitorPolicy: null })
+              .where(eq(issueRecoveryActions.id, action.id));
+            await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system",
+              actorId: "execution-recovery", action: "issue.execution_recovery_settled", entityType: "issue",
+              entityId: task.id, runId: run.id,
+              details: { recoveryActionId: action.id, outcome: "false_positive", reason: "person_stop_before_provider_work" } });
+            await notifyExecutionRunWork(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
+            return;
           }
         }
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
