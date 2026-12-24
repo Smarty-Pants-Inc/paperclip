@@ -49,6 +49,7 @@ import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { brokenOffFailure, markBrokenOffOwed, recordBrokenOffTurn } from "./native-runtime/broken-off-turn.fork.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -333,13 +334,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
             if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
-            const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
-              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
-              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
-            if (!prepared) return null;
+            const claim = { pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder };
+            // Fork: one write to the lease. A second one would lock the rows it refers to, and wait there for a writer that waits for this lease.
+            if (!hasStopOnlyCleanup(fresh)) return fresh.status === "released"
+              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh, claim)
+              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh, undefined, undefined, claim);
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
-              ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder })}::jsonb` })
+              ${JSON.stringify(claim)}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -371,12 +372,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             eq(environmentLeases.id, lease.id))).for("update");
           if (!fresh || !hasRemoteTerminationReceipt(fresh) || fresh.providerLeaseId !== lease.providerLeaseId)
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
-          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
+          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder });
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder,
-          })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
-          return claimed;
+          return pending;
         });
         let renewal = Promise.resolve();
         const keepalive = setInterval(() => { renewal = renewal.then(async () => {
@@ -488,6 +487,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
+          // Fork: the files are safe. The sandbox is still open, so the conversation of the turn that broke off is recorded, too.
+          // When that fails it stays owed (broken-off-turn-work.fork.ts); it never takes the files down with it.
+          await recordBrokenOffTurn({ db, companyId: input.companyId, runId: input.runId, providerLeaseId: lease.providerLeaseId!, remoteCwd,
+            runner: target.runner, assertHeld: ownership.assertHeld }).catch(async error => {
+            logger.warn({ runId: input.runId, reason: brokenOffFailure(error) }, "the conversation of a turn that broke off could not be recorded; it is tried again");
+            await markBrokenOffOwed(db, input, brokenOffFailure(error)).catch(() => undefined);
+          });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,

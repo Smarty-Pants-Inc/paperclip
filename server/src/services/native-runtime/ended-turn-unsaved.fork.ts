@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { personStoppedTurn } from "../person-stop-result.js";
 
 type Scope = { companyId: string; issueId: string; runId: string };
 
@@ -23,6 +24,24 @@ export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, {
   if (!ended) return false;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
   return leases.length > 0 && leases.every(lease => lease.providerLeaseId === providerLeaseId && hasRemoteTerminationReceipt(lease));
+}
+
+/** Whether a person's own Stop ended the turn of this run. A run that can't be read counts as not stopped. */
+export async function personStoppedRun(db: Pick<Db, "select">, { companyId, runId }: Pick<Scope, "companyId" | "runId">): Promise<boolean> {
+  try {
+    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+    return personStoppedTurn(run?.result);
+  } catch { return false; }
+}
+
+/** Whether this run was cancelled because its turn never ended after a person's Stop (native-session-executor.ts, confirmedStop). The Runner still
+ * has that turn open, and a copy of its state can't be opened again. */
+export async function stoppedTurnNeverEnded(db: Pick<Db, "select">, { companyId, runId }: Pick<Scope, "companyId" | "runId">): Promise<boolean> {
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->>'turnStoppedAt' is not null`,
+    sql`(select turn.event_type from heartbeat_run_events turn where turn.company_id = ${companyId} and turn.run_id = ${runId} and turn.event_type in
+      ('turn.started', 'turn.accepted', 'turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled') order by turn.seq desc limit 1) in ('turn.started', 'turn.accepted')`)).limit(1);
+  return run !== undefined;
 }
 
 /**
