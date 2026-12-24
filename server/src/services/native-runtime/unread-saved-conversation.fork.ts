@@ -6,7 +6,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { findEarlierSave, type EarlierSave } from "./earlier-save.fork.js";
+import { findEarlierSave, sandboxOfLastSaveStands, type EarlierSave } from "./earlier-save.fork.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
@@ -16,6 +16,8 @@ const WORDS = {
   away: "The agent's saved conversation can't be reached at the moment. Paperclip tries again by itself.",
   refused: "The file storage refuses to give out the agent's saved conversation at the moment. Paperclip tries again by itself.",
   gone: "The agent's saved conversation is missing or damaged in the file storage. Paperclip looks again by itself, 60 seconds later.",
+  sandbox: "The last saved copy of the agent's conversation is missing or damaged. Its sandbox still holds the conversation, but this start could not use it. "
+    + "Paperclip tries again by itself.",
   doubted: "The file storage says that the agent's saved conversation is missing or damaged. Other conversations are affected too, or none could be "
     + "opened to compare, so the storage itself probably has a fault. No new conversation was started. Paperclip tries again by itself.",
 };
@@ -48,6 +50,9 @@ function unread(error: unknown): "away" | "refused" | "gone" | null {
   if (error instanceof HttpError || /^native_harness_(?:storage|archive)_|unable to authenticate data/.test(text)) return "gone";
   return recordedStorageFailureDiagnostics(error) ? "refused" : null;
 }
+
+/** No such file or version, or other bytes than were saved. */
+export const isLostSave = (error: unknown) => unread(error) === "gone";
 
 const mark = sql<string | null>`${nativeRunFinalizations.failureDetail}->>'savedConversationUnread'`;
 const runOf = and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id));
@@ -89,18 +94,20 @@ export type UnreadStart = { leaseOwner?: string | null; restartRecovery?: { kind
 /** The error to throw when the saved conversation of a start can't be read. Its coordinator ends here with the proof that this start never used
  * the conversation (preTurnFailure), so the next one opens that same one. A run that already had a turn is left to its own recovery. */
 export async function unreadSaveError(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }, start: UnreadStart,
-  error: unknown): Promise<unknown> {
+  error: unknown, /** This start got the sandbox of the save: what it holds doesn't open, or that isn't known. */ sandbox?: { failed: string } | "unclear"): Promise<unknown> {
   const kind = unread(error), owner = start.restartRecovery?.leaseOwner ?? start.leaseOwner;
   if (!kind) return error;
   const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
     isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : eq(nativeRunFinalizations.attempt, 0),
     or(isNull(nativeRunFinalizations.leaseOwner), owner ? eq(nativeRunFinalizations.leaseOwner, owner) : undefined));
   let words = WORDS[kind], earlier: EarlierSave | "asked again" | null = null;
-  if (kind === "gone" && await secondLook(db, run)) {
-    if (!await storageIsSound(db, storage, run)) {
+  if (kind === "gone" && sandbox === "unclear") words = WORDS.sandbox;
+  else if (kind === "gone" && await secondLook(db, run)) {
+    if (await sandboxOfLastSaveStands(db, run, typeof sandbox === "object" ? sandbox.failed : undefined)) words = WORDS.sandbox;
+    else if (!await storageIsSound(db, storage, run)) {
       words = WORDS.doubted;
       logger.error({ err: error, ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
-    } else if ((earlier = await findEarlierSave(db, storage, run, failure => unread(failure) === "gone").catch(failure => {
+    } else if ((earlier = await findEarlierSave(db, storage, run, isLostSave).catch(failure => {
       words = WORDS[unread(failure) === "refused" ? "refused" : "away"];
       logger.warn({ err: failure, ...run }, "A saved conversation is missing or damaged, and an earlier save of it can't be read at the moment; the task waits");
       return "asked again" as const;

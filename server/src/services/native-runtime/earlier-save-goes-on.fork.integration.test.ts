@@ -3,6 +3,8 @@
 // Real queue, worker, PostgreSQL, executor, Runner and S3 client; the other server is a process of its own.
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
+import { readdir, readFile, rename } from "node:fs/promises";
+import { join } from "node:path";
 import { desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
 import { heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -18,12 +20,14 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let fault: "gone" | "wrong byte" = "gone", store = "";
-  const bad = new Set<string>(), refused = new Set<string>(), deleted: string[] = [];
+  let fault: "gone" | "wrong byte" = "gone", store = "", asked = 0;
+  /** `good`: with it, this server finds no other saved conversation. The other server asks the store itself, so its saves go on being made. */
+  const bad = new Set<string>(), good = new Set<string>(), refused = new Set<string>(), deleted: string[] = [];
   // In front of the store: the reads of the bad saves find nothing, or other bytes. Everything else is passed on.
   const front = createServer((incoming, answer) => {
-    const url = incoming.url!, lies = incoming.method === "GET" && [...bad].some(key => url.includes(key));
+    const url = incoming.url!, lies = incoming.method === "GET" && ([...bad].some(key => url.includes(key)) || good.size > 0 && url.includes("native-harness-backups") && ![...good].some(key => url.includes(key)));
     if (incoming.method === "DELETE") deleted.push(url);
+    if (lies) asked++;
     if (lies && fault === "gone") {
       answer.writeHead(404, { "Content-Type": "application/xml" }).end("<Error><Code>NoSuchKey</Code><Message>NoSuchKey</Message></Error>");
       return;
@@ -51,7 +55,7 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, end: undefined | (() => Promise<void>);
   afterEach(async () => { await end?.(); end = undefined; });
   async function open() {
-    bad.clear(); refused.clear(); deleted.length = 0;
+    bad.clear(); good.clear(); refused.clear(); deleted.length = 0; asked = 0;
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
     // With shared work the task's helper is such a server already.
@@ -88,12 +92,21 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
     await expect.poll(async () => (await runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId })).length, { timeout: 15_000 }).toBe(1);
     for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
   }
+  const statesInBox = async () => {
+    const files = [...t.boxes.values()][0]!.outside("/box");
+    return (await readdir(files, { recursive: true })).filter(name => name.endsWith("/runner-state.json")).map(name => join(files, name));
+  };
   /** Two turns, then the sandbox goes, and the saves of these runs are bad. */
-  async function twoTurns(which: (first: string, second: string) => string[]) {
+  async function twoTurns(which: (first: string, second: string) => string[], boxStays = false) {
     await neighbour(); // Another conversation in the store, so that the store can be believed.
     await open();
-    const other = await t.otherServer(), first = await turn("Check March.", other), second = await turn("Now check February.", other);
-    await loseBox();
+    const front = process.env.PAPERCLIP_STORAGE_S3_ENDPOINT!;
+    if (boxStays) vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", store);
+    const other = await t.otherServer();
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", front);
+    const first = await turn("Check March.", other), known = await t.db.select().from(nativeHarnessBackups), second = await turn("Now check February.", other);
+    if (boxStays) for (const save of known) good.add(keyOf(save));
+    else await loseBox();
     const runs = which(first.id, second.id), before = await saves();
     expect(before.map(save => save.runId)).toEqual(expect.arrayContaining([first.id, second.id]));
     for (const save of before) if (runs.includes(save.runId)) bad.add(keyOf(save));
@@ -135,9 +148,10 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
     // Both read the hour of that save. What was said in the second turn stands before the agent as history.
     const from = before.find(save => save.runId === first.id)!.createdAt.toISOString();
     expect(turns.at(-1)!.text).toContain(`You go on from the saved copy of this conversation from ${from}`);
-    expect(turns.at(-1)!.text).toContain("You don't remember your last turn, which came after it.");
+    const hours = (await t.runs()).find(run => run.id === second.id)!, missing = `(from ${hours.startedAt!.toISOString()} to ${hours.finishedAt!.toISOString()})`;
+    expect(turns.at(-1)!.text).toContain(`Your last turn ${missing} is missing from this conversation, and you don't remember it. The files and comments of that turn are there: read them first`);
     expect(turns.at(-1)!.text).toContain("Now check February.");
-    expect((await notices()).filter(body => body.includes(`goes on with its memory from ${from}`)), "one line for the person").toHaveLength(1);
+    expect((await notices()).filter(body => body.includes(`goes on with its memory from ${from}. The last turn ${missing} is missing from it; the files and comments are there`)), "one line for the person").toHaveLength(1);
     // Nothing is deleted. The new save is the end of the line.
     await expect.poll(async () => (await saves()).find(save => save.status === "current")?.runId, { timeout: 15_000 }).toBe(last.id);
     expect((await saves()).map(save => save.id)).toEqual(expect.arrayContaining(before.map(save => save.id)));
@@ -151,6 +165,41 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
     expect(next.before, await story()).toBe(2);
     expect(next.text).not.toContain("You go on from the saved copy");
     expect(second.nativeSessionId).toBe(first.nativeSessionId);
+  }, 280_000);
+
+  boxIt("goes on in the sandbox of the lost copy while that still stands: it holds the last turn too", async () => {
+    fault = "gone";
+    const { first } = await twoTurns((_first, second) => [second], true);
+    await t.say(WORDS);
+    await t.drain();
+    await until(() => answered(WORDS));
+    const runs = await story(), turns = await t.turns();
+    expect(asked, "this server has no copy of its own, and the store has lost the last one").toBeGreaterThan(0);
+    expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(new Set((await t.opens()).map(open => open.thread)).size, runs).toBe(1);
+    expect(turns.map(turn => turn.before), runs).toEqual([0, 1, 2]);
+    expect(turns.at(-1)!.text).not.toContain("saved copy of this conversation");
+    expect(await t.heard(WORDS), runs).toBe(1);
+    expect((await notices()).filter(body => body.includes("goes on with its memory from")), runs).toEqual([]);
+  }, 280_000);
+
+  boxIt("takes the earlier copy when the sandbox of the lost one stands but its state does not open", async () => {
+    fault = "gone";
+    const { first, other } = await twoTurns((_first, second) => [second], true), died = new Promise(resolve => other.child.once("exit", resolve));
+    // The other server and the Runner in the sandbox die, and the file that names the state is gone from the sandbox, too.
+    other.child.kill("SIGKILL");
+    await died;
+    [...t.boxes.values()][0]!.halt();
+    const states = await statesInBox();
+    expect(states).toHaveLength(1);
+    await rename(states[0]!, `${states[0]!}.away`);
+    await t.say(WORDS);
+    await t.drain();
+    await until(() => answered(WORDS));
+    const runs = await story();
+    expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), runs).toEqual([0, 1, 1]);
+    expect(await t.heard(WORDS), runs).toBe(1);
   }, 280_000);
 
   boxIt("waits when the earlier save can't be read just now, and then goes on from it", async () => {

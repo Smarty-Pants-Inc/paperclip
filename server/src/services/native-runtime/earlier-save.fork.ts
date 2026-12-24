@@ -3,6 +3,9 @@
 // last of them that opens, instead of beginning a new conversation. What was said since stands before the agent as history, and the
 // agent and the person read from which hour the save is. Nothing is deleted: the damaged save stays, and the next one goes on from here.
 //
+// THE SANDBOX OF THE LOST SAVE COMES FIRST, for it holds the last turn too. A start that got it goes on in it, without the save. The earlier
+// save is taken only when what that sandbox holds doesn't open, or when it is gone or given up. While it stands and another start may get it, the task waits.
+//
 // The start that finds this out only decides it and ends. The next start, which follows at once, binds it to its own run, on the road
 // that already leads back to a last saved turn (last-saved-turn.fork.ts), with every check that opens a save.
 import { mkdtemp, rm } from "node:fs/promises";
@@ -12,6 +15,8 @@ import { and, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
+import { reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 
@@ -26,7 +31,7 @@ type Session = { companyId: string; agentId: string; issueId: string; sessionId:
 
 /** The runs of this conversation before the given one, the newest first. */
 async function runsBefore(db: Db, { companyId, agentId, issueId, sessionId, currentRunId }: Session) {
-  return db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, mode: heartbeatRuns.runtimeMode, driver: heartbeatRuns.driverKind,
+  return db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, mode: heartbeatRuns.runtimeMode, driver: heartbeatRuns.driverKind,
     conversation: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`,
     // The account that this conversation belongs to. A save that was kept for another one is not this conversation.
     account: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,sessionIdentity}', ${heartbeatRuns.contextSnapshot}#>>'{aiConnection,identity}')`,
@@ -94,6 +99,12 @@ export async function findEarlierSave(db: Db, storage: StorageService, start: { 
   return null;
 }
 
+/** When the first of the missing turns began and the last of them ended. */
+function missingHours(turns: Runs): { missingFrom?: string; missingTo?: string } {
+  const from = turns.at(-1)?.startedAt, to = turns[0]?.finishedAt;
+  return from && to ? { missingFrom: from.toISOString(), missingTo: to.toISOString() } : {};
+}
+
 const storeWasAway = (detail: unknown) => ["away", "refused"].includes(String(record(detail).savedConversationUnread));
 
 /** Called by a start before it chooses the run it follows. It takes up what the starts right before it decided, if that is still so. */
@@ -114,7 +125,7 @@ export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentR
   const missing = runs.slice(0, runs.findIndex(run => run.id === save.savedRunId));
   const { bindLastSavedTurn } = await import("./last-saved-turn.fork.js");
   return bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: save.lostRunId! }, { savedRunId: save.savedRunId, missingRunIds: missing.map(run => run.id),
-    answers: missing.filter(run => run.resultId).length, sandbox: "save_lost", savedAt: save.savedAt, backupId: save.backupId }, "store");
+    answers: missing.filter(run => run.resultId).length, ...missingHours(missing.filter(run => run.resultId)), sandbox: "save_lost", savedAt: save.savedAt, backupId: save.backupId }, "store");
 }
 
 /** Which save this run opens, when it isn't the current one. After its own turn the run has a save of its own, and that is the current one. */
@@ -126,19 +137,36 @@ export async function earlierSaveOfRun(db: Db, run: { companyId: string; runId: 
   return own ? undefined : pin.backupId;
 }
 
+/** The sandboxes that the last save of a conversation came from, by the stamp on their leases. */
+async function sandboxesOfLastSave(db: Db, run: { companyId: string; runId: string }) {
+  const [own] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+  if (!own?.sessionId) return [];
+  return db.select({ manifestSha256: nativeHarnessBackups.manifestSha256, lease: environmentLeases }).from(nativeHarnessBackups)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, nativeHarnessBackups.companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId), eq(heartbeatRuns.nativeSessionId, own.sessionId)))
+    .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, nativeHarnessBackups.companyId), eq(environmentLeases.issueId, nativeHarnessBackups.issueId),
+      sql`${environmentLeases.metadata}#>>'{nativeHarnessBackup,manifestSha256}' = ${nativeHarnessBackups.manifestSha256}`))
+    .where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.status, "current")));
+}
+
+/** Whether the sandbox that this start got is the one the lost save came from. */
+export async function startsInSandboxOfLastSave(db: Db, run: { companyId: string; runId: string }, providerLeaseId: string): Promise<boolean> {
+  return (await sandboxesOfLastSave(db, run)).some(({ lease }) => lease.providerLeaseId === providerLeaseId);
+}
+
+/** Whether a later start may still get that sandbox. `failed`: this start got it, and what it holds doesn't open. */
+export async function sandboxOfLastSaveStands(db: Db, run: { companyId: string; runId: string }, failed?: string): Promise<boolean> {
+  return (await sandboxesOfLastSave(db, run)).some(({ lease }) => lease.providerLeaseId !== failed && lease.leasePolicy === "reuse_by_environment"
+    && ["active", "retained", "released"].includes(lease.status) && !reusableSandboxRetired(lease)
+    && !["reusableLeaseSuccessor", SUPERSEDED_REUSABLE_SANDBOX_KEY].some(mark => Object.hasOwn(lease.metadata ?? {}, mark)));
+}
+
 /**
  * A new sandbox takes a save only with the proof that nothing newer is anywhere else: the sandbox it came from is gone or given up, and
  * nothing was done after the save (native-retired-backup-source.ts). Here that has to be true of the lost save, the newest one. The
  * earlier one is behind it on purpose. Undefined: this run opens the current save. Null: the sandbox of the lost save is not known.
  */
 export async function lostSaveBehindRun(db: Db, run: { companyId: string; runId: string }): Promise<{ sourceProviderLeaseId: string; manifestSha256: string } | null | undefined> {
-  const backupId = await earlierSaveOfRun(db, run);
-  if (!backupId) return undefined;
-  const taken = db.select({ scope: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.id, backupId)));
-  const boxes = await db.selectDistinct({ manifestSha256: nativeHarnessBackups.manifestSha256, sourceProviderLeaseId: environmentLeases.providerLeaseId }).from(nativeHarnessBackups)
-    .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, nativeHarnessBackups.companyId), eq(environmentLeases.issueId, nativeHarnessBackups.issueId),
-      sql`${environmentLeases.metadata}#>>'{nativeHarnessBackup,manifestSha256}' = ${nativeHarnessBackups.manifestSha256}`))
-    .where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.status, "current"), inArray(nativeHarnessBackups.scopeDigest, taken)));
-  const [box] = boxes;
-  return boxes.length === 1 && box?.sourceProviderLeaseId ? { sourceProviderLeaseId: box.sourceProviderLeaseId, manifestSha256: box.manifestSha256 } : null;
+  if (!await earlierSaveOfRun(db, run)) return undefined;
+  const boxes = await sandboxesOfLastSave(db, run), ids = new Set(boxes.map(({ lease }) => lease.providerLeaseId)), [box] = boxes;
+  return ids.size === 1 && box?.lease.providerLeaseId ? { sourceProviderLeaseId: box.lease.providerLeaseId, manifestSha256: box.manifestSha256 } : null;
 }
