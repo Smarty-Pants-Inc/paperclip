@@ -50,6 +50,7 @@ import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.j
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart } from "./runner-authority-collision.fork.js";
+import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -27146,6 +27147,15 @@ async function createRunnerdBackendWithinSessionClaim(
       if (keepsSavedIdleTurn && unsentAttachPending() && !retiredAttachStartCalled) {
         await Promise.resolve(runCtx.onLog?.("stdout", "[paperclip-runner] Kept the verified backup: this run started "
           + "no Runner for its unsent attachment.\n")).catch(() => undefined);
+        return;
+      }
+      // Fork: a person's Stop ended this start before there was a session, so it did nothing. When the turn before it is saved, that save
+      // stays the newest one: a save of this start would not fit that turn's journal, and the conversation would be lost with the sandbox.
+      const startup = nativeSessionStartups.get(runCtx.execution.binding.runId);
+      if (keepsSavedIdleTurn && settlement === "settled" && startup?.startStop?.signal.aborted && startup.sessionPublished !== true
+        && await turnBeforeIsSaved(input.db, { ...runCtx.execution.binding, normalizedSessionId: nativeSessionKey(runCtx.execution) })) {
+        await Promise.resolve(runCtx.onLog?.("stdout", "[paperclip-runner] Kept the save of the last turn: this start was stopped before "
+          + "its session opened.\n")).catch(() => undefined);
         return;
       }
       // The recovered predecessor received no turn. Keep its verified save current rather than

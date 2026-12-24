@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
@@ -141,23 +141,70 @@ async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRe
   return identity;
 }
 
+type StoppedStartLook = { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string;
+  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: RunName };
+
+const priorOf = ({ prior }: Pick<StoppedStartLook, "prior">) => Object.fromEntries(fields.map(key => [key, prior[key]])) as Record<(typeof fields)[number], string>;
+const asidePath = (input: Pick<StoppedStartLook, "stateDirectory" | "prior">) =>
+  posix.join(posix.dirname(input.stateDirectory), "authority-epochs", `epoch-${keyOf(priorOf(input))}`, "runner-state.json");
+
+/** Fork: the state of `prior` that a later start has put aside in the sandbox. False: nothing lies there, or something else. Null: no answer. */
+async function stateSetAside(input: Pick<StoppedStartLook, "runner" | "stateDirectory" | "prior">): Promise<{ state: Record<string, unknown>; sha256: string } | false | null> {
+  const prior = priorOf(input);
+  const result = await input.runner.execute({ command: "node", args: ["-e", `
+const fs = require('node:fs'), stat = fs.lstatSync(process.argv[1], { throwIfNoEntry: false });
+process.stdout.write(!stat || !stat.isFile() || stat.size === 0 || stat.size > 16777216 ? 'none'
+  : fs.readFileSync(process.argv[1], { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }).toString('base64'));
+`, asidePath(input)], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  if (!result || result.exitCode !== 0 || result.timedOut) return null;
+  try {
+    const bytes = Buffer.from(result.stdout, "base64"), state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
+    return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "suspended" && matches(state, prior) ? { state, sha256: sha(bytes) } : false;
+  } catch { return false; }
+}
+
 /** Fork: another server than the one that ran the conversation's last turn asks the sandbox how that turn's Runner ended. Since then a start that
  * a person's Stop ended has put its own state there, and the asked one lies in its archive. Returns that archived state, or null. */
-export async function stateBeforeStoppedStart(input: { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string;
-  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: RunName }): Promise<Record<string, unknown> | null> {
-  const prior = Object.fromEntries(fields.map(key => [key, input.prior[key]])) as Record<(typeof fields)[number], string>;
-  if (input.live.runId === prior.runId || input.live.lifecycle !== "suspended" || !await stoppedStartIdentity(input.current, prior, input.live)) return null;
-  const archived = posix.join(posix.dirname(input.stateDirectory), "authority-epochs", `epoch-${keyOf(prior)}`, "runner-state.json");
+export async function stateBeforeStoppedStart(input: StoppedStartLook): Promise<Record<string, unknown> | null> {
+  return await provedStoppedStart(input) && (await stateSetAside(input) || null)?.state || null;
+}
+
+const provedStoppedStart = async ({ live, prior, current }: StoppedStartLook) =>
+  live.runId !== prior.runId && live.lifecycle === "suspended" && await stoppedStartIdentity(current, prior, live) !== null;
+
+/** Fork: the same as a question, before the start chooses its conversation. Null: the sandbox gave no answer. */
+export async function conversationBehindStoppedStart(input: StoppedStartLook): Promise<boolean | null> {
+  if (!await provedStoppedStart(input)) return false;
+  const aside = await stateSetAside(input);
+  return aside && true;
+}
+
+/** Fork: a start puts the old Runner state aside, and only then its Runner writes a new one. A Stop between the two leaves the place empty.
+ * Put a copy of that state in the place; the one aside stays as it is, and the next start's own move settles two equal ones. The caller has
+ * proved that this start did nothing, and `prior` names the state. The copy is written whole under a name of its own and then linked, so that a
+ * file that lies in the place by now is never replaced: "taken". False: nothing whole of `prior` lies aside, or a Runner works on this folder,
+ * or the sandbox couldn't tell, or gave no answer. Nothing is written twice. */
+export async function putBackStateSetAside(input: Omit<StoppedStartLook, "live" | "current">): Promise<"back" | "taken" | false> {
+  const aside = await stateSetAside(input);
+  if (!aside) return false;
   const result = await input.runner.execute({ command: "node", args: ["-e", `
-const fs = require('node:fs'), stat = fs.lstatSync(process.argv[1]);
-if (!stat.isFile() || stat.size === 0 || stat.size > 16777216) process.exit(1);
-process.stdout.write(fs.readFileSync(process.argv[1], { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }).toString('base64'));
-`, archived], bypassSession: true, timeoutMs: 10_000 });
-  if (result.exitCode !== 0 || result.timedOut) return null;
-  try {
-    const state: Record<string, unknown> = JSON.parse(Buffer.from(result.stdout, "base64").toString("utf8"));
-    return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "suspended" && matches(state, prior) ? state : null;
-  } catch { return null; }
+const fs = require('node:fs'), [aside, folder, sha256, name] = process.argv.slice(1), copy = folder + '/' + name;
+for (const id of fs.readdirSync('/proc').filter(entry => Number(entry))) {
+  let args = [];
+  try { args = fs.readFileSync('/proc/' + id + '/cmdline', 'utf8').split(String.fromCharCode(0)); }
+  catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error; }
+  if ((args[0] || '').split('/').pop() === 'paperclip-runnerd' && args.includes(folder)) process.exit(1);
+}
+const bytes = fs.readFileSync(aside, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+if (require('node:crypto').createHash('sha256').update(bytes).digest('hex') !== sha256) process.exit(1);
+let answer = 'back';
+try {
+  fs.writeFileSync(copy, bytes, { flag: 'wx', mode: 0o600, flush: true });
+  try { fs.linkSync(copy, folder + '/runner-state.json'); } catch (error) { if (error.code !== 'EEXIST') throw error; answer = 'taken'; }
+} finally { fs.rmSync(copy, { force: true }); }
+process.stdout.write(answer);
+`, asidePath(input), input.stateDirectory, aside.sha256, `runner-state.put-back-${randomUUID()}`], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  return result?.exitCode === 0 && !result.timedOut && (result.stdout === "back" || result.stdout === "taken") ? result.stdout : false;
 }
 
 // Only after the stock script refuses two different regular copies. Use the same box and

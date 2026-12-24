@@ -2,7 +2,7 @@
 // one database share the work, as in production: the Stop is pressed on the one that starts Pi, or on the other. Real routes, queue, PostgreSQL,
 // executor, Runner and sandbox files; the provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
@@ -17,6 +17,10 @@ import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { warmSessionBackupOwed } from "../environment-runtime.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
+import { replacedSandboxUnsaved } from "../replaced-sandbox-cleanup.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../reusable-sandbox-kept-marker.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -56,15 +60,17 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   const report = async () => JSON.stringify({ runs: (await t.runs()).map(run => [run.status, run.errorCode, run.error?.slice(0, 200)]), opens: await t.opens(),
     holds: (await t.holds()).map(hold => [hold.cause, hold.status, hold.outcome]) });
 
-  /** One turn is done and its session has ended. The next message starts Pi again, and Pi doesn't answer the opening of the conversation. */
-  async function slowStart(where: "another" | "the same", disk: "is whole" | "is still coming back") {
+  /** One turn is done and its session has ended. The next message starts Pi again, and Pi doesn't answer the opening of the conversation. With `held`
+   * the start stands still where that says, earlier. */
+  async function slowStart(where: "another" | "the same", disk: "is whole" | "is still coming back", held?: () => () => boolean) {
     t = await refusingSandboxTask(fixture);
     // Only now: a queue that is made in this mode first waits for the table of plug-ins that index.ts keeps.
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     t.provider.reopenRecordedFolder = true;
     await t.wake();
     expect(await statusOf((await t.runs())[0]!.id)).toBe("succeeded");
-    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    // The run's end is on record a moment before the session can be closed. Until then the answer is "busy".
+    await expect.poll(async () => (await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).closed, { timeout: 60_000, interval: 100 }).toBe(1);
     // The close is on record once the turn is fully settled, as it is when a session ends minutes later.
     await recordWarmSessionOwnerClosed(t.db, { companyId: t.companyId, runId: (await t.runs())[0]!.id, controllerBootId: currentControllerBootId() });
     t.provider.hydrated = disk === "is whole";
@@ -79,10 +85,12 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     const other = where === "another" ? await t.otherServer({ sharesWork: true }) : null;
     second = other;
     if (!other) endWork = await work();
-    await t.holdNextResume();
+    const reached = held?.();
+    if (!reached) await t.holdNextResume();
     // The process that starts Pi takes the message by itself.
     working = (other ? t.say("Check May.", {}, other.wakeup) : t.say("Check May.").then(() => t.heartbeat.resumeQueuedRuns())).catch(() => undefined);
-    await expect.poll(async () => (await t.opens()).map(open => open.event), { timeout: 90_000, interval: 100 }).toContain("resume");
+    if (reached) await expect.poll(reached, { timeout: 90_000, interval: 100 }).toBe(true);
+    else await expect.poll(async () => (await t.opens()).map(open => open.event), { timeout: 90_000, interval: 100 }).toContain("resume");
     if (other) endWork = await work();
     slow = (await t.runs()).at(-1)!.id;
   }
@@ -138,9 +146,120 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
   }, 500_000);
 
-  /** The sandbox of the stopped start is stopped, and nothing holds the task any more. */
+  /** The sandbox of the stopped start is stopped, its files are taken in, and nothing holds the task any more. */
   const allEnded = () => expect.poll(async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, slow))).some(lease => lease.cleanupStatus === "success")
-    && !(await t.holds()).some(hold => ["active", "escalated"].includes(hold.status)), { timeout: 120_000, interval: 250 }).toBe(true).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
+    && (await t.holds()).length > 0 && await getExecutionBlocker(t.db, t.companyId, t.issueId) === null, { timeout: 120_000, interval: 250 }).toBe(true).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
+
+  // The sandbox's disk can still be coming back. A look without an answer decides nothing: the start looks again.
+  boxIt.each([["the first look gets no answer in time", "/runner/runner-state.json", { exitCode: 0, timedOut: true }],
+    ["the first look finds no file, and the conversation's lies put aside", "/runner/runner-state.json", { exitCode: 0, stdout: "none" }],
+    ["the second look gets no answer in time", "/authority-epochs/", { exitCode: 0, timedOut: true }]] as const)("goes on in the same conversation on a server without files when %s", async (_what, file, answer) => {
+    await slowStart("the same", "is whole");
+    await as(t.owner).stop();
+    const end = endWork;
+    endWork = async () => {};
+    await end();
+    const other = await t.otherServer({ sharesWork: true });
+    await allEnded();
+    let looks = 0;
+    t.provider.answersCommand = args => args[0] === "-e" && args[2]?.includes(file) && !args[1]!.includes("mkdtempSync") && looks++ === 0 ? { ...answer } : undefined;
+    void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined);
+    await heardOnce("Only April, please.", "the same");
+    expect(looks, "the start looked again").toBeGreaterThan(1);
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
+
+  // The stopped start did nothing, so the save of the turn before it is still the newest there is.
+  boxIt.each(["the server that has the files", "a server without files"])("goes on in the same conversation when the sandbox is gone since: %s takes the message", async who => {
+    await slowStart("the same", "is whole");
+    await as(t.owner).stop();
+    let other: Awaited<ReturnType<Task["otherServer"]>> | null = null;
+    if (who === "a server without files") {
+      const end = endWork;
+      endWork = async () => {};
+      await end();
+      other = await t.otherServer({ sharesWork: true });
+    }
+    await allEnded();
+    // The usual clean-up may take this sandbox: it holds no turn that isn't saved.
+    const [held] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, slow));
+    expect({ expiry: await warmSessionBackupOwed(t.db, held!), destroy: await warmSessionBackupOwed(t.db, held!, { earlierRuns: true }),
+      replaced: await replacedSandboxUnsaved(t.db, { ...held!, metadata: { ...held!.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {} } }) })
+      .toEqual({ expiry: false, destroy: false, replaced: false });
+    for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
+    if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", "the same");
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
+
+  /** The Runner's states in the sandbox: in the place, and put aside. */
+  const runnerStates = async () => {
+    const [box] = [...t.boxes.values()], files = box!.outside("/box"), names = await readdir(files, { recursive: true });
+    const found = (path: RegExp) => names.filter(name => path.test(name)).map(name => join(files, name));
+    return { place: found(/\/sessions\/[0-9a-f]{64}\/runner\/runner-state\.json$/), aside: found(/\/authority-epochs\/epoch-[^/]+\/runner-state\.json$/) };
+  };
+
+  // A start puts the conversation's state aside before its Runner writes one of its own. A Stop between the two leaves the place empty.
+  /** The next start stands still where it is about to put the old state aside. The Stop comes, and the start goes on to its end. */
+  async function stopAtTheMove(start: (held: () => () => boolean) => Promise<void>) {
+    let go = () => {};
+    const told = new Promise<void>(done => { go = done; });
+    await start(() => {
+      let reached = false;
+      t.provider.beforeArchive = async () => { t.provider.beforeArchive = undefined; reached = true; await told; };
+      return () => reached;
+    });
+    const stopped = as(t.owner).stop();
+    // The start goes on only when the Stop has reached it. Before that it could still open the conversation.
+    await expect.poll(async () => ((await t.runs()).at(-1)!.resultJson?.nativeCancellation as { dispatchState?: string } | undefined)?.dispatchState, { timeout: 30_000 }).toBe("acknowledged");
+    go();
+    expect((await stopped).status).toBe(200);
+  }
+  boxIt.each([["the server that has the files", "once"], ["the server that has the files", "twice"], ["a server without files", "once"]] as const)(
+    "goes on in the same conversation when the Stop comes after the old Runner state is put aside and before the Runner starts: %s takes the message, stopped %s", async (who, times) => {
+      await stopAtTheMove(held => slowStart("the same", "is whole", held));
+      if (times === "twice") {
+        await allEnded();
+        await stopAtTheMove(async held => {
+          const reached = held();
+          await as(t.owner).write("Check June.");
+          await expect.poll(reached, { timeout: 90_000, interval: 100 }).toBe(true);
+          slow = (await t.runs()).at(-1)!.id;
+        });
+      }
+      let other: Awaited<ReturnType<Task["otherServer"]>> | null = null;
+      if (who === "a server without files") {
+        const end = endWork;
+        endWork = async () => {};
+        await end();
+        other = await t.otherServer({ sharesWork: true });
+      }
+      await allEnded();
+      const states = await runnerStates();
+      expect([states.place.length, states.aside.length]).toEqual([0, 1]);
+      if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(t.owner).write("Only April, please.");
+      await heardOnce("Only April, please.", "the same");
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", ...times === "twice" ? ["cancelled"] : [], "succeeded"]);
+    }, 500_000);
+
+  boxIt.each([["the conversation's lies whole aside", "the same"], ["the one aside is damaged", "a new"], ["none lies aside", "a new"]] as const)(
+    "is heard on a server without files when no Runner state is in its place and %s", async (aside, conversation) => {
+      await slowStart("the same", "is whole");
+      await as(t.owner).stop();
+      const end = endWork;
+      endWork = async () => {};
+      await end();
+      const other = await t.otherServer({ sharesWork: true });
+      await allEnded();
+      const states = await runnerStates();
+      expect([states.place.length, states.aside.length]).toEqual([1, 1]);
+      await rm(states.place[0]!);
+      if (aside === "none lies aside") await rm(states.aside[0]!);
+      if (aside === "the one aside is damaged") await writeFile(states.aside[0]!, (await readFile(states.aside[0]!, "utf8")).slice(0, -20));
+      void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined);
+      await heardOnce("Only April, please.", conversation);
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+    }, 500_000);
 
   // The database alone is no proof, and neither is the sandbox. Without both a new conversation answers, in the first run.
   boxIt.each(["the database doesn't say that the start did nothing", "the Runner's state in the sandbox isn't what that start left"])("begins a new conversation on a server without files when %s", async what => {
@@ -157,10 +276,10 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       await end();
       const other = await t.otherServer({ sharesWork: true });
       await allEnded();
-      if (!noNote) for (const box of t.boxes.values()) {
-        const files = box.outside("/box"), states = (await readdir(files, { recursive: true })).filter(name => /\/sessions\/[0-9a-f]{64}\/runner\/runner-state\.json$/.test(name));
-        expect(states).toHaveLength(1);
-        const path = join(files, states[0]!), state = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+      if (!noNote) {
+        const { place } = await runnerStates();
+        expect(place).toHaveLength(1);
+        const path = place[0]!, state = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
         expect(state).toMatchObject({ runId: slow, lifecycle: "suspended" });
         await writeFile(path, JSON.stringify({ ...state, lastControllerCommandSeq: Number(state.lastControllerCommandSeq) + 1 }));
       }
