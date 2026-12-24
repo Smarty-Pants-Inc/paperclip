@@ -26,8 +26,7 @@ type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset"
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
-export function piConversationFixture(externalRunner?: ExternalRunner) {
-  const fixture = nativeRestartFixture();
+export function piConversationFixture(externalRunner?: ExternalRunner, fixture = nativeRestartFixture()) {
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);

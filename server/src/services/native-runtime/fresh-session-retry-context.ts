@@ -7,6 +7,8 @@ const CONSUMED_WAKE_INPUT_KEYS = [
   "paperclipWake", "paperclipWakeComment", "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact",
   "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTaskBriefSha256", "paperclipTurnContext",
   "carriedQuestionCommentIds", "preTurnRetrySession",
+  // The crash receipt names only the run that reopened the conversation, not its successor.
+  "requireSameSession", "crashStatusVersion", "crashStatusDecisionId",
 ] as const;
 
 const DISPATCH_ATTESTATION_KEYS = ["paperclipHarnessCheckedOut", "paperclipExternalChatExecutionBound"] as const;
