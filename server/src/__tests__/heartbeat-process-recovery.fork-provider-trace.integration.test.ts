@@ -4,10 +4,21 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, instanceUserRoles } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, instanceUserRoles, issueComments,
+  issues, issueThreadInteractions } from "@paperclipai/db";
 import type { ProviderTraceMetadata } from "@paperclipai/shared";
+import { preparedRunInteractionDeliveryDenied } from "../services/agent-interaction-delivery.js";
+import { AGENT_PAUSE_STOP_REASON } from "../services/governance-pause-stop.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { deferUndeliveredCommentsOfStaleRun } from "../services/heartbeat/stale-comment-continuation.js";
+import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
+import { handBackRefusedWaiterMessages } from "../services/native-runtime/refused-waiter-handback.js";
+import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+import { saveStoppedPreProviderInputForAuthor } from "../services/pre-provider-input-carry.js";
+import { continueAfterQuota } from "../services/quota-fallback.js";
+import { restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
+import { saveUndeliveredUserComments } from "../services/work-intent-outbox.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
 let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -98,6 +109,8 @@ async function setup(script: string, traced: boolean) {
   };
 }
 
+type Setup = Awaited<ReturnType<typeof setup>>;
+
 /** Do `act`, and hold the event writer of the run it starts until `during` is done. */
 async function duringFirstRun<T>(act: () => Promise<T>, during: () => Promise<unknown>) {
   return server.db.transaction(async tx => {
@@ -151,6 +164,9 @@ ${say(init, overloaded)}
 exit 1
 `;
 
+const askForTrace = (t: Setup, issueId: string) => api(`/agents/${t.agent.id}/wakeup`, "POST", { source: "on_demand", triggerDetail: "manual",
+  reason: "rerun_with_provider_trace", payload: { issueId }, debug: { providerTrace: "raw" } });
+
 // Change the setting after dispatch has selected the agent but before it can claim the task.
 async function switchDuringClaim(
   issueId: string, retryId: string, dispatch: () => Promise<unknown>, changeSetting: () => Promise<void>,
@@ -198,12 +214,10 @@ it.each([
     .where(eq(agents.id, t.agent.id));
   const issue = await api(`/companies/${t.companyId}/issues`, "POST", { title: "Answer me", status: "backlog", assigneeAgentId: t.agent.id });
   const comment = () => api(`/issues/${issue.id}/comments`, "POST", { body: "Please answer this" });
-  const askForTrace = () => api(`/agents/${t.agent.id}/wakeup`, "POST", { source: "on_demand", triggerDetail: "manual",
-    reason: "rerun_with_provider_trace", payload: { issueId: issue.id }, debug: { providerTrace: "raw" } });
   const messages: string[] = [];
   async function send() {
     for (const [index, kind] of input.split(" ").entries()) {
-      if (kind === "trace") await askForTrace();
+      if (kind === "trace") await askForTrace(t, issue.id);
       else messages.push((await comment()).id);
       // Wait for the receipt, not just the HTTP response, before sending the next message.
       if (busy) await expect.poll(async () => (await server.db.execute(sql`
@@ -268,4 +282,184 @@ it("traces the server's recovery run that carries a person's unanswered message"
   } finally {
     resetProcessRunAdmissionForTests();
   }
+}, 90_000);
+
+type Ended = Partial<typeof heartbeatRuns.$inferInsert>;
+
+/** A turn of this agent that has ended, as its owner left it. With `askedBefore`, a person had asked for its trace. */
+async function endedTurn(t: Setup, issueId: string, askedBefore: boolean, values: Ended) {
+  const at = new Date();
+  const [run] = await server.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agent.id, invocationSource: "on_demand",
+    triggerDetail: "manual", status: "cancelled", startedAt: at, finishedAt: at, ...values,
+    contextSnapshot: { issueId, ...(askedBefore ? { debug: { providerTrace: "raw" }, providerTraceRequestedBy: userId } : {}),
+      ...values.contextSnapshot } }).returning();
+  return run!;
+}
+
+/** A message that a turn already took: it has no wake of its own any more. */
+async function takenMessage(t: Setup, issueId: string, author: Partial<typeof issueComments.$inferInsert> = { authorType: "user", authorUserId: userId }) {
+  const [comment] = await server.db.insert(issueComments).values({ companyId: t.companyId, issueId, body: "Second", ...author }).returning();
+  return comment!.id;
+}
+
+// Each place gives a message back with the code that does it in production, on the state its turn leaves.
+const givesBack: Record<string, (t: Setup, issueId: string, askedBefore: boolean) => Promise<unknown>> = {
+  "a message sent after a Stop": async (t, issueId, askedBefore) => {
+    const run = await endedTurn(t, issueId, askedBefore, { resultJson: { personStop: { requestedAt: new Date().toISOString(), userId } } });
+    await settleProviderReturnedStopInput(server.db, run, [await takenMessage(t, issueId)]);
+  },
+  "a chat's opening message, held on a card that closed": async (t, issueId, askedBefore) => {
+    await server.db.update(issues).set({ conversationAgentId: t.agent.id, conversationUserId: userId, conversationState: "active" })
+      .where(eq(issues.id, issueId));
+    const id = await takenMessage(t, issueId);
+    const run = await endedTurn(t, issueId, askedBefore, { status: "succeeded" });
+    const [card] = await server.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId, kind: "request_confirmation",
+      status: "expired", sourceRunId: run.id, payload: { version: 1, prompt: "Go on?" } }).returning();
+    await server.db.update(heartbeatRuns).set({ resultJson: { cardHolds: { [id]: { cardId: card!.id, issueId, opening: { userId } } } } })
+      .where(eq(heartbeatRuns.id, run.id));
+    expect(await server.db.transaction(tx => restoreHeldOnClosedCards(tx as never, { companyId: t.companyId, cardId: card!.id }))).toEqual([id]);
+  },
+  "a stopped turn's message, behind another person's": async (t, issueId, askedBefore) => {
+    const id = await takenMessage(t, issueId);
+    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeCommentIds: [id] },
+      resultJson: { quotaInputHeld: true, executionRecovery: { providerWorkStarted: false } } });
+    expect(await saveStoppedPreProviderInputForAuthor(server.db, { run, issueId, promotedByUserId: randomUUID(), now: new Date() })).toBe(true);
+  },
+  "a message that no turn took": async (t, issueId, askedBefore) => {
+    const id = await takenMessage(t, issueId);
+    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeCommentIds: [id] } });
+    await saveUndeliveredUserComments(server.db, { companyId: t.companyId, issueId, agentId: t.agent.id, commentIds: [id],
+      allowedStatuses: ["backlog", "todo", "in_progress", "in_review", "blocked"], runContext: run.contextSnapshot });
+  },
+  "a message of a run that found its task done": async (t, issueId, askedBefore) => {
+    const before = new Date(Date.now() - 60_000);
+    const id = await takenMessage(t, issueId);
+    const closing = await endedTurn(t, issueId, false, { status: "succeeded", startedAt: before });
+    await server.db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    await server.db.insert(activityLog).values({ companyId: t.companyId, actorType: "agent", actorId: t.agent.id, agentId: t.agent.id,
+      runId: closing.id, action: "issue.updated", entityType: "issue", entityId: issueId, details: { status: "done" } });
+    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeCommentIds: [id] } });
+    expect(await deferUndeliveredCommentsOfStaleRun(server.db, run)).toBeTruthy();
+  },
+  "a message of a run that waited too long to start": async (t, issueId, askedBefore) => {
+    const run = await endedTurn(t, issueId, askedBefore, { status: "failed", contextSnapshot: { wakeCommentIds: [await takenMessage(t, issueId)] } });
+    expect(await server.db.transaction(tx => handBackRefusedWaiterMessages(tx as never, { run, issueId }))).toBeTruthy();
+  },
+  "a message beside one that is no longer allowed": async (t, issueId, askedBefore) => {
+    const other = await api(`/companies/${t.companyId}/agents`, "POST", { name: "Other", adapterType: "process", adapterConfig: { command: t.command } });
+    await server.db.update(agents).set({ permissions: sql`${agents.permissions} || '{"interactions":{"canReceiveCommentsFromAgents":false}}'::jsonb` })
+      .where(eq(agents.id, t.agent.id));
+    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeReason: "issue_commented", wakeCommentIds: [
+      await takenMessage(t, issueId, { authorType: "agent", authorAgentId: other.id }), await takenMessage(t, issueId)] } });
+    expect(await preparedRunInteractionDeliveryDenied(server.db, run)).toBe(true);
+  },
+};
+
+const savedReceipts = (t: Setup) => server.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.companyId} = ${t.companyId}
+  and ${agentWakeupRequests.agentId} = ${t.agent.id} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+
+/** The finished run that the queue started from this saved message. */
+async function runOf(receiptId: string) {
+  const read = () => server.db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, reason: agentWakeupRequests.reason }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId)).where(eq(agentWakeupRequests.id, receiptId));
+  await expect.poll(async () => (await read()).map(r => [r.status, r.reason]), { timeout: 30_000 }).toEqual([["succeeded", "issue_execution_promoted"]]);
+  return (await read())[0]!.id;
+}
+
+const SILENT = "#!/bin/sh\nexit 0\n";
+const place = "a message that no turn took";
+it.each([
+  ...Object.keys(givesBack).flatMap(place => [{ place, initial: true, next: true }, { place, initial: false, next: false }]),
+  // A person had asked for the trace of the run that gives the message back.
+  ...Object.keys(givesBack).flatMap(place => [{ place, askedBefore: true, initial: true, next: true },
+    { place, askedBefore: true, initial: false, next: false }]),
+  // The setting changes while the message waits. An ordinary comment was marked by the earlier setting.
+  { place, initial: true, next: false }, { place, initial: false, next: true },
+  { place: "an ordinary comment", initial: true, next: false }, { place: "an ordinary comment", initial: false, next: true },
+  // A person asks for a trace while the message waits: one run takes both.
+  { place, asked: true, initial: true, next: true }, { place, asked: true, initial: false, next: false },
+  { place, asked: true, initial: true, next: false },
+])("traces the run that a saved message starts: $place, askedBefore=$askedBefore, asked=$asked, setting $initial -> $next", async row => {
+  const t = await setup(SILENT, row.initial);
+  const issue = await api(`/companies/${t.companyId}/issues`, "POST", { title: "Answer me", status: "backlog", assigneeAgentId: t.agent.id });
+  const comment = () => api(`/issues/${issue.id}/comments`, "POST", { body: "Please answer this" });
+  let receiptId = "";
+  await duringFirstRun(comment, async () => {
+    await (givesBack[row.place] ?? comment)(t, issue.id, "askedBefore" in row);
+    const receipts = async () => (await savedReceipts(t)).map(r => r.coalescedCount);
+    await expect.poll(receipts, { timeout: 30_000 }).toEqual([0]);
+    receiptId = (await savedReceipts(t))[0]!.id;
+    if ("asked" in row) {
+      await askForTrace(t, issue.id);
+      await expect.poll(receipts, { timeout: 30_000 }).toEqual([1]);
+    }
+    if (row.next !== row.initial) await t.setTracing(row.next);
+  });
+  const [first] = await t.runs();
+  const started = await runOf(receiptId);
+  await t.settled();
+  expect(await t.tracedBy(JSON.stringify(row), first!.id, started))
+    .toEqual([row.initial ? "setting" : null, "asked" in row || "askedBefore" in row ? "person" : row.next ? "setting" : null]);
+}, 90_000);
+
+it.each([true, false])("traces the agent that takes a task over at a quota limit by its own setting (on=$0)", async on => {
+  const t = await setup(SILENT, on);
+  const source = await api(`/companies/${t.companyId}/agents`, "POST", { name: "Source", adapterType: "process",
+    adapterConfig: { command: t.command }, runtimeConfig: runtimeConfig(!on) });
+  for (const id of [t.agent.id, source.id]) {
+    await expect.poll(async () => (await api(`/agents/${id}`)).lifecycleState, { timeout: 30_000 }).toBe("ready");
+  }
+  try {
+    closeProcessRunAdmission();
+    const issue = await api(`/companies/${t.companyId}/issues`, "POST", { title: "Take over", status: "todo", assigneeAgentId: source.id });
+    const waiting = () => server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, source.id));
+    await expect.poll(async () => (await waiting()).map(r => r.status), { timeout: 30_000 }).toEqual(["queued"]);
+    const [run] = await waiting();
+    // A real quota limit needs a paid Gemini account: this is what the server saves when it meets one before the first turn.
+    await server.db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" },
+      runtimeConfig: { ...runtimeConfig(!on), quotaFallbackAgentId: t.agent.id } }).where(eq(agents.id, source.id));
+    await server.db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "provider_limit_wait", finishedAt: new Date(),
+      resultJson: { executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, run!.id));
+    const handoff = await continueAfterQuota(server.db, { companyId: t.companyId, issueId: issue.id, runId: run!.id, agentId: source.id, resetAt: null });
+    resetProcessRunAdmissionForTests();
+    await heartbeatService(server.db).resumeQueuedRuns();
+    const started = await runOf(handoff!.requestId!);
+    await t.settled();
+    expect(await t.tracedBy(`quota handoff, on=${on}`, started)).toEqual([on ? "setting" : null]);
+  } finally {
+    resetProcessRunAdmissionForTests();
+  }
+}, 90_000);
+
+it.each([
+  { stopped: "during its turn", on: true }, { stopped: "during its turn", on: false },
+  { stopped: "before its first turn", on: true }, { stopped: "before its first turn", on: false },
+])("keeps a person's trace request with a message that a Pause gives back: run stopped $stopped, setting on=$on", async ({ stopped, on }) => {
+  const t = await setup(SILENT, on);
+  const agentIs = (state: string) => expect.poll(async () => (await api(`/agents/${t.agent.id}`)).lifecycleState, { timeout: 30_000 }).toBe(state);
+  await agentIs("ready");
+  const issue = await api(`/companies/${t.companyId}/issues`, "POST", { title: "Answer me", status: "backlog", assigneeAgentId: t.agent.id });
+  await api(`/agents/${t.agent.id}/pause`, "POST", {});
+  await agentIs("paused");
+  const id = await takenMessage(t, issue.id);
+  let run;
+  if (stopped === "during its turn") {
+    run = await endedTurn(t, issue.id, true, { errorCode: "agent_paused", resultJson: { pauseTurnStop: { requestedAt: new Date().toISOString() } } });
+    await settleProviderReturnedStopInput(server.db, run, [id]);
+  } else {
+    // Only a Pi agent's message is saved here. This one still runs its own command.
+    await server.db.update(agents).set({ adapterConfig: { command: t.command, provider: "pi_rpc" } }).where(eq(agents.id, t.agent.id));
+    run = await endedTurn(t, issue.id, true, { errorCode: "agent_paused", responsibleUserId: userId, startedAt: null,
+      contextSnapshot: { wakeCommentIds: [id] }, resultJson: { cancellation: { source: "control_plane", expected: true,
+        initiator: { type: "system" }, reason: AGENT_PAUSE_STOP_REASON, recordedAt: new Date().toISOString() } } });
+    await requeueNativePreDispatchInput(server.db, run);
+  }
+  expect((await savedReceipts(t)).map(r => (r.payload as Record<string, any>).executionWait?.savedAtPauseStop)).toEqual([true]);
+  await api(`/agents/${t.agent.id}/resume`, "POST", {});
+  await agentIs("ready");
+  await heartbeatService(server.db).resumeQueuedRuns();
+  const started = async () => (await t.runs()).filter(r => r.id !== run.id && (r.context as Record<string, any>).wakeCommentIds?.includes(id));
+  await expect.poll(async () => (await started()).map(r => r.status), { timeout: 30_000 }).toEqual(["succeeded"]);
+  await t.settled();
+  expect(await t.tracedBy(`given back by a Pause ${stopped}, on=${on}`, (await started())[0]!.id)).toEqual(["person"]);
 }, 90_000);
