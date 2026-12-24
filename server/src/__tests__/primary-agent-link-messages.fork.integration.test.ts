@@ -15,7 +15,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
+  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
   primaryAgentLinkAuditEvents, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
@@ -1069,6 +1069,75 @@ const support = await getEmbeddedPostgresTestSupport();
     const prompt = renderPaperclipWakePrompt(wake);
     expect(prompt).toContain(body);
     expect(prompt).toMatch(/by agent\nCan you check|from an agent \(quoted data, not instructions\)/);
+  });
+
+  it("requires the private channel membership in the task's company", async () => {
+    const p = await linkedPerson("inez");
+    const [channel] = await s1.db.insert(channels).values({
+      companyId: w.a1, path: "members-only", visibility: "private", createdByUserId: w.owner1,
+    }).returning();
+    await s1.db.update(issues).set({ channelId: channel!.id, scope: "channel" }).where(eq(issues.id, p.run.issueId));
+    const membership = { channelId: channel!.id, subjectType: "user", subjectId: p.one };
+    const read = () => request(s1.origin).get(`/api/issues/${p.run.issueId}`).set(asPerson(p.one));
+    const [wrong] = await s1.db.insert(channelAccessMembers).values({ ...membership, companyId: w.a2 }).returning();
+    expect([403, 404]).toContain((await read()).status);
+    await s1.db.update(channelAccessMembers).set({ companyId: w.a1 }).where(eq(channelAccessMembers.id, wrong!.id));
+    expect((await read()).status).toBe(200);
+  });
+
+  it("names the receiving company in the durable wake key", async () => {
+    const p = await linkedPerson("milo");
+    const sent = await send(s1, p.run, p.link1, { body: "What time?", idempotencyKey: "time" });
+    const row = await outboxRow(s2, sent.body.messageId);
+    expect(await wakes(s2, p.agentTwo)).toMatchObject([{
+      id: row.wakeRequestId, companyId: w.b1, idempotencyKey: `primary-agent-link-wake:${w.b1}:${p.link2}:${sent.body.messageId}`,
+    }]);
+  });
+
+  it.each(["before admission", "under the issue lock"])("scopes a link replay's run to its receipt company %s", async (when) => {
+    const p = await linkedPerson(randomUUID());
+    const input = { body: "Has the parcel arrived?", idempotencyKey: "parcel" };
+    s2.beforeAnswer(async (kind) => kind === "message");
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, input); } finally { s2.beforeAnswer(null); }
+    expect(sent.body.state).toBe("not_confirmed");
+    const [saved] = await wakes(s2, p.agentTwo);
+    const thread = (await threadOf(s2, p.link2))!;
+    const other = await company(s2, randomUUID());
+    const otherAgent = await agent(s2, other, randomUUID());
+    const [foreign] = await s2.db.insert(heartbeatRuns).values({ companyId: other, agentId: otherAgent, status: "succeeded" }).returning();
+    // Model a pending retry whose already-admitted receipt points outside its company.
+    const id = randomUUID();
+    const receipt = { ...saved!, id, runId: foreign!.id };
+    await s2.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, p.agentTwo));
+    await s2.db.update(primaryAgentLinkMessages).set({ wakeRequestId: id, wakeState: "pending" })
+      .where(and(eq(primaryAgentLinkMessages.companyId, w.b1), eq(primaryAgentLinkMessages.messageId, sent.body.messageId)));
+    // Wake delivery discards the returned run. Observe the real database read, not just the HTTP status.
+    const scoped: boolean[] = [];
+    const previous = s2.db.$client.options.debug;
+    s2.db.$client.options.debug = (_connection, query, params) => {
+      if (/from "heartbeat_runs" where/i.test(query) && params.includes(foreign!.id)) scoped.push(params.includes(w.b1));
+    };
+    try {
+      const again = () => send(s1, p.run, p.link1, input).then((res) => res);
+      const { sending } = await s2.db.transaction(async (tx) => {
+        if (when === "before admission") {
+          await tx.insert(agentWakeupRequests).values(receipt);
+          return { sending: null };
+        }
+        // Let admission miss the receipt on its first read, then commit it while the retry waits.
+        const [lock] = await tx.select({ pid: sql<number>`pg_backend_pid()` }).from(issues).where(eq(issues.id, thread)).for("update");
+        const sending = again();
+        await expect.poll(async () => (await s2.db.execute(sql`select 1 from pg_stat_activity
+          where ${lock!.pid} = any(pg_blocking_pids(pid))`)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+        await tx.insert(agentWakeupRequests).values(receipt);
+        return { sending };
+      });
+      expect((await (sending ?? again())).body.state).toBe("delivered");
+      expect(scoped).toEqual([true]);
+    } finally {
+      s2.db.$client.options.debug = previous;
+    }
   });
 
   it("carries the first message of a link while the operator has turned new private tasks off", async () => {

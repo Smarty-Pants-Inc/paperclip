@@ -1419,7 +1419,7 @@ export function createHeartbeatRunState(db: Db) {
 
   async function getRun(
     runId: string,
-    opts?: { unsafeFullResultJson?: boolean; includeExecutionEvidence?: boolean },
+    opts?: { unsafeFullResultJson?: boolean; includeExecutionEvidence?: boolean; companyId?: string },
   ) {
     const safeForLegacyEncoding =
       !opts?.unsafeFullResultJson && (await hasUnsafeTextProjectionDatabase());
@@ -1431,7 +1431,7 @@ export function createHeartbeatRunState(db: Db) {
         ? { ...columns, resultJson: heartbeatRunExecutionEvidenceColumn }
         : columns)
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
+      .where(and(eq(heartbeatRuns.id, runId), opts?.companyId !== undefined ? eq(heartbeatRuns.companyId, opts.companyId) : undefined))
       .then((rows) => rows[0] ?? null);
   }
 

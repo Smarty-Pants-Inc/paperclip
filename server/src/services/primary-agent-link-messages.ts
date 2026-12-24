@@ -135,8 +135,8 @@ export function primaryAgentLinkMessageId(linkId: string, sourceTaskId: string, 
   return uuidFrom(`${linkId}:${sourceTaskId}:${idempotencyKey}`);
 }
 
-function wakeKey(linkId: string, messageId: string) {
-  return `primary-agent-link-wake:${linkId}:${messageId}`;
+function wakeKey(companyId: string, linkId: string, messageId: string) {
+  return `primary-agent-link-wake:${companyId}:${linkId}:${messageId}`;
 }
 
 // ---- What each assembled server lends this layer: its heartbeat (for wakes) and its outbox worker ----
@@ -823,7 +823,7 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
   if (!thread?.assigneeAgentId || !link?.primaryAgentId || link.primaryAgentId !== thread.assigneeAgentId) {
     return markWakeRefused(CODES.linkAgentMismatch);
   }
-  const key = wakeKey(row.linkId, row.messageId);
+  const key = wakeKey(row.companyId, row.linkId, row.messageId);
   try {
     await wakeup(thread.assigneeAgentId, {
       source: "automation", triggerDetail: "system", reason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
@@ -917,7 +917,7 @@ async function receiveMessage({ db, link: verified, claims, envelope }: Paramete
         senderCompanyId: link.peerCompanyId, senderUserId: link.peerUserId,
         senderAgentId: typeof envelope.senderAgentId === "string" ? envelope.senderAgentId : null },
     });
-    const wakeRequestId = uuidFrom(wakeKey(link.id, messageId));
+    const wakeRequestId = uuidFrom(wakeKey(link.companyId, link.id, messageId));
     const now = new Date();
     const [row] = await tx.insert(primaryAgentLinkMessages).values({
       companyId: link.companyId, linkId: link.id, direction: "inbound", messageId, inReplyToMessageId: inReplyTo, bodySha256,
