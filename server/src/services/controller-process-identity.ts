@@ -128,15 +128,9 @@ export function currentControllerBootId(): string {
   return bootId;
 }
 
-/** The use, within ten minutes, from which a server prepares a statement text, unless `DATABASE_PREPARE_AFTER_USES` says otherwise. */
-const PREPARE_AFTER_USES = 30;
-
 export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env): DatabaseClientOptions {
   const fromEnv = databaseClientOptionsFromEnv(env);
   const options: DatabaseClientOptions = { applicationName: `paperclip:${bootId}`, ...fromEnv };
-  // A server sends more different statement texts than its client may prepare. Many come only a few times and would
-  // take the slots soon after the start.
-  if (options.prepare) options.prepareAfterUses ??= PREPARE_AFTER_USES;
 
   // When an explicit container-wide DB connection ceiling is set (without
   // per-process overrides), partition this process's nominal share across

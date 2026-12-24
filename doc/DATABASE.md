@@ -239,14 +239,20 @@ SQL uses the driver default. With `false`, preparation stays disabled.
 
 With `true`, a database client and its private pools admit up to 1,000 distinct
 SQL texts for preparation, first come, and never evict one. The usual limit is
-8,192 characters per text. A server admits a text at its 30th use within ten
-minutes, so that texts which come only a few times do not take the slots. Until
-then the text is sent unprepared, and PostgreSQL plans it at each call.
-`DATABASE_PREPARE_AFTER_USES` changes the number, and `1` admits a text at its
-first use. Clients other than the server use 1, unless they read the same
-variable from their environment. The counts start again every ten minutes, or
+8,192 characters per text. A text is admitted at its first use, unless
+`DATABASE_PREPARE_AFTER_USES` names a later one. With `30`, for example, it is
+admitted at its 30th use within ten minutes, so that texts which come only a few
+times do not take the slots. Until then the text is sent unprepared, and
+PostgreSQL plans it at each call. The counts start again every ten minutes, or
 sooner if a new text needs a count while 5,000 other texts are still being
 counted.
+
+Before you raise the number, look at the frequent statements that send as a
+value what the condition of a partial index names, such as a status. With a slot
+such a statement may run on one plan for all values, which cannot use that
+index, and `ANALYZE` does not change that. Write such a value into the text of
+the statement. Then raise the number on one server first, and compare the
+execution times of a full hour, the slowest calls among them.
 
 Beside those 1,000, up to 64 SELECTs that the application marks as pinned hold
 slots of their own, at most 8 texts for each pin name, so a call site whose text
@@ -260,8 +266,8 @@ shared pools. A text of up to 8,192 characters that is marked as long is not
 reported when it gets no slot.
 
 A text that can have such a slot of its own takes it at its first use, whatever
-the 1,000 hold. A marked text of up to 8,192 characters that gets none waits and
-competes for one of the 1,000 like any other text; a longer one runs unprepared.
+the 1,000 hold. A marked text of up to 8,192 characters that gets none competes
+for one of the 1,000 like any other text; a longer one runs unprepared.
 All slots are shared by the pools, and none is given to another text if the
 client stops preparing the statement (a demotion, below). The
 assigned-work sweep uses the long slot for a company-and-issue lookup, not for

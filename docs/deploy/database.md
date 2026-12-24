@@ -69,10 +69,10 @@ provider's configuration before you enable it. Preparation caches statement
 metadata, not query results. Unset preserves the existing ORM behavior and the
 driver default for tagged SQL. Explicit per-query options still apply.
 Each database client and its private pools admit up to 1,000 distinct SQL
-texts for preparation, of up to 8,192 characters each. The server admits a
-text only once it is used often (`DATABASE_PREPARE_AFTER_USES`). Some
-SELECTs that the application marks have slots of their own. If a prepared
-statement fails because the pooler's copy is stale after a schema change or
+texts for preparation, of up to 8,192 characters each, at their first use.
+`DATABASE_PREPARE_AFTER_USES` can keep the slots for texts that are used
+often. Some SELECTs that the application marks have slots of their own. If a
+prepared statement fails because the pooler's copy is stale after a schema change or
 was lost, Paperclip stops preparing that statement. It runs the statement once
 more, unprepared, if it was sent on its own through the pool or was the first
 one of its transaction. A later statement in a transaction, or one in a
@@ -96,7 +96,7 @@ The server opens one postgres.js pool for its own queries (and a second one when
 | `DATABASE_DEDICATED_CONNECTION_MAX` | `24` | Dedicated lock connections in use at once per process before new callers wait. Nested callers do not wait. |
 | `DATABASE_DEDICATED_CONNECTION_WAIT_MS` | `30000` | After this wait, a queued caller gets a dedicated connection over the limit. |
 | `DATABASE_PREPARED_STATEMENTS` | Unset | `true` opts parameterized ORM queries into preparation. `false` disables preparation. Use `false` when the pooler does not support named statements. Unset preserves existing behavior. |
-| `DATABASE_PREPARE_AFTER_USES` | `30` for the server, otherwise `1` | With `DATABASE_PREPARED_STATEMENTS=true`, prepare a statement text from this use on, counted within ten minutes. `1` prepares it at its first use. A marked statement with a slot of its own does not wait. |
+| `DATABASE_PREPARE_AFTER_USES` | `1` | With `DATABASE_PREPARED_STATEMENTS=true`, prepare a statement text from this use on, counted within ten minutes. `1` prepares it at its first use. A higher number, such as `30`, keeps the slots for texts that are used often. More of these may then run on one plan for all values, which can be slower. A marked statement with a slot of its own does not wait. |
 
 The server ends its pools during shutdown (SIGINT/SIGTERM) and when startup fails after the pool was opened, so a restarting server does not leave idle backends behind. Size `max_connections` on the PostgreSQL side for at least `DATABASE_POOL_MAX` per server process plus your other clients. Each server process also opens private pools and dedicated lock connections. With the defaults, one process can open up to 73 connections: `DATABASE_POOL_MAX` (10), 9 in private pools (lease renewal, checkpoints, file storage), 2 notification listeners, and up to 52 dedicated lock connections (`application_name=paperclip-workspace-finalization-lock`). `DATABASE_DEDICATED_CONNECTION_MAX` (default 24) bounds the dedicated connections in use; the worst case is twice that value plus 4 idle. Count all of these per process when you size `max_connections`, or lower `DATABASE_DEDICATED_CONNECTION_MAX` to fit.
 

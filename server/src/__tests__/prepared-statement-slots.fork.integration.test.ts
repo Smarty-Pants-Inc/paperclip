@@ -11,7 +11,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // Fork: beside the marked ones, a server prepares at most 1,000 different statement texts, and PostgreSQL plans every
-// other text again at each call. So a text takes one of these slots only when it is used often, and never gives it up.
+// other text again at each call. A text takes a slot at its first use, or with DATABASE_PREPARE_AFTER_USES only when it
+// is used often, and never gives it up.
 // The real server runs as its own process and is used only through its HTTP API. Its connections to PostgreSQL pass
 // through a relay that forwards every byte unchanged and notes which statement the server runs by name (prepared) and
 // which without one. How often PostgreSQL planned a statement is read from pg_stat_statements with the plain driver.
@@ -175,7 +176,7 @@ const oneGoal = ({ text }: Execution) => /^select "id", "company_id", "title".* 
 const goalsOfCompany = ({ text }: Execution) => /^select "id", "company_id", "title".* from "goals" where "goals"\."company_id" = \$1$/.test(text);
 const newGoal = ({ text }: Execution) => text.startsWith('insert into "goals" ');
 
-suite("the slots for prepared statements of a started server", {}, server => {
+suite("the slots for prepared statements with the 30th use set", { DATABASE_PREPARE_AFTER_USES: "30" }, server => {
   it("prepares a statement text from its 30th use on, not at its first", async () => {
     const company = await server.api("POST", "/companies", { name: "Slots" });
     const goal = await server.api("POST", `/companies/${company.id}/goals`, { title: "Goal" });
@@ -192,8 +193,8 @@ suite("the slots for prepared statements of a started server", {}, server => {
   }, 120_000);
 });
 
-suite("the slots for prepared statements once all are taken", { DATABASE_PREPARE_AFTER_USES: "1" }, server => {
-  it("gives no slot to a late text, also not that of a statement that failed", async () => {
+suite("the slots for prepared statements of a server without the setting", {}, server => {
+  it("gives a slot at the first use, and once all are taken none to a late text, also not that of a statement that failed", async () => {
     const company = await server.api("POST", "/companies", { name: "Slots" });
     /** Adds a goal and says how its insert was sent: by name or not, once for each attempt. */
     const addGoal = async () => {
@@ -203,7 +204,7 @@ suite("the slots for prepared statements once all are taken", { DATABASE_PREPARE
     };
     const lateText = () => repeat(20, () => server.api("GET", `/companies/${company.id}/goals`));
     const holding = () => new Set(server.executions(inSlot).map(({ text }) => text));
-    // The setting holds: while slots are free, a text gets one at its first use.
+    // While slots are free, a text gets one at its first use.
     await repeat(6, async () => expect(await addGoal()).toEqual([true]));
 
     // Each length of this list is a text of its own. With the server's own statements they take all 1,000 slots.

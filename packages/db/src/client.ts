@@ -175,7 +175,7 @@ export interface DatabaseClientOptions {
   prepare?: boolean;
   /**
    * With `prepare: true`, a statement text is prepared from this use on, counted within ten minutes (default 1, the
-   * first use). A client prepares a limited number of texts, so a server keeps them for the ones it uses often.
+   * first use). A client prepares a limited number of texts, and a higher number keeps them for the ones it uses often.
    */
   prepareAfterUses?: number;
   /** postgres.js `max` — connection pool size (driver default: 10). */
