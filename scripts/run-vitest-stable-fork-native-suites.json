@@ -49,6 +49,7 @@
   "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts",
   "server/src/__tests__/settled-dependency-native.fork.integration.test.ts",
   "server/src/__tests__/policy-refusal-comment.fork.integration.test.ts",
+  "server/src/__tests__/repeated-messages-count.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-session.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-resume-runner-sign-in.fork.integration.test.ts",
