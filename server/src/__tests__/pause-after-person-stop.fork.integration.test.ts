@@ -438,6 +438,8 @@ describe("a manual Pause during a person's Stop", () => {
         await db.update(agentWakeupRequests).set({ payload: { ...(await wake()).payload, promotedAfterPersonStopRunId: randomUUID() } })
           .where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!));
         await heartbeat.cancelActiveForAgent(f.agentId);
+        // The lifecycle worker stops the same run beside this sweep, and a run is cancelled just before its message is. Let its pass finish.
+        await work.process(f.agentId);
         expect((await wake()).status).toBe("cancelled");
         return;
       }
