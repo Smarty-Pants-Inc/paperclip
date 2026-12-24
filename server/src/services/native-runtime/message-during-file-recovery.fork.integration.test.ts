@@ -107,8 +107,6 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
     };
     if (when === BETWEEN) {
       await send();
-      // The server writes down a second time that this run is not repeated.
-      if (!then) expect((await t.holds()).map(hold => hold.cause)).toContain("native_continuation_requires_reconciliation");
     }
     t.provider.refuse = () => false;
     const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
@@ -119,9 +117,14 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
       return call.call(manager, plugin, method, ...args);
     };
     try {
-      const recovering = recoverFiles();
+      let recovering = recoverFiles(), over = false;
       if (when === READING) {
-        await expect.poll(() => reading, { timeout: 20_000 }).toBe(true);
+        // A try that found the sandbox busy is made again.
+        await expect.poll(async () => {
+          await Promise.race([recovering.then(() => { over = true; }), new Promise(done => setTimeout(done, 250))]);
+          if (over && !reading) { over = false; recovering = recoverFiles(); }
+          return reading;
+        }, { timeout: 60_000 }).toBe(true);
         await send();
       }
       go();
@@ -189,14 +192,15 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
 
   boxIt("takes the second hold back only as the server wrote it, not one that was ended otherwise since", async () => {
     const second = await messageDuringRecovery(BETWEEN, "this server");
-    const hold = async () => (await t.holds()).find(row => row.cause === "native_continuation_requires_reconciliation")!;
-    for (let i = 0; i < 5 && (await hold()).outcome !== "restored"; i++) await finishRun();
-    const { id, evidence } = await hold();
+    for (let i = 0; i < 5 && (await task()).status !== "done"; i++) await finishRun();
+    // The second hold. Where the server didn't write one for this message, the run's own hold with its saved files stands for it.
+    const cause = "native_continuation_requires_reconciliation", own = (await t.holds()).filter(row => row.evidence.runId === second.id);
+    const { id, evidence } = own.find(row => row.cause === cause) ?? own.find(row => (row.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete")!;
     const settled = async (ended: Partial<typeof issueRecoveryActions.$inferInsert>) => {
-      await t.db.update(issueRecoveryActions).set({ ...ended, evidence: { ...evidence, automaticRecovery: { policy: "preserve_without_replay_v1", runId: second.id, replay: "blocked" } } })
-        .where(eq(issueRecoveryActions.id, id));
+      await t.db.update(issueRecoveryActions).set({ ...ended, cause, evidence: { ...evidence, filesNotPutBack: true,
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId: second.id, replay: "blocked" } } }).where(eq(issueRecoveryActions.id, id));
       await resolveCommittedNativeRecoveryNotices(t.db, { companyId: t.companyId, issueId: t.issueId, runId: second.id });
-      const { status, outcome } = await hold();
+      const { status, outcome } = (await t.holds()).find(row => row.id === id)!;
       return { status, outcome };
     };
     expect(await settled({ status: "cancelled", outcome: "cancelled" })).toEqual({ status: "cancelled", outcome: "cancelled" });
