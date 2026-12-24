@@ -141,7 +141,10 @@ describeEmbeddedPostgres("a task's folder after the server made a copy of it", (
     });
     expect(await copies(), "one copy was made").toBe(1);
     expect.soft(last.status, await seen()).toBe("succeeded");
-    expect.soft(folder(last).workspaceId).not.toBe(folder(saved).workspaceId);
+    // The folder that may have changed is given up and kept aside. The task goes on from its last save in another box.
+    expect.soft(folder(last).providerLeaseId, "not the box of that folder").not.toBe(folder(saved).providerLeaseId);
+    expect.soft(await readFile(join(outside(last), "month.txt"), "utf8").catch(() => "missing"), "the file of the first turn").toBe("march 41");
+    expect.soft(last.nativeSessionId, await seen()).toBe(saved.nativeSessionId);
     expect(await t.heard(MAY)).toBe(1);
   }, 240_000);
 

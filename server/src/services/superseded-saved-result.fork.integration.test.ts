@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { matchesUnrecoveredFilesNotice, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
   environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, issueQuestionResponseDeliveries, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
@@ -25,6 +25,8 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "./question-response-delivery.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { retryMetRefusedConversation } from "./saved-conversation-refused.fork.js";
+import { saveNextRetryLeaves } from "./remote-workspace-snapshot-storage.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { canResumePreservedResultFinalization, resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -393,6 +395,28 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect((await folder()).metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({ runId: f.a, snapshotId })]);
   }, 60_000);
 
+  it.each(["person", "provider_limit_reset"] as const)("counts only a person's Retry when deciding to leave a save: %s", async source => {
+    const f = await seed({ task: true });
+    const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId: f.c, ...(source === "person" ? {} : { initiatedBy: source }) });
+    expect(request.accepted).toBe(true);
+    await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+    const [run] = await f.successors();
+    expect(run?.contextSnapshot?.taskRetryRequestId).toBe(request.requestId);
+    const wake = (await f.wakes()).find(w => w.id === request.requestId);
+    expect(wake?.payload?.taskRetry).toMatchObject({ generationId: request.requestId, ...(source === "person" ? {} : { initiatedBy: source }) });
+    // Same admitted start, two alternative failures: refusing the conversation, or failing to open the task's files.
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed", finishedAt: new Date(),
+      error: "Failed to acquire lease for environment fixture: native_harness_storage_hash_mismatch" }).where(eq(heartbeatRuns.id, run!.id));
+    expect.soft(await retryMetRefusedConversation(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      sourceRunId: run!.id })).toBe(source === "person");
+    await db.update(heartbeatRuns).set({ errorCode: "remote_workspace_restore_failed", error: "Store unavailable",
+      resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId } } }).where(eq(heartbeatRuns.id, run!.id));
+    const left = await saveNextRetryLeaves(db, { companyId: f.companyId, issueId: f.issueId,
+      workspaceId: f.workspaceId, snapshotId: f.source.snapshotId });
+    expect(left !== null).toBe(source === "person");
+  }, 120_000);
+
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
     "an overtaken save preserves the existing way out: %s", async situation => {
       const f = await seed({ missing: true });
@@ -412,7 +436,18 @@ describe("continuing a chat after its saved result was overtaken", () => {
         ...(situation === "owner stop" ? { workspaceOwnerRecovery: { state: "operator_required" } } : {})
       } }).where(eq(issueRecoveryActions.id, f.source.actionId));
       if (situation === "lost files") {
-        await f.retry();
+        // Probe with another connection at each actual store request, not with a timing threshold.
+        const storage = getStorageService(), head = storage.headObject.bind(storage);
+        const locked: boolean[] = [];
+        const spy = vi.spyOn(storage, "headObject").mockImplementation(async (...args) => {
+          const available = await db.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId))
+            .for("update", { skipLocked: true });
+          locked.push(!available.length);
+          return head(...args);
+        });
+        try { await f.retry(); } finally { spy.mockRestore(); }
+        expect(locked.length).toBeGreaterThan(0);
+        expect(locked).not.toContain(true);
         const runs = await f.successors();
         expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
         // The task's own saved folder holds nothing unsaved, so the Retry goes on there, and the person reads from where.

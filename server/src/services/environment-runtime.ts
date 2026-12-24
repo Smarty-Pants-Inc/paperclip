@@ -44,6 +44,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
+import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -2803,6 +2804,13 @@ function createSandboxEnvironmentDriver(
             savedConversationLost = await noSaveOpens();
             mayHoldOnlyCopy = !await seenDestroyed();
             if (mayHoldOnlyCopy) await giveUp();
+          }
+          // Fork: this start does without the conversation that could not be opened. The files are saved; the sandbox is kept.
+          if (!providerLease && replacementReason !== "resume_failed" && await goesOnWithoutConversation(db, input) && await reusableSandboxReplacementPlan({
+            db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId, executionWorkspaceId: input.executionWorkspaceId,
+            adapterType: input.adapterType, cause: null, unretiredOwnerRunId: unretiredOwner?.predecessorRunId }) === "keep") {
+            replacementPlan = "keep";
+            replacementReason = "resume_failed";
           }
           if (!providerLease && replacementReason !== "resume_failed") {
             // Fork: an expired reply is not authority to destroy the only

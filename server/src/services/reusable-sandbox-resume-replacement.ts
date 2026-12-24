@@ -8,6 +8,7 @@ import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js"
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
+import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -208,6 +209,9 @@ export async function reusableSandboxReplacementPlan(input: {
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
+  // Fork: this start goes on without the saved conversation, which nothing opens. It needs the saved files only. The sandbox can
+  // hold the only copy of that conversation: it is kept.
+  if (!input.unretiredOwnerRunId && await goesOnWithoutConversation(db, input)) return "keep";
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
   // Fork: the start reads the save itself, and waits for it. Until then this sandbox can hold the only copy.
   if (backup === "unread") return "keep";

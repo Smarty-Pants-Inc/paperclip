@@ -548,8 +548,9 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`));
       return null;
     };
-    // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart.
-    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" && source.errorCode === NATIVE_TURN_START_REFUSED) return asMessage();
+    // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart. Nor did one that ended because its saved folder was missing.
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed"
+      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error))) return asMessage();
     if (intent.strategy !== "fresh_isolated_workspace") {
       // The fresh-continuation fallback already fenced the source's workspace at
       // a new epoch (remote_epoch): the task continues in that same workspace,
