@@ -6,14 +6,25 @@ const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
 
 export const PROVIDER_POLICY_REFUSAL = "provider_policy_refusal";
 
+/** OpenAI's own sentence for a request it stopped. The Pi driver types a refusal by the same words. */
+const OPENAI_FLAG = /^\s*(?:Error: )?(?:cyber_policy: )?This content was flagged for possible cybersecurity risk\./;
+
+/**
+ * Fork: a driver from before OpenAI's flag had a type passes it on as any other error of the provider ("pi_provider_error"), without
+ * a code of its own. Such drivers stay in use beside a newer server, so the server gives the flag its type. Only a failed turn whose
+ * message begins with that sentence is one: the same words inside another error say nothing about this turn.
+ */
+export function typedPiFailure<T extends ProviderFailure | null | undefined>(failure: T): T {
+  return failure?.provider === "pi_rpc" && failure.phase === "turn" && failure.providerCode === undefined && OPENAI_FLAG.test(failure.message)
+    ? { ...failure, category: "invalid_request", providerCode: PROVIDER_POLICY_REFUSAL, retryability: "requires_action" } : failure;
+}
+
 /** Only the driver's typed turn refusal, not an ordinary invalid request or provider prose. */
-export function isPiPolicyRefusal(failure: ProviderFailure | null | undefined): boolean {
+export function isPiPolicyRefusal(untyped: ProviderFailure | null | undefined): boolean {
+  const failure = typedPiFailure(untyped);
   return failure?.provider === "pi_rpc" && failure.phase === "turn" && failure.providerCode === PROVIDER_POLICY_REFUSAL &&
     failure.category === "invalid_request" && failure.retryability === "requires_action";
 }
-
-/** OpenAI's own sentence for a request it stopped. The Pi driver types a refusal by the same words. */
-const OPENAI_FLAG = /^\s*(?:Error: )?(?:cyber_policy: )?This content was flagged for possible cybersecurity risk\./;
 
 /** OpenAI's flag is often a false alarm that the same model passes on the next try; other refusals repeat. */
 export function isOpenAiFlagRefusal(failure: ProviderFailure | null | undefined): boolean {
@@ -468,7 +479,7 @@ export function createNativeProviderFailureObservation(
     observe(event: PrpEvent) {
       if (event.sourceKind === "runner" && event.eventType === "turn.failed" && event.turnId
         && event.payload.status === "failed") {
-        const failure = readProviderFailure(record(event.payload.error).providerFailure);
+        const failure = typedPiFailure(readProviderFailure(record(event.payload.error).providerFailure));
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
         if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
           usageLimitFailure = failure;

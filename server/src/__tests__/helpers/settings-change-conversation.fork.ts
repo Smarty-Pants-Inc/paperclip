@@ -50,6 +50,8 @@ export function settingsChangeFixture() {
       losesSession?: boolean;
       /** The provider's own words when it refuses this turn's text before any output, typed as the Pi driver types it. */
       refuses?: (launch: Execution) => string | { words: string; category?: string; answeredBy?: string } | null;
+      /** The driver is one from before OpenAI's flag had a type: it passes a refusal on as any other error of the provider. */
+      olderDriver?: boolean;
       /** The model that really answers this launch, as the provider names it with its token counts. */
       answers?: (launch: Execution) => string | null;
       /** The model makes a call again although its message names it as finished. */
@@ -119,7 +121,9 @@ export function settingsChangeFixture() {
             if (refusal !== null) {
               turn = Promise.withResolvers<string>();
               if (gate.speaksFirst) yield event(seq++, "item.completed", { kind: "agentMessage", channel: "progress", text: gate.speaksFirst });
-              yield event(seq, "turn.failed", { status: "failed", error: { code: "provider_policy_refusal", message: refusal, providerFailure: {
+              yield event(seq, "turn.failed", { status: "failed", error: gate.olderDriver ? { code: "pi_provider_error", message: refusal, providerFailure: {
+                schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "unknown", message: refusal, retryability: "unknown" } }
+                : { code: "provider_policy_refusal", message: refusal, providerFailure: {
                 schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", message: refusal,
                 providerCode: "provider_policy_refusal", retryability: "requires_action" },
                 ...(refused && typeof refused === "object" ? { ...(refused.category ? { refusalCategory: refused.category } : {}), ...(refused.answeredBy ? { responseModel: refused.answeredBy } : {}) } : {}) } });

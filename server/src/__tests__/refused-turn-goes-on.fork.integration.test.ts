@@ -102,6 +102,37 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await expectOneConversation(t);
     }, 120_000);
 
+    it.each([["with a list, before any work", LIST, false], ["with a list, after some work", LIST, true], ["without a list", [], false]] as const)(
+      "an older driver passes the flag on without its type, %s: the same as with a newer one", async (_name, entries, worked) => {
+      const t = await begin(SOL, [SOL], entries);
+      t.gate.olderDriver = true;
+      if (worked) t.gate.speaksFirst = "I looked at the files.";
+      await t.run();
+      expect((await t.runs()).find(run => run.status === "failed")!.resultJson?.providerFailure).toMatchObject({ message: FLAGGED, category: "invalid_request",
+        providerCode: "provider_policy_refusal", retryability: "requires_action" });
+      if (!entries.length) return expectHeld(t, [SOL, SOL], /flagged for possible cybersecurity risk|refused the task's text/);
+      expect(models(t)).toEqual([SOL, SOL, ...(worked ? [SOL] : []), OPUS]);
+      await expectOneConversation(t);
+      expect(await lines(t)).toEqual([`OpenAI refused this text${worked ? " twice" : ""}. The work goes on with Claude Opus 5.5. The whole conversation goes along.`]);
+    }, 120_000);
+
+    it.each([["another error of the provider", "500 The server had an error while processing your request."],
+      ["another error that quotes the sentence", `400 Bad request: ${FLAGGED}`],
+      ["an error that only begins like it", "This content was flagged for review."]])("%s from an older driver is no refusal", async (_name, words) => {
+      const t = await begin(SOL, [SOL]);
+      t.gate.olderDriver = true;
+      t.gate.refuses = () => words;
+      await t.run();
+      const failed = (await t.runs()).filter(run => run.status === "failed");
+      expect(failed.length).toBeGreaterThan(0);
+      for (const run of failed) expect(run.resultJson).toMatchObject({ providerFailure: { category: "unknown", retryability: "unknown", message: words } });
+      expect(failed.some(run => (run.resultJson?.providerFailure as { providerCode?: string }).providerCode)).toBe(false);
+      expect(new Set(models(t))).toEqual(new Set([SOL]));
+      expect(await lines(t)).toEqual([]);
+      const [decision] = await t.db.select().from(statusDecisions).where(eq(statusDecisions.id, (await task(t)).lastStatusDecisionId!));
+      expect(decision!.reasonCode).not.toBe("provider_policy_refusal");
+    }, 120_000);
+
     it("the first flag before any work goes to the next model at once", async () => {
       const t = await begin(SOL, [SOL]);
       await t.run();
