@@ -1,6 +1,6 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
-import { chatActions, heartbeatRuns } from "@paperclipai/db";
+import { chatActions, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { type TestDb, describeEmbeddedPostgres, makeThread, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
@@ -41,8 +41,12 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
         const name = url.searchParams.get("check_name");
         const named = checks.filter((check) => !name || check.name === name);
         // GitHub's default, filter=latest, returns only the newest run of each name.
-        return Response.json({ check_runs: url.searchParams.get("filter") === "all" ? named
-          : named.filter((check) => !named.some((other) => other.name === check.name && other.id > check.id)) });
+        const listed = url.searchParams.get("filter") === "all" ? named
+          : named.filter((check) => !named.some((other) => other.name === check.name && other.id > check.id));
+        // GitHub answers one page at a time.
+        const size = Number(url.searchParams.get("per_page") ?? 30);
+        const start = (Number(url.searchParams.get("page") ?? 1) - 1) * size;
+        return Response.json({ total_count: listed.length, check_runs: listed.slice(start, start + size) });
       }
       writes.push(method);
       const body = JSON.parse(String(init!.body));
@@ -181,6 +185,27 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
     expect((await publications(f)).map((action) => action.status)).toEqual(["processed"]);
     expect(f.writes).toEqual(["PATCH", "PATCH"]);
     expect(f.checks).toEqual([expect.objectContaining({ id: 419, status: "completed" })]);
+  }, 25_000);
+
+  it.each([["reruns of five checks", 5], ["a hundred different checks", 100]] as const)(
+    "completes a renamed check in progress that is past the first page of %s", async (_runs, names) => {
+    const f = await repeatFixture();
+    await db.update(chatGitHubReviews).set({
+      policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Renamed Review"'::jsonb)`,
+    }).where(and(eq(chatGitHubReviews.companyId, f.companyId), eq(chatGitHubReviews.endpointId, f.endpoint.id)));
+    for (let id = 1000; id < 1100; id++)
+      f.checks.push({ id, name: `CI ${id % names}`, status: "completed", conclusion: "success", external_id: "",
+        app: { id: 1 }, html_url: `https://github.com/checks/${id}` });
+    f.checks.push({ id: 2000, name: "Original Review", status: "in_progress",
+      external_id: `${f.endpoint.id}:418:${f.head}`, app: { id: Number(f.endpoint.botExternalId) },
+      html_url: "https://github.com/checks/2000" });
+
+    const result = await f.service.execute(f.session, "submit_review", f.assessment, "complete-renamed-check");
+
+    expect(result).toMatchObject({ receipt: { checkUrl: "https://github.com/checks/2000" } });
+    expect(f.writes).toEqual(["PATCH"]);
+    expect(f.checks).toHaveLength(101);
+    expect(f.checks.at(-1)).toMatchObject({ id: 2000, status: "completed" });
   }, 25_000);
 
   it("completes a check in progress by PATCH, beside an earlier completed one", async () => {
