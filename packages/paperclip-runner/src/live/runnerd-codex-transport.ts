@@ -10885,7 +10885,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const waited = waits();
     this.#heldEventWaiters.notify();
     const progressAt = () => Math.max(this.#readAt, core?.committedEventProgressAt() ?? 0);
-    let seenAt = progressAt(), deadline = this.#waitNow() + timeoutMs;
+    let seenAt = waited ? progressAt() : 0, deadline = this.#waitNow() + timeoutMs;
     while (waits()) {
       this.#assertStartupOpen();
       this.#throwIfFailed();

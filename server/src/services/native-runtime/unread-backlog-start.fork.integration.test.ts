@@ -65,7 +65,7 @@ describeEmbeddedPostgres("a person's message whose turn was not started because 
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     /** What asks for a person: a card, a blocked task, or a Retry that only they can press. */
     const asksForSomebody = async () => {
-      const { canRetry, userAction } = await taskInterruptionPresentation(db, await task());
+      const { canRetry, userAction } = (await taskInterruptionPresentation(db, await task()))!;
       const { items } = await attentionService(db).list(companyId, { userId: owner, view: "all" });
       return { canRetry, userAction, blocked: (await task()).status === "blocked", cards: items.filter(item => item.subject.id === issueId || item.subject.metadata?.sourceIssueId === issueId).length };
     };

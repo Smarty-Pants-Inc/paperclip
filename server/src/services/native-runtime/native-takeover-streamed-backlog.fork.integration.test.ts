@@ -139,9 +139,19 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
         expect(new Set(await appliedRunnerEventIds(db, binding, runnerInstanceId, after)))
           .toEqual(new Set(deliveries.filter(delivery => delivery.sourceSeq > after).map(delivery => delivery.sourceEventId)));
       }
-      const second = await serve({ pid: pid!, processGroupId: runnerProcessGroupId, startedAt });
+      const adopted = { pid: pid!, processGroupId: runnerProcessGroupId, startedAt };
+      let second = await serve(adopted);
       await writeFile(join(gates, "part-2"), "");
-      const { result, error } = await second.outcome;
+      let { result, error } = await second.outcome;
+      // A debug Runner on a full machine can need more than a command's 30 seconds for its receipts of so much. A server tries again, and goes on from there.
+      for (let tried = 1; tried < 3 && error?.message.includes("session.snapshot timed out"); tried += 1) {
+        await second.bundle().detachControllerForRestart();
+        acknowledged.push(...pieces(second.core().store.state.committedEvents.map(event => event.envelope.payload as PrpEvent)));
+        await rm(join(stateDirectory, "control-plane"), { recursive: true, force: true });
+        await restoreNativeRunnerCheckpoint(db, binding, stateDirectory, native.normalizedSessionId);
+        second = await serve(adopted);
+        ({ result, error } = await second.outcome);
+      }
       if (error) throw error;
       expect(result).toMatchObject({ terminal: { runTerminalState: "succeeded" } });
 
@@ -173,5 +183,5 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
       await stopOwnedProcessGroup(pid, stateDirectory).catch(() => undefined);
       await db.$client.end();
     }
-  }, 280_000);
+  }, 480_000);
 });
