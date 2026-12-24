@@ -18182,6 +18182,18 @@ async function executePaperclipNativeSessionAttempt(
           return executionContext ? executionContext.wait(createExecutionBackend) : createExecutionBackend();
         });
       } catch (error) {
+        // Fork: the Runner that the last run left waiting in this kept sandbox is proven gone, and could not be started again to save what it
+        // holds. This run has done nothing yet. When that last turn is saved, the next start opens the save in another sandbox, as after any
+        // predecessor that can't be retired. Where that replacement would refuse, the start falls as before.
+        const goneRunner = remoteWarmRecovery && !remoteWarmRecovery.portableSourceTaskId ? readRemoteRunnerRecoveryError(error) : null;
+        if (goneRunner?.stage === "process_verification" && ["process_not_running", "process_generation_changed"].includes(goneRunner.reason)
+          && await (await import("./last-turn-opens-elsewhere.fork.js")).lastTurnOpensElsewhere(input.db, { companyId: input.execution.binding.companyId,
+            runId: input.execution.binding.runId, lastRunId: remoteWarmRecovery!.identity.runId })) {
+          const unproven = createRemoteWarmSessionUnprovenError(remoteWarmRecovery!, { cause: error });
+          // Something that isn't the Runner's may still be at work in there, with files that nothing else holds.
+          if (unproven instanceof NativePredecessorRetirementUnprovenError) unproven.keepSandbox = true;
+          throw unproven;
+        }
         if (!(error instanceof RemoteWarmRunnerSuspendedError) || !remoteWarmRecovery || remoteWarmRecovery.portableSourceTaskId) throw error;
         // The box, not the older server checkpoint, owns its lifecycle. It is
         // settled but no longer live-adoptable: use the ordinary no-owner

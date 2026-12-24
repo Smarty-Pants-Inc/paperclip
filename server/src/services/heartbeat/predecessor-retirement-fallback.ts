@@ -78,7 +78,8 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
                 and paid.status in ('current', 'superseded') and paid.created_at > ${environmentLeases.createdAt})`))
           .orderBy(sql`${mark}->>'recordedAt'`).limit(1) : [];
       const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
-        predecessorRunId: failure.predecessorRunId, recordedAt: first && Date.parse(first.at) < Date.parse(now) ? first.at : now };
+        predecessorRunId: failure.predecessorRunId, recordedAt: first && Date.parse(first.at) < Date.parse(now) ? first.at : now,
+        ...(retirement?.keepSandbox ? { keepSandbox: true as const } : {}) };
       await tx.update(environmentLeases).set({
         metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
         updatedAt: new Date(),
