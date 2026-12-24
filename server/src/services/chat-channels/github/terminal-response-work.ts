@@ -4,7 +4,7 @@ import { chatActions, chatConversations, chatDeliveries, chatEndpointLeases, cha
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
-import { githubResponseExecution } from "./response-execution.js";
+import { githubResponseExecution, takesUpSettledRequest } from "./response-execution.js";
 import { readGitHubResponseRuns, runRevisitsRequest, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
@@ -118,6 +118,9 @@ export function registerGitHubTerminalResponseWork(
   async function entry(row: Row, read: GitHubResponseRunRead): Promise<Entry | { parkable: boolean }> {
     try {
       const execution = await githubResponseExecution(db, { ...row, agentId: row.agentId!, deliveryId: row.deliveryId! }, read);
+      // The acknowledgement leaves a settled request alone unless a finished run
+      // takes it up, so without one (a queued run, say) it would stay due for ever.
+      if (row.result?.final === true && !takesUpSettledRequest(row.result, execution.runCreatedAt)) return { parkable: false };
       if (execution.continuationDeadline !== undefined) {
         const entry = pending(row);
         return { ...entry, dueAt: Math.max(entry.dueAt, execution.continuationDeadline) };

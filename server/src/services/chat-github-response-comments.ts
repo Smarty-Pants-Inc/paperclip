@@ -6,7 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
-import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, GITHUB_PAUSED_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
+import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, GITHUB_PAUSED_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice, mayHoldStatusNotice, takesUpSettledRequest } from "./chat-channels/github/response-execution.js";
 import { closedBeforeRun, FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
 import { reconcileClosedGitHubResponse } from "./chat-channels/github/closed-delivery.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
@@ -49,10 +49,6 @@ export const holdsPublishedResponse = (body: string | undefined) => !!body?.incl
  * reports on: a later run of the same request may replace it, never an answer. */
 const holdsStatusNotice = (body: string | undefined) => !!body?.includes("<!-- paperclip-response-state:final -->") &&
   !holdsPublishedResponse(body);
-/** Whether a stored final may be a status notice. Receipts saved before
- * `statusNotice` existed are decided from the provider comment. */
-const mayHoldStatusNotice = (result: Record<string, unknown> | null | undefined) =>
-  result?.final === true && result.statusNotice !== false;
 /** Failed revisits of one status-settled request before it stops revisiting. */
 const GITHUB_STATUS_REVISIT_MAX_ATTEMPTS = 3;
 
@@ -108,6 +104,13 @@ async function stageResponse(db: Db, source: Source) {
     throw forbidden("GitHub response binding changed");
   return response;
 }
+
+/** End the revisit of a settled request that writes no new notice: only a run
+ * created after this one takes the request up again. */
+const parkRevisit = (tx: Transaction, response: Pick<typeof chatActions.$inferSelect, "id" | "companyId" | "status" | "result">, runCreatedAt: Date) =>
+  tx.update(chatActions).set({ result: { ...response.result, revisitParkedAt: runCreatedAt.toISOString() }, updatedAt: new Date() })
+    .where(and(eq(chatActions.id, response.id), eq(chatActions.companyId, response.companyId),
+      eq(chatActions.status, response.status), sql`${chatActions.result}->>'final' = 'true'`));
 
 /** Check after writing the acknowledgement row, not before the provider call:
  * the recovery sweep may have settled the wake while the write was in flight. */
@@ -307,6 +310,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       let requestPaused = false;
       let preserveFinal = false;
       let pausedVersion: string | undefined;
+      /** The start of the later run that took up this settled request. */
+      let revisitedBy: Date | undefined;
       if (finalBody === undefined) {
         const existing = await stageResponse(db, source);
         const execution = await githubResponseExecution(db, {
@@ -328,21 +333,15 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         if (execution.presentationPending) return;
         // A status notice settles the request only for the run it reports on;
         // a later run of the same request settles it again, once per run.
-        const laterRun = mayHoldStatusNotice(existing.result) && !!execution.runCreatedAt &&
-          execution.runCreatedAt.getTime() > Date.parse(String(existing.result?.versionAt)) &&
-          !(execution.runCreatedAt.getTime() <= Date.parse(String(existing.result?.revisitParkedAt ?? "")));
+        const laterRun = takesUpSettledRequest(existing.result, execution.runCreatedAt);
+        revisitedBy = laterRun ? execution.runCreatedAt : undefined;
         if (isMainPullResponse(source) && execution.passiveResponseWait) {
           // Preserve the shared assessment when this exact run intentionally waits
           // without publishing. Retire only its request acknowledgement, or, for
           // a revisited status notice, park this run version without a write.
           await lease.commit(async tx => {
             await notifyChatResponseAvailability(tx, { companyId: source.endpoint.companyId, deliveryId });
-            if (laterRun) {
-              await tx.update(chatActions).set({ result: { ...existing.result, revisitParkedAt: execution.runCreatedAt!.toISOString() },
-                updatedAt: new Date() }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
-                eq(chatActions.status, existing.status), sql`${chatActions.result}->>'final' = 'true'`));
-              return;
-            }
+            if (revisitedBy) { await parkRevisit(tx, existing, revisitedBy); return; }
             await tx.update(chatActions).set({ status: "cancelled",
               result: { ...existing.result, final: true, code: "passive_response_wait" }, updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
@@ -438,8 +437,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         if (newer) {
           const existing = await stageResponse(db, source);
           // Before the sweep, a retry can still own the visible pause even if
-          // its POST receipt was lost. Recover it without publishing again.
-          const visible = requestPaused ? await findResponseComment(source, await repositoryApi()) : null;
+          // its POST receipt was lost. A settled request no longer owns it.
+          const visible = !revisitedBy && requestPaused ? await findResponseComment(source, await repositoryApi()) : null;
           if (visible && isRequestPause(source, visible)) {
             const receipt = { id: String(visible.id), url: visible.html_url };
             await assertCurrent();
@@ -452,7 +451,9 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
             return receipt;
           }
           await lease.commit(async tx => {
-            await tx.update(chatActions).set({
+            // A settled request needs no new notice, but its eyes receipt may still be there.
+            if (revisitedBy) await parkRevisit(tx, existing, revisitedBy);
+            else await tx.update(chatActions).set({
               status: "processed",
               result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
               updatedAt: new Date(),
@@ -470,7 +471,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
         const existing = await stageResponse(db, source);
         await lease.commit(async tx => {
-          await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
+          if (revisitedBy) await parkRevisit(tx, existing, revisitedBy);
+          else await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
             result: closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
           }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
           await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
