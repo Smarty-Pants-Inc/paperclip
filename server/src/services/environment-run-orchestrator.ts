@@ -20,7 +20,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  */
 
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
@@ -252,6 +252,10 @@ function formatProvisionFailureDetail(result: {
  * most one targeted stop-only attempt in a short fresh fence and makes it
  * outside, clipped to the one deadline. An older pending stop is left to the
  * sweep: the sandbox of the scope's last run is the one to resume.
+ * Fork: also when that run failed and its sandbox is kept for its files
+ * (`retain_on_failure`). Its sandbox isn't resumed, but the task's saved
+ * conversation opens in a new one only once that stop is confirmed. A kept
+ * sandbox counts for its own task only.
  */
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
 
@@ -273,7 +277,8 @@ async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
     .where(and(
       eq(environmentLeases.companyId, scope.companyId),
       eq(environmentLeases.environmentId, scope.environmentId),
-      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      or(eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+        scope.issueId ? and(eq(environmentLeases.leasePolicy, "retain_on_failure"), eq(environmentLeases.issueId, scope.issueId)) : undefined),
       ne(environmentLeases.heartbeatRunId, scope.heartbeatRunId),
       scope.executionWorkspaceId
         ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
