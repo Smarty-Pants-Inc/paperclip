@@ -519,14 +519,19 @@ async function tenOld() {
 }
 const daysLater = (day: number) => new Date(DUE.getTime() + (day * 1440 + 1) * MINUTE);
 
-it("reads the newest save once for ten old ones that fall due day after day, restarts included", async () => {
+it("reads the newest save once for ten old ones that fall due day after day, restarts included, and again after seven days", async () => {
   const { old, newest } = await tenOld(), saves = { newest, ...Object.fromEntries(old.map((saved, n) => [`old${n}`, saved])) };
-  const requests: string[] = [];
-  // Four servers one after the other, the last ones for several days.
-  for (const days of [[0], [1], [2, 3, 4], [5, 6, 7, 8, 9]]) requests.push(...await asked(saves, () => cleanUp("on", days.map(daysLater))));
+  const requests: string[] = [], reads: number[] = [];
+  // Five servers one after the other, some for several days.
+  for (const days of [[0], [1], [2, 3, 4], [5, 6], [7, 8, 9]]) {
+    const now = await asked(saves, () => cleanUp("on", days.map(daysLater)));
+    requests.push(...now); reads.push(now.filter(request => request === "GET newest").length);
+  }
   for (const saved of old) expect([(await row(saved)).status, await isStored(saved)]).toEqual(["deleted", false]);
   expect([(await row(newest)).status, await isStored(newest)]).toEqual(["committed", true]);
-  expect(requests.filter(request => request.startsWith("GET "))).toEqual(["GET newest"]);
+  // This store isn't Amazon's: one read is enough for seven days.
+  expect(reads).toEqual([1, 0, 0, 0, 1]);
+  expect(requests.filter(request => request.startsWith("GET "))).toEqual(["GET newest", "GET newest"]);
   // Nothing goes before that read, and the store is asked for the newest save's name before every deletion.
   expect(requests.indexOf("GET newest")).toBeLessThan(requests.findIndex(request => request.startsWith("DELETE")));
   let asksSinceDelete = 0;
@@ -545,6 +550,16 @@ it("reads the newest save again once the store shows another object for it, and 
   await damage(newest);
   expect((await days(3)).filter(request => request === "GET newest")).toHaveLength(1);
   expect(await Promise.all(old.slice(0, 5).map(isStored))).toEqual([false, false, false, true, true]);
+}, 120_000);
+
+it("reads the newest save again when its row names another object, although the bytes are the same", async () => {
+  const { newest } = await tenOld(), days = (...numbers: number[]) => asked({ newest }, () => cleanUp("on", numbers.map(daysLater)));
+  await days(0);
+  const moved = { ...newest, objectKey: newest.objectKey.replace(/[^/]+$/, `${randomUUID()}.pcws`) };
+  await put(moved, await stored(newest));
+  await db.update(snapshots).set({ objectKey: moved.objectKey }).where(eq(snapshots.id, newest.id));
+  expect((await days(1)).filter(request => request === "GET newest")).toHaveLength(1);
+  expect((await days(2)).filter(request => request === "GET newest")).toEqual([]);
 }, 120_000);
 
 it("deletes nothing when the newest save's record can't be opened any more, although it was read before", async () => {

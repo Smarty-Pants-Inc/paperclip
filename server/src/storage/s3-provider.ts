@@ -298,8 +298,11 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     }
   }
 
+  const host = config.endpoint ? new URL(config.endpoint).host : null;
+  const provider = !host || /(^|\.)amazonaws\.com(\.cn)?$/.test(host) ? "amazon" : `s3 ${host}`;
   return {
     id: "s3",
+    placeOf: objectKey => ({ provider, bucket, key: buildKey(prefix, objectKey) }),
     immutableObjectNamespace: config.endpoint ? createHash("sha256").update(JSON.stringify(["s3",
       new URL(config.endpoint).href, region, bucket, prefix, Boolean(config.forcePathStyle),
     ])).digest("hex") : undefined,

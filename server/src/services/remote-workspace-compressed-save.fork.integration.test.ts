@@ -715,8 +715,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await cleanUp(new Date(due + 75 * 60_000));
     expect(reads).toEqual([true]);
     await cleanUpWhenDue(older.id);
-    // The row keeps the proof of that restore, so a week later it is not made again.
-    expect(reads).toEqual([true]);
+    // The row keeps the proof of that restore for seven days, because this store is not Amazon. The older save falls due after them.
+    expect(reads).toEqual([true, true]);
     expect(await state(older)).toEqual(["deleted", false]);
     // The deletion ends the count of the earlier refusals.
     expect(await snapshot(replacement.id)).toEqual({ ...before, metadata: { ...before.metadata, fullRead: expect.objectContaining({ restores: true }) } });

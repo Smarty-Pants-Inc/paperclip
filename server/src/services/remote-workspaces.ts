@@ -708,7 +708,7 @@ export async function prepareRemoteWorkspace(input: {
             replaceRetiredRoot }));
           // Fork: this save was fetched and opened, so the cleanup of replaced saves need not fetch it again to prove that. Whether its
           // files also come back under a longer path is the cleanup's own question, for the saves for which it asks that.
-          if (fetchedObject) await recordFullRead(input.db, snapshot, { object: fetchedObject, restores: false });
+          if (fetchedObject) await recordFullRead(input.db, input.storage ?? getStorageService(), snapshot, { object: fetchedObject, restores: false });
         } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
         // Cancellation keeps its own handling, as do lookup refusals.

@@ -105,6 +105,7 @@ export interface StorageProvider {
   headObject(input: HeadObjectInput): Promise<HeadObjectResult>;
   deleteObject(input: DeleteObjectInput): Promise<void>;
 
+  placeOf?(objectKey: string): ObjectPlace;
   presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
   presignGetObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
 
@@ -145,7 +146,11 @@ export interface PutFileResult {
   stored?: PutObjectReceipt["stored"];
 }
 
+/** Where this store keeps an object. A sum or a version says something only about the object at one such place. */
+export type ObjectPlace = { /** "amazon", "s3 <host>" for any other store of that kind, or the provider's own id. */ provider: string; bucket: string | null; key: string };
+
 export interface StorageService {
+  placeOf?(objectKey: string): ObjectPlace;
   provider: StorageProviderId;
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;

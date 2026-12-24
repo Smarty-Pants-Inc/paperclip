@@ -443,7 +443,7 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
       const object = await storedObject(storage, save, signal);
       if (!object) throw new ReplacementMissing(save);
       // Fork: the row keeps the proof, so that a restart, another server or the next old save does not fetch it again.
-      if (![proved.get(key(save)), fullReadOf(save)].some(proof => proof?.object === object && (proof.restores || !restores))) {
+      if (![proved.get(key(save)), fullReadOf(storage, save, now())].some(proof => proof?.object === object && (proof.restores || !restores))) {
         throw new ProveFirst(save, object, restores);
       }
     },
@@ -481,7 +481,7 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
       await giveBack();
       proved.set(key(save), { object, restores, until: until() });
       // The name comes from the read itself, not from the question before it. A preview changes no row.
-      if (!preview) await recordFullRead(db, save, { object: read, restores });
+      if (!preview) await recordFullRead(db, storage, save, { object: read, restores }, now());
     },
     /** A deletion behind this replacement ends its count. A read alone does not: the store can still show another object. */
     async forgetRefusals(save: Snapshot) {
