@@ -117,6 +117,14 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     expect((await answered("And May?")).last.nativeSessionId).toBe(other.nativeSessionId);
   }, 300_000);
 
+  boxIt("an entry that no person wrote is no order, also when it says the same", async () => {
+    const { good, other } = await begunAnew();
+    expect(await order(good)).toMatchObject({ ready: true });
+    expect(await t.db.update(activityLog).set({ actorType: "plugin", actorId: "history-writer" }).where(and(eq(activityLog.entityId, t.issueId),
+      eq(activityLog.action, "issue.conversation_way_back_ordered"))).returning({ id: activityLog.id })).toHaveLength(1);
+    expect((await answered("And May?")).last.nativeSessionId).toBe(other.nativeSessionId);
+  }, 300_000);
+
   boxIt("goes back also when no new conversation has answered yet", async () => {
     const { good } = await fallen();
     expect(await order(good), "the sandbox of the fallen start is not put away yet").toEqual({ ready: false, reason: "still_ending" });

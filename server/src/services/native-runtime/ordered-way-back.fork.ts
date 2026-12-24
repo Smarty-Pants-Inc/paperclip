@@ -127,7 +127,9 @@ export async function takeUpWayBack(db: Db, input: Scope & { runId: string; pers
   const { companyId, issueId, agentId, runId, context, taskSession } = input;
   if (!taskSession || taskSession.taskKey !== issueId || context.forceFreshSession === true && !onlyAfterUnfinishedRun(context)) return null;
   const [order] = await db.select({ at: activityLog.createdAt, by: activityLog.actorId, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
-    eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, WAY_BACK_ORDERED))).orderBy(desc(activityLog.createdAt)).limit(1);
+    eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, WAY_BACK_ORDERED),
+    // Only a person orders it. Others write to the history too, for example a plugin.
+    eq(activityLog.actorType, "user"))).orderBy(desc(activityLog.createdAt)).limit(1);
   const { goodRunId, checkpointDigest, taskSessionId } = record(order?.details);
   if (!order || typeof goodRunId !== "string" || !isUuidLike(goodRunId) || taskSessionId !== taskSession.id) return null;
   // A turn that began after the order has settled in which conversation the task goes on. So have two starts that fell on the way back.
