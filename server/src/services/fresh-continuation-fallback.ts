@@ -829,8 +829,8 @@ async function fenceUnpublishedReplacement(tx: Db, run: typeof heartbeatRuns.$in
   return { workspaceId: workspace.id, abandonedEpoch: authority.epoch, epoch, snapshotId: null, fromRecipe: true };
 }
 
-/** Abandons the source run's remote workspace epoch when it still owns it. */
-async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
+/** Fork: the remote workspace epoch that this run prepared and still owns, with the place of its files. */
+export async function heldSourceEpoch(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson">) {
   const parsed = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace);
   if (!parsed.success || parsed.data.state !== "prepared") return null;
   const reference = parsed.data;
@@ -839,15 +839,23 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
   let authority;
   try { authority = readRemoteWorkspaceAuthority(workspace?.metadata); } catch { return null; }
   if (!authority?.location || authority.writerRunId !== run.id || authority.epoch !== reference.epoch) return null;
+  return { reference, authority, location: authority.location };
+}
+
+/** Abandons the source run's remote workspace epoch when it still owns it. */
+export async function fenceSourceWorkspace(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson">) {
+  const held = await heldSourceEpoch(tx, run);
+  if (!held) return null;
+  const { reference, authority } = held;
   try {
     const abandoned = await tx.transaction(savepoint => abandonUnverifiedRemoteWorkspaceEpoch(savepoint, {
       companyId: run.companyId, workspaceId: reference.workspaceId, runId: run.id, epoch: authority.epoch,
-      snapshotId: authority.snapshotId, location: authority.location! }));
+      snapshotId: authority.snapshotId, location: held.location }));
     return { workspaceId: reference.workspaceId, abandonedEpoch: authority.epoch, epoch: abandoned.authority.epoch,
       ...(abandoned.fromRecipe ? { fromRecipe: true } : {}),
       snapshotId: authority.snapshotId,
-      quarantine: { state: "retained_unapplied" as const, remoteCwd: authority.location.remoteCwd,
-        providerLeaseId: authority.location.providerLeaseId } };
+      quarantine: { state: "retained_unapplied" as const, remoteCwd: held.location.remoteCwd,
+        providerLeaseId: held.location.providerLeaseId } };
   } catch (error) {
     if (error instanceof Error && error.message === "remote_workspace_authority_changed") return null;
     throw error;

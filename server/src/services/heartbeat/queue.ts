@@ -1,5 +1,6 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { wakeOfNoUnknownAnswer } from "../answer-delivery-states.fork.js";
+import { lookAtOwnSave } from "../fresh-workspace-continuation.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
@@ -5724,6 +5725,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const reportDeferred = opts.onDeferredIssueWake;
       const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
 
+      // Fork: a Retry, or a message that waited, may go on from the task's last save. The store is asked now, not while the task is locked.
+      const savedFolder = opts.taskRetryRequestId || opts.queuedCommentRequestId
+        ? await lookAtOwnSave(db, { companyId: agent.companyId, issueId, retry: Boolean(opts.taskRetryRequestId) }) : undefined;
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
           companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
@@ -6498,7 +6502,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: savedResultAnswerId ? undefined : opts.queuedCommentRequestId,
             resumingSavedResultAnswer: Boolean(savedResultAnswerId),
             newConversation: opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true,
-            taskRetryRequestId: opts.taskRetryRequestId,
+            taskRetryRequestId: opts.taskRetryRequestId, savedFolder,
             ...(durableRequest?.resumeDeferred && !failedChatRetry ? { durableChatRequest: durableRequest } : {}),
             interactionPayload: payload,
             reconciliation: reconciledSourceRunId && reconciledRecoveryActionId ? {
@@ -7911,11 +7915,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
           if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
-              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
-              && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
-                companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                sourceRunId: personRetryQuestionSource.sourceRunId }))
-            delete enrichedContextSnapshot.forceFreshSession;
+              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true) {
+            const { chatRetryPerson, retryKeepsSession } = await import("../native-runtime/retry-keeps-session.js");
+            const source = { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: personRetryQuestionSource.sourceRunId };
+            // Fork: in a task with an outside chat only the person who is proven to have started the failed run goes on in the conversation.
+            const chatPerson = await chatRetryPerson(tx as unknown as Db, { ...source, person: personRetryQuestionSource.userId });
+            if (chatPerson === "another") enrichedContextSnapshot.retryForAnotherPerson = true;
+            if (chatPerson === "another" || chatPerson === "unproven") logger.info({ ...source,
+              reason: chatPerson === "another" ? "failed_run_started_by_another_person" : "failed_run_starter_not_proven" },
+              "Retry in a task with a connected chat begins a new conversation");
+            if (await retryKeepsSession(tx as unknown as Db, { ...source, adapterType: agent.adapterType, chatPerson }))
+              delete enrichedContextSnapshot.forceFreshSession;
+          }
 
           // Fork: nor does a message begin anew that came back after a start that left the conversation as it was. Asked again under the lock,
           // and only for the person that start acted for. Else it begins anew (crash-start-returned.fork.ts).

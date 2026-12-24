@@ -70,6 +70,7 @@ export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type Remot
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
 export { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceWriterById } from "./remote-workspace-unchanged-release.js";
+import { folderHoldsAbandonedFiles, type ConversationFolder } from "./kept-workspace-folder.fork.js";
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata" | "sourceIssueId" | "projectId" | "projectWorkspaceId">;
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -648,6 +649,8 @@ export async function prepareRemoteWorkspace(input: {
   deferInitialSave?: boolean;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
   buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
+  /** Fork: the saved conversation this start goes on in, and the folder name it belongs to. */
+  conversationFolder?: ConversationFolder | null;
 }) {
   const target = requireRemoteWorkspaceTarget(input.target);
   const initial = readRemoteWorkspaceAuthority(input.workspace.metadata);
@@ -678,8 +681,18 @@ export async function prepareRemoteWorkspace(input: {
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
-  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
-    publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  // Fork: the folder's name belongs to the conversation (kept-workspace-folder.fork.ts). In a sandbox that holds given-up
+  // files under that name it is never used again: this restore could replace them (`isRetiredOwnAllocation`).
+  const keptName = sameAllocation || migration ? null : input.conversationFolder?.directory ?? publishedWorkspaceDirectory(input.workspace, initial);
+  const nameRefused = keptName !== null && folderHoldsAbandonedFiles(input.workspace.metadata, input.lease.providerLeaseId, keptName);
+  // Fork: a woken sandbox can name the folder it last worked in as its own directory. A folder inside that one would sit among
+  // another conversation's files, under a path that no other sandbox has.
+  const home = target.remoteCwd.split("/.paperclip-workspaces/")[0]!;
+  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(home, ".paperclip-workspaces",
+    (nameRefused ? null : keptName) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  if (input.conversationFolder) logger.info({ runId: input.runId, workspaceId: input.workspace.id, epoch: initial.epoch,
+    sessionId: input.conversationFolder.sessionId, folder: sameAllocation ? "same" : migration ? "migrated" : keptName && !nameRefused ? "same_name" : "new",
+    reason: nameRefused ? "sandbox_holds_given_up_files" : input.conversationFolder.reason }, "Folder of a saved conversation");
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
@@ -760,7 +773,7 @@ export async function prepareRemoteWorkspace(input: {
             ? await withoutMissingSave(input, initial, saved, path.posix.basename(remoteRoot)).catch((failure: unknown) => { error = failure; return "no_answer" as const; }) : "as_before";
           if (typeof answer !== "string") return prepareRemoteWorkspace({ ...input, workspace: answer });
           if (answer !== "no_answer") {
-            const gone = new RemoteWorkspaceRestoreError(step, false, new Error(REMOTE_WORKSPACE_SAVE_MISSING));
+            const gone = new RemoteWorkspaceRestoreError(step, false, new Error(REMOTE_WORKSPACE_SAVE_MISSING), initial.snapshotId!);
             if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer === "many_at_once");
             throw gone;
           }
@@ -772,6 +785,7 @@ export async function prepareRemoteWorkspace(input: {
             step,
             false,
             Object.assign(new Error("remote_workspace_host_disk_full"), { cause: error, code: "ENOSPC" }),
+            initial.snapshotId,
           );
         }
         // A missing saved version cannot be fixed by retrying. Otherwise a retry
@@ -792,7 +806,7 @@ export async function prepareRemoteWorkspace(input: {
           retryable = Boolean(current && current.epoch === initial.epoch && current.writerRunId === input.runId
             && !current.dirty && current.snapshotId === initial.snapshotId);
         }
-        throw new RemoteWorkspaceRestoreError(step, retryable, error);
+        throw new RemoteWorkspaceRestoreError(step, retryable, error, initial.snapshotId);
       }
     } else {
       try {

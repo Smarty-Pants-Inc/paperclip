@@ -37,6 +37,11 @@ export const REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION =
   + "probably has a problem, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and "
   + "the task goes on with all its files. Press Retry only if you can't wait: the task then goes on from an older save, or in a new "
   + "folder if there is none, and the newest changes don't come back by themselves.";
+/** Fork: once starts could not open the save, the next Retry goes on without it (`saveNextRetryLeaves`). Said before the person presses.
+ * A message still tries them, which is no use when they are damaged. */
+export const remoteWorkspaceLeavesSaveNextAction = (savedAt: Date, canOpen: boolean) => `The files saved on ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium",
+  timeStyle: "short", hourCycle: "h23", timeZone: "UTC" }).format(savedAt)} UTC could not be put back into a sandbox, so no agent work started. `
+  + `Press Retry to continue without them, in a new conversation${canOpen ? ", or send a message to try them again" : ""}. That save is kept.`;
 
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
@@ -609,6 +614,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
+  /** Fork: in place of the usual sentence for this failure. */
+  nextAction?: string | null;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
   sourceRun: {
     id: string;
@@ -623,14 +630,17 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = input.sourceRun?.savedFilesMissing
-    ? { title: "Saved files are missing", nextAction: input.sourceRun.savedFilesMissing === "many_at_once" ? REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION : REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const missing = input.sourceRun?.savedFilesMissing;
+  const knownNotice = missing ? { title: "Saved files are missing", nextAction: missing === "many_at_once" ? REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION : REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION }
+    : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""] ?? (input.nextAction ? WORKSPACE_SCAN_NOTICES.remote_workspace_restore_failed : undefined);
+  // A store that doesn't have the files says so itself; any other start that could not open them brings its own sentence.
+  const scanNotice = knownNotice && input.nextAction && !missing ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
-  const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
+  const connectionFailure = failure && !input.nextAction && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
   const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),

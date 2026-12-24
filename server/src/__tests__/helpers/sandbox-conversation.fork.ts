@@ -67,22 +67,39 @@ const transcript = join(home, "session.jsonl");
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+// As the real driver keeps it: the last turn beside the session. A turn that was running died with its process.
+const turnFile = join(home, "turn.json"), stateFile = join(home, "provider.json");
+const lastTurn = () => existsSync(turnFile) ? JSON.parse(readFileSync(turnFile, "utf8")) : null;
+let running = null;
+if (existsSync(stateFile)) writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(readFileSync(stateFile, "utf8")), activeTurnId: null }));
 // Only the first turn of the whole task is held. The stand-in keeps its own count in the box, and would hold again in a new one.
 const modelArgs = existsSync(shared + "/hold-next") ? ["--hold-turn", "--held-output", "--held-output-count", "20"] : ${JSON.stringify(modelArgs)};
 const heldBefore = Boolean(modelArgs?.includes("--hold-first-durable-turn")) && existsSync(shared + "/held-turn");
 const holds = !heldBefore && Boolean(modelArgs?.some(arg => arg.startsWith("--hold-")));
 let folder, pieces = 0;
-const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", stateFile,
   ...(heldBefore ? null : modelArgs) ?? ["--terminal-result-file", shared + "/result.json"], "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
 let thread = lines()[0]?.id;
 // As Pi's driver does it: the turn that a person's Stop ends is a completed one, not an interrupted one.
 let personStopped = false;
-createInterface({ input: child.stdout }).on("line", line => {
-  const frame = JSON.parse(line);
+// A failing turn begins and then ends with the provider's error.
+let failing = null;
+createInterface({ input: child.stdout }).on("line", line => pass(JSON.parse(line)));
+const pass = frame => {
+  const turn = frame.params?.turn?.id ?? frame.params?.turnId;
+  if (frame.method === "turn/started") { running = turn; writeFileSync(turnFile, JSON.stringify({ id: turn, status: "inProgress", items: [] })); }
+  if (frame.method === "turn/completed") { running = null; writeFileSync(turnFile, JSON.stringify({ id: turn, status: "completed", items: [] })); }
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
+  if (failing && frame.method === "item/tool/call") {
+    const message = failing;
+    failing = null;
+    pass({ method: "turn/completed", params: { threadId: frame.params.threadId, turn: { id: running, items: [], status: "failed",
+      error: { code: "provider_error", message } } } });
+    return;
+  }
   const give = sent => process.stdout.write(JSON.stringify(sent).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
   give(frame);
   // A held turn has said something and used a tool, both to the end, before it is held.
@@ -92,7 +109,7 @@ createInterface({ input: child.stdout }).on("line", line => {
     for (const [method, more] of [["item/started", { status: "inProgress" }], ["item/completed", { status: "completed", aggregatedOutput: "Written before the Stop.", exitCode: 0 }]])
       give({ method, params: { threadId: frame.params.threadId, turnId: frame.params.turnId, item: { ...item, ...more } } });
   }
-});
+};
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "thread/start") {
@@ -111,6 +128,13 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   }
   if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
+  if (method === "thread/read") {
+    let last = lastTurn();
+    if (last?.status === "inProgress" && last.id !== running) last = { ...last, status: "failed", error: { code: "provider_turn_lost_on_restore",
+      recoverable: true, message: "The previous Pi turn was lost when its process stopped." } };
+    process.stdout.write(JSON.stringify({ id, result: { thread: { id: thread, turns: last ? [last] : [] } } }) + "\\n");
+    return;
+  }
   folder = params?.cwd ?? folder;
   if (method === "turn/start") {
     // A held turn leaves a file in the task's folder; each turn notes what it finds there.
@@ -122,6 +146,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before, files, folder });
+    if (existsSync(shared + "/fail-next-turn")) {
+      const [message, ...left] = JSON.parse(readFileSync(shared + "/fail-next-turn", "utf8"));
+      if (left.length) writeFileSync(shared + "/fail-next-turn", JSON.stringify(left)); else rmSync(shared + "/fail-next-turn");
+      failing = message;
+    }
     if (existsSync(shared + "/fail-next")) {
       // The model's provider declines the request after some words: its typed answer ends the turn.
       rmSync(shared + "/fail-next");
@@ -327,11 +356,13 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
     if (method === "environmentAcquireLease") {
+      if (refuseBoxes) throw new Error("Boat has no free box");
       const providerLeaseId = randomUUID();
       boxes.set(providerLeaseId, await startBox(join(root, `b-${providerLeaseId.slice(0, 8)}`), tls));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
+      if (refuseBoxes) throw new Error("Boat has no free box");
       asleep.delete(id);
       if (stops.some(stop => stop.box === id && stop.at > Date.parse(restarted.get(id) ?? "1970-01-01"))) restarted.set(id, new Date().toISOString());
       // A sandbox can go on where it stood: a tool of the agent, which keeps the folder of its conversation in its environment, lives on.
@@ -341,14 +372,15 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: params.requestedCwd ?? HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
     if (method === "environmentReleaseLease") return undefined;
+    // As the real provider answers: a box that is gone is "destroyed", also when it is asked to stop.
     if (method === "environmentStopLease") {
       boxes.get(id)?.halt();
-      stops.push({ box: id, at: Date.now() });
-      return { state: "stopped", providerLeaseId: id };
+      if (boxes.has(id)) stops.push({ box: id, at: Date.now() });
+      return { state: boxes.has(id) ? "stopped" : "destroyed", providerLeaseId: id };
     }
     if (method === "environmentInspectLease" && Date.now() < filesLoadUntil) askedForFiles++;
     if (method === "environmentInspectLease") return boxes.has(id) ? { state: asleep.has(id) ? "stopped" : "active", providerLeaseId: id, files: Date.now() < filesLoadUntil ? "loading" : "whole",
-      ...(namesRestarts && restarted.has(id) ? { lastReboot: { at: restarted.get(id), reason: "resume", observedAt: new Date().toISOString() } } : {}) } : { state: "absent", providerLeaseId: id };
+      ...(namesRestarts && restarted.has(id) ? { lastReboot: { at: restarted.get(id), reason: "resume", observedAt: new Date().toISOString() } } : {}) } : { state: "destroyed", providerLeaseId: id };
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);
@@ -448,6 +480,12 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     async loseBox() {
       for (const [id, box] of boxes) { boxes.delete(id); await box.stop(); }
     },
+    /** The next turns begin, and each ends with one of these errors of its provider. */
+    failNextTurns: (...messages: string[]) => writeFile(join(shared, "fail-next-turn"), JSON.stringify(messages)),
+    /** The provider gives no box, new or kept, until told otherwise. */
+    refuseBoxes: (refused: boolean) => { refuseBoxes = refused; },
+    /** The next start stands still where it is about to put the old Runner state aside, until this ends. */
+    atNextMove: (held: () => Promise<void>) => { nextMove = held; },
     /** While it is true, the task's files can't be fetched from a sandbox. A conversation still can. */
     refuseDownloads: (yes: boolean) => { filesRefused = yes; },
     /** The next turn fails after some words. */

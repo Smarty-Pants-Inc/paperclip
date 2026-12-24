@@ -13,6 +13,8 @@ export type Controller = {
   wake(): Promise<Run>;
   /** The task's owner says it, or this other person. */
   say(words: string, by?: string): Promise<Run>;
+  /** People write in the app, one right after the other. */
+  sayAll(messages: { words: string; by: string }[]): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
   /** The person's Stop of the run at work. */
@@ -27,9 +29,15 @@ export type Controller = {
   serve(): Promise<string>;
   /** The person's own Reset of the saved conversation. */
   reset(): Promise<void>;
+  /** The task gets a Telegram chat of its own, where this account writes, or somebody without one. */
+  openChat(sender: string | null): Promise<void>;
+  /** The person writes in that chat. */
+  write(words: string): Promise<Run>;
+  /** Somebody presses the task's Retry, as the board's own route does. */
+  pressRetry(by: string): Promise<Run>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
-type Port = { send?(message: Message, sent?: (error: Error | null) => void): unknown; on(event: "message", listener: (message: any) => void): unknown };
+type Port = { connected?: boolean; send?(message: Message, sent?: (error: Error | null) => void): unknown; on(event: "message", listener: (message: any) => void): unknown };
 
 /** Calls in both directions between the two processes. */
 export function channel(port: Port, handle: (name: string, args: any[]) => Promise<unknown>) {
@@ -39,7 +47,7 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
       const answer = await handle(message.name, message.args).then(result => ({ result }),
         error => ({ error: redactSensitiveText(error instanceof Error ? error.message : String(error)) }));
       // A test can end a server in the middle of its work. Nobody hears the answer then.
-      port.send!({ id: message.id, args: [], ...answer }, () => undefined);
+      if (port.connected) port.send!({ id: message.id, args: [], ...answer }, () => undefined);
       return;
     }
     const { resolve, reject } = asked.get(message.id)!;
@@ -73,6 +81,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
     }) } as unknown as PluginWorkerManager;
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
+  let chat: Awaited<ReturnType<typeof import("./sandbox-chat.fork.js").sandboxChat>> | undefined;
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
@@ -80,23 +89,27 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       eq(heartbeatRuns.agentId, agentId))).orderBy(asc(heartbeatRuns.createdAt))).at(-1)!;
     return { id, status, errorCode };
   };
+  const said = async (messages: { words: string; by: string }[]) => {
+    // The person's words reopen the finished task, as the board's own route does.
+    await db.update(issues).set({ status: "in_progress", completedAt: null })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    for (const { words, by } of messages) {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: by, body: words }).returning();
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: by, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    }
+    return settled();
+  };
   return {
     async wake() {
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
         contextSnapshot: { issueId, taskId: issueId } });
       return settled();
     },
-    async say(words, by) {
-      const author = by ?? owner;
-      // The person's words reopen the finished task, as the board's own route does.
-      await db.update(issues).set({ status: "in_progress", completedAt: null })
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: author, body: words }).returning();
-      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: author, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
-      return settled();
-    },
+    say: (words, by) => said([{ words, by: by ?? owner }]),
+    sayAll: messages => said(messages),
     async retry() {
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
@@ -189,6 +202,26 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const server = createServer(app);
       await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
       return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    },
+    async openChat(sender) {
+      chat = await (await import("./sandbox-chat.fork.js")).sandboxChat(db, { wakeup: heartbeat.wakeup, cancelRun: heartbeat.cancelRun } as never, ids, sender);
+    },
+    async write(words) {
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      await chat!.write(words);
+      return settled();
+    },
+    async pressRetry(by) {
+      const { requestTaskRetry, reconcileTaskChatRetryReceipts } = await import("../../services/task-retry.js");
+      const receipt = await requestTaskRetry({ db, companyId, issueId, observedRunId: (await settled()).id, idempotencyKey: randomUUID(),
+        actorId: by, actorSource: "session", prepareChatRetry: chat?.service.prepareFailedChatRunRetry });
+      const action = "chatActionId" in receipt ? receipt.chatActionId : undefined;
+      const waiting = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
+      if (waiting) await heartbeat.retryScheduledRetryNow({ issueId, actor: { actorType: "user", actorId: by } });
+      if (action) await chat!.service.processFailedChatRunRetry(action); else await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+      const run = await settled();
+      if (action) await reconcileTaskChatRetryReceipts(db);
+      return run;
     },
   };
 }

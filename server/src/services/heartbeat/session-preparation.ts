@@ -568,7 +568,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: what the person is told in the "New session" line. Without one the line names no reason, as before.
   const personResetReason = keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
     wake: { forceFresh: context.forceFreshSession === true,
-      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
+      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged,
+      otherPersonRetry: context.retryForAnotherPerson === true }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
     modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null),
   }) : null;

@@ -54,8 +54,15 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   };
   const kept = [...prior.filter(receipt => !sameRoot(receipt)), abandoned];
   const releasedHistory = kept.filter(receipt => !held(receipt)).slice(-20);
+  // Fork: an older released receipt keeps only its sandbox and folder. Without them the folder's name could be used again there.
+  const place = (receipt: unknown) => (receipt as { location?: { providerLeaseId?: unknown; remoteCwd?: unknown } } | null)?.location;
+  const olderPlaces = new Map(kept.filter(receipt => !held(receipt) && !releasedHistory.includes(receipt) && place(receipt)).map(receipt => {
+    const { providerLeaseId, remoteCwd } = place(receipt)!;
+    return [JSON.stringify([providerLeaseId, remoteCwd]), { schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA,
+      released: (receipt as { released?: unknown }).released, location: { providerLeaseId, remoteCwd } }];
+  }));
   const metadata: Record<string, unknown> = { ...workspace.metadata, remoteWorkspace: next,
-    remoteWorkspaceAbandonedEpochs: kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt)) };
+    remoteWorkspaceAbandonedEpochs: [...olderPlaces.values(), ...kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt))] };
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
   await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
@@ -26,6 +26,7 @@ import { createRunStartHandover, registerRunStartHandover } from "../run-start-h
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
@@ -154,6 +155,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
+    // The clock moves by an hour below. A save under way ends before that, as it does within seconds in truth.
+    await expect.poll(async () => (await t.holds()).some(hold => readSystemRecovery(hold.evidence)?.state === "running"), { timeout: 30_000 }).toBe(false);
     if (due) {
       // Read what another server would pick up before advancing to that deadline.
       await settleUnrecoverableExecutions(t.db, new Date());
@@ -504,9 +507,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const file = shape === "upload and card" || chat;
     // Keep the unverified folder cases too: a Retry of that exact unchanged start still owes the same session.
     t.provider.reopenRecordedFolder = !shape.endsWith("Retry") && !shape.includes("unverified folder");
-    if (file) await t.writeMonthOnNextTurn();
+    const racing = shape.endsWith("may begin anew");
+    if (file || racing) await t.writeMonthOnNextTurn();
     const first = await firstTurn(chat);
-    if (file) expect(await readFile(wordPath(first), "utf8")).toBe("March");
+    if (file || racing) expect(await readFile(wordPath(first), "utf8")).toBe("March");
     const earlierCrash = shape.includes("earlier crash");
     // History before the failed upload: the earlier thread/resume crash did not publish a new writer.
     // It is not a proved unused start, so a full Retry-chain check would refuse the owner's plain comment.
@@ -566,7 +570,6 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
     const copied = shape === "upload with unverified folder copied first, without input";
-    const racing = shape.endsWith("may begin anew");
     const retry = racing || shape.endsWith("Retry");
     if (readFailed) {
       expect(failed.error).toContain("provider_state_unreadable");
@@ -688,9 +691,16 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(notices).toHaveLength(1);
       expect(notices[0]!.body).toContain(unavailable ? "last turn couldn't be saved" : "New session");
     } else await expectSameConversation(first);
+    if (racing && completed.nativeSessionId === first.nativeSessionId) expect(await readFile(wordPath(completed), "utf8"), "the files of the turn before").toBe("March");
     if (!readFailed) {
       expect(t.boxes.has(box!)).toBe(true);
-      expect(t.boxes.size).toBe(shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId ? 1 : 2);
+      // A start that is proven unused leaves the box as it was: the same one goes on. Once that start's files were read out of the box and
+      // saved, the box stays put away, and the task goes on in a second one. When Retry is pressed during that, either can come first, and
+      // a save can also have found nothing new and be the one before: then the same box can go on as well.
+      const [saved] = await t.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(eq(workspaceOperations.companyId, t.companyId),
+        eq(workspaceOperations.heartbeatRunId, failed.id), eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"))).limit(1);
+      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId;
+      expect(sameBox && racing && saved ? [1, 2] : [sameBox ? 1 : 2], saved ? "after a save" : "without a save").toContain(t.boxes.size);
     }
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
