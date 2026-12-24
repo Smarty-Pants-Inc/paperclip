@@ -31,7 +31,14 @@ export async function handedOverMessageIds(db: Db, input: { issueId: string; age
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, issues.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).where(and(
     eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId), eq(agentWakeupRequests.status, "cancelled"),
     inArray(agentWakeupRequests.error, [HANDED_OVER, RUN_RELEASED, ENDED_FOR_HAND_OVER]), eq(agentWakeupRequests.requestedByActorType, "user"),
-    eq(agentWakeupRequests.requestedByActorId, input.personId)));
+    eq(agentWakeupRequests.requestedByActorId, input.personId),
+    // The person's next request takes them along. If an agent has begun on a later one without them, they were left behind before this
+    // existed. The work went on since then: an old instruction must not come as a new one.
+    sql`not exists (select 1 from ${agentWakeupRequests} later join ${heartbeatRuns} begun on begun.id = later.run_id
+      where later.company_id = ${agentWakeupRequests.companyId} and later.payload->>'issueId' = ${input.issueId}
+        and later.requested_by_actor_type = 'user' and later.requested_by_actor_id = ${input.personId}
+        and later.reason in (${sql.join(PERSON_TASK_WAKES.map(reason => sql`${reason}`), sql`, `)})
+        and later.requested_at > ${agentWakeupRequests.finishedAt} and begun.started_at > later.requested_at)`));
   const waited = [...new Set(requests.flatMap(request => queuedCommentIdsFromWakePayload(request.payload)))];
   if (!waited.length) return [];
   const companyId = requests[0]!.companyId;

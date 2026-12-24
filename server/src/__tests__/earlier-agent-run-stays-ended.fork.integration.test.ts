@@ -245,6 +245,23 @@ describe("a queued run of the agent that had the task before", () => {
     expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual([[3, "Please add April."]]);
   }, 120_000);
 
+  // A server without this rule cancelled the message and went on. The person has asked for other things since.
+  it("a message that was left behind before isn't told as a new one after later work", async () => {
+    const f = await fixture();
+    await f.write(f.first, "Use the old price list.");
+    await f.give({ assigneeAgentId: f.second, assigneeUserId: null });
+    const requestedAt = new Date(Date.now() + 10), startedAt = new Date(Date.now() + 20);
+    const about = { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_assigned" };
+    const [later] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.second, issueId: f.issueId, status: "succeeded", invocationSource: "assignment",
+      startedAt, finishedAt: startedAt, contextSnapshot: about }).returning();
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.second, source: "assignment", reason: "issue_assigned", status: "completed", runId: later!.id,
+      requestedByActorType: "user", requestedByActorId: userId, requestedAt, finishedAt: startedAt, payload: { issueId: f.issueId, _paperclipWakeContext: about } });
+    await f.write(f.second, "Thank you. Now add May.");
+    await f.free();
+    await f.free();
+    expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual([[2, "Thank you. Now add May."]]);
+  }, 120_000);
+
   it("a message of somebody else, a withdrawn one and one that was answered don't go along", async () => {
     const f = await fixture();
     await f.write(f.first, "Already answered.");
