@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { assertPlacesOpen } from "./new-private-root.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -121,6 +122,10 @@ async function prevalidateChannelPostItem(
       item.actor,
     );
   }
+  // Before a missing channel is made for this post, so a refused post leaves none behind.
+  await assertPlacesOpen(tx, companyId, {
+    projectIds: [explicitProjectId === undefined ? existingChannel?.defaultProjectId : explicitProjectId],
+  });
 
   const assigneeAgentId = await resolveAssigneeAgent(tx, companyId, {
     assigneeAgentId: item.assigneeAgentIdInput,
