@@ -55,7 +55,7 @@ exec ${real} "$@"
     catch (error) { const e = error as { code: number; stdout: string; stderr: string }; return { ...base, exitCode: e.code, stdout: e.stdout, stderr: e.stderr }; }
   });
   const verifyUploaded = vi.fn(async () => {});
-  const upload = (extra: { signal?: AbortSignal } = {}) => uploadVerifiedProviderPack({ root: pack, sourceDigest: digest, expectedDigest: digest, runner: { syncIn, execute }, cwd: root,
+  const upload = (extra: { signal?: AbortSignal; replacementLimitMs?: number } = {}) => uploadVerifiedProviderPack({ root: pack, sourceDigest: digest, expectedDigest: digest, runner: { syncIn, execute }, cwd: root,
     targetPath, reuseRoots: [], verifyDirectory: () => {}, stageDirectory: async () => { throw Error("directory_was_uploaded"); }, verifyUploaded, ...extra });
   const tars = async () => (await fs.readFile(count, "utf8")).split("\n").length - 1;
   return { root, targetPath, syncIn, execute, verifyUploaded, upload, tars };
@@ -75,6 +75,15 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(warn).toHaveBeenCalledOnce();
   });
 
+  it.each(["v1", "v2"] as const)("may take as long as the caller says for the delete and for the unpacking, and two minutes otherwise (%s)", async version => {
+    for (const replacementLimitMs of [undefined, 300_000]) {
+      const box = await sandbox(version, 0);
+      await box.upload({ replacementLimitMs });
+      const limits = (words: string) => box.execute.mock.calls.filter(([order]) => order.args?.[1]?.includes(words)).map(([order]) => order.timeoutMs);
+      expect([limits(`rm -rf -- '${box.targetPath}'`), limits(" -xf ")]).toEqual([[replacementLimitMs ?? 120_000], [replacementLimitMs ?? 120_000]]);
+    }
+  });
+
   it("ends the run with the same stored text after three tries", async () => {
     const box = await sandbox("v1", 9);
     await expect(box.upload()).rejects.toThrow(new Error(FAILED));
@@ -83,10 +92,11 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(box.verifyUploaded).not.toHaveBeenCalled();
   });
 
-  // The command that deletes the target fails after the first unpacking has failed: the second one, or those named.
-  const failingDeletes = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number, failing = [2]) => {
+  // The command that deletes the target fails once, after the first unpacking has failed. Two such failures, with a real rm:
+  // pack-delete-after-unpacking.fork.integration.test.ts.
+  const failingDeletes = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number) => {
     const real = box.execute.getMockImplementation()!; let deletes = 0;
-    box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && failing.includes(++deletes)
+    box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && ++deletes === 2
       ? { exitCode, signal: null, pid: null, startedAt: null, timedOut: false, stdout: "", stderr: "rm: cannot remove 'provider-pack': Directory not empty" }
       : real(input));
     return () => deletes;
@@ -104,12 +114,6 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     // The failure that goes out is tar's: the server takes a failed delete as final, and no later run would start by itself.
     await expect(box.upload()).rejects.toThrow(new Error(FAILED));
     expect([deletes(), await box.tars(), waited]).toEqual([2, 1, [PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]]);
-  });
-
-  it("two deletes that rm reports as failed after such a try end the run with tar's failure", async () => {
-    const box = await sandbox("v1", 1), deletes = failingDeletes(box, 1, [2, 3]);
-    await expect(box.upload()).rejects.toThrow(new Error(FAILED));
-    expect([deletes(), await box.tars(), waited]).toEqual([3, 1, [...PROVIDER_PACK_EXTRACTION_PAUSES_MS]]);
   });
 
   it("logs numbers and tar's one known sentence, never the sandbox's own words", async () => {

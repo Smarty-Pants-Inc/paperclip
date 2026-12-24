@@ -100,7 +100,8 @@ describeEmbeddedPostgres("a message that a failed start saved", () => {
   /** The act starts a turn. The server adds waiting messages to it oldest first, so what it had to add is there before LATER. */
   async function works(act: () => Promise<unknown>, userId = t.owner) {
     const turns = (await t.turns()).length, additions = (await given(LATER)).filter(event => event === "steer").length;
-    letAnswer = await t.holdAnswer();
+    await t.hold("answer");
+    letAnswer = () => t.release("answer");
     await act();
     await expect.poll(async () => {
       await t.heartbeat.resumeQueuedRuns();
