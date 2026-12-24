@@ -1,11 +1,12 @@
-import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
+import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-delivery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
@@ -131,6 +132,42 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
   return true;
+}
+
+/** Fork: when a person last pressed Stop on this run, however the run then ended. A Stop during the end of a run can leave only this mark, without
+ * a cancellation (see recordedUserStop). The mark keeps the first press, so the presses themselves are read; one that missed does not count.
+ * A press without a readable time stops every message: null means no Stop, NaN means an unknown time. */
+export function personStopPressedAt(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "resultJson">): number | null {
+  const presses = effectivePersonStopPresses(run).map(press => Date.parse(press.pressedAt));
+  if (presses.length) return Math.max(...presses);
+  const mark = parseObject(run.resultJson?.personStop);
+  return personStopOutcome(run.resultJson) && parseObject(mark.interrupt).state !== "no_turn" ? Date.parse(String(mark.requestedAt ?? "")) : null;
+}
+
+/** Fork: no hold of this run was ended with "blocked", nor any hold of the task since the message. The server's own evidence of a blocked
+ * recovery can be absent then: a person decided it. Takes SQL for the company, the task, the run (as text) and the message's time. */
+export function noBlockedDecisionSql(input: { companyId: SQLWrapper | string; issueId: SQLWrapper | string; runId: SQLWrapper | string; messageAt: SQLWrapper }) {
+  return sql`not exists (select 1 from issue_recovery_actions decided where decided.company_id = ${input.companyId} and decided.source_issue_id = ${input.issueId}
+    and decided.status = 'resolved' and decided.outcome = 'blocked'
+    and (coalesce(decided.evidence->>'runId', decided.evidence->>'sourceRunId') = ${input.runId} or decided.resolved_at >= ${input.messageAt}))`;
+}
+
+/** Fork: this run's hold ended with its work restored, so a message that waited behind the run may start by itself: it came after a Stop, if
+ * a person pressed one, and nobody has decided "blocked". The Stop is read here: the run that the caller holds can be a shortened row without it. */
+export async function messageMayFollowSettledHold(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "resultJson">,
+  issueId: string, commentId: string): Promise<boolean> {
+  if (run.status === "cancelled" || recordedUserStop(run)) return false;
+  const stopMarks = sql.join(["personStop", "personStopHeld", "personStopPresses", "personStopAttempts"].map(key => sql`${key}::text, ${heartbeatRuns.resultJson}->${key}`), sql`, `);
+  const [found] = await db.select({ at: issueComments.createdAt, stop: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${stopMarks}))` })
+    .from(issueRecoveryActions).innerJoin(issueComments, and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
+    .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${run.id}`,
+      eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+      noBlockedDecisionSql({ companyId: run.companyId, issueId, runId: run.id, messageAt: issueComments.createdAt }))).limit(1);
+  const pressedAt = found ? personStopPressedAt({ id: run.id, resultJson: found.stop }) : null;
+  return Boolean(found && (pressedAt === null || found.at.getTime() > pressedAt));
 }
 
 // Fork: an owner reply can supersede a hand-back, not a later Stop or completion.
