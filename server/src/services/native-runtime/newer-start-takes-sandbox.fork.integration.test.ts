@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, vi } from "vitest";
-import { environmentLeases, heartbeatRunEvents, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, heartbeatRunEvents, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { joinServers } from "../../__tests__/helpers/one-of-several-servers.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -90,7 +90,15 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
       expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
       expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
       await expect.poll(async () => (await saves(second!.id)).length, { timeout: 60_000 }).toBe(1);
-      expect(await stampOf(second!.id)).toEqual([second!.nativeSessionId]);
+      // The sandbox's lease names a save just after the save is there.
+      await expect.poll(() => stampOf(second!.id), { timeout: 60_000 }).toEqual([second!.nativeSessionId]);
+      // So does the task: a late save of the old conversation doesn't bring it back, and the next message goes on in the new one.
+      const [saved] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+      expect([saved!.sessionParamsJson?.sessionId, saved!.lastRunId]).toEqual([second!.nativeSessionId, second!.id]);
+      await t.say("Can you look at April as well?");
+      const third = (await t.drain()).at(-1)!;
+      expect([third.status, third.nativeSessionId], third.error ?? "next message").toEqual(["succeeded", second!.nativeSessionId]);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0, 1]);
     }, 300_000);
 
     boxIt("doesn't change what happens without it: a warm Runner that ends by itself is started again, and the next message goes on", async () => {
@@ -99,6 +107,8 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
       await t.pluginWorkerManager.call("", "environmentExecute", { providerLeaseId: [...t.boxes.keys()][0], command: "sh",
         args: ["-c", 'kill -9 "$(find /box -name runner-process.identity -exec sed -n 2p {} +)"'] } as never);
       await expect.poll(() => launchesOf(first), { timeout: 60_000 }).toBe(2);
+      // The next message comes when the new Runner has signed in, not in the middle of its start.
+      await new Promise(resolve => setTimeout(resolve, 5_000));
       expect(await closed(first.id)).toBe(false);
       await t.say("Can you look at April as well?", {}, other.wakeup);
       expect((await t.runs()).map(run => [run.status, run.nativeSessionId])).toEqual([["succeeded", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
