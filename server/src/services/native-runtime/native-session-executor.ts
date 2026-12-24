@@ -1,4 +1,4 @@
-import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
+import { appliedRunnerEventIds, recordedRunnerTurnItemIds, recordRunnerJournalGap, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
@@ -24970,6 +24970,9 @@ async function createRunnerdBackendWithinSessionClaim(
   // cannot, after the ACK, asking which of the reattached turn's agent messages the transcript holds.
   const reattachTransportOptions = input.restartRecovery?.kind === "reattach_remote_runner" ? {
     applicationFrontier: () => runnerApplicationFrontier(input.db, input.execution.binding, effectiveRunnerInstanceId),
+    appliedRunnerEvents: (afterSourceSeq: number) => appliedRunnerEventIds(input.db, input.execution.binding, effectiveRunnerInstanceId, afterSourceSeq), // Fork
+    onJournalGap: (gap: { from: number; through: number }) => void recordRunnerJournalGap(input.db, input.execution.binding, effectiveRunnerInstanceId, gap) // Fork
+      .catch(err => logger.warn({ ...boundedErrorFields(err), runId: input.execution.binding.runId, ...gap }, "could not write down what a run's record lacks")),
     recordedTurnItemIds: (providerTurnId: string, itemIds: readonly string[]) =>
       recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId, itemIds),
   } : {};
