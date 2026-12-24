@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -34,7 +35,11 @@ export interface SshWorkspaceFixture {
   sshd: SshEnvLabFixtureState | undefined;
 }
 
-export function useSshWorkspaceFixture(prefix: string): SshWorkspaceFixture {
+// Fork design difference (Ruling C, signed): the optional sshdSetEnv option; existing callers are unchanged.
+export function useSshWorkspaceFixture(prefix: string, options: {
+  /** Environment variables sshd sets in every session, such as a test-controlled TMPDIR. */
+  sshdSetEnv?: (root: string) => Record<string, string>;
+} = {}): SshWorkspaceFixture {
   const fixture = { sshd: undefined } as SshWorkspaceFixture;
   beforeAll(async () => {
     fixture.root = await realpath(await mkdtemp(path.join(os.tmpdir(), prefix)));
@@ -43,7 +48,18 @@ export function useSshWorkspaceFixture(prefix: string): SshWorkspaceFixture {
     vi.stubEnv("DATABASE_URL", fixture.database.connectionString);
     vi.stubEnv("PAPERCLIP_HOME", path.join(fixture.root, "controller-home"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
-    fixture.sshd = await startSshEnvLabFixture({ statePath: path.join(fixture.root, "sshd", "state.json") });
+    const setEnv = options.sshdSetEnv?.(fixture.root);
+    const originalPath = process.env.PATH;
+    if (setEnv) {
+      const realSshd = execFileSync("sh", ["-c", "command -v sshd"], { encoding: "utf8" }).trim();
+      const bin = path.join(fixture.root, "sshd-bin");
+      await fs.mkdir(bin, { recursive: true });
+      const entries = Object.entries(setEnv).map(([name, value]) => `${name}=${value}`).join(" ");
+      await fs.writeFile(path.join(bin, "sshd"), `#!/bin/sh\nexec ${shellQuote(realSshd)} -o ${shellQuote(`SetEnv=${entries}`)} "$@"\n`, { mode: 0o700 });
+      process.env.PATH = `${bin}${path.delimiter}${originalPath}`;
+    }
+    try { fixture.sshd = await startSshEnvLabFixture({ statePath: path.join(fixture.root, "sshd", "state.json") }); }
+    finally { if (setEnv) process.env.PATH = originalPath; }
   }, 60_000);
 
   afterAll(async () => {

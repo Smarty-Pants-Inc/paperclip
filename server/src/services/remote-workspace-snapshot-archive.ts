@@ -40,6 +40,8 @@ export async function workspaceArchive(input: {
   maxEntries?: number;
   maxManifestBytes?: number;
   singlePass?: boolean;
+  /** Directory for capture scratch instead of the process temp folder. */
+  scratchRoot?: string;
   /**
    * Restore only: give the archive's space back while extracting. Files are
    * written from the last body to the first and the archive is truncated
@@ -687,7 +689,7 @@ export async function workspaceArchive(input: {
     if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
     const root = captureRoot = await fs.realpath(input.cwd!);
     if (!(await fs.lstat(root)).isDirectory()) fail("source_invalid");
-    const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pc-workspace-capture-")));
+    const scratch = await fs.realpath(await fs.mkdtemp(path.join(input.scratchRoot ?? os.tmpdir(), "pc-workspace-capture-")));
     let archiveCreated = false, completed = false;
     try {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
@@ -1093,7 +1095,7 @@ async function runArchiveWorker(input: ArchiveInput): ReturnType<typeof workspac
   try {
     input.signal?.throwIfAborted();
     const path = await import("node:path"), os = await import("node:os");
-    workerScratch = await fs.mkdtemp(path.join(os.tmpdir(), "pc-workspace-archive-worker-"));
+    workerScratch = await fs.mkdtemp(path.join(input.scratchRoot ?? os.tmpdir(), "pc-workspace-archive-worker-"));
     await fs.chmod(workerScratch, 0o700);
     const { signal, ...parameters } = input;
     const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
@@ -1165,7 +1167,7 @@ export function remoteWorkspaceGitSettingRefusal(value: unknown): string | null 
   return (value.cause instanceof Error ? allowed(value.cause.message) : null) ?? message;
 }
 
-export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {
+export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean; scratchRoot?: string }) {
   return runArchiveWorker({ ...input, kind: "capture" });
 }
 
@@ -1318,5 +1320,5 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,scratchRoot:require('node:path').dirname(process.argv[1])} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }
