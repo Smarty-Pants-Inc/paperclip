@@ -7,8 +7,9 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, na
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { executionProjectionForRun } from "../execution-projection.js";
+import { lastSavedTurnPersonNotice } from "./last-saved-turn-pin.fork.js";
 
-const PERSON = "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+const PERSON = lastSavedTurnPersonNotice({ answers: 0, sandbox: "restarted" });
 
 describeEmbeddedPostgres("a person's Stop when the sandbox doesn't answer", () => {
   let t: Awaited<ReturnType<typeof sandboxConversation>> | undefined;
