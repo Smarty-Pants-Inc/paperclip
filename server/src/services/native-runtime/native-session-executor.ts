@@ -15068,8 +15068,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
+        let earlierFilesOmitted = false;
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
+          onEarlierFilesOmitted: () => { earlierFilesOmitted = true; },
           stageRemoteAttachment,
           downloadRemoteAttachment,
           binding: {
@@ -15082,7 +15084,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           },
         });
         wakeStages.push(wakeStage);
-        return renderNativeRunnerStagedAttachmentPrompt((await wakeStage).attachments);
+        const prompt = renderNativeRunnerStagedAttachmentPrompt((await wakeStage).attachments);
+        return earlierFilesOmitted
+          ? `${prompt}\nThe attachment limit left out files from an earlier message. Tell the person and ask for any files you still need.`
+          : prompt;
       };
       cleanupStagedAttachments = async () => {
         closed = true;

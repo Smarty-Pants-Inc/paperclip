@@ -37,6 +37,7 @@ import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { readLimitFromEnv } from "../env-limits.js";
 import { issueService } from "../issues.js";
+import { directHumanCommentCondition } from "../issue-participation.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
@@ -847,14 +848,65 @@ export async function stageNativeRunnerAttachmentBytes(input: {
   }
 }
 
+/** A stopped start can leave a message in the continuation, not in the new wake. A stopped
+ * turn can instead stay in the same session, but its old staged paths were cleaned up. */
+async function continuedMessageFiles(db: Db, binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "agentId">,
+  context: Record<string, unknown> | null, sessionId: string | null, limit: number) {
+  const wake = record(context?.paperclipWake), envelope = record(context?.executionContinuation);
+  const delta = record(envelope.resumeDelta), currentId = context?.wakeCommentId;
+  const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+  if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId || !uuid(currentId)
+    || !uuid(delta.baseRunId) || !Array.isArray(delta.messages) || !Array.isArray(wake.comments)
+    || wake.externalChatProvider || wake.externalChatExecutionBound) return [];
+  const current = new Set(wake.comments.map(comment => record(comment).id));
+  const messages = delta.messages.map(record).filter(message => message.authorType === "user" && !message.createdByRunId
+    && message.deleted === false && message.sourceTrust == null && uuid(message.id));
+  const writer = messages.find(message => message.id === currentId)?.authorId;
+  if (!current.has(currentId) || typeof writer !== "string" || !writer) return [];
+  const owed = new Set([delta.owedMessageIds, delta.cutTurnMessageIds, delta.stoppedTurnMessageIds]
+    .flatMap(ids => Array.isArray(ids) ? ids : []));
+  const earlier = messages.filter(message => message.authorId === writer && !current.has(message.id) && owed.has(message.id))
+    .map(message => String(message.id));
+  const direct = and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+    eq(issueComments.authorUserId, writer), directHumanCommentCondition(), isNull(issueComments.onBehalfOfUserId),
+    isNull(issueComments.deletedAt), isNull(issueComments.sourceTrust));
+  // Recheck the current author too. Only the immediately preceding, confirmed Stop in this very
+  // session can supply files without repeating the text, and only from its own wake.
+  const [author] = await db.select({ prior: sql<unknown>`${heartbeatRuns.contextSnapshot}->'paperclipWake'->'comments'` })
+    .from(issueComments).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, delta.baseRunId),
+      eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+      eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "succeeded"),
+      sessionId ? eq(heartbeatRuns.nativeSessionId, sessionId) : sql`false`,
+      sql`${heartbeatRuns.resultJson}#>>'{personStop,userId}' = ${writer}
+        and ${heartbeatRuns.resultJson}#>'{personStop,pending}' is null
+        and ${heartbeatRuns.resultJson}#>'{personStop,afterResult}' is null`))
+    .where(and(direct, eq(issueComments.id, currentId)));
+  if (!author) return [];
+  const previous = wakeAttachmentSelections({ paperclipWake: { comments: author.prior } })
+    .filter(file => uuid(file.id) && uuid(file.commentId) && !current.has(file.commentId));
+  if (!earlier.length && !previous.length) return [];
+  return db.select({ id: issueAttachments.id, commentId: issueComments.id }).from(issueComments)
+    .innerJoin(issueAttachments, and(eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, binding.issueId),
+      eq(issueAttachments.issueCommentId, issueComments.id), isNull(issueAttachments.originatingRunId)))
+    .innerJoin(assets, and(eq(assets.companyId, binding.companyId), eq(assets.id, issueAttachments.assetId),
+      eq(assets.createdByUserId, writer), isNull(assets.createdByAgentId)))
+    .where(and(direct, or(
+      sql`${issueComments.id} = any(${sql.param(earlier)}::uuid[])`,
+      ...previous.map(file => and(eq(issueAttachments.id, file.id), eq(issueComments.id, file.commentId))),
+    )))
+    .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id)).limit(limit);
+}
+
 export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   db: Db;
   binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">;
   requireRunning?: boolean;
+  onEarlierFilesOmitted?: () => void;
 }) {
   const [run] = await input.db
     .select({
       contextSnapshot: heartbeatRuns.contextSnapshot,
+      sessionId: heartbeatRuns.nativeSessionId,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
       issueSourceTrust: issues.sourceTrust,
@@ -957,12 +1009,22 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       selections.push({ id: attachment.id, commentId: null });
     }
   }
+  if (!isLowTrustQuarantined(run.issueSourceTrust)) {
+    const files = await continuedMessageFiles(input.db, input.binding, run.contextSnapshot, run.sessionId, maxStagedAttachments + 1);
+    const seen = new Set(selections.map(file => file.id));
+    for (const file of files) {
+      if (seen.has(file.id)) continue;
+      if (selections.length >= maxStagedAttachments) { input.onEarlierFilesOmitted?.(); break; }
+      selections.push(file);
+      seen.add(file.id);
+    }
+  }
   return selections;
 }
 
 /**
- * Materialize the exact attachments admitted into this run's server-built
- * wake snapshot. The provider receives only the staged path and metadata.
+ * Materialize the files of this wake, task and continuation.
+ * The provider receives only the staged path and metadata.
  */
 export async function stageNativeRunnerWakeAttachments(input: {
   readonly db: Db;
@@ -978,6 +1040,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
   readonly storage?: StorageService;
   readonly stageRemoteAttachment?: NativeRunnerAttachmentStager;
   readonly downloadRemoteAttachment?: NativeRunnerAttachmentDownload;
+  readonly onEarlierFilesOmitted?: () => void;
 }): Promise<NativeRunnerAttachmentStage> {
   const selections = await resolveNativeRunnerWakeAttachmentSelections(input);
   const workspaceRoot =
