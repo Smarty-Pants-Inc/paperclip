@@ -128,6 +128,15 @@ test("a waiting message can be edited and deleted where it stands, and a file st
     await expect(log(page).getByText("Here is the offer.")).toBeVisible({ timeout: 10_000 });
     await expect(log(page).getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
     await expect(tray(page)).toHaveCount(0);
+
+    // The running reply cannot take a file. The message says so, or the person believes the agent has it.
+    const note = log(page).getByText("Goes into the next reply", { exact: true });
+    await expect(log(page).locator('[data-conversation-message="human"]').filter({ hasText: "Here is the offer." })
+      .getByText("Goes into the next reply", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(note).toHaveCount(1);
+    // A stopped reply takes nothing more, so the words go with it.
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(note).toHaveCount(0, { timeout: 20_000 });
   } finally {
     await f.restore();
   }

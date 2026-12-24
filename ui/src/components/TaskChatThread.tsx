@@ -6924,7 +6924,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return {
         always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
-          onSend={() => run(item.id, "interrupt")} /> : undefined,
+          onSend={() => run(item.id, "interrupt")} />
+          // Held out of the running reply, as a message with a file is: say so, or the person believes the agent has it.
+          : entry.automaticHold === "next_run" && targetRunId ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Goes into the next reply</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
