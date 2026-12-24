@@ -34,6 +34,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
+import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
@@ -1318,6 +1319,8 @@ async function recoverCommittedNativeChatResponseInScope(
         record(run.contextSnapshot).skipIssueComment === true
       )
         return false;
+      // Asked only where an answer that isn't in the thread yet is about to be posted.
+      const tooLateToPost = async () => !input.steeredRepliesOnly && await leavesOldReopenedAnswer(tx, run);
       if (input.onlyWhenDue) {
         if (coordinator.nextAttemptAt && coordinator.nextAttemptAt.getTime() > Date.now()) return false;
         const [pendingEffect] = await tx.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
@@ -1380,7 +1383,7 @@ async function recoverCommittedNativeChatResponseInScope(
           !await hasChatRunOwnedProviderInteraction(tx, input)) {
         const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx, input);
         const resolved = resolveHeartbeatRunResponse({ resultJson: monitorResult });
-        if (!resolved.text) return false;
+        if (!resolved.text || await tooLateToPost()) return false;
         await notifyChatRunMilestones(tx, input);
         // The masked response goes through addComment, which reuses a note of this run with the same text and queues
         // its chat delivery. A note holding the summary as written with a secret is not reused: its text would be
@@ -1536,6 +1539,7 @@ async function recoverCommittedNativeChatResponseInScope(
             terminalSourceEventId: resolved.decision.sourceEventId, finals: rows, proposedItemIds, responseInput,
           });
           if (replies) {
+            if (replies.some(reply => !comments.some(c => c.authorAgentId === run.agentId && c.clientRequestId === reply.key)) && await tooLateToPost()) return false;
             await notifyChatRunMilestones(tx, input);
             const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
             let commentId: string | null = null;
@@ -1605,7 +1609,7 @@ async function recoverCommittedNativeChatResponseInScope(
           settledWithoutReply = true;
           return false;
         }
-        if (!resolved.text || resolved.decision.commentAction !== "create") return false;
+        if (!resolved.text || resolved.decision.commentAction !== "create" || await tooLateToPost()) return false;
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
@@ -1652,6 +1656,7 @@ async function recoverCommittedNativeChatResponseInScope(
         CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
       )
         return false;
+      if (await tooLateToPost()) return false;
       await authorizeCommittedChatResponse(db, tx, {
         ...input,
         agentId: run.agentId,

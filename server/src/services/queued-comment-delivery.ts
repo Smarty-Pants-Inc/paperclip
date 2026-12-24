@@ -510,7 +510,7 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
       join ${issueComments} report_reply on report_reply.company_id = answered.company_id
         and report_reply.id = answered.response_comment_id
       join ${issues} chat on chat.company_id = report_reply.company_id and chat.id = report_reply.issue_id
-      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status = 'delivered'
+      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status in ('delivered', 'superseded')
         and report_reply.created_by_run_id = ${run.id} and report_reply.author_agent_id = ${run.agentId}
         and report_reply.deleted_at is null
         and report_reply.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
