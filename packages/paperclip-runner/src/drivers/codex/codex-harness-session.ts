@@ -93,6 +93,8 @@ export class CodexHarnessSession
     this.transport.setServerRequestHandler((request) =>
       handleServerRequest(this, request),
     );
+    // Fork: a replayed Runner event may leave the Runner once this session's consumer has kept what became of it.
+    this.eventQueue.onNext = this.transport.followTranscript?.(() => this.eventQueue.oldestUnkept(event => event.runnerDelivery?.sourceSeq)) ?? null;
     const restored = this.transport.takeRestoredRuntimeRequests?.() ?? [];
     const restoredIds = new Set(restored.map(request => String(request.id)));
     initializeCodexSessionEvents(this, {
