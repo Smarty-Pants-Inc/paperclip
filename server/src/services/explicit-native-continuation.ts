@@ -57,6 +57,7 @@ import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
+import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
@@ -174,6 +175,15 @@ async function isSavedGitHubReviewReplacement(
       !(await runGitHubSourceInConversation(db, run, savedGitHubConversationId))) return false;
   const undelivered = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId, [commentId]);
   return undelivered.length > 0;
+}
+
+/** Fork: the system replaced this review, and no person stopped it after the message was written. The record of the cancellation names
+ * the system only. A person's press on the page stands beside it, also one that was held for a turn that never began. */
+async function replacedReviewLetsMessageGo(db: Db, task: typeof issues.$inferSelect, run: Run, writtenAt: Date): Promise<boolean> {
+  if (!isSupersededReviewStop(run)) return false;
+  const pressed = readObject(run.resultJson?.personStopHeld)?.pressedAt;
+  if (typeof pressed === "string" && !(writtenAt.getTime() > Date.parse(pressed))) return false;
+  return savedInputFollowsStops(db, task, run.agentId, writtenAt, run.id);
 }
 
 // A run started another way (a person moving the task back to todo) can carry
@@ -515,6 +525,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (direction && run.id !== direction.runId && !(run.errorCode === "execution_reconciliation_required" && !run.startedAt))
       return blocked("message_predates_stop", "Another run of this task has to settle first.");
     const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
+    const replacedReview = await replacedReviewLetsMessageGo(db, task, run, authorizedAt);
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
@@ -665,15 +676,16 @@ export async function admitExplicitNativeContinuation(input: {
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
         !(queuedRequest && run.runtimeMode === "native" &&
-          (run.status !== "cancelled" || authorizedAt > stoppedAt)) &&
+          (run.status !== "cancelled" || authorizedAt > stoppedAt || replacedReview)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
+    // Fork: except behind a review that the system replaced, when no person had stopped it as well.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
+        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (authorizedAt > stoppedAt || replacedReview)) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
@@ -694,8 +706,8 @@ export async function admitExplicitNativeContinuation(input: {
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
     // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
     // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
-    const supersededReviewTurn = committedCancelledNativeRun
-      && await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId);
+    const supersededReviewTurn = committedCancelledNativeRun && (replacedReview && Boolean(queuedRequest) && !queuedInterrupt
+      || await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId));
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
