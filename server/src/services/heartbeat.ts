@@ -4002,7 +4002,7 @@ export function heartbeatService(
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
-        if (!admission.admitted) throw conflict(admission.reason);
+        if (!admission.admitted) throw admission.withdrawn ? new NativeCancellationPendingRecoveryError() : conflict(admission.reason);
       };
       // A fresh Runner gets the environment only after the gate, once its box is up (seconds on a stopped box).
       // Run the same fence again just before it is spawned: a change committed since the gate supersedes
