@@ -2581,7 +2581,7 @@ export async function commitNativeStatusDecision(input: {
       const binding = { companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: originRun.agentId };
       const db = tx as unknown as Db;
       const reply = reasonCode === "board_response_waiting" ? boardResponseWait : await readNativeCarriedMessageReply(db, binding);
-      const text = reply && await unpostedBoardReply(db, binding, reply.parts);
+      const text = reply && await unpostedBoardReply(db, binding, reply);
       // Commit with the wait, without granting chat presentation authority.
       if (text) await issueService(db).addComment(input.issueId, text, { agentId: binding.agentId, runId: input.runId }, undefined, tx);
     }

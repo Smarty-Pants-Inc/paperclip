@@ -11,6 +11,7 @@ import { heartbeatService, type HeartbeatServiceOptions } from "../services/hear
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 
@@ -107,6 +108,8 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let summary: string;
   let evidence: Array<{ ref: string }>;
   let steer: Parameters<typeof completingBackend>[1];
+  // The provider no longer has the session of a run that was cut off.
+  let sessionGone: boolean;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
     const scripted = completingBackend(db, steer)(execution, context);
@@ -132,6 +135,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       ...scripted,
       openSession: async input => script(await scripted.openSession(input)),
       recoverSession: async (snapshot, options) => {
+        if (sessionGone) return { recovered: false, reason: "The session is gone." };
         const recovery = await scripted.recoverSession!(snapshot, options);
         return recovery.recovered ? { ...recovery, session: script(recovery.session!) } : recovery;
       },
@@ -147,6 +151,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     summary = "Done.";
     evidence = [];
     steer = undefined;
+    sessionGone = false;
     userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
       createdAt: new Date(), updatedAt: new Date() });
@@ -303,13 +308,18 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   }
 
   /** The person presses Retry, as POST /issues/:id/retry does. */
-  async function retry(issueId: string, failedRunId: string) {
+  async function pressRetry(issueId: string, failedRunId: string) {
     const receipt = await requestTaskRetry({ db, companyId, issueId, idempotencyKey: randomUUID(), observedRunId: failedRunId,
       actorId: userId, actorSource: "session" });
     await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
-    await quiet();
     const [request] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
     return request!.runId!;
+  }
+
+  async function retry(issueId: string, failedRunId: string) {
+    const runId = await pressRetry(issueId, failedRunId);
+    await quiet();
+    return runId;
   }
 
   async function blockedTask() {
@@ -321,7 +331,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   }
 
   /** The blocker is done, and the wake the board's issue route sends for it. */
-  async function finishDependency(issueId: string, blockerId: string, carried: string[] = []) {
+  async function resolveDependency(issueId: string, blockerId: string, carried: string[] = []) {
     await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, blockerId));
     const run = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system",
       reason: "issue_blockers_resolved", requestedByActorType: "user", requestedByActorId: userId,
@@ -329,12 +339,21 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved", source: "issue.blockers_resolved",
         resolvedBlockerIssueId: blockerId, blockerIssueIds: [blockerId],
         ...(carried.length ? { wakeCommentIds: carried } : {}) } });
-    await quiet();
     return run!.id;
   }
 
-  const carriedBy = async (runId: string) =>
-    (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.contextSnapshot?.wakeCommentIds ?? [];
+  async function finishDependency(issueId: string, blockerId: string, carried: string[] = []) {
+    const runId = await resolveDependency(issueId, blockerId, carried);
+    await quiet();
+    return runId;
+  }
+
+  const contextOf = async (runId: string) =>
+    (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.contextSnapshot ?? {};
+  const carriedBy = async (runId: string) => (await contextOf(runId)).wakeCommentIds ?? [];
+  /** The messages that the run's own wake input puts into its opening. */
+  const openingOf = async (runId: string) =>
+    ((await contextOf(runId)).paperclipWake as { comments: Array<{ id: string }> }).comments.map(comment => comment.id);
 
   const agentReplies = async (issueId: string) => (await db.select({ body: issueComments.body }).from(issueComments)
     .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "agent")))).map(row => row.body);
@@ -388,13 +407,21 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect(result).toEqual({ ...answered, replies: [posted, ...extra] });
   }, 60_000);
 
-  it("does not answer a message withheld from the opening until the run that receives it", async () => {
+  /** An automatic wake (a child task ended) that joins the run at work. It clears that run's own wake input. */
+  async function joinAutomatically(issueId: string, runId: string) {
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_children_completed",
+      payload: { issueId }, contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_children_completed" } });
+    expect((await contextOf(runId)).paperclipWake).not.toHaveProperty("comments");
+  }
+
+  it.each([false, true])("does not answer a message withheld from the opening until the run that receives it (another wake joins: %s)", async joined => {
     const { issueId, blockerId } = await blockedTask();
     const { commentId } = await savedMessage(issueId, ["one.txt", "two.txt"]);
     const previous = process.env.PAPERCLIP_WAKE_INPUT_MAX_ATTACHMENTS;
     let first: string;
     try {
       process.env.PAPERCLIP_WAKE_INPUT_MAX_ATTACHMENTS = "1";
+      if (joined) beforeReport = runId => joinAutomatically(issueId, runId);
       first = await finishDependency(issueId, blockerId);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_WAKE_INPUT_MAX_ATTACHMENTS;
@@ -404,6 +431,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect(await carriedBy(first)).toEqual([commentId]);
     expect(run!.contextSnapshot?.firstTurnQueuedInput).toMatchObject({ runId: first, commentIds: [] });
     expect.soft(await outcome(first)).toEqual(quietly);
+    beforeReport = async () => {};
     const next = await finishDependency(issueId, blockerId);
     const [later] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next));
     expect(later!.contextSnapshot?.firstTurnQueuedInput).toMatchObject({ runId: next, commentIds: [commentId] });
@@ -426,14 +454,18 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       expect(await outcome(runId)).toEqual(answer === "after input" ? answered : quietly);
     }, 60_000);
 
-  it.each([true, false])("distinguishes a prior answer from a progress report on redelivery (progress only: %s)", async progressOnly => {
+  const reportProgress = (issueId: string, runId: string, body: string) =>
+    new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
+      tool: "report_progress", callId: randomUUID(), arguments: { body, idempotencyKey: "progress" },
+    });
+
+  it.each(["nothing", "Checking.", "Done."])("distinguishes a prior answer from a progress report on redelivery (reported: %s)", async reported => {
     const { issueId, blockerId } = await blockedTask();
     const { commentId } = await savedMessage(issueId);
-    if (progressOnly) beforeReport = async runId => {
-      await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
-        tool: "report_progress", callId: randomUUID(), arguments: { body: "Checking.", idempotencyKey: "checking" },
-      });
-      await requestFormat(issueId, runId);
+    const progressOnly = reported === "Checking.";
+    if (reported !== "nothing") beforeReport = async runId => {
+      await reportProgress(issueId, runId, reported);
+      if (progressOnly) await requestFormat(issueId, runId);
     };
     const first = await finishDependency(issueId, blockerId);
     expect(await outcome(first)).toMatchObject({ status: "succeeded", replies: [progressOnly ? "Checking." : "Done."] });
@@ -450,14 +482,158 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect(await outcome(next)).toEqual(progressOnly ? answered : quietly);
   }, 60_000);
 
+  const providers = { codex: { provider: "codex" }, pi: { provider: "pi_rpc", model: "openai-codex/gpt-5.6" } };
+  const runOn = (provider: keyof typeof providers) =>
+    db.update(agents).set({ status: "idle", adapterConfig: providers[provider] }).where(eq(agents.id, agentId));
+
+  /** Another task holds the agent's only slot until `arrive` has sent its wakes. */
+  async function whileBusy<T>(arrive: () => Promise<T>) {
+    const started = gate(), release = gate();
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    const other = await task();
+    let holder = "";
+    onTurn = async runId => {
+      if (holder) return;
+      holder = runId;
+      started.open();
+      await release.opened;
+    };
+    await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: other }, contextSnapshot: { issueId: other, taskKey: other } });
+    await started.opened;
+    const arrived = await arrive();
+    release.open();
+    await quiet();
+    return arrived;
+  }
+
+  it("shows one answer to a saved message and one that joins its Retry before the start", async () => {
+    const issueId = await task();
+    const { commentId, failedRunId } = await savedMessage(issueId);
+    const { runId, second } = await whileBusy(async () => {
+      const runId = await pressRetry(issueId, failedRunId);
+      const second = await write(issueId, "And the appendix?");
+      await wake(issueId, second);
+      return { runId, second };
+    });
+    expect(await openingOf(runId)).toEqual([commentId, second]);
+    expect(await outcome(runId)).toEqual(answered);
+    expect(await agentReplies(issueId)).toEqual(["Done."]);
+  }, 60_000);
+
+  it.each(["codex", "pi"] as const)("shows the answer to a message that joins a finished dependency's run before the start (%s)", async provider => {
+    await runOn(provider);
+    const { issueId, blockerId } = await blockedTask();
+    const { runId, commentId } = await whileBusy(async () => {
+      const runId = await resolveDependency(issueId, blockerId);
+      const commentId = await write(issueId);
+      await wake(issueId, commentId);
+      return { runId, commentId };
+    });
+    expect(await openingOf(runId)).toEqual([commentId]);
+    expect(await outcome(runId)).toEqual(answered);
+  }, 60_000);
+
+  it("shows the answer to a message in the opening after an automatic wake joins the running run", async () => {
+    const { issueId, blockerId } = await blockedTask();
+    const runId = await whileBusy(async () => {
+      const runId = await resolveDependency(issueId, blockerId);
+      await wake(issueId, await write(issueId));
+      beforeReport = async id => { if (id === runId) await joinAutomatically(issueId, id); };
+      return runId;
+    });
+    expect(await outcome(runId)).toEqual(answered);
+  }, 60_000);
+
+  it("shows the answer when recovery starts a new run for the message of a run that was cut off", async () => {
+    const issueId = await task();
+    const commentId = await write(issueId);
+    let cutOff = "", recovered = "";
+    onTurn = async runId => { if (cutOff && runId !== cutOff) recovered = runId; };
+    beforeReport = async runId => {
+      cutOff ||= runId;
+      if (runId === cutOff) throw new Error("The provider was lost");
+    };
+    await wake(issueId, commentId);
+    await quiet();
+    // The later restart passes give the session up; the server then records one fresh run and starts it.
+    sessionGone = true;
+    for (const minutes of [20, 40]) {
+      await heartbeat.recoverNativeRunsAfterRestart(new Date(Date.now() + minutes * 60_000), [cutOff]);
+      await quiet();
+    }
+    await settleUnrecoverableExecutions(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await quiet();
+    expect((await wakeOf(recovered)).reason).toBe("issue_recovery_action_restored");
+    expect(await openingOf(recovered)).toEqual([commentId]);
+    expect(await outcome(recovered)).toEqual(answered);
+    expect(await agentReplies(issueId)).toEqual(["Done."]);
+  }, 60_000);
+
+  it.each(["codex", "pi"] as const)("shows the answer to a message saved during a pause that a finished dependency brings (%s)", async provider => {
+    await runOn(provider);
+    const { issueId, blockerId } = await blockedTask();
+    await wake(issueId, await write(issueId, "First."));
+    await quiet();
+    await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, agentId));
+    const commentId = await write(issueId);
+    await wake(issueId, commentId).catch(() => null);
+    await db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, agentId));
+    const runId = await finishDependency(issueId, blockerId);
+    expect(await openingOf(runId)).toEqual([commentId]);
+    expect(await outcome(runId)).toEqual(answered);
+  }, 60_000);
+
+  it.each(["codex", "pi"] as const)("does not repeat the answer of a message's own run when a later run gets it again (%s)", async provider => {
+    await runOn(provider);
+    const issueId = await task();
+    const commentId = await write(issueId);
+    const first = await wake(issueId, commentId);
+    await quiet();
+    expect(await outcome(first!.id)).toEqual(shown);
+    let later = "";
+    onTurn = async runId => { later = runId; };
+    steer = { answer: "after input", send: async () => { await wake(issueId, commentId); } };
+    await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId }, contextSnapshot: { issueId, taskKey: issueId } });
+    await quiet();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, later));
+    expect(run!.resultJson?.queuedSteeringAcknowledgements).toMatchObject({ [commentId]: { status: "acknowledged" } });
+    expect(await outcome(later)).toEqual(quietly);
+    expect(await agentReplies(issueId)).toEqual(["Done."]);
+  }, 60_000);
+
+  it("adds only what is new when the message's own wake comes twice", async () => {
+    const issueId = await task();
+    const commentId = await write(issueId);
+    const outcomes = [];
+    for (summary of ["Done.", "Done.", "Which format?"]) {
+      const run = await wake(issueId, commentId);
+      await quiet();
+      outcomes.push((await outcome(run!.id)).replies);
+    }
+    expect(outcomes).toEqual([["Done."], [], ["Which format?"]]);
+  }, 60_000);
+
+  // A progress note never stands for the answer, even with the answer's words in it. Only an identical one is reused.
+  it.each([
+    { brings: "its own wake", note: "First part:\nDone.\nStill checking the appendix.", extra: ["Done."] },
+    { brings: "a Retry", note: "First part:\nDone.\nStill checking the appendix.", extra: ["Done."] },
+    { brings: "a Retry", note: "Done.", extra: [] },
+  ])("adds the answer after a progress note that is not the same text ($brings, '$note')", async ({ brings, note, extra }) => {
+    const issueId = await task();
+    const failedRunId = brings === "a Retry" ? (await savedMessage(issueId)).failedRunId : null;
+    beforeReport = async runId => { await reportProgress(issueId, runId, note); };
+    const runId = failedRunId ? await retry(issueId, failedRunId) : (await wake(issueId, await write(issueId)))!.id;
+    await quiet();
+    expect(await outcome(runId)).toEqual({ ...(failedRunId ? answered : shown), replies: [note, ...extra] });
+  }, 60_000);
+
   it("adds the answer after a progress report on the same run", async () => {
     const issueId = await task();
     const { failedRunId } = await savedMessage(issueId);
-    beforeReport = async runId => {
-      await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
-        tool: "report_progress", callId: randomUUID(), arguments: { body: "Checking.", idempotencyKey: "progress" },
-      });
-    };
+    beforeReport = async runId => { await reportProgress(issueId, runId, "Checking."); };
     expect(await outcome(await retry(issueId, failedRunId))).toEqual({ ...answered, replies: ["Checking.", "Done."] });
   }, 60_000);
 

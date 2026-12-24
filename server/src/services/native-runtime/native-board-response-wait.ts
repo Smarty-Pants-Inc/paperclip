@@ -480,21 +480,62 @@ async function storedAgentCommentBody(db: Db, companyId: string, body: string): 
   return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
 }
 
-/** Compare as written, after the same storage transforms. Never bind unmasked prose into SQL. */
-export async function unpostedBoardReply(db: Db, binding: Binding, parts: string[]) {
-  const comments = await db.select({ body: issueComments.body }).from(issueComments).where(and(
-    eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
-    eq(issueComments.createdByRunId, binding.runId), eq(issueComments.authorType, "agent"),
-    eq(issueComments.authorAgentId, binding.agentId), isNull(issueComments.deletedAt),
-  ));
-  if (!comments.length) return redactNativeReplyText(parts.join("\n\n"));
+type RunComments = {
+  comments: Array<{ id: string; body: string; presentation: unknown }>;
+  resultJson: Record<string, unknown> | null;
+};
+
+/** An identical comment is reused, as addComment does. A longer one stands for the answer only if it is not a
+ * progress note (findHeartbeatRunCompletionComment). */
+function isPosted({ comments, resultJson }: RunComments, stored: string) {
+  return comments.some(comment => comment.body === stored) ||
+    !!findHeartbeatRunCompletionComment(comments.filter(comment => holdsWholeLines(comment.body, stored)), resultJson);
+}
+
+/** An earlier run posted this text: in the original words itself, or masked by the server. */
+async function isPostedEarlier(db: Db, binding: Binding, earlier: RunComments[], text: string) {
+  for (const form of new Set([text, redactNativeReplyText(text)])) {
+    const stored = await storedAgentCommentBody(db, binding.companyId, form);
+    if (earlier.some(run => isPosted(run, stored))) return true;
+  }
+  return false;
+}
+
+/** Compare as written, after the same storage transforms. Never bind unmasked prose into SQL.
+ * `source` names the message that started the run: what an earlier run already answered to it is not repeated. */
+export async function unpostedBoardReply(db: Db, binding: Binding,
+  { parts, source }: { parts: string[]; source?: { sourceCommentId: string } }) {
+  const comments = await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation })
+    .from(issueComments).where(and(
+      eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+      eq(issueComments.createdByRunId, binding.runId), eq(issueComments.authorType, "agent"),
+      eq(issueComments.authorAgentId, binding.agentId), isNull(issueComments.deletedAt),
+    ));
+  const earlier = source ? await earlierAnswers(db, binding, source.sourceCommentId) : [];
+  const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId)));
   const missing: string[] = [];
   for (const part of parts) {
     const stored = await storedAgentCommentBody(db, binding.companyId, part);
-    if (!comments.some(comment => holdsWholeLines(comment.body, stored))) missing.push(part);
+    if (!isPosted({ comments, resultJson: run?.resultJson ?? null }, stored) &&
+      !await isPostedEarlier(db, binding, earlier, part)) missing.push(part);
   }
   return missing.length ? redactNativeReplyText(missing.join("\n\n")) : null;
 }
+
+/** The run's opening held this message: its own wake input lists what the model gets, without the messages that were
+ * left out. The ids a run was asked to carry (wakeCommentIds) are not that list. An automatic wake that joins the
+ * running run drops the list (mergeCoalescedContextSnapshot); then a carried message must stand in the history that the
+ * opening was built with. Saved input (parkedInputTaken) keeps its proof in the first-turn receipt. */
+const inOpeningSql = (commentId: string | typeof issueComments.id) => {
+  const context = heartbeatRuns.contextSnapshot;
+  const id = sql`jsonb_build_object('id', ${commentId}::text)`;
+  return sql`(jsonb_path_exists(${context}, '$.paperclipWake.comments[*] ? (@.id == $id)', ${id})
+    or (${context} #> '{paperclipWake,comments}' is null
+      and ${context}->'wakeCommentIds' ? ${commentId}::text
+      and not coalesce(${context} #> '{parkedInputTaken,commentIds}' ? ${commentId}::text, false)
+      and jsonb_path_exists(${context}, '$.executionContinuation.messages[*] ? (@.id == $id)', ${id})))`;
+};
 
 /** Acknowledgment reserves a steer. Its sourced user item shows when it entered this turn. */
 async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartbeatRuns.$inferSelect,
@@ -515,6 +556,11 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
       or(
         sql`(${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text`,
+        // The first-turn receipt leaves out what the opening already held. A turn accepted after this revision took it.
+        and(inOpeningSql(issueComments.id), sql`exists (select 1 from ${heartbeatRunEvents} accepted
+          where accepted.company_id = ${binding.companyId} and accepted.run_id = ${run.id}
+            and accepted.event_type in ('turn.accepted', 'turn.started')
+            and accepted.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))`),
         readAndCitedCommentSql(heartbeatRuns, finalSeq),
         steers.length ? and(inArray(issueComments.id, steers.map(ack => ack.id)),
           sql`exists (select 1 from ${heartbeatRunEvents} entered
@@ -533,8 +579,8 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
   return message?.eligible && message.body.trim() ? message : null;
 }
 
-/** A previous delivery only counts if that run's own answer is still on the Board. */
-async function alreadyAnswered(db: Db, binding: Binding, commentId: string) {
+/** The earlier runs that got this message and whose own answer is still on the Board, with their comments. */
+async function earlierAnswers(db: Db, binding: Binding, commentId: string): Promise<RunComments[]> {
   const previous = await db.select({
     id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object(
@@ -558,6 +604,7 @@ async function alreadyAnswered(db: Db, binding: Binding, commentId: string) {
       eq(heartbeatRuns.nativeIssueId, binding.issueId), ne(heartbeatRuns.id, binding.runId),
       isNotNull(heartbeatRuns.finishedAt), or(
         sql`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'->'commentIds' ? ${commentId}`,
+        inOpeningSql(commentId),
         sql`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' ? ${commentId}`,
         sql`exists (select 1 from ${heartbeatRunEvents} history where history.run_id = ${heartbeatRuns.id}
           and history.company_id = ${binding.companyId} and history.event_type = 'task_history.read'
@@ -570,19 +617,15 @@ async function alreadyAnswered(db: Db, binding: Binding, commentId: string) {
     if (group) group.push(row);
     else byRun.set(row.id, [row]);
   }
+  const answers: RunComments[] = [];
   for (const [prior, ...rest] of byRun.values()) {
-    const comments = [prior.comment, ...rest.map(row => row.comment)];
-    if (!findHeartbeatRunCompletionComment(comments, prior.resultJson)) continue;
+    const run = { comments: [prior.comment, ...rest.map(row => row.comment)], resultJson: prior.resultJson };
     const final = await readFinalMessage(db, { ...binding, runId: prior.id }, prior.nativeSessionId, prior.turnId);
     const answer = final?.text ?? prior.summary;
     if (!answer || !await receivedMessage(db, binding, prior, prior.turnId, final?.seq, commentId)) continue;
-    // Explicit posts use the original words. The server may have posted a masked copy.
-    for (const text of new Set([answer, redactNativeReplyText(answer)])) {
-      const stored = await storedAgentCommentBody(db, binding.companyId, text);
-      if (findHeartbeatRunCompletionComment(comments.filter(c => holdsWholeLines(c.body, stored)), prior.resultJson)) return true;
-    }
+    if (await isPostedEarlier(db, binding, [run], answer)) answers.push(run);
   }
-  return false;
+  return answers;
 }
 
 /** Presentation only: a delivered message grants no wait, continuation or recovery authority. */
@@ -596,7 +639,9 @@ export async function readNativeCarriedMessageReply(db: Db, binding: Binding) {
   const reply = await readAcceptedReply(db, binding, run);
   if (!reply) return null;
   const comment = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
-  if (!comment || await hasNewerCauseOrGate(db, binding, comment.id) || await alreadyAnswered(db, binding, comment.id)) return null;
+  if (!comment || await hasNewerCauseOrGate(db, binding, comment.id)) return null;
+  // A message that an earlier run answered is not answered again, whatever this run says.
+  if ((await earlierAnswers(db, binding, comment.id)).length) return null;
   return { parts: reply.parts };
 }
 
