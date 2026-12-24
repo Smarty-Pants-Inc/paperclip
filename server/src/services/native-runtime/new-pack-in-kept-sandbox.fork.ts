@@ -28,13 +28,16 @@ export const startCommandLimitMs = (keptSandbox: boolean): number => keptSandbox
 
 const quoted = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
 
+/** How long the delete of the last pack waits: until then the start has opened its conversation, and that reads from the same disk. */
+const DELETE_LAST_PACK_AFTER_S = 180;
+
 /** Puts a link to a pack that lies ready in the sandbox where the last pack was. That one has thousands of files, and on a disk that is
  * still coming back their delete took longer than this command may: the ready pack was then uploaded once more. So the last pack only
- * gets another name here, and is deleted behind the command. */
+ * gets another name here, and is deleted later, behind the command, with whatever an earlier delete left when its sandbox was stopped. */
 export function linkReadyPackCommand(ready: string, target: string): string {
-  const aside = quoted(`${target}.old-${randomUUID()}`), place = quoted(target);
+  const place = quoted(target), aside = quoted(`${target}.old-${randomUUID()}`);
+  const later = `sh -c 'sleep ${DELETE_LAST_PACK_AFTER_S}; exec rm -rf -- "$@"' sh ${quoted(`${target}.old-`)}* </dev/null >/dev/null 2>&1 &`;
   return `umask 077; mkdir -p ${quoted(posix.dirname(target))} && `
     + `if [ -e ${place} ] || [ -L ${place} ]; then mv -- ${place} ${aside} || exit 1; fi; ln -s ${quoted(ready)} ${place} || exit 1; `
-    + `if command -v setsid >/dev/null 2>&1; then (setsid rm -rf -- ${aside} </dev/null >/dev/null 2>&1 &); `
-    + `else (rm -rf -- ${aside} </dev/null >/dev/null 2>&1 &); fi`;
+    + `if command -v setsid >/dev/null 2>&1; then (setsid ${later}); else (${later}); fi`;
 }
