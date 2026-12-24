@@ -15,6 +15,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { emptyStartupStopMayResume } from "../native-runtime/startup-stop-release.fork.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { settleSupersededReviewHold } from "../superseded-review-stop.js";
 import { settleStoppedFilesHold } from "../fresh-continuation-fallback.js";
@@ -1308,7 +1309,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
       (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
     if (stoppedNativeExecution) await observeStoppedWorkspaceRecovery(db, { companyId: run.companyId, issueId, runId: run.id });
-    const stoppedNativeContinuation = stoppedNativeExecution && !(await getExecutionBlocker(db, run.companyId, issueId));
+    // An empty startup Stop leaves no hold for its start. The run's files or the
+    // task can still be held. While the task is open and nothing else holds it,
+    // a message saved after the Stop re-enters ordinary admission below with its
+    // own author and context. Admission asks this again under the task's lock.
+    const releasedStartup = currentRun && coordinator && !coordinator.leaseOwner && !coordinator.resultId &&
+      !activeRunExecutions.has(run.id) && await emptyStartupStopMayResume(db, run, issueId);
+    const stoppedNativeContinuation = (stoppedNativeExecution || releasedStartup) &&
+      !(await getExecutionBlocker(db, run.companyId, issueId));
     // A confirmed Stop of a cancelled preparation left no provider work to reconcile.
     const legacyContinuation = run.runtimeMode === "legacy" &&
       ((cancelledPreparation && isAcknowledgedLegacyUserStop(run)) ||
@@ -1482,6 +1490,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         reason, payload, contextSnapshot: context,
         requestedByActorType: fromAgent ? "agent" : "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
+        ...(releasedStartup ? { stillAdmissible: (tx: Db) => emptyStartupStopMayResume(tx, run, issueId) } : {}),
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
