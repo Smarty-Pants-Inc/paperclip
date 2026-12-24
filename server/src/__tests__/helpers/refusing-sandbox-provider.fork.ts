@@ -3,7 +3,7 @@
 // its own network namespace, files and runnerd. The provider can refuse one named file transfer, as it does with 429.
 import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
@@ -163,9 +163,10 @@ function runnersOf(pid: number): number {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
-  const files = join(root, "files");
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
+  const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
+  await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
@@ -175,7 +176,7 @@ createServer(outer => {
   outer.pipe(inner).pipe(outer);
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
 `);
-  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const init = spawn("bwrap", [...boxArguments(files), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
   const pid = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
@@ -194,13 +195,15 @@ createServer(outer => {
       end.on("error", () => { outer.destroy(); inner.destroy(); });
     }
     outer.pipe(inner).pipe(outer);
+    // What the Runner says still arrives. Once cut off, nothing more reaches it.
+    inner.on("data", () => { if (cutOff()) outer.unpipe(inner).resume(); });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -263,6 +266,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
+    /** Asked at each word of a Runner. True: from then on nothing of the server reaches it. */
+    cutOff?: () => boolean;
+    /** A stopped box comes back with a new boot, as a real one does. */
+    bootsAnew?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
@@ -348,7 +355,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId), () => provider.cutOff?.() === true, () => provider.bootsAnew === true));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {

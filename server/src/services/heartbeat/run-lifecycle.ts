@@ -705,7 +705,15 @@ export async function persistHeartbeatRunProcessMetadata(
         processStartedAt,
       },
     });
-    return tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
+    // The identity as saved, not the whole row: no caller reads more.
+    return tx.select({
+      id: heartbeatRuns.id,
+      processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId,
+      processHostHash: heartbeatRuns.processHostHash,
+      processStartedAt: heartbeatRuns.processStartedAt,
+      nextEventSeq: heartbeatRuns.nextEventSeq,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
   }));
 }
@@ -2618,7 +2626,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .update(heartbeatRuns)
       .set({ ...patch, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, runId))
-      .returning()
+      .returning({ id: heartbeatRuns.id })
       .then((rows) => rows[0] ?? null);
   }
 
