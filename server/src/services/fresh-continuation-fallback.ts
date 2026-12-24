@@ -1558,7 +1558,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // on the decision that can let its own successor read the checkpoint.
   // Fork: verify the exact answer or confirmation against its durable
   // deferred receipt. Only the original person can keep this thread.
-  const [answer] = delivery === "saved_input" && savedInput && (opening || signInWriter)
+  // Without a proved writer (its box is still stopping) the thread is new, but the answer still resumes work in progress.
+  const [answer] = delivery === "saved_input" && savedInput
     ? await tx.select({ id: agentWakeupRequests.id, person: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
       .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, companyId),
         eq(issueThreadInteractions.issueId, issue.id), inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]),
@@ -1604,6 +1605,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(preTurnWriter && !otherAnswer ? { preTurnWriter } : {}),
+    ...(answer ? { resumesAnswer: true } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
@@ -1821,11 +1823,13 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
   if (ownsBlock) {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    // Fork: the block can be recorded after the continuation. An answered card still resumes work in progress.
+    const status = object(prior.evidence.freshContinuation).resumesAnswer === true ? "in_progress" : "todo";
+    await tx.update(issues).set({ status, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
-      details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
+      details: { status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
         _previous: { status: "blocked" } } });
   }
 }
