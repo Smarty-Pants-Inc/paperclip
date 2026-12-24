@@ -140,6 +140,44 @@ describe("the next run attaches before the driver has read the last one's backlo
     expect(await readThrough(notifications, 1)).toEqual([...range(acked, last), 1]);
   }, 60_000);
 
+  /** The Runner hands over so many events, ten at a time, and is asked for the next run. The controller's clock runs sixty times as fast. */
+  async function askedWhileItHandsOver(events: number) {
+    const worked = await absence(items(events), false, { runnerReconnectGraceMs: 60_000 });
+    const { runner, second } = worked, last = runner.lastSourceSeq, now = Date.now.bind(Date), asked = now();
+    runner.pace = { events: 10, ms: 40 };
+    await second.transport.request("thread/read", {});
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => asked + (now() - asked) * 60);
+    return { ...worked, last, asked, clockBack: () => clock.mockRestore() };
+  }
+
+  it("waits for a Runner that can tell only behind its events that the turn has ended, for longer than the 60 seconds it has for an answer", async () => {
+    const { runner, second, last, asked, clockBack } = await askedWhileItHandsOver(500);
+    runner.onAllAcknowledged = () => runner.completeTurn();
+    try {
+      await second.transport.attachRun!(nextRun);
+      expect(Date.now() - asked).toBeGreaterThan(60_000);
+      expect(runner.leftRunsAt).toEqual([last + 1]);
+    } finally { clockBack(); }
+  }, 40_000);
+
+  it.each([
+    { comes: "nothing more comes", events: 500, ends: "60 seconds after the last event" },
+    { comes: "one event after the other comes for more than 5 minutes", events: 5_000, ends: "after the 5 minutes that a replay may take, and 60 seconds" },
+  ])("gives up a Runner whose turn does not end and of which $comes: $ends", async ({ events, comes }) => {
+    const { runner, core, second, last, asked, clockBack } = await askedWhileItHandsOver(events);
+    try {
+      await expect(second.transport.attachRun!(nextRun)).rejects.toThrow('native_runner_warm_attachment_not_quiescent: ["active_turn"]');
+      const quiet = comes === "nothing more comes", ended = Date.now(), counted = quiet ? core().committedEventProgressAt()! : asked + 300_000;
+      expect(ended - counted).toBeGreaterThanOrEqual(60_000);
+      expect(ended - counted).toBeLessThan(150_000);
+      if (quiet) {
+        expect(counted - asked, "they came for longer than it has for its answer").toBeGreaterThan(60_000);
+        expect(runner.ackedSourceSeq).toBe(last);
+      } else expect(runner.ackedSourceSeq).toBeLessThan(last);
+      expect(runner.leftRunsAt).toEqual([]);
+    } finally { clockBack(); }
+  }, 40_000);
+
   it.each([3_000, 6_000])("delivers all %i when the turn ended after the reattach and nobody has read any", async (unread) => {
     const { runner, second, acked, notifications } = await absence(items(unread), false);
     await second.transport.request("thread/read", {});
