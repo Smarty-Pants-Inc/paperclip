@@ -426,7 +426,7 @@ suite("a held native task waits for an open dependency blocker", () => {
     expect((await record()).evidence).toMatchObject({ continuationDelivery: "pending",
       freshContinuation: code === "native_session_interrupted" ? { delivery: "recorded" } : { awaitedTasksDone: true } });
     if (blocks) {
-      // Written the way the route does it. The route also wakes the agent when the awaited tasks are all done: an older rule, not asked here.
+      // Written the way the route does it. The wake that the route sends when the awaited tasks are all done comes below.
       const unblockDescriptor = { owner: { userId: PERSON }, action: "Wait for my answer." };
       await issueService(db).update(issue.id, { status: "blocked", unblockDescriptor, actorUserId: PERSON });
       await db.insert(activityLog).values({ companyId, actorType: "user", actorId: PERSON, action: "issue.updated", entityType: "issue", entityId: issue.id,
@@ -437,11 +437,19 @@ suite("a held native task waits for an open dependency blocker", () => {
     await db.transaction(tx => readmitAgentContinuations(tx as unknown as typeof db, { companyId, agentId: workerId }));
     closeProcessRunAdmission();
     try {
+      if (blocks) {
+        const context = { issueId: issue.id, resolvedBlockerIssueId: blocker.id, blockerIssueIds: [blocker.id] };
+        expect(await heartbeat.wakeup(workerId, { source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
+          requestedByActorType: "user", requestedByActorId: PERSON, payload: { ...context, mutation: "blocked_dependency_restored" },
+          contextSnapshot: { ...context, taskId: issue.id, wakeReason: "issue_blockers_resolved", source: "issue.blockers_restored" } }), "the Blocked itself").toBeNull();
+      }
       for (const minutes of [0, 65]) {
         await settleUnrecoverableExecutions(db, new Date(Date.now() + minutes * 60_000));
         await deliverReconciledExecutions(db, heartbeat.wakeup);
+        if (blocks) await heartbeat.reconcileResolvedDependencyWakes();
       }
     } finally { resetProcessRunAdmissionForTests(); }
+    if (blocks) expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, workerId))).map(run => run.id)).toEqual([task.runId]);
     const started = await db.select({ status: heartbeatRuns.status, at: heartbeatRuns.createdAt, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId));
     if (blocks) expect(started).toEqual([]);
     else expect(started).toHaveLength(1);

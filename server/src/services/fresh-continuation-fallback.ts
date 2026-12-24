@@ -229,6 +229,20 @@ export function continuationDecisionCurrent(task: { status: string; statusVersio
   return !(fresh.recordedAt && fresh.delivery !== "restore_only" && task.status === "blocked" && task.unblockDescriptor);
 }
 
+/** Fork: somebody blocked the task after its continuation was recorded and before any run took it, and said what else it waits
+ * for. The awaited tasks were done by then: their end is no reason to start it, not for that edit's own wake nor for a sweep. */
+export async function blockedAfterContinuation(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt" | "unblockDescriptor">): Promise<boolean> {
+  if (issue.status !== "blocked" || !issue.unblockDescriptor || !issue.blockedTransitionAt) return false;
+  const recordedAt = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}')::timestamptz`;
+  const [record] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.status, "resolved"),
+    or(sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`, sql`${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'task_changed'`),
+    sql`${recordedAt} <= ${issue.blockedTransitionAt.toISOString()}::timestamptz`,
+    sql`not exists (select 1 from heartbeat_runs later where later.company_id = ${issue.companyId}
+      and (later.native_issue_id = ${issue.id} or later.issue_id = ${issue.id}) and later.created_at >= ${recordedAt})`)).limit(1);
+  return record !== undefined;
+}
+
 export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";
 
 // Fork: these releases already have their own decision and receiver checks.
