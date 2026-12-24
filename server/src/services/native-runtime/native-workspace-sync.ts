@@ -1,6 +1,9 @@
 import { canonicalRelativeWithin, permittedHostFolder } from "../managed-sandbox-host-floor.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-migration.js";
+import { recordUnreadableFiles } from "../unreadable-files-notice.fork.js";
+import { retryDeadlockVictim } from "../transient-lock-contention.js";
+import { MAX_LEFT_OUT } from "../unreadable-files.fork.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
@@ -813,6 +816,9 @@ function finalizedWorkspaceStamp(input: {
 }
 
 async function prepareRuntime(input: {
+  db: Db;
+  companyId: string;
+  workspaceId: string;
   runId: string;
   target: Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
   workspaceLocalDir: string;
@@ -847,6 +853,8 @@ async function prepareRuntime(input: {
     workspaceRepositories: input.repositories ?? (input.baseline ? [] : undefined),
     workspaceCheckpoint: true,
     onWorkspaceCheckpoint: input.onCheckpoint,
+    unreadableFiles: { max: MAX_LEFT_OUT, report: (entries) => retryDeadlockVictim(() => recordUnreadableFiles(input.db, {
+      companyId: input.companyId, runId: input.runId, workspaceId: input.workspaceId, entries })) },
     workspaceSeedCacheDirectory: input.seedCacheDirectory,
     workspaceSeedCacheCompanyDirectory: input.seedCacheCompanyDirectory,
     workspaceSeedCacheScope: "company",
@@ -1040,6 +1048,9 @@ export async function prepareNativeWorkspaceSync(input: {
             })()
         : undefined;
     runtime = await prepareRuntime({
+      db: input.db,
+      companyId: input.companyId,
+      workspaceId: input.workspaceId,
       runId: input.runId,
       target,
       onPhase: input.onPhase,
@@ -1079,6 +1090,9 @@ export async function prepareNativeWorkspaceSync(input: {
     const seedCacheCompanyDirectory = path.join(resolvePaperclipInstanceRoot(), STATE_ROOT_NAME, "generations", requireSafeSegment(input.companyId, "company_id"));
     const seedCacheDirectory = path.join(seedCacheCompanyDirectory, "shared-v1");
     runtime = await prepareRuntime({
+      db: input.db,
+      companyId: input.companyId,
+      workspaceId: input.workspaceId,
       runId: input.runId,
       target,
       onPhase: input.onPhase,
@@ -1125,6 +1139,9 @@ export async function prepareNativeWorkspaceSync(input: {
           if (!(error instanceof Error) || error.message !== "workspace_sync_out_unrecoverable") throw error;
         }
         runtime = await prepareRuntime({
+          db: input.db,
+          companyId: input.companyId,
+          workspaceId: input.workspaceId,
           runId: input.runId,
           target,
           workspaceLocalDir: input.workspaceLocalDir,
@@ -1295,6 +1312,9 @@ export async function resumeNativeWorkspaceSync(input: {
     return true;
   }
   const runtime = await prepareRuntime({
+    db: input.db,
+    companyId: existing.descriptor.binding.companyId,
+    workspaceId: existing.descriptor.binding.workspaceId,
     runId: input.runId,
     target: input.target,
     onPhase: input.onPhase,

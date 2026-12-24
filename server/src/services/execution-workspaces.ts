@@ -1,5 +1,6 @@
 import { ifGitFails, ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
 import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
+import { UNREADABLE_FILES_KEY } from "./unreadable-files.fork.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
@@ -319,7 +320,7 @@ function preserveWorkspaceMetadataForPatch(
       if (patch[key] !== undefined && patch[key] !== current[key]) throw conflict("Remote workspace coordinates belong to its sandbox storage");
     }
   }
-  const remoteAuthorityKeys = ["remoteWorkspace", "remoteWorkspaceSnapshotRepositories", "lifecycleGeneration", "reopenPendingConsumption", "reopenPendingConsumptionSince", "remoteWorkspaceMigration", "remoteWorkspaceRecoverySourceRunIds", "remoteWorkspaceRecoveredFiles", "legacyWorkspaceRecoveryMigration"] as const;
+  const remoteAuthorityKeys = ["remoteWorkspace", "remoteWorkspaceSnapshotRepositories", "lifecycleGeneration", "reopenPendingConsumption", "reopenPendingConsumptionSince", "remoteWorkspaceMigration", "remoteWorkspaceRecoverySourceRunIds", "remoteWorkspaceRecoveredFiles", "legacyWorkspaceRecoveryMigration", UNREADABLE_FILES_KEY] as const;
   if (patch.metadata !== undefined && remoteAuthorityKeys.some(key => current.metadata?.[key] !== undefined || patch.metadata?.[key] !== undefined)) {
     nextPatch.metadata = { ...patch.metadata };
     for (const key of remoteAuthorityKeys) {
@@ -1295,6 +1296,11 @@ function toExecutionWorkspace(
   if (metadata?.workspaceProviderPreparationPlacement !== undefined) {
     metadata = { ...metadata };
     delete metadata.workspaceProviderPreparationPlacement;
+  }
+  // Ours: the names of files a save left out are for the agent only.
+  if (metadata?.[UNREADABLE_FILES_KEY] !== undefined) {
+    metadata = { ...metadata };
+    delete metadata[UNREADABLE_FILES_KEY];
   }
   return {
     id: row.id,

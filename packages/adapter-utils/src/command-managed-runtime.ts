@@ -578,6 +578,7 @@ export async function prepareCommandManagedRuntime(input: {
   // task wires it into the byte-counting writeFile/readFile transport.
   onProgress?: RuntimeProgressSink;
   onNotice?: RuntimeProgressSink;
+  unreadableFiles?: import("./sandbox-managed-runtime.js").UnreadableFilesSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. Forwarded to
   // prepareSandboxManagedRuntime so the host pack time rides one `pack` span
@@ -650,6 +651,7 @@ export async function prepareCommandManagedRuntime(input: {
           additionalSources: input.additionalSources,
           onProgress: input.onProgress,
           onNotice: input.onNotice,
+          unreadableFiles: input.unreadableFiles,
           onRuntimeProgress: input.onRuntimeProgress,
           runtimeSpan: input.runtimeSpan,
           workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
@@ -705,6 +707,7 @@ export async function prepareCommandManagedRuntime(input: {
     additionalSources: input.additionalSources,
     onProgress: input.onProgress,
     onNotice: input.onNotice,
+    unreadableFiles: input.unreadableFiles,
     onRuntimeProgress: input.onRuntimeProgress,
     runtimeSpan: input.runtimeSpan,
     workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,

@@ -148,13 +148,23 @@ suite("files the workspace save cannot read, before the turn ends", () => {
       expect(first.length).toBeLessThanOrEqual(1_024);
       expect(first).toContain(`cannot read ${count === 1 ? "1 entry" : `${count} entries`} of this workspace`);
       expect(first).toContain("Then submit the same report again in this turn.");
-      expect(first).toContain("it goes through, but then none of the workspace's new files are saved");
+      expect(first).toContain(`it goes through, and the save leaves ${count === 1 ? "it" : "them"} out and saves all other files`);
       const named = [...first.matchAll(/"(data[^"]*)" \(owner uid \d+, rights 0000\)/g)].map(([, name]) => name);
       expect(named).toEqual(Array.from({ length: named.length }, (_, at) => deep(at + 10)));
       if (count > 1) expect(named.length).toBeGreaterThan(0);
       expect(first).toContain(` ${count - named.length}${named.length ? " more" : ""} not named here: find . ! -readable`);
       expect(await box.finish()).toBe("went through");
     }, 60_000);
+
+  it("says that nothing is saved when a repository's own folder is closed", async () => {
+    const box = await seed();
+    await run("git", ["init", "-q", "repo"], { cwd: box.workspace, env: gitEnv });
+    await fs.chmod(path.join(box.workspace, "repo/.git"), 0);
+    const first = await box.finish();
+    expect(first).toContain(`"repo/.git" (owner uid ${uid}, rights 0000)`);
+    expect(first).toContain("it goes through, but then none of the workspace's new files are saved");
+    expect(await box.finish()).toBe("went through");
+  }, 60_000);
 
   it("calls root by name", () => {
     expect(workspaceSaveCheckFeedback({ refusal: "remote_workspace_archive_fs_eacces", repository: null, operation: null, linkedWorktree: false,

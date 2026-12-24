@@ -1,8 +1,8 @@
 import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerRepositoriesHeld } from "./server-git.js";
-import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import type { UnreadableFile, WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { pointWorktreesToRun } from "./worktree-run-paths.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
-import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
+import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, readUnreadableFiles, validateCheckpointPayload } from "./workspace-checkpoint.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileInHelper } from "./exec-file-helper.js";
 import {
@@ -590,6 +590,9 @@ export interface SandboxSyncOperation {
 export interface SandboxSyncResult {
   operations: { operationId: string; filesTransferred: number; bytesTransferred: number }[];
 }
+
+/** Ours: up to `max` entries that the sandbox's user can't read are left out of a copy-back and reported. */
+export type UnreadableFilesSink = { max: number; report: (entries: UnreadableFile[]) => Promise<void> };
 
 export interface SandboxManagedRuntimeClient {
   makeDir(remotePath: string): Promise<void>;
@@ -1349,6 +1352,10 @@ export async function prepareSandboxManagedRuntime(input: {
   // child task wires it into writeFile/readFile.
   onProgress?: RuntimeProgressSink;
   onNotice?: RuntimeProgressSink;
+  /** Ours: with it, a sparse copy-back leaves out up to `max` entries that the sandbox's user can't read and gives them
+   * to `report` after the merge, also when there are none. The caller must tell a person. Without it such a file
+   * refuses the copy-back, as it refuses every full copy-back. */
+  unreadableFiles?: UnreadableFilesSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. When present, the
   // host builds both workspace tarballs inside one span named `pack`, so the
@@ -2084,6 +2091,7 @@ export async function prepareSandboxManagedRuntime(input: {
             [input.workspaceLocalDir, ...repositoryFolders(repositories, input.workspaceLocalDir)], async () => {
             // Each repository owns its Git history and merge. The parent baseline also
             // records child files so restart recovery has their original merge inputs.
+            const nestedUnreadable: UnreadableFile[] = [];
             for (const repository of repositories) {
               const prefix = `${repository.path}/`;
               const localDir = path.join(input.workspaceLocalDir, repository.path);
@@ -2104,6 +2112,9 @@ export async function prepareSandboxManagedRuntime(input: {
                 workspaceSnapshotIsolation: input.workspaceSnapshotIsolation,
                 workspaceCheckpoint: input.workspaceCheckpoint,
                 onWorkspaceCheckpoint: input.onWorkspaceCheckpoint,
+                unreadableFiles: input.unreadableFiles && { max: input.unreadableFiles.max, report: async (entries) => {
+                  nestedUnreadable.push(...entries.map((entry) => ({ ...entry, path: `${prefix}${entry.path}` })));
+                } },
                 workspaceGitSnapshot: repository.snapshot,
                 workspaceFileMode: input.workspaceFileMode,
                 workspaceExclude: nestedExclude,
@@ -2124,6 +2135,7 @@ export async function prepareSandboxManagedRuntime(input: {
               let importedHead: string | null = null;
               let remoteWorkspaceStatus = "dirty";
               let checkpointSnapshot: DirectorySnapshot | undefined;
+              let unreadable: UnreadableFile[] = [];
               try {
                 if (gitSnapshot) {
                   await emitRuntimeStatus(input.onRuntimeProgress, "export", "Exporting git changes from environment");
@@ -2271,7 +2283,8 @@ export async function prepareSandboxManagedRuntime(input: {
                     try {
                       let captured = false;
                       try {
-                        await input.client.run(["node", remoteHelper, workspaceRemoteDir, remoteManifest, remoteOutput, JSON.stringify(workspaceRestoreExclude)].map(shellQuote).join(" "), { timeoutMs: input.spec.timeoutMs });
+                        await input.client.run(["node", remoteHelper, workspaceRemoteDir, remoteManifest, remoteOutput, JSON.stringify(workspaceRestoreExclude),
+                          ...(input.unreadableFiles ? [String(input.unreadableFiles.max)] : [])].map(shellQuote).join(" "), { timeoutMs: input.spec.timeoutMs });
                         captured = true;
                       } catch (error) {
                         if (!isCheckpointCaptureCapacityError(error)) throw error;
@@ -2287,6 +2300,7 @@ export async function prepareSandboxManagedRuntime(input: {
                         assertSyncOperationsConfined(outbound, { sourceRoots: [runtimeRootDir], targetRoots: [tempDir] });
                         await withWorkspaceRestoreStep("workspace_transfer", () => input.client.syncOut!(outbound));
                         checkpointSnapshot = readCheckpointSnapshot(path.join(output, "manifest.sqlite"), checkpointBaseline);
+                        unreadable = await readUnreadableFiles(output);
                         await fs.rename(path.join(output, "payload"), extractedDir);
                         const metrics = await validateCheckpointPayload({ baseline: checkpointBaseline, snapshot: checkpointSnapshot, payload: extractedDir });
                         await input.onWorkspaceCheckpoint?.(metrics).catch(() => undefined);
@@ -2397,6 +2411,7 @@ export async function prepareSandboxManagedRuntime(input: {
                     });
                   } finally { if (mergeBaseline !== baselineSnapshot) await disposeDirectorySnapshot(mergeBaseline); }
                 });
+                await input.unreadableFiles?.report([...nestedUnreadable, ...unreadable]);
               } finally {
                 await disposeDirectorySnapshot(checkpointSnapshot ?? null);
                 await emitRuntimeStatus(input.onRuntimeProgress, "finalize", "Finalizing workspace");

@@ -101,7 +101,10 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
   // full framing would give the session its whole history, messages it has already answered among them.
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
+  // Fork: what the last save of the workspace left out. It does not cost the compact turn either.
+  const unreadableFilesNotice = asString(rawWake.unreadableFilesNotice, "").trim();
   const events = {
+    ...(unreadableFilesNotice ? { unreadableFilesNotice } : {}),
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
