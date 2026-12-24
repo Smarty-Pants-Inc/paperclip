@@ -15,6 +15,7 @@ import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kep
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { lastStartedAt, openedAfterMade, startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { attachmentNeverLeft } from "./undelivered-attachment.fork.js";
 import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -133,10 +134,12 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
     return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
   }
-  // Fork: the Runner ended by itself before it listened, on every try of this run (its port was taken). Its exit is
-  // confirmed and its journal shows that nothing was delivered: the conversation is still its last writer's.
-  if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.runnerExitedBeforeSessionOpen === true &&
-      row.detail.providerEventsExist === false && row.journal && checkpoint.cursor == null && record(checkpoint.identity).runId === row.id) {
+  // Fork: the Runner ended by itself before it listened, on every try of this run (its port was taken), and its exit is
+  // confirmed; or the server was killed before a Runner signed in. The journal shows that nothing was delivered: the
+  // conversation is still its last writer's.
+  if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.providerEventsExist === false && row.journal &&
+      checkpoint.cursor == null && record(checkpoint.identity).runId === row.id && (row.detail.runnerExitedBeforeSessionOpen === true ||
+        await attachmentNeverLeft(db, { companyId: row.companyId, runId: row.id }))) {
     const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
     return saved?.providerSessionId && saved.sessionId === row.sessionId && saved.lastRunId !== row.id &&
       saved.providerSessionId === checkpoint.providerSessionId && saved.threadId === checkpoint.sessionId &&
