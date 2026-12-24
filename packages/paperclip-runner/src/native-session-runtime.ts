@@ -179,6 +179,9 @@ export function nativeSessionCleanupBlock(input: {
   for (const domain of failedSessionCleanupOwners.values()) {
     if (matches(domain)) block = "pending";
   }
+  if (block === "pending") console.log("CLEANUPDBG " + new Date().toISOString() + " " + JSON.stringify({
+    quarantined: [...quarantinedSessionCleanups].filter(e => matches(e.domain)).map(e => ({ domain: e.domain, attempt: !!e.attempt, recovery: !!e.recovery, timer: !!e.timer, tries: e.automaticAttempts, operator: e.operatorRecoveryRequired })),
+    failed: [...failedSessionCleanupOwners.values()].filter(d => matches(d)) }));
   return block;
 }
 const FAILED_SESSION_CLOSE_RETRY_MS = 1_000;
