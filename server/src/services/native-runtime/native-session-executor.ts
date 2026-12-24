@@ -15743,9 +15743,7 @@ async function executePaperclipNativeSessionAttempt(
     }
   }
   if (input.useRunnerd) {
-    const acquired = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
-      ? input.runnerExecutionTarget.sandboxLeaseAcquisition as { diskRestoring?: unknown } | null | undefined : null;
-    await timeController("warm_restore", () => lookingForRunnerState({ db: input.db, run: input.execution.binding, diskRestoring: acquired?.diskRestoring === true,
+    await timeController("warm_restore", () => lookingForRunnerState({ db: input.db, run: input.execution.binding,
       signal: nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal }, () => restoreWarmRunnerdController(
       replayPortablePreparation
         ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }

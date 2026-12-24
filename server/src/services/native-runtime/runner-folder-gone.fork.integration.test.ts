@@ -1,9 +1,10 @@
 // Fork: a person writes, and the sandbox answers that the state of the conversation's last Runner is not there any more. Every start
 // after that one kept the same conversation and fell at the same place, and nobody ever answered. The first of them now looks for the
 // file for a minute. Gone for good, it lets the next one answer in a new conversation. A sandbox that gives no answer, or shows the
-// file a little later, says nothing against the conversation.
+// file a little later, says nothing against the conversation. Nor does one in which the file can't be looked at, whose disk is still coming
+// back, or in which a start has put the file aside: the conversation goes on as soon as the file is in its place again.
 // Real queue, worker, PostgreSQL, executor and Runner. The sandbox provider and the model are stand-ins.
-import { readdir, rename, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, vi } from "vitest";
@@ -62,10 +63,11 @@ describeEmbeddedPostgres("the state of the last Runner is gone from the sandbox"
       return join(files, dirname((await readdir(files, { recursive: true })).find(name => name.endsWith("/runner/runner-state.json"))!));
     };
     /** The person writes, and the server does its own work until the words were heard. Its recorded waits are over. */
-    async function write(seconds = 90) {
+    async function write(afterFirstStart = async () => {}, seconds = 90) {
       const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
       await t.say(WORDS);
       await ended();
+      await afterFirstStart();
       for (const end = Date.now() + seconds * 1_000; Date.now() < end && await t.heard(WORDS) === 0;) {
         await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
         // The server saves the folder of such a start first, and the task goes on once that is over.
@@ -115,6 +117,46 @@ describeEmbeddedPostgres("the state of the last Runner is gone from the sandbox"
         expect((await t.turns()).map(turn => turn.before), seen).toEqual([0, 1, 2]);
         expect(asked).toBeGreaterThan(4);
       } finally { manager.call = call; }
+    }, 300_000);
+
+    /** Every command of the server, sent on in another form. */
+    async function throughEach<T>(change: (command: string, args: string[]) => string[], body: () => Promise<T>): Promise<T> {
+      const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+      manager.call = (plugin, method, params, ...rest) => {
+        if (method !== "environmentExecute") return call(plugin, method, params, ...rest);
+        const [command, ...args] = change((params as { command: string }).command, params.args ?? []);
+        return call(plugin, method, { ...params, command, args } as typeof params, ...rest);
+      };
+      try { return await body(); } finally { manager.call = call; }
+    }
+
+    boxIt.each(["lies in a folder that can't be entered", "was put aside in a folder that can't be entered", "is hidden while the disk is still coming back", "was put aside before a restore"])(
+      "keeps the conversation when the file %s", async how => {
+      const second = await twoTurns(), folder = await runnerFolder(), file = join(folder, "runner-state.json"), epochs = join(folder, "../authority-epochs"),
+        aside = how.includes("before a restore") ? `${file}.before-restore-1-a` : join(epochs, "epoch-a/runner-state.json"), closed = how.includes("was put") ? epochs : folder;
+      await newServer();
+      // The sandbox's own root may enter every folder: here its commands go without that right.
+      const asOrdinary = (command: string, args: string[]) => ["setpriv", "--bounding-set=-all", "--inh-caps=-all", command, ...args];
+      // The kernel's own list of mounts, with the type that a disk has while the provider brings it back.
+      const onLazyDisk = (command: string, args: string[]) => command !== "node" ? [command, ...args] : ["sh", "-c", "awk '$5 == \"/box\" { for (i = 1; i <= NF; i++) if ($i == \"-\") $(i + 1) = \"fuse.lazy\" } 1' /proc/self/mountinfo > /tmp/mounts-$$ "
+        + "&& mount --bind /tmp/mounts-$$ /proc/$$/mountinfo && exec \"$@\"", "sh", command, ...args];
+      let away = true;
+      const change = (command: string, args: string[]) => !away ? [command, ...args] : how.includes("entered") ? asOrdinary(command, args)
+        : how.includes("disk") ? onLazyDisk(command, args) : [command, ...args];
+      if (how.includes("disk")) await rename(folder, `${folder}.hidden`);
+      if (how.includes("was put")) { await mkdir(dirname(aside), { recursive: true }); await rename(file, aside); }
+      if (how.includes("entered")) await chmod(closed, 0);
+      const back = async () => {
+        away = false;
+        if (how.includes("entered")) await chmod(closed, 0o700);
+        if (how.includes("disk")) await rename(`${folder}.hidden`, folder);
+        if (how.includes("was put")) await rename(aside, file);
+      };
+      const { runs, last, seen } = await throughEach(change, () => write(back));
+      expect(runs[2], seen).toMatchObject({ status: "failed", error: "runner_remote_state_unavailable: exit=1 timedOut=false" });
+      expect(last, seen).toMatchObject({ status: "succeeded", nativeSessionId: second.nativeSessionId });
+      expect(runs, seen).toHaveLength(4);
+      expect((await t.turns()).map(turn => turn.before), seen).toEqual([0, 1, 2]);
     }, 300_000);
   });
 });
