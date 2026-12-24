@@ -457,6 +457,14 @@ export class NativeProviderProcessCrashedError extends Error {
   }
 }
 
+/** Fork: a Stop was delivered, and within its limit the Runner didn't say that the turn has ended. */
+export class NativeStoppedTurnUnansweredError extends Error {
+  constructor() {
+    super("native_stopped_turn_unanswered");
+    this.name = "NativeStoppedTurnUnansweredError";
+  }
+}
+
 export class NativeGovernedWaitSettlementPendingError extends Error {
   readonly code = "native_governed_wait_settlement_pending";
   constructor(options?: ErrorOptions) {

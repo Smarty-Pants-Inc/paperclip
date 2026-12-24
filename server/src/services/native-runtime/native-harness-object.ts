@@ -18,6 +18,8 @@ export type NativeHarnessObjectReference = NativeHarnessObjectBinding & {
   schema: typeof SCHEMA; objectKey: string; sha256: string; byteSize: number;
   material: Record<string, unknown>; manifestSha256: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
+  /** Fork: whose broken-off turn this is a record of (broken-off-turn.fork.ts). */
+  brokenOff?: Record<string, unknown>;
   /** Fork: what the store said about the version that the save made: its own SHA-256, as S3 writes it, and its size. */
   storeCheck?: { versionId: string; sha256: string; byteSize: number; at: string };
   /** Fork: the version that was last fetched in full and opened. */

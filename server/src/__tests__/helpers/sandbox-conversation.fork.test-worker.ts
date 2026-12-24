@@ -73,6 +73,9 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
     }) } as unknown as PluginWorkerManager;
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
+  // A test doesn't wait ten minutes for a turn that never ends.
+  if (process.env.TEST_CONFIRMED_STOP_ENDS_WITHIN_MS) (await import("../../services/native-runtime/native-session-executor.js"))
+    .confirmedStop.endsWithinMs = Number(process.env.TEST_CONFIRMED_STOP_ENDS_WITHIN_MS);
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();

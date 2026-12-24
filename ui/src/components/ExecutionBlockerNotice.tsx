@@ -302,9 +302,12 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     ? [withRecoveryWindow(blocker.workspaceRecovery.message), recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved
   // input or other facts that accompanied it.
-  const repairText = repairStatus === "recovered" && repairStateText
+  const recoveredText = repairStatus === "recovered" && repairStateText
     ? [repairStateText, unshownStatusText(statusSentences(repairSource).filter(sentence => !isWaitingCopy(sentence)).join(" "), repairStateText)].filter(Boolean).join(" ")
     : repairStateText ?? repairSource;
+  // Fork: nobody is asked for a message that they have sent already and that waits here.
+  const repairText = repairStatus === "recovered" && (blocker?.savedMessageCount ?? 0) > 0
+    ? statusSentences(recoveredText).filter(sentence => sentence !== "Send a message to continue.").join(" ") : recoveredText;
   // Preserve the existing capability fence. A legacy wait sentence may select
   // the calm presentation, but it cannot remove or authorize a Retry.
   const repairRecoveryOwned = workspaceRepairRequired && (repairStatus === "queued" || repairStatus === "recovering"
