@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent, PrimaryAgentLinkForPerson } from "@paperclipai/shared";
-import { Link } from "react-router-dom";
+import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { QueryView } from "@/components/QueryView";
 import { primaryAgentApi } from "@/api/primaryAgent";
@@ -43,6 +43,7 @@ export function PrimaryAgentLinks({ agent }: { agent: Agent }) {
     queryKey: linksKey(agent.companyId),
     queryFn: () => primaryAgentApi.listMyLinks(agent.companyId),
     enabled: isMine,
+    refetchInterval: query => query.state.data?.links.some(link => link.canRestart && link.runningWork?.length) ? 3_000 : false,
   });
   const change = useMutation({
     mutationFn: ({ linkId, action }: { linkId: string; action: "stop" | "restart" }) => action === "stop"
@@ -77,16 +78,24 @@ export function PrimaryAgentLinks({ agent }: { agent: Agent }) {
                   <div className="text-sm text-muted-foreground" data-testid="primary-agent-link-state">
                     {primaryAgentLinkStateText(link)}
                   </div>
-                  {/* What this primary agent is still running for the link appears here once messages exist. */}
                   {link.runningWork && link.runningWork.length > 0 ? (
                     <div className="mt-1 text-xs text-muted-foreground" data-testid="primary-agent-link-running-work">
-                      {link.runningWork.length === 1 ? "1 run still going" : `${link.runningWork.length} runs still going`}
+                      {link.canRestart ? (
+                        <span className="font-medium text-foreground">
+                          {link.runningWork.length === 1 ? "1 reply is still going. If you restart now, it can go out."
+                            : `${link.runningWork.length} replies are still going. If you restart now, they can go out.`}
+                        </span>
+                      ) : link.runningWork.length === 1 ? "1 run still going" : `${link.runningWork.length} runs still going`}
+                      {link.canRestart && [...new Set(link.runningWork.map(run => run.issueId))].map(id =>
+                        id && id !== link.threadIssueId && (
+                          <Link key={id} to={`/issues/${id}`} className="ml-2 text-primary underline">Open task</Link>
+                        ))}
                     </div>
                   ) : null}
                   {link.threadIssueId ? (
-                    <Link to={`/issues/${link.threadIssueId}`} className="mt-1 inline-block text-xs text-primary hover:underline"
+                    <Link to={`/issues/${link.threadIssueId}`} className="mt-1 inline-block text-xs text-primary underline underline-offset-2"
                       data-testid="primary-agent-link-thread">
-                      Open thread
+                      {link.canRestart && link.runningWork?.length ? "Open thread to stop a reply" : "Open thread"}
                     </Link>
                   ) : null}
                 </div>
