@@ -2124,11 +2124,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     });
 
     const latestRunAtFailure = await getRun(run.id).catch(() => null);
+    const startupCancellationAtFailure = parseObject(latestRunAtFailure?.resultJson?.startupCancellation);
+    const startupCancellationRefusal = Boolean(
+      latestRunAtFailure &&
+      Object.keys(startupCancellationAtFailure).length > 0 &&
+      err instanceof Error &&
+      err.message === "Run cancellation already requested",
+    );
     const governancePauseStopAtFailure = Boolean(
       latestRunAtFailure &&
       isGovernancePauseStop({ status: "cancelled", resultJson: latestRunAtFailure.resultJson }),
     );
-    const stoppedDuringFailure = signal.aborted || governancePauseStopAtFailure;
+    const stoppedDuringFailure = signal.aborted || governancePauseStopAtFailure || startupCancellationRefusal;
     const stopSnapshot = stoppedDuringFailure ? latestRunAtFailure : null;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
@@ -2146,7 +2153,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const deferFailedStatusBroadcast = failureOutcome === "failed";
     const failedRunPatch = {
       error: message,
-      errorCode: stopSnapshot?.errorCode ?? (stoppedDuringFailure ? "cancelled" : failureErrorCode),
+      errorCode: startupCancellationRefusal
+        ? readNonEmptyString(startupCancellationAtFailure.errorCode) ?? "cancelled"
+        : stopSnapshot?.errorCode ?? (stoppedDuringFailure ? "cancelled" : failureErrorCode),
       finishedAt: new Date(),
       resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
         errorCode: failureErrorCode,
