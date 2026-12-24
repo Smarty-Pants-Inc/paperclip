@@ -2,13 +2,17 @@
 // start brings the add-on up first; a run that was taken up went on without it and fell. Real queue, worker, PostgreSQL, object
 // store, executor, Runner and restart recovery; the other server is a process of its own. The add-on's loader, the sandbox
 // provider and the model are stand-ins.
+import { eq } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { plugins } from "@paperclipai/db";
+import { issueRecoveryActions, issues, plugins } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import type { PluginLoader } from "../plugin-loader.js";
 import { startPluginWorkerSync } from "../plugin-worker-sync.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
 const WORDS = "Check April too.";
 
@@ -39,7 +43,7 @@ describeEmbeddedPostgres("a run that is taken up while the server's sandbox add-
         up = start > failingStarts;
         return up;
       } } as unknown as PluginLoader);
-    return { starts: () => starts };
+    return { starts: () => starts, comeUp: () => { up = true; } };
   }
 
   /** Another server is killed while it starts the run for a person's message, or in its turn, which the sandbox then ends alone. */
@@ -83,6 +87,41 @@ describeEmbeddedPostgres("a run that is taken up while the server's sandbox add-
     expect(await t.heard(WORDS)).toBe(0);
     expect(starts(), "it doesn't wait for ever").toBe(2);
   }, 240_000);
+
+  // The server that let the run fall can do no more. The regular passes of a server whose add-on is up look after the files, and
+  // the message goes to the next free server: here a third one, a process of its own.
+  boxIt.each([
+    ["while the server started it", "start", true], ["while the server started it, and its files can't be verified", "start", false],
+    ["in its turn", "turn", true],
+  ] as const)("a run that fell is continued by a third server with an add-on, without a person: cut off %s", async (_, where, filesFound) => {
+    const run = await cutOff(where);
+    t.provider.reopenRecordedFolder = filesFound;
+    const third = await t.otherServer();
+    const { comeUp } = await addOn(Infinity);
+    await takeUp(run.id);
+    await t.heartbeat.drainActiveRunExecutions();
+    expect((await t.runs()).map(row => row.status)).toEqual(["failed"]);
+    const before = await t.heard(WORDS);
+    comeUp();
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (let minutes = 0; (await t.runs()).at(-1)!.status !== "succeeded" && minutes <= 90; minutes += 10) {
+      // The next look at the files goes by the real clock.
+      for (const hold of await t.holds()) {
+        const recovery = hold.evidence.systemRecovery as { nextAttemptAt?: number | null } | undefined;
+        if (recovery?.nextAttemptAt) await t.db.update(issueRecoveryActions).set({ evidence: { ...hold.evidence,
+          systemRecovery: { ...recovery, nextAttemptAt: Date.now() - 1_000 } } }).where(eq(issueRecoveryActions.id, hold.id));
+      }
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutes * 60_000));
+      await deliverReconciledExecutions(t.db, (async (agentId: string, wake: never) => { await third.wakeup(agentId, wake); return null; }) as never);
+    }
+    const [fallen, next, ...more] = await t.runs();
+    expect([fallen!.status, next?.status, more.length], next?.error ?? "the next run").toEqual(["failed", "succeeded", 0]);
+    expect(await t.heard(WORDS)).toBe(before + 1);
+    expect(await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId))).toEqual([{ status: "done" }]);
+  }, 280_000);
 
   boxIt("leaves an add-on alone that is up in an older version: a turn may be at work through it", async () => {
     const run = await cutOff("start");
