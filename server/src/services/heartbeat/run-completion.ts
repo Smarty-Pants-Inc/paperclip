@@ -2450,6 +2450,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
                 ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
               ...(nativeSessionOnly ? { ownedStubOf: { runId: failedRun.id, startedAt: livenessRun.startedAt } } : {}),
+              failedNativeRun: { runId: failedRun.id, startedAt: livenessRun.startedAt, hadSession: taskSession !== null },
               // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
               sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
                 sessionParams,
