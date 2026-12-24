@@ -101,6 +101,7 @@ import {
   subscribeGlobalLiveEvents,
 } from "./live-events.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
@@ -1084,7 +1085,7 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
 }
 
 /** Whether `userId` is an active user member of the company. */
-function isActiveUserMember(companyId: string, userId: AnyPgColumn) {
+function isActiveUserMember(companyId: string, userId: AnyPgColumn | SQL) {
   return sql<boolean>`exists (
     select 1 from ${companyMemberships} cm
     where cm.company_id = ${companyId}
@@ -1589,6 +1590,57 @@ export async function resolveIssueAudienceContextMap(
   return result;
 }
 
+/** Address only the blocker created by a person's Stop. The task may have been
+ * blocked again since that run. Neither a timestamp nor a task-level join
+ * proves ownership: require the settled hold's own run and status receipt. */
+async function loadStopBlockAddressees(db: Db, companyId: string, roots: readonly BlockedAttentionIssue[]) {
+  const transitions = new Map(roots
+    .filter(issue => issue.blockedTransitionAt && (!issue.unblockDescriptor || issue.unblockDescriptor.owner === "board"))
+    .map(issue => [issue.id, issue.blockedTransitionAt!.getTime()]));
+  const addressees = new Map<string, string | null>();
+  const hold = issueRecoveryActions;
+  const result = heartbeatRuns.resultJson;
+  const requester = sql<string>`${result}->>'cancelledByUserId'`;
+  for (const ids of chunkValues([...transitions.keys()], ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const rows = await db.select({ id: issues.id, at: issues.blockedTransitionAt, requester })
+      .from(issues)
+      .innerJoin(hold, and(eq(hold.companyId, companyId), eq(hold.sourceIssueId, issues.id)))
+      .innerJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issues.id),
+        eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${hold.evidence}->>'runId'`)),
+      ))
+      .where(and(
+        eq(issues.companyId, companyId), inArray(issues.id, ids), eq(issues.status, "blocked"),
+        eq(hold.kind, "active_run_watchdog"), eq(hold.status, "resolved"), eq(hold.outcome, "blocked"),
+        eq(hold.ownerType, "board"), eq(heartbeatRuns.runtimeMode, "native"),
+        or(
+          and(eq(hold.cause, "native_continuation_requires_reconciliation"), eq(heartbeatRuns.status, "cancelled")),
+          and(eq(hold.cause, "execution_finalization_deadline_exceeded"), eq(heartbeatRuns.errorCode, hold.cause)),
+        ),
+        sql`${hold.evidence}->'nativeFailureBlock' @> jsonb_build_object(
+          'runId', ${heartbeatRuns.id}, 'statusVersion', ${issues.statusVersion})`,
+        sql`${hold.evidence}->'automaticRecovery' @> jsonb_build_object('runId', ${heartbeatRuns.id}, 'replay', 'blocked')`,
+        // A comment that interrupts a run names a person and an operator too,
+        // whether it was sent at once or from the queue. Only a cancellation
+        // without such a source, with consistent attribution, is a personal Stop.
+        sql`${result}->>'cancelledByActorType' = 'user'
+          and ${result}->'cancellation' @> jsonb_build_object('source', 'operator', 'expected', true,
+            'initiator', jsonb_build_object('type', 'user', 'id', ${requester}))
+          and ${result}->>'interruptionSource' is null
+          and ${result}->>'queuedCommentInterruptQueueId' is null
+          and ${result}->>'queuedCommentInterruptTarget' is null
+          and coalesce(${result}#>>'{personStop,userId}', ${requester}) = ${requester}`,
+        isActiveUserMember(companyId, requester), memberIssueReadSqlCondition(requester),
+      ));
+    for (const row of rows) {
+      if (row.at?.getTime() !== transitions.get(row.id)) continue;
+      // Conflicting receipts cannot safely choose a new audience.
+      addressees.set(row.id, addressees.has(row.id) ? null : row.requester);
+    }
+  }
+  return addressees;
+}
+
 /** The task is locked first, as in resolution, before locking its interaction.
  * Read access and mutation authority are rechecked against that task snapshot. */
 async function lockAttentionRoutingSource(db: Db, companyId: string, sourceId: string, actor: AuthorizationActor) {
@@ -2043,6 +2095,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           });
         }
 
+        const stopAddressees = await loadStopBlockAddressees(readDb, companyId, blockedIssues);
         const terminalCandidates = new Map<string, {
           issue: BlockedAttentionIssue;
           issueSummary: IssueSummaryRow | IssueSubjectRow | null;
@@ -2094,8 +2147,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               },
             }), {
               issueId: issue.id,
-              // A named user owner receives the card; a "board" owner falls through
-              // to the issue chain (PAP-749 plan §1, "Other sources").
+              // Explicit owners stay explicit. Only a board block can have a Stop addressee.
+              addresseeUserId: stopAddressees.get(issue.id),
               ownerUserId: descriptor.owner && typeof descriptor.owner === "object" && "userId" in descriptor.owner
                 ? descriptor.owner.userId
                 : null,
@@ -2183,7 +2236,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               blockedTaskCount: 0,
               images: [],
             },
-          }), { issueId: terminalIssueId }, {
+          }), { issueId: terminalIssueId, addresseeUserId: stopAddressees.get(terminalIssueId) }, {
             content: { state: candidate.state },
             since: candidate.terminalSummary.updatedAt,
           }, { key: `blocked:${terminalIssueId}`, anchor: true });
