@@ -114,7 +114,10 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
     payload: withQueuedCommentIdsInWakePayload({ issueId, mutation: "comment", preDispatchSourceRunId: run.id,
       ...(replacement ? { preDispatchInputOnly: true } : { [HANDED_BACK_INPUT_KEY]: {
         sourceRunId: run.id, status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId } }),
-      _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented", ...traceSetting(context) }, ids) }, ids),
+      _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented",
+        // Both receipts belong to the session that accepted this message, never to a later reset.
+        ...(typeof context.conversationSessionGeneration === "number" ? { conversationSessionGeneration: context.conversationSessionGeneration } : {}),
+        ...traceSetting(context) }, ids) }, ids),
     requestedByActorType: "user", requestedByActorId: live.get(ids.at(-1)!)!,
     // It stands for the waiter's own request, so it keeps that request's place in dispatch order.
     requestedAt, idempotencyKey: key,

@@ -1401,15 +1401,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
       ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
-      if (options?.waiterEnd) {
-        if (!await options.waiterEnd.before(writer)) return null;
-      } else if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
+      const end = options?.waiterEnd;
+      const waiter = end && await end.before(writer, status === "failed");
+      if (waiter === "not_owned") return null;
+      if (!waiter && options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
             eq(nativeRunFinalizations.companyId, previousStatus.companyId),
             eq(nativeRunFinalizations.issueId, previousStatus.nativeIssueId)))
           .for("update");
-      } else if (options?.onlyWhileNativeLeaseLapsed && previousStatus) {
+      } else if (!waiter && options?.onlyWhileNativeLeaseLapsed && previousStatus) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
@@ -1478,7 +1479,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
             }));
-      if (written && options?.waiterEnd) await options.waiterEnd.after(writer, written);
+      if (written && end && waiter) await end.after(writer, written, waiter);
       return written;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so

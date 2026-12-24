@@ -2498,7 +2498,8 @@ export function heartbeatService(
     let providerResourceDispositionForRun:
       ProviderResourceDisposition | undefined;
     // Fork: set when this attempt ends a run that has only waited for another server's session.
-    let endingWaiter: WaiterEnd | undefined, saveAttemptLog: (() => Promise<void>) | undefined;
+    let endingWaiter: WaiterEnd | undefined;
+    let handBackLog: Parameters<typeof executeHeartbeatRuntime>[1]["output"]["handBackLog"];
     const waiterScope = { companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner };
     const preserveNativeWorkspaceOnFailure = async (preparationFailure?: { error: unknown }) => {
       const failureRun = await getRun(run.id);
@@ -2547,7 +2548,7 @@ export function heartbeatService(
       awaitingPredecessorRetirement = Boolean(instructionWorkingCopy?.nativeInstructionReservation);
       const nextAttemptAt = new Date(Date.now()
         + (awaitingPredecessorRetirement ? RESUME_PREPARATION_RETIREMENT_BOUND_MS : RESUME_PREPARATION_RETRY_MS));
-      await saveAttemptLog?.(); // Fork: another server may take the run once it is handed back.
+      await handBackLog?.save(); // Fork: another server may take the run once it is handed back.
       const userRedaction = await getCurrentUserRedactionOptions();
       const failureText = maskedFailureText(failureError, text => redactCurrentUserText(identityRedactor.redact(text), userRedaction)).slice(0, 2_000);
       const handBack = await handBackFailedResumePreparation({ db, companyId: run.companyId, runId: run.id,
@@ -2571,6 +2572,7 @@ export function heartbeatService(
               currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
         } catch { /* Notification remains best-effort; the run event is already durable. */ }
         resumeHandedBack = true;
+        await handBackLog?.retire();
         if (!awaitingPredecessorRetirement) scheduleNativeSessionResumeDispatch(run.id, dueAt);
         return "handed_back";
       }
@@ -4351,8 +4353,12 @@ export function heartbeatService(
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
         signal: executionControl.controller.signal,
       });
-      saveAttemptLog = () => runOutput.saveBeforeHandBack(runLogStore)
-        .catch(() => { logger.warn({ runId }, "failed to save the run log of an attempt that may be handed back"); });
+      handBackLog = {
+        save: () => runOutput.saveBeforeHandBack(runLogStore)
+          .catch(() => { logger.warn({ runId }, "failed to save the run log before hand-back; continuing recovery"); }),
+        retire: () => runOutput.closeDeferredAttempt(runLogStore, true)
+          .catch(() => { logger.warn({ runId }, "failed to give up the run log after hand-back"); }),
+      };
       const goalCheckpointSession: {
         current: {
           params: Record<string, unknown>;
@@ -4722,6 +4728,7 @@ export function heartbeatService(
             appendIdentityRedactedLog,
             onLog,
             onPersistedNativeLog,
+            handBackLog,
             onAdapterEvent,
             onAdapterEventBatch,
             onSpanEvent,
@@ -4818,11 +4825,12 @@ export function heartbeatService(
         await persistUsageCaptureFailure?.();
         if (err instanceof AgentDirectoryPreparationDeferral) {
           // Fork: this can be the end of a run that only waited. Then its failure closes the log, with size and digest.
-          if (runOptions.nativeResumeClaim) await saveAttemptLog();
+          if (runOptions.nativeResumeClaim) await handBackLog.save();
           else await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
             logger.warn({ runId }, "failed to finalize run log before deferring preparation");
           });
         }
+        let timedOut = err instanceof NativeWarmOwnerHandoverTimeoutError;
         let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
         try {
           agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
@@ -4836,18 +4844,17 @@ export function heartbeatService(
           // The owner wait this attempt carried passed its bound while its files were busy: the run ends there, as
           // the owner wait itself ends it (session kept), instead of being deferred again.
           if (!(boundEnd instanceof NativeWarmOwnerHandoverTimeoutError)) throw boundEnd;
+          timedOut = true;
           // Fork: a run that only waited names what kept it from its turn, the busy files.
           if (!await runOnlyWaited(db, waiterScope)) err = boundEnd;
           agentDirectoryDeferral = "refused";
         }
         // Fork: an owner wait past its deadline, or a busy claim out of tries. This claim is not handed back; the run ends below.
         if ((err instanceof NativeWarmOwnerHandoverTimeoutError || agentDirectoryDeferral === "refused") && await runOnlyWaited(db, waiterScope))
-          endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: agentDirectoryDeferral === "refused" });
+          endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: agentDirectoryDeferral === "refused", timedOut });
         if (agentDirectoryDeferral === "deferred") {
           // Fork: the next attempt writes the log on. This one gives its writer up.
-          if (runOptions.nativeResumeClaim) await runOutput.closeDeferredAttempt(runLogStore, true).catch(() => {
-            logger.warn({ runId }, "failed to give up the run log after deferring preparation");
-          });
+          if (runOptions.nativeResumeClaim) await handBackLog.retire();
           nativeSessionResumeScheduled = true;
           return;
         }
@@ -5100,7 +5107,7 @@ export function heartbeatService(
         });
         // The failed run's workspace could not be proven unchanged: keep it as today.
         // Fork: so is that of a run that did not end as one that only waited after all (a Stop came first).
-        const ordinaryEnd = endingWaiter?.ended === false;
+        const ordinaryEnd = endingWaiter?.committed && !endingWaiter.ended;
         if (ordinaryEnd) endingWaiter = undefined;
         if (failed?.preserveFailedWorkspace || ordinaryEnd) await preserveNativeWorkspaceOnFailure();
       }
@@ -5243,7 +5250,7 @@ export function heartbeatService(
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets, waiterEnd: endingWaiter,
             });
-            if (endingWaiter?.ended === false) { endingWaiter = undefined; await preserveNativeWorkspaceOnFailure(); } // Fork: as above.
+            if (endingWaiter?.committed && !endingWaiter.ended) { endingWaiter = undefined; await preserveNativeWorkspaceOnFailure(); } // Fork: as above.
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
           } else {
             logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
@@ -5259,6 +5266,9 @@ export function heartbeatService(
       }
     } finally {
       endMaskedTexts(startExcerpts, run.id);
+      // No committed write: never force an end, settle the trace or release another controller's resources in teardown.
+      const detachedWaiter = endingWaiter && !endingWaiter.committed;
+      if (detachedWaiter) nativeSessionResumeScheduled = true;
       let legacyCleanupSettled = false;
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;
@@ -5286,7 +5296,7 @@ export function heartbeatService(
           retirementCleanupFailed = true;
           logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed");
         });
-        latestRun = await getRun(run.id).catch(() => null);
+        if (!detachedWaiter) latestRun = await getRun(run.id).catch(() => null);
         if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
@@ -5565,7 +5575,7 @@ export function heartbeatService(
           eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
           inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"])));
 
-        latestRun = await getRun(run.id).catch(() => null);
+        if (!detachedWaiter) latestRun = await getRun(run.id).catch(() => null);
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && !isNativeRunnerOwnershipHeld(latestRun)) {
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured",
             payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),

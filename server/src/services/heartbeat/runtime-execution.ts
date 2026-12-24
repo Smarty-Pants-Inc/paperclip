@@ -247,6 +247,7 @@ export interface HeartbeatRuntimeExecutionInput {
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
+    handBackLog?: NativeSessionInput["handBackLog"];
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
     onSpanEvent?: NativeSessionInput["onSpanEvent"];
     onAdapterEventBatch?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
@@ -960,6 +961,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
+              handBackLog: input.output.handBackLog,
               onEvent: onAdapterEvent,
               onSpanEvent: input.output.onSpanEvent,
               onEventBatch: onAdapterEventBatch,

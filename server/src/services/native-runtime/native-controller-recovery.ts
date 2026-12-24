@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -359,37 +359,47 @@ export async function runOnlyWaited(db: Db, scope: { companyId: string; runId: s
   return row !== undefined && db.transaction(tx => attemptMayEndWaiter(tx, row.run, row.owner, scope.leaseOwner));
 }
 
-/**
- * How an attempt ends a run that only waited. The ordinary failure (failRun, failRunSetup) closes the log, names the cause and
- * settles everything else. These two steps belong to its one status write: `before` takes the task, the coordinator and the
- * run, and says whether this end still applies (a Stop can have come meanwhile; then the claim is given back and the run fails
- * the ordinary way). `after` frees the task and hands the unsent messages back in the same commit.
- */
-export function waiterEnd(scope: { companyId: string; runId: string; leaseOwner?: string; preparationFailed: boolean }) {
+/** Under the status write's locks, distinguish an ordinary failure of our own attempt from another
+ * controller's run. Only a timeout this attempt recorded can stand in place of its live claim. */
+export function waiterEnd(scope: { companyId: string; runId: string; leaseOwner?: string; preparationFailed: boolean; timedOut?: boolean }) {
   let owner: WaiterOwner | undefined;
   const end = {
-    /** Set by that write: the run ended this way, and whether a message went back in line. */
+    committed: false,
     ended: false,
     handedBack: false,
-    async before(db: Db): Promise<boolean> {
+    async before(db: Db, failing: boolean): Promise<"waiter" | "ordinary" | "not_owned"> {
       const tx = db as unknown as WaiterTx;
       const [bound] = await tx.select({ issueId: nativeRunFinalizations.issueId }).from(nativeRunFinalizations)
         .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId)));
-      if (!bound) return false;
+      if (!bound) return "not_owned";
       await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, bound.issueId))).for("update");
       [owner] = await tx.select().from(nativeRunFinalizations)
         .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId))).for("update");
       const [run] = await tx.select().from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId))).for("update");
-      if (!owner || !run) return false;
-      if (await attemptMayEndWaiter(tx, run, owner, scope.leaseOwner)) return true;
-      if (owner.phase === "observed" && scope.leaseOwner !== undefined && owner.leaseOwner === scope.leaseOwner)
-        await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
-          .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId)));
-      return false;
+      if (!owner || !run || run.status !== "running" || run.runtimeMode !== "native" || owner.resultId
+        || owner.issueId !== bound.issueId || owner.issueId !== run.nativeIssueId) return "not_owned";
+      if (scope.timedOut) {
+        if (owner.phase !== "terminal_failure" || owner.failureCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT || owner.leaseOwner
+          || !namedWait(record(owner.failureDetail).waitingForOwner)) return "not_owned";
+      } else if (owner.phase !== "observed" || !scope.leaseOwner || owner.leaseOwner !== scope.leaseOwner) return "not_owned";
+      const asWaiter = failing && await attemptMayEndWaiter(tx, run, owner, scope.leaseOwner);
+      // Reading the owed messages can wait on a wake lock. Check the database clock after that wait.
+      if (!scope.timedOut) {
+        const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+        if (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)) return "not_owned";
+      }
+      return asWaiter ? "waiter" : "ordinary";
     },
-    async after(db: Db, ended: WaiterRun): Promise<void> {
+    async after(db: Db, ended: WaiterRun, decision: "ordinary" | "waiter"): Promise<void> {
       const tx = db as unknown as WaiterTx, now = new Date();
+      if (decision === "ordinary") {
+        if (owner!.phase === "observed") await tx.update(nativeRunFinalizations)
+          .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: now })
+          .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId)));
+        afterTransactionCommit(() => { end.committed = true; });
+        return;
+      }
       const wait = namedWait(record(owner!.failureDetail).waitingForOwner) ?? namedWait(sameRunClaimOwnerWait(owner!).waitingForOwner);
       if (scope.preparationFailed) await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: ended.errorCode,
         recoveryState: null, leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, updatedAt: now,
@@ -400,8 +410,12 @@ export function waiterEnd(scope: { companyId: string; runId: string; leaseOwner?
         // No try reached the session, so the next run may resume it, also after a person's Retry (failedOnlyOnControllerLease).
         ...(scope.preparationFailed ? { contextSnapshot: { ...ended.contextSnapshot, [RESUME_PREPARATION_EXHAUSTED_KEY]: true } } : {}) })
         .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId)));
-      end.ended = true;
-      end.handedBack = await settleWaiterEnd(tx, ended, owner!.issueId, now);
+      const handedBack = await settleWaiterEnd(tx, ended, owner!.issueId, now);
+      afterTransactionCommit(() => {
+        end.committed = true;
+        end.ended = true;
+        end.handedBack = handedBack;
+      });
     },
   };
   return end;
@@ -497,6 +511,7 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
 
 export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
   companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+  failureText?: string;
   /** The time the deferred run is due: `retryAt`, or earlier at the bound of an owner wait it carries. */
   onDeferred?: (dueAt: Date) => void;
 }): Promise<"deferred" | "pre_admission" | "refused"> {
@@ -510,7 +525,7 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
 }
 
 async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
-  companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+  companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number; failureText?: string;
 }, deferredUntil: (dueAt: Date) => void, endedAtBound: (error: NativeWarmOwnerHandoverTimeoutError) => void): Promise<"deferred" | "pre_admission" | "refused"> {
   return db.transaction(async tx => {
     const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
@@ -576,8 +591,8 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
         providerSessionEstablished: false, providerEventsExist: false,
         ...carried,
         ...(fromSameRunClaim ? { [FROM_SAME_RUN_CLAIM_KEY]: true } : {}),
-        ...(carried === claimed && claimed.waitingForOwner ? { lastFailure: "Another run of this agent is still using its files" } : {}),
         ...detail,
+        ...(claimed.waitingForOwner ? { lastFailure: input.failureText ?? "Another run of this agent is still using its files" } : {}),
         originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
         message: "Waiting for another run of this agent to finish with its files.",
       },

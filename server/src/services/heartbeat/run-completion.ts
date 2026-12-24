@@ -112,7 +112,7 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -207,6 +207,14 @@ interface RunCompletionOutput {
  */
 function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | null; sha256?: string | null } | null) {
   return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
+}
+
+// The outer setup handler already settles a thrown execute failure. Keep the original
+// diagnosis, sealed log and excerpt fence if the status transaction itself rolled back.
+class WaiterWriteFailure extends Error {
+  constructor(readonly original: unknown, readonly patch: Partial<typeof heartbeatRuns.$inferInsert>, readonly writeCondition?: SQL) {
+    super("Could not commit the waiting run's failure");
+  }
 }
 
 interface RunCompletionSession {
@@ -2208,13 +2216,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...(deferFailedStatusBroadcast ? { deferLiveStatusBroadcast: true as const } : {}),
         }
       : undefined;
-    // Fork: null when this end does not apply (any more). Then the run fails the ordinary way.
-    const waiterWrite = !input.waiterEnd || stoppedDuringFailure ? null : await measureRunPhase("completion.terminal_write", () =>
-      setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, { ...failedRunWriteOptions, waiterEnd: input.waiterEnd }));
-    const endedWaiter = waiterWrite?.updated === true;
-    const failedRunWrite = waiterWrite?.updated ? waiterWrite : await measureRunPhase("completion.terminal_write", () =>
-      setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, failedRunWriteOptions),
-    );
+    const failedRunWrite = await measureRunPhase("completion.terminal_write", () =>
+      setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions,
+        input.waiterEnd ? { ...failedRunWriteOptions, waiterEnd: input.waiterEnd } : failedRunWriteOptions),
+    ).catch(error => {
+      if (!input.waiterEnd || stoppedDuringFailure) throw error;
+      logger.warn({ runId }, "waiting run status write failed; leaving its fenced end to setup settlement");
+      throw new WaiterWriteFailure(err, failedRunPatch, writeCondition);
+    });
+    if (input.waiterEnd && !failedRunWrite.updated) return;
+    const endedWaiter = input.waiterEnd?.ended === true;
     if (
       !failedRunWrite.updated &&
       !(
@@ -2553,7 +2564,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   }
 
   async function failRunSetup(input: FailHeartbeatRunSetupInput) {
-    const { run, runId, outerErr, signal, providerDispatchStarted, nativeDispatchMayHaveStarted, identityRedactor, readFailureReportSecrets } = input;
+    const { run, runId, signal, providerDispatchStarted, nativeDispatchMayHaveStarted, identityRedactor, readFailureReportSecrets } = input;
+    const prior = input.outerErr instanceof WaiterWriteFailure ? input.outerErr : null;
+    const outerErr = prior ? prior.original : input.outerErr;
     // The lease watchdog stopped preparation because this host no longer owns
     // the run. That is host infrastructure, not a defect in the agent or setup.
     // A post-dispatch error can also land here (for example a failed usage
@@ -2689,7 +2702,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // run retryable: every host repeats that rejection until its owner acts.
     const ownedAiSelectionRejection = isOwnedAiConnectionSelectionRejection(
       configurationIncompleteSetupFailure?.resultJson.configurationIncomplete);
-    const setupFailureErrorCode =
+    const setupFailureErrorCode = prior?.patch.errorCode ??
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (outerErr instanceof NativeTurnPromptExceedsCommandBoundError ? outerErr.code : null) ??
@@ -2853,12 +2866,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
     };
-    // Fork: as in failRun.
-    const waiterWrite = !input.waiterEnd ? null : await setRunStatusIfRunning(runId, "failed", setupFailurePatch, setupFailureReport,
-      { setupFailure: true, deferLiveStatusBroadcast: true, waiterEnd: input.waiterEnd }).catch(() => null);
-    const endedWaiter = waiterWrite?.updated === true, messageStartsNextRun = endedWaiter && input.waiterEnd!.handedBack;
-    const setupFailureWrite = waiterWrite?.updated ? waiterWrite : await setRunStatusIfRunning(runId, "failed", setupFailurePatch, setupFailureReport, { setupFailure: true, deferLiveStatusBroadcast: true,
-      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
+    const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", prior?.patch ?? setupFailurePatch, setupFailureReport, {
+      setupFailure: true, deferLiveStatusBroadcast: true,
+      ...(input.waiterEnd ? { waiterEnd: input.waiterEnd, writeCondition: prior?.writeCondition } : {}),
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}),
+    }).catch(() => {
+      if (input.waiterEnd) logger.warn({ runId }, "waiting run status write failed; leaving its claim to recovery");
+      return { run: null, updated: false as const };
+    });
+    if (input.waiterEnd && !setupFailureWrite.updated) return;
+    const endedWaiter = input.waiterEnd?.ended === true, messageStartsNextRun = input.waiterEnd?.handedBack === true;
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
