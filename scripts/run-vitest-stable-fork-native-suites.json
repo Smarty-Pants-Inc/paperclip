@@ -30,6 +30,8 @@
   "server/src/__tests__/runner-program-by-environment.fork.integration.test.ts",
   "server/src/__tests__/person-block-during-run.fork.integration.test.ts",
   "server/src/__tests__/startup-stop-server-path.fork.integration.test.ts",
+  "server/src/services/native-runtime/expired-is-not-gone.fork.integration.test.ts",
+  "server/src/services/native-runtime/woken-box-is-put-down.fork.integration.test.ts",
   "server/src/services/native-runtime/startup-stop-keeps-conversation.fork.integration.test.ts",
   "server/src/realtime/runner-dial-window.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
@@ -84,9 +86,18 @@
   "server/src/services/native-runtime/native-turn-start-refusal.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-mode.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-conversation.fork.integration.test.ts",
+  "server/src/services/native-runtime/given-up-sandbox-one-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/new-box-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
+  "server/src/services/native-runtime/idle-save-tried-again.fork.integration.test.ts",
+  "server/src/services/native-runtime/idle-chat-saved.fork.integration.test.ts",
+  "server/src/services/native-runtime/neighbour-task-never-saved.fork.integration.test.ts",
+  "server/src/services/native-runtime/older-save-in-new-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/every-save-damaged.fork.integration.test.ts",
+  "server/src/services/native-runtime/crashed-box-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
+  "server/src/services/native-runtime/suspended-runner-lets-go.fork.integration.test.ts",
+  "server/src/services/native-runtime/ended-after-stop.fork.integration.test.ts"
 ]
