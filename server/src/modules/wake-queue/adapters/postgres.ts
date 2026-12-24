@@ -26,6 +26,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { emptyStartupStop } from "../../../services/native-runtime/startup-stop-release.fork.js";
+import { notifyEnvironmentCleanup } from "../../../services/environment-cleanup-notifications.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
@@ -2212,8 +2213,16 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // Only the original release is the Stop. A later stranded-queue pass
         // has already checked its own authority (e.g. a settled hold and its
         // exact waiting wakes). Preserve its existing dispatched-Stop rule.
-        const acknowledgedNativeStop = isAcknowledgedNativeStop(run) ||
-          (!input.resumeStrandedQueue && await emptyStartupStop(tx, run, issueRow?.id));
+        const stoppedEmptyStart = !input.resumeStrandedQueue && await emptyStartupStop(tx, run, issueRow?.id);
+        if (stoppedEmptyStart) {
+          // A hold would have ended the stopped run's claim. Without one, its sandbox stayed held until the claim ran out, 60 s
+          // later, and the person's next message waited for that.
+          await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: input.now })
+            .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+              isNull(nativeRunFinalizations.resultId)));
+          await notifyEnvironmentCleanup(tx, { companyId: run.companyId, runId: run.id });
+        }
+        const acknowledgedNativeStop = isAcknowledgedNativeStop(run) || stoppedEmptyStart;
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
           executionRunIdMatchesRun: !issueRow || !issueRow.executionRunId || issueRow.executionRunId === run.id,
