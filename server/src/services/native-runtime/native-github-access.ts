@@ -55,6 +55,8 @@ export async function createNativeGitHubAccess(input: {
    * no credential: a launcher is told to retry (503). A failed check ends as it
    * does when awaited: the launchers are published without a broker. */
   deferTransportCheck?: boolean;
+  /** Fork: a Stop of the start that sets this up. The launchers' first writing then has its shorter limit; a later one isn't part of the start. */
+  stop?: AbortSignal;
 }, startBridge = startAdapterExecutionTargetPaperclipBridge, deps: {
   prepareLaunchers?: typeof prepareGitHubOperationLaunchers;
   runProcess?: typeof runAdapterExecutionTargetProcess;
@@ -240,7 +242,7 @@ export async function createNativeGitHubAccess(input: {
         throw new Error("GitHub session transport verification failed");
       }
     };
-    const stageLaunchers = (broker: { url: string; token: string }) => {
+    const stageLaunchers = (broker: { url: string; token: string }, startStop?: AbortSignal) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
       return time("github_access_launchers", () => prepareLaunchers({
         ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
@@ -249,6 +251,7 @@ export async function createNativeGitHubAccess(input: {
           // Never retain an old run's bridge authentication override.
           PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
         },
+        ...(startStop ? { stop: startStop } : {}),
       }));
     };
     const currentBroker = () => ({
@@ -310,7 +313,7 @@ export async function createNativeGitHubAccess(input: {
         };
         const [probeResult, launchersResult] = await Promise.allSettled([
           checkTransport(started),
-          stageLaunchers(candidateBroker),
+          stageLaunchers(candidateBroker, input.stop),
         ]);
         if (probeResult.status === "rejected") throw probeResult.reason;
         if (launchersResult.status === "rejected") {
@@ -341,7 +344,7 @@ export async function createNativeGitHubAccess(input: {
         await giveUpTransport();
       }
       if (launcherError !== undefined) throw launcherError;
-      return handle(stagedEnv ?? await stageLaunchers(currentBroker()));
+      return handle(stagedEnv ?? await stageLaunchers(currentBroker(), input.stop));
     }
 
     // Deferred check (fork): return once the bridge has started and the
@@ -377,7 +380,7 @@ export async function createNativeGitHubAccess(input: {
     const check = deferred.check;
     // Refuse credentials before the launchers can name this unchecked bridge.
     if (check) verified = false;
-    const staging = stageLaunchers(broker);
+    const staging = stageLaunchers(broker, input.stop);
     // One check of the current bridge. A failed HTTP/2 check moves to the file
     // bridge, which is checked at once; any other failure keeps the bridge for
     // the next check. False when the check failed or no bridge is left.

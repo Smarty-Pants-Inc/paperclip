@@ -782,6 +782,28 @@ function adapterExecutionTargetShellCommand(target: AdapterCommandCapableExecuti
 // bridge control command, which caps every such command at 30 seconds.
 const SSH_GITHUB_PREPARATION_TIMEOUT_MS = 60_000;
 
+/** Fork: how long a person's Stop waits for the step that writes the GitHub launchers, counted from the step's beginning. */
+const GITHUB_LAUNCHER_STEP_LIMIT_AFTER_STOP_MS = 15_000;
+
+/** Fork: the step's answer; once the start is stopped, only until the shorter limit is over. The step writes files, so it isn't left at once:
+ * a command that ends later could still write into the next start. */
+async function untilShorterLimitAfterStop<T>(work: Promise<T>, stop: AbortSignal | undefined, limitMs: number): Promise<T> {
+  if (!stop) return work;
+  const startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onStop = () => {};
+  try {
+    return await Promise.race([work, new Promise<never>((_resolve, reject) => {
+      onStop = () => { timer ??= setTimeout(() => reject(stop.reason), Math.max(0, startedAt + limitMs - Date.now())); };
+      if (stop.aborted) onStop();
+      else stop.addEventListener("abort", onStop, { once: true });
+    })]);
+  } finally {
+    clearTimeout(timer);
+    stop.removeEventListener("abort", onStop);
+  }
+}
+
 function githubPreparationTimeoutMs(target: AdapterCommandCapableExecutionTarget, sandboxTimeoutMs: number): number {
   return target.transport === "ssh" ? SSH_GITHUB_PREPARATION_TIMEOUT_MS : sandboxTimeoutMs;
 }
@@ -2320,6 +2342,8 @@ export async function prepareGitHubOperationLaunchers(input: {
   anonymous?: boolean;
   /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
   warmProcess?: { check: string };
+  /** Fork: a Stop of the start that waits for this step. */
+  stop?: AbortSignal;
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
@@ -2377,7 +2401,7 @@ export async function prepareGitHubOperationLaunchers(input: {
         catch { /* Diagnostic logging must not prevent the existing batch fallback. */ }
       }
     }
-    if (!installedFromTemplate) await syncRemoteTextFilesWithHashSkip({
+    if (!installedFromTemplate) await untilShorterLimitAfterStop(syncRemoteTextFilesWithHashSkip({
       runner, remoteCwd: remote.remoteCwd,
       files: Object.entries(files).map(([program, body]) => ({
         remoteDir: directory, remotePath: path.posix.join(directory, program), body,
@@ -2390,7 +2414,7 @@ export async function prepareGitHubOperationLaunchers(input: {
       // Fork: a sandbox that just woke up can answer after 15 seconds, and a lost
       // staging ends the run. This is the bridge's own limit for one control command.
       timeoutMs: githubPreparationTimeoutMs(remote, 30_000), shellCommand: adapterExecutionTargetShellCommand(remote),
-    });
+    }), input.stop, GITHUB_LAUNCHER_STEP_LIMIT_AFTER_STOP_MS);
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     await fs.mkdir(configDirectory, { recursive: true, mode: 0o700 });

@@ -17511,6 +17511,7 @@ async function executePaperclipNativeSessionAttempt(
           time: (step, work) => timeController(step, work),
           // The session start no longer waits for the bridge check; see createNativeGitHubAccess.
           deferTransportCheck: overlapGitHubPreparation,
+          stop: nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal, // Fork
         }));
         executionContext?.assertOpen();
         releaseGitHubRun = githubAccess.activate(input.execution.binding);
