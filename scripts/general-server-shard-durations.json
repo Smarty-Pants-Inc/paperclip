@@ -1897,6 +1897,7 @@
     "server/src/services/heartbeat/claimed-run-prefetch.test.ts": 9462,
     "server/src/services/heartbeat/environment-selection.test.ts": 7919,
     "server/src/services/heartbeat/external-provider.test.ts": 2454,
+    "server/src/services/heartbeat/held-start-spacing.fork.integration.test.ts": 30000,
     "server/src/services/heartbeat/issue-monitor-deferral.test.ts": 1549,
     "server/src/services/heartbeat/legacy-process-settlement.test.ts": 2087,
     "server/src/services/heartbeat/live-runner-adoption.fork.test.ts": 937,
