@@ -88,13 +88,42 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function listenOn(server: ReturnType<typeof createServer>, port: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const failed = () => resolve(false);
+    server.once("error", failed);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", failed);
+      resolve(true);
+    });
+  });
+}
+
+// The kernel hands ports from its ephemeral range to any socket that asks for
+// port 0 or connects out, so a port from listen(0) can go to another process
+// as soon as it is closed. A port below that range is taken only by a bind
+// that names it.
+async function listenBelowEphemeralRange(server: ReturnType<typeof createServer>): Promise<number> {
+  let floor = 49_152;
+  try {
+    floor = Math.min(floor, Number(fs.readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8").trim().split(/\s+/)[0]));
+  } catch {
+    // Not Linux: 49152 is the IANA floor that macOS and Windows use.
+  }
+  for (let port = 20_000 + Math.floor(Math.random() * 5_000); port < floor; port += 1) {
+    if (await listenOn(server, port)) return port;
+  }
+  // Every port is ephemeral on this host.
+  await listenOn(server, 0);
+  return (server.address() as { port: number }).port;
+}
+
 describe("test-drive data isolation", () => {
   it.each([false, true])("reuses the saved port, with occupied=%s", async (occupied) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-test-drive-port-"));
     cleanupDirectories.push(root);
     const listener = createServer();
-    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
-    const savedPort = (listener.address() as { port: number }).port;
+    const savedPort = await listenBelowEphemeralRange(listener);
     const close = () => new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
     if (!occupied) await close();
     const configPath = path.join(root, "instances", "default", "config.json");
