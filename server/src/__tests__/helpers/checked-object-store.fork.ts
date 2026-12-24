@@ -33,6 +33,8 @@ export class CheckedObjectStore {
   damageStored: ((body: Buffer) => Buffer) | null = null;
   /** What the store answers to a HEAD, when it is not the truth. */
   head: ((headers: Headers) => Headers | null) | null = null;
+  /** What happens between the question for an object and the answer. */
+  beforeGet: (() => Promise<void>) | null = null;
   versioned = true;
   /** `knows`: S3. `ignores`: takes the header and keeps nothing. `refuses`: answers 501 to it. */
   sums: "knows" | "ignores" | "refuses" = "knows";
@@ -112,6 +114,7 @@ export class CheckedObjectStore {
       response.writeHead(answer ? 200 : 403, answer ?? {}).end();
       return;
     }
+    await this.beforeGet?.();
     this.bytesRead += stored.bytes.length;
     response.writeHead(200, truth).end(stored.bytes);
   }
