@@ -729,7 +729,7 @@ export async function registerNativeRunnerCheckpoint(input: {
       // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
       loadRecord: async (runId, part) => {
         const writer = boundWriters.get(runId);
-        if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
+        if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
         return loadNativeRunnerCheckpointPart(input.db, { companyId: writer.owner.companyId, issueId: writer.owner.issueId, runId }, part);
       },
     });
