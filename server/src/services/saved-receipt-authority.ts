@@ -84,7 +84,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
   if (task.status !== (checkedOut ? "in_progress" : decision.status) ||
       task.statusVersion !== (checkedOut ? dependencyCheckoutVersion(decision) : decision.statusVersion) ||
       (requireExecution && task.executionRunId !== runId)) return false;
-  const [wake] = await tx.select({ requestedAt: agentWakeupRequests.requestedAt, payload: agentWakeupRequests.payload })
+  const [wake] = await tx.select({ requestedAt: agentWakeupRequests.requestedAt, payload: agentWakeupRequests.payload, person: agentWakeupRequests.requestedByActorId })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, decision.wakeId),
       eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, agentId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`,
@@ -102,7 +102,9 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     )).limit(1);
     if (veto) return false;
   }
-  if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId)) return false;
+  // Fork: an answer that waited for the server's own start after a crash is held back by its own person's Stop of that start, and by nobody else's.
+  const by = typeof wake.payload?.crashStartReturned === "string" ? wake.person : undefined;
+  if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId, by)) return false;
   if (decision.kind === "dependency") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
