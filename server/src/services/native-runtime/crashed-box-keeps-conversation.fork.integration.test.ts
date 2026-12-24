@@ -19,7 +19,8 @@ import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fa
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Please go on.", CUT = "Your last turn was cut off when the sandbox stopped, and you don't remember it.";
-const PERSON = "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+const ELSEWHERE = "it may already have acted elsewhere: comments, pull requests, messages.";
+const PERSON = "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there. The files are still in place, but some may be half done.";
 
 describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () => {
   const fixture = nativeRestartFixture();
@@ -35,7 +36,7 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
   afterEach(async () => { await t?.close(); });
 
   /** One finished turn, saved; then a turn that has begun when every process in the sandbox is gone at once. */
-  async function crash(inTheSilence?: () => Promise<unknown>, cold = false) {
+  async function crash(inTheSilence?: () => Promise<unknown>, cold = false, /** Answered after that turn, and in no save. */ unsaved: string[] = []) {
     await t.say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
@@ -43,14 +44,22 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
       { timeout: 15_000 }).toContain("current");
     // Nobody wrote for a while: the session was closed. The next turn begins with a Runner of its own, which put the saved one's state away.
     if (cold) expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
+    let refused = 0;
+    if (unsaved.length) t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/") && ++refused > 0;
+    for (const words of unsaved) {
+      await t.say(words);
+      const answered = (await t.drain()).at(-1)!;
+      expect(answered.status, answered.error ?? words).toBe("succeeded");
+    }
+    if (unsaved.length) await expect.poll(() => refused, { timeout: 15_000 }).toBeGreaterThan(0);
     await t.endlessNextTurn();
     void t.say("Check April too.").catch(() => undefined);
     await expect.poll(async () => {
-      const run = (await t.runs())[1];
+      const run = (await t.runs())[1 + unsaved.length];
       return run ? (await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
         .where(and(eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "turn.started")))).length : 0;
     }, { timeout: 60_000 }).toBeGreaterThan(0);
-    const [box] = [...t.boxes.values()], cut = async () => (await t.runs())[1]!;
+    const [box] = [...t.boxes.values()], cut = async () => (await t.runs())[1 + unsaved.length]!;
     t.provider.outage = true;
     box!.halt();
     box!.cut();
@@ -58,6 +67,7 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect((await cut()).status).toBe("failed");
     await inTheSilence?.();
     t.provider.outage = false;
+    t.provider.refuse = () => false;
     const at = new Date();
     // The provider started the sandbox again, with the same disk.
     t.provider.lastReboot = () => at;
@@ -114,12 +124,28 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect.soft(last.nativeSessionId, seen).toBe(first.nativeSessionId);
     expect.soft(said.before, "it knows the saved turn").toBe(1);
     expect.soft(said.text).toContain(CUT);
+    expect.soft(said.text).toContain(ELSEWHERE);
+    expect.soft(said.text, "every other turn is saved").not.toContain("before it either");
     expect.soft(said.text, "the words of the turn that was cut").toContain("Check April too.");
     if (who === "the person writes" || who === "the person wrote in the silence") expect.soft(said.text).toContain(WORDS);
     expect.soft(told.filter(body => body === PERSON), seen).toHaveLength(1);
     expect.soft([...t.boxes.values()], "in the same sandbox").toEqual([box]);
     expect.soft(putAside(box), "what the crashed Runner left is kept beside it").toHaveLength(1);
   }, 420_000);
+
+  boxIt.each([["one answer", ["Check February."], "the answer before it either.", " what it did there, or the answer before that. The files"],
+    ["two answers", ["Check February.", "Check January."], "the 2 answers before it either.", " what it did there, or the 2 answers before that. The files"]] as const)(
+    "names %s before it that no save has either", async (_how, unsaved, agent, person) => {
+      await crash(undefined, false, [...unsaved]);
+      await t.say(WORDS);
+      const { last, said, told, seen } = await next(240_000);
+      expect(last.status, seen).toBe("succeeded");
+      expect(said.before, "it knows the saved turn").toBe(1);
+      expect.soft(said.text).toContain(`${CUT} You don't remember ${agent}`);
+      expect.soft(said.text).toContain(ELSEWHERE);
+      for (const words of unsaved) expect.soft(said.text, "and what was said in it").toContain(words);
+      expect.soft(told.filter(body => body.startsWith("The agent’s computer") && body.includes(person)), seen).toHaveLength(1);
+    }, 420_000);
 
   boxIt("never destroys the sandbox with the turn that was cut, also when its settings change after the next good turn", async () => {
     const { box } = await crash(), [id] = [...t.boxes.keys()];
