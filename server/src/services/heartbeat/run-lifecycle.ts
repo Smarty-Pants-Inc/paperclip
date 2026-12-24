@@ -54,6 +54,7 @@ import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.j
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
+import { answerLeftItsRun } from "../person-own-wake.js";
 import {
   acknowledgedNativeGitHubSupersessionStopSql,
   hasAcknowledgedNativeGitHubSupersessionStopIntent,
@@ -1717,6 +1718,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     wakeupRequestId: string | null | undefined,
     status: string,
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
+    /** The run whose cancellation this records; see answerLeftItsRun. */
+    cancelledRunId?: string,
   ) {
     if (!wakeupRequestId) return;
     let settledReviewRun: typeof heartbeatRuns.$inferSelect | null = null;
@@ -1727,10 +1730,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         reason: agentWakeupRequests.reason,
         status: agentWakeupRequests.status,
         runId: agentWakeupRequests.runId,
+        idempotencyKey: agentWakeupRequests.idempotencyKey,
         issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
       })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
       if (!current || current.status === "cancelled") return;
+      if (cancelledRunId && answerLeftItsRun(current, cancelledRunId)) return;
       const nextStatus = patch?.status ?? status;
       const runId = patch?.runId ?? current.runId;
       if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {
