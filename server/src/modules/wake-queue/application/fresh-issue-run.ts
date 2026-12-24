@@ -102,6 +102,8 @@ type FreshIssueRunInput = {
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledActionId?: string | null;
+  // Fork: only admission under the issue lock supplies this decision.
+  recordedDecision?: { status: string; statusVersion: number; lastStatusDecisionId: string | null };
   /** Only the exact failed-run or failed-chat Retry validated by admission. */
   authorizedRetryRunId?: string | null;
   reconciledRestoreRetryCount: number | null;
@@ -278,6 +280,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const responsibleUserId = responsibleUserRes.value;
     const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
+    // Fork: bind to the actual receipt. A later wake copying context has no such authority.
+    if (input.recordedDecision) contextSnapshot.recordedContinuationDecision = {
+      ...input.recordedDecision, wakeId: primary.id, sourceRunId: input.reconciledSourceRunId, kind: "recorded",
+      wait: { reason: "execution_recovery", recoveryActionId: input.reconciledActionId, message: "Your message is saved." },
+    };
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
       agentId,
