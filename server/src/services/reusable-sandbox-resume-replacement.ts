@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
@@ -339,7 +340,8 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
  * Fork: that sandbox holds the only copy of a turn, so this run tries it once more before the task goes on without it. The mark
  * stays and names the run: the cleanup leaves the sandbox alone while that run works, and owes it a stop as before when the run
  * ends without it. The mark goes with the write that hands the sandbox over to the run. Never while a cleanup works on it (the
- * claim of a server that is gone counts until its time is over), nor one that is destroyed or has a replacement.
+ * claim of a server that is gone counts until its time is over), nor one that is destroyed, has a replacement, or whose save was
+ * opened in another sandbox: the conversation has gone on there.
  */
 export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
   const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
@@ -354,7 +356,7 @@ export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease,
       or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
         then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
     sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
-    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup'])`,
+    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${SUPERSEDED_REUSABLE_SANDBOX_KEY}::text])`,
     sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
   return back ? { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata } : null;
 }
@@ -386,6 +388,8 @@ export async function retireReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId?: string;
+  /** It was asked to destroy the sandbox, and its provider gave no receipt. The cleanup asks again. */
+  destroyUnconfirmed?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -408,7 +412,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   }).where(and(
     predecessor(lease, input.companyId),
     reusableSandboxFreeForSql(input.heartbeatRunId),
-    inArray(environmentLeases.status, ["released", "retained"]),
+    inArray(environmentLeases.status, input.destroyUnconfirmed ? ["expired", "pending_cleanup"] : ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
       SELECT 1 FROM ${heartbeatRuns}

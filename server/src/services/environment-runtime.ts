@@ -66,7 +66,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
@@ -2694,10 +2694,12 @@ function createSandboxEnvironmentDriver(
                 environment: input.environment,
                 lease: reusableLease,
                 failureReason: replacementReason ?? "resume_failed",
+                seenDestroyed,
               });
-              if (!removed && !seenDestroyed) {
+              // A destroy without the provider's receipt says as little as a wake: the sandbox stays owed to the cleanup.
+              if (!seenDestroyed && !(removed && hasRemoteTerminationReceipt(removed))) {
                 if (!await retireReplacedReusableSandboxLease({ db, lease: reusableLease, companyId: input.companyId,
-                  heartbeatRunId: input.heartbeatRunId! })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
+                  heartbeatRunId: input.heartbeatRunId!, destroyUnconfirmed: Boolean(removed) })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
                 retiredFirst = true;
               }
             }
@@ -3983,6 +3985,8 @@ function createSandboxEnvironmentDriver(
     ownedCleanupAttemptId?: string;
     /** Fork: this call is made by whileReplacedSandboxUnused. */
     unused?: true;
+    /** Fork: the provider was asked just now and sees it destroyed. That is its receipt, whatever the destroy below answers. */
+    seenDestroyed?: boolean;
   }): Promise<EnvironmentLease | null> {
     // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
     const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -4068,6 +4072,10 @@ function createSandboxEnvironmentDriver(
       }
     } catch {
       cleanupStatus = "failed";
+    }
+    if (input.seenDestroyed) {
+      cleanupStatus = "success";
+      termination ??= remoteTerminationReceipt(input.lease, { providerLeaseId: input.lease.providerLeaseId, state: "destroyed" });
     }
     // Only a destroy the provider confirmed reaches this gap.
     if (cleanupStatus === "success") crashPoint("environment.teardown.after_destroy_before_lease");
