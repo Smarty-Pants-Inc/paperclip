@@ -49,6 +49,8 @@ export async function stageProviderPackArchive(input: {
   provider?: PackProvider;
   manifest?: Pick<ProviderPackIdentity, "payload">;
   supplementAssetsOnly?: boolean;
+  /** Fork: how long the unpacking may take in this sandbox. */
+  replacementLimitMs?: number;
 }): Promise<boolean> {
   if ("kind" in input.archive) return stageProviderPackLayers({ ...input, archive: input.archive, reuseRoots: input.reuseRoots ?? [] });
   const archive = input.archive;
@@ -97,7 +99,7 @@ export async function stageProviderPackArchive(input: {
         ...installCommands,
       ].join(" ")],
       bypassSession: true,
-      timeoutMs: 120_000,
+      timeoutMs: input.replacementLimitMs ?? 120_000,
     }));
     if (result.exitCode !== 0 || result.timedOut) throw providerPackExtractionFailed(result); // Fork: with the command's own answer
     return true;
