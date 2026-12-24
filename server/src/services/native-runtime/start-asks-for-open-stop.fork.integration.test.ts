@@ -3,8 +3,8 @@
 // before it chooses its box, and goes on in the same conversation. Before, it got a new box while the stop was open, could not open
 // the conversation there (backup_without_reusable_lease), and the task went on in a new one. Real queue, worker, PostgreSQL,
 // executor and Runner. Only the provider and the model are stand-ins.
-// The next start may be on another server, a process of its own. That one has no files of the failed start, whose Runner had signed in,
-// and that start wrote no session record of its own. It goes on from the run that saved the conversation.
+// The next start may be on another server, a process of its own, with the same folder for the Runner's state or without. The failed start's
+// Runner had signed in, and that start wrote no session record of its own. The next one goes on from the run that saved the conversation.
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, ne, sql, TransactionRollbackError } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -17,11 +17,13 @@ import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
-import { crashedOpeningOnAnotherServer, writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
+import { writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { findNativeSessionRunBefore } from "./native-session-resume.js";
 
 const WORDS = "Check April too.", STOP = "environmentStopLease";
+/** Who takes the next start. Servers can share the folder that holds the Runner's state, as a server also finds it after a restart. */
+const SERVERS = ["this server", "another server with the same folder", "another server"];
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Call = (plugin: string, method: string, params: Record<string, any>, ...rest: unknown[]) => Promise<unknown>;
 type Answer = "yes" | "no" | "silence";
@@ -103,7 +105,7 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       await t.drain();
     }
   }
-  const server = async (which: string) => (which === "this server" ? t.heartbeat.wakeup : (await t.otherServer()).wakeup) as Task["heartbeat"]["wakeup"];
+  const server = async (which: string) => (which === "this server" ? t.heartbeat.wakeup : (await t.otherServer({ sameDisk: which === "another server with the same folder" })).wakeup) as Task["heartbeat"]["wakeup"];
   async function expectSameConversation(first: Awaited<ReturnType<Task["runs"]>>[number]) {
     const runs = await t.runs(), seen = JSON.stringify(runs.map(run => [run.status, run.errorCode, run.error]));
     expect.soft(runs, "at the first try").toHaveLength(3);
@@ -113,14 +115,14 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
   }
 
-  boxIt.each(["this server", "another server"])("asks for that stop itself, and nothing else, and goes on in the same conversation: on %s", async which => {
+  boxIt.each(SERVERS)("asks for that stop itself, and nothing else, and goes on in the same conversation: on %s", async which => {
     const wakeup = await server(which), { first, asked } = await fallen(async () => await started() ? "yes" : "no");
     await minutes(answered, wakeup);
     await expectSameConversation(first);
     expect([...new Set(asked)], "never to remove the box, and nobody works in it").toEqual([STOP]);
   }, 280_000);
 
-  boxIt.each((["says no", "never answers"] as const).flatMap(how => ["this server", "another server"].map(which => [how, which] as const)))(
+  boxIt.each((["says no", "never answers"] as const).flatMap(how => SERVERS.map(which => [how, which] as const)))(
     "changes nothing in the open stop when the provider %s, and the message is heard all the same: on %s", async (how, which) => {
     const wakeup = await server(which), { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
     const order = async () => {
@@ -138,7 +140,7 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(asked).not.toContain("environmentDestroyLease");
   }, 280_000);
 
-  boxIt.each(["this server", "another server"])("waits while a server still has that box, and doesn't ask a second time: on %s", async which => {
+  boxIt.each(SERVERS)("waits while a server still has that box, and doesn't ask a second time: on %s", async which => {
     const wakeup = await server(which);
     const waiting = new Set<() => void>(), end = () => { for (const go of waiting) go(); waiting.clear(); };
     // The clean-up of this server asks, and the provider lets it wait until the next start has looked again and again.
@@ -163,17 +165,16 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(events.slice(events.indexOf("looked")), "one answer, and the new box only after it").toEqual(["looked", "yes", "new box"]);
   }, 280_000);
 
-  boxIt.each(["this server", "another server"])("goes on in the same conversation when that stop was confirmed before: on %s", async which => {
+  // Then the old sandbox is given back. It holds the state of the crashed start's Runner, and a server with that start's files goes on from it.
+  boxIt.each(["this server", "another server with the same folder"])("goes on in the same sandbox when that stop was confirmed before: on %s", async which => {
     const wakeup = await server(which), { first, old } = await fallen(async () => "yes");
     await minutes(answered, wakeup);
     await expectSameConversation(first);
-    // The old sandbox still holds the state of the crashed start's Runner. Only the server that led that start can go on from it.
-    if (which === "this server") expect([...t.boxes.keys()], "in the same sandbox").toEqual([old]);
-    else expect([...t.boxes.keys()].at(-1), "in a new sandbox").not.toBe(old);
+    expect([...t.boxes.keys()]).toEqual([old]);
   }, 280_000);
 
   // The other cases let the crashed start's own save of the conversation fail. Here the provider takes it.
-  boxIt.each(["this server", "another server"])("opens the save of the run before when the crashed start could save too: on %s", async which => {
+  boxIt.each(SERVERS)("opens the save of the run before when the crashed start could save too: on %s", async which => {
     const wakeup = await server(which), { first } = await fallen(async () => await started() ? "yes" : "no", true);
     expect((await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")))).map(row => row.runId),
       "the save that the next start opens").toEqual([first.id]);
@@ -182,7 +183,7 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
   }, 280_000);
 
   // As an earlier version of the server left it, or when the run before could not save.
-  boxIt.each(["this server", "another server"])("answers the message in a new conversation when only the crashed start could save: on %s", async which => {
+  boxIt.each(SERVERS)("answers the message in a new conversation when only the crashed start could save: on %s", async which => {
     const saves = () => t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")));
     const wakeup = await server(which), { first } = await fallen(async () => await started() ? "yes" : "no", true, () => t.db.update(nativeHarnessBackups)
       .set({ status: "superseded" }).where(eq(nativeHarnessBackups.issueId, t.issueId)));
@@ -238,16 +239,6 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       "a server still ends it": finalization({ leaseOwner: "another server" }),
       "its end is tried again": finalization({ phase: "retryable_failure" }),
     } satisfies Record<string, (db: typeof t.db) => Promise<unknown>>)) expect(await seen(change), what).toBeNull();
-
-    // A new sandbox is only for a start that comes after such a crash on another server.
-    const elsewhere = (change: (db: typeof t.db) => Promise<unknown>, start = next!.id, last = fell!.id) => asked(change, db =>
-      crashedOpeningOnAnotherServer(db, { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, heartbeatRunId: start }, last));
-    const otherServer = finalization({ controllerBootId: "another server" });
-    expect(await elsewhere(async () => undefined), "it crashed on this server").toBe(false);
-    expect(await elsewhere(otherServer), "it crashed on another server").toBe(true);
-    expect(await elsewhere(otherServer, first.id), "a start that no hold delivered").toBe(false);
-    expect(await elsewhere(otherServer, next!.id, first.id), "somebody else was in the sandbox last").toBe(false);
-    expect(await elsewhere(async db => { await otherServer(db); await run({ resultJson: { ...fell!.resultJson, firstTurnDispatchCommitted: true } })(db); }), "a turn was sent").toBe(false);
   }, 280_000);
 
   boxIt("looks only at the box of its own task, and only for a stop", async () => {
