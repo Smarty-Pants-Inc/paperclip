@@ -240,7 +240,7 @@ import {
   hasAcknowledgedNativeRunStopReceipt,
 } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
-import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt, untilStopped } from "./remote-provider-pack.js";
+import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt, stopToCome, untilStopped } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, packCheckLimitMs, packReplacementLimitMs, startCommandLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
@@ -25755,21 +25755,24 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const packProvider = toPackProvider(input.execution.provider);
   /** A Stop of this start, while its pack is found, checked or staged. */
-  const providerPackStop = () => {
+  const providerPackStopSignals = () => {
     // Once a warm owner was retired, the scope still names the run before this one: this run's own Stop counts as well.
     const startupSignals = [sessionToolAuthorityEpochs.get(sessionScopeId)?.runId, input.execution.binding.runId]
       .map(runId => runId && nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal);
     const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
-    const sourceSignals = [...startupSignals, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+    return [...startupSignals, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+  };
+  const providerPackStop = () => {
+    const sourceSignals = providerPackStopSignals();
     return sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined;
   };
   let readEndedByStop: unknown = null;
   /** Fork: a Stop ends the wait for a read before the Runner's launch. The read changes nothing, so what is left of it may end by itself.
    * A read that begins after the Stop belongs to the Stop and is waited for. */
   const readBeforeLaunch = async <T>(read: Promise<T>): Promise<T> => {
-    const stop = startsInKeptSandbox ? providerPackStop() : undefined;
+    const stop = startsInKeptSandbox ? stopToCome(providerPackStopSignals()) : undefined;
     try {
-      return await untilStopped(read, stop?.aborted ? undefined : stop);
+      return await untilStopped(read, stop);
     } catch (error) {
       if (stop?.aborted && error === stop.reason) readEndedByStop = error;
       throw error;

@@ -2,11 +2,12 @@
 // pack, unpacks the new one and then reads the saved conversation, all on one slow disk. Real queue, PostgreSQL, executor, Runner,
 // tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
 import { and, eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { stopToCome, untilStopped } from "./remote-provider-pack.js";
 
 const WORDS = "Check April too.";
 const isUnpacking = (command: string) => /tar --zstd .* -xf \S+\/provider-pack\.upload-/.test(command);
@@ -137,4 +138,16 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
     expect(await t.heard(WORDS)).toBe(0);
   }, 240_000);
+});
+
+describe("a person's Stop during a read before the Runner's launch", () => {
+  it("is heard although the run before has already stopped", async () => {
+    const before = new AbortController(), own = new AbortController(), reason = new Error("a person's Stop");
+    before.abort(new Error("the run before is over"));
+    const waiting = untilStopped(new Promise<string>(() => {}), stopToCome([before.signal, own.signal]));
+    own.abort(reason);
+    await expect(waiting).rejects.toBe(reason);
+    // A read that begins after the Stop is waited for.
+    expect(await untilStopped(Promise.resolve("its answer"), stopToCome([before.signal, own.signal]))).toBe("its answer");
+  });
 });
