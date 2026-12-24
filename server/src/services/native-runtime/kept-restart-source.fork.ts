@@ -10,6 +10,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from 
 import { FRESH_CONTINUATION_SCHEMA } from "../recovery/continuation-ledger.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { nativeSha256 } from "./canonical.js";
+import { lastStartedAt } from "./native-run-order.fork.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
 // The exact stored error, not a substring in provider output.
@@ -67,7 +68,8 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
   if (!issueId || !sessionId || source.status !== "failed" || !checkpoint || (stage && remaining < 2)) return;
   const failed = alias(heartbeatRuns, "interrupted");
   const [pointer] = await db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
-    previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, mode: heartbeatRuns.runtimeMode,
+    previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, mode: heartbeatRuns.runtimeMode,
+    samePerson: sql<boolean>`${heartbeatRuns.responsibleUserId} is not distinct from ${failed.responsibleUserId}`,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
     superseded: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
     phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId,
@@ -77,13 +79,14 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
     sql`${failed.contextSnapshot}->>'forceFreshSession' is distinct from 'true'`))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
-      stage ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${failed.createdAt}, ${failed.id})` : eq(heartbeatRuns.id, source.id)))
+      // The run that was claimed before the refused start, not the one made before it.
+      stage ? sql`${heartbeatRuns.id} <> ${failed.id} and ${lastStartedAt()} < ${lastStartedAt(sql.raw('"interrupted"'))}` : eq(heartbeatRuns.id, source.id)))
     .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
     .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
       eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${sessionId}`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    .orderBy(desc(lastStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!pointer || pointer.mode !== "native" || !pointer.lastRunId) return;
   const saved = record(pointer.checkpoint), staged = record(checkpoint);
   for (const [id, data] of [[source.id, staged], [pointer.previousId, saved]] as const) {
@@ -107,6 +110,14 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
         { companyId, agentId, id: pointer.previousId, nativeIssueId: issueId, nativeSessionId: sessionId,
           status: pointer.status, errorCode: pointer.errorCode, runnerProfileJson: { sessionCheckpoint: saved } }, remaining - 1);
       if (!prior?.stage || prior.pointerId !== pointer.id) return;
+      writerId = prior.writerId;
+      writerDigest = prior.writerDigest;
+      uploads.push(...prior.uploads);
+    } else if (pointer.status === "failed" && pointer.phase === "terminal_failure" && pointer.samePerson && failedAtRunnerStageUpload(pointer)) {
+      // Another upload failed in the same burst, and the person wrote before the server had decided. That message took its place.
+      const prior = await pinKeptRestart(db, { companyId, agentId, id: pointer.previousId, nativeIssueId: issueId, nativeSessionId: sessionId,
+        status: pointer.status, errorCode: pointer.errorCode }, saved, true, undefined, remaining - 1);
+      if (prior?.pointerId !== pointer.id) return;
       writerId = prior.writerId;
       writerDigest = prior.writerDigest;
       uploads.push(...prior.uploads);
