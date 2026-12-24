@@ -239,16 +239,31 @@ SQL uses the driver default. With `false`, preparation stays disabled.
 
 With `true`, a database client and its private pools admit up to 1,000 distinct
 SQL texts for preparation, first come, and never evict one. The usual limit is
-8,192 characters per text. Beside those 1,000, up to 64 SELECTs that the
-application marks as pinned hold slots of their own, at most 8 texts for each
-pin name, so a call site whose text varies cannot take them all. One SELECT
+8,192 characters per text. A server admits a text at its 30th use within ten
+minutes, so that texts which come only a few times do not take the slots. Until
+then the text is sent unprepared, and PostgreSQL plans it at each call.
+`DATABASE_PREPARE_AFTER_USES` changes the number, and `1` admits a text at its
+first use. Clients other than the server use 1, unless they read the same
+variable from their environment. The counts start again every ten minutes, or
+sooner if a new text needs a count while 5,000 other texts are still being
+counted.
+
+Beside those 1,000, up to 64 SELECTs that the application marks as pinned hold
+slots of their own, at most 8 texts for each pin name, so a call site whose text
+varies cannot take them all. One SELECT of more than 8,192 characters that is
 explicitly marked as long holds one more slot. A marked text may have up to
-40,960 characters; a mark that holds no slot is reported in the log, once
-for each name and cause: too long, too many texts, not at the beginning of the
-statement, or lost because what the statement returns has changed. A
-marked text takes its slot whatever the 1,000 hold; a pinned SELECT past its
-bounds competes for one of the 1,000 like any other text. These slots are
-shared by the pools and are not freed if the statement is demoted. The
+40,960 characters. The client reports a mark without a slot once per reported
+name prefix (up to 64 UTF-16 code units) and warning category. Length and slot
+limits share one category; a misplaced mark and a demoted statement each have
+their own. The 200th report says that no more follow for this client and its
+shared pools. A text of up to 8,192 characters that is marked as long is not
+reported when it gets no slot.
+
+A text that can have such a slot of its own takes it at its first use, whatever
+the 1,000 hold. A marked text of up to 8,192 characters that gets none waits and
+competes for one of the 1,000 like any other text; a longer one runs unprepared.
+All slots are shared by the pools, and none is given to another text if the
+client stops preparing the statement (a demotion, below). The
 assigned-work sweep uses the long slot for a company-and-issue lookup, not for
 a page of issues. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
@@ -265,9 +280,9 @@ the statement unprepared on the same connection. The transaction callback does
 not run again and receives the result. A later statement in a transaction, or a
 statement in a savepoint, is not retried, so that transaction or savepoint fails
 once for each affected text in each process. `preparedStatementStats(db)`
-reports the first-come texts held (`texts`), the pinned texts held (`pinned`,
-not counting the long one), and the unprepared, demoted, retried, and restarted
-counts.
+reports the first-come slots taken (`texts`, demoted texts included), the pinned
+texts held (`pinned`, not counting the long one), and the unprepared, demoted,
+retried, and restarted counts.
 
 ## Switching between modes
 
