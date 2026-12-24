@@ -37,7 +37,7 @@ import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSa
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
-import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
+import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSaveOwed, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
@@ -47,7 +47,7 @@ import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, sto
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
-import { expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -463,7 +463,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           } else if (reference) {
             const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
             if (!copied) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
-            const after = await inspectWorkspaceRecoverySource(db, input);
+            const after = await inspectWorkspaceRecoverySource(db, input, { savedInThisPass: true });
             const finalized = after.sources.find(item => item.lease.id === lease.id)?.reference;
             if (finalized?.state !== "finalized" || !finalized.finalHostSha256)
               throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
@@ -883,8 +883,7 @@ export async function startOverdueWorkspaceRecovery(db: Db, runtime: Environment
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, source.runId)))
     .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
       eq(issueRecoveryActions.sourceIssueId, source.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${source.runId}`,
-      inArray(heartbeatRuns.status, terminal), workspaceRecoverySourceEligible(),
-      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`)).limit(1);
+      inArray(heartbeatRuns.status, terminal), workspaceSaveOwed())).limit(1);
   if (!row) return "not_eligible";
   if (overdue.has(source.runId) || workInFlight.get(db)?.has(source.runId)) return "in_flight";
   overdue.add(source.runId);
@@ -907,14 +906,17 @@ async function recoverRunAction(db: Db, runtime: EnvironmentRuntimeService,
     if (recovered || exhausted) {
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       if (current) {
-        if (recovered) {
-          await resumePreservedResultFinalization(db, current.companyId, current.id);
-          await scheduleRecoveredWorkspaceCleanup(db, current);
-        }
+        const resumed = recovered && await resumePreservedResultFinalization(db, current.companyId, current.id);
+        if (recovered) await scheduleRecoveredWorkspaceCleanup(db, current);
         // Only normal dispatch can consume existing authorized input. An
         // exhausted export permits evaluation of an isolated continuation,
         // never another export attempt or a replay of an old assignment.
         await onRecovered(current);
+        // Fork: let saved user input take the task first. A cancelled result
+        // behind recovered files needs the ordinary held-work handoff instead.
+        if (recovered && !resumed && current.errorCode === "native_workspace_sync_out_retry_exhausted")
+          await ensureFreshContinuation(db, { companyId: current.companyId, runId: current.id, trigger: "held_recovery",
+            recoveredCancellationActionId: action.id });
       }
     }
   } catch (error) { logger.warn({ err: error, runId: run.id, actionId: action.id }, "Retained workspace remains pending"); }

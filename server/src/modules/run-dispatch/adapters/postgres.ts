@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
@@ -6,7 +7,7 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
-import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
+import { isUnstartedAttempt } from "../../../services/unstarted-run-permission.fork.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
@@ -16,12 +17,13 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
-import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
+import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { isSupersededReviewStop } from "../../../services/superseded-review-stop.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -45,12 +47,24 @@ import {
 import { pendingCardAddressedTo } from "../../../services/addressed-interaction-card.js";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
 import { textAsUuid } from "../../../database-id-filter.js";
-import { withOperationAccountingTransaction } from "../../../services/accounting-transaction.js";
+import {
+  withOperationAccountingTransaction,
+  withPipelinedCompanyLockAccountingTransaction,
+} from "../../../services/accounting-transaction.js";
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
+import {
+  agentScopeFields,
+  budgetService,
+  budgetServiceInTransaction,
+  companyScopeFields,
+  loadActiveHardStopBudgetPoliciesForReservation,
+  projectScopeFields,
+  recheckAdmittedRunBudgetReadOnly,
+  type RetainedBudgetScopeRows,
+} from "../../../services/budgets.js";
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
@@ -65,6 +79,7 @@ import { hasPendingLinkedApproval } from "../../../services/issue-approvals.js";
 import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "../../../services/heartbeat/run-json-keys.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
@@ -121,6 +136,7 @@ import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
 import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
+import { saveRefusedAgentDirection } from "../../../services/agent-direction.fork.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -280,7 +296,12 @@ export function createPostgresRunDispatchAdapter(
   async function withRunOwnershipLocks<T>(
     input: { runId: string; companyId: string; recoveryLeaseOwner?: string; enforceContinuationOwnership?: boolean },
     onMissing: () => T,
-    operation: (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => Promise<T>,
+    operation: (
+      tx: Db,
+      run: HeartbeatRun,
+      publications: ActivityPublication[],
+      retainedScopeRows?: RetainedBudgetScopeRows,
+    ) => Promise<T>,
     mode: "accounting" | "ownership",
     isolation: "snapshot" | "read committed" = "snapshot",
     configurationFence?: DispatchResolvedInteractionInput<unknown>["configurationFence"],
@@ -297,7 +318,10 @@ export function createPostgresRunDispatchAdapter(
       const hint = skipPreTxHint
         ? null
         : await db
-            .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
+            .select({
+              // Every key issueToLock reads.
+              contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "workspaceWaitIssueId"]),
+              agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
             .from(heartbeatRuns)
             .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
             .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
@@ -315,27 +339,53 @@ export function createPostgresRunDispatchAdapter(
       };
       const hintedIssueId = issueToLock(skipPreTxHint ? admittedContext : hint!.contextSnapshot);
 
-      const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
+      const finishLocked = async (
+        typedTx: Db,
+        run: HeartbeatRun | null,
+        publications: ActivityPublication[],
+        retainedScopeRows?: RetainedBudgetScopeRows,
+      ) => {
+        if (!run) return { kind: "missing" as const };
+
+        const lockedIssueId = issueToLock(run.contextSnapshot);
+        if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
+        return { kind: "value" as const, value: await operation(typedTx, run, publications, retainedScopeRows) };
+      };
+
+      const lockedFallback = async (typedTx: Db, publications: ActivityPublication[]) => {
+        if (mode === "accounting") {
+          await lockBudgetAdmissionControls(typedTx, input.companyId, hint!.projectId);
+          await typedTx.select({ id: agents.id }).from(agents)
+            .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share");
+        }
+        // The configuration fence owns the point at which coordinator and issue
+        // locks may be taken. Only an unfenced read may pipeline issue and run.
+        const lockCoordinator = () => lockRunBudgetRecoveryOwnerInTransaction(
+          typedTx, input.companyId, input.runId, input.recoveryLeaseOwner,
+        );
+        if (configurationFence) {
+          let issueLocked = false;
+          await configurationFence(typedTx, hintedIssueId, async () => {
+            if (issueLocked) throw new Error("run-dispatch: configuration fence acquired issue locks twice");
+            await lockCoordinator();
+            if (hintedIssueId) {
+              await typedTx.select({ id: issues.id }).from(issues)
+                .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId))).for("update");
+            }
+            issueLocked = true;
+          });
+          if (!issueLocked) throw new Error("run-dispatch: configuration fence skipped issue validation/locks");
+        } else {
+          await lockCoordinator();
+        }
         let run: HeartbeatRun | null;
-        if (mode === "accounting" && !input.recoveryLeaseOwner && !configurationFence) {
-          // Pipeline shared admission fences + agent/issue/run locks using lazy
-          // Drizzle queries so lock acquisition order stays strictly:
-          // companies -> projects -> agents -> issues -> heartbeat_runs.
-          const [companyRows, projectRows, , , runRows] = await Promise.all([
-            typedTx.select({ id: companies.id }).from(companies).where(eq(companies.id, input.companyId)).for("share"),
-            hint!.projectId
-              ? typedTx.select({ id: projects.id }).from(projects)
-                  .where(and(eq(projects.id, hint!.projectId), eq(projects.companyId, input.companyId))).for("share")
-              : Promise.resolve(null),
-            typedTx.select({ id: agents.id }).from(agents)
-              .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
-            hintedIssueId
-              ? typedTx
-                  .select({ id: issues.id })
-                  .from(issues)
-                  .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
-                  .for("update")
-              : Promise.resolve(null),
+        if (hintedIssueId && !configurationFence) {
+          const [, runRows] = await Promise.all([
+            typedTx
+              .select({ id: issues.id })
+              .from(issues)
+              .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+              .for("update"),
             typedTx
               .select()
               .from(heartbeatRuns)
@@ -344,30 +394,8 @@ export function createPostgresRunDispatchAdapter(
               )
               .for("update"),
           ]);
-          if (!companyRows[0]) throw notFound("Company not found");
-          if (hint!.projectId && !projectRows?.[0]) throw notFound("Budget project not found");
           run = runRows[0] ?? null;
         } else {
-          if (mode === "accounting") {
-            await lockBudgetAdmissionControls(typedTx, input.companyId, hint!.projectId);
-            await typedTx.select({ id: agents.id }).from(agents)
-              .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share");
-          }
-          let issueLocked = false;
-          const lockIssue = async () => {
-            if (issueLocked) throw new Error("run-dispatch: configuration fence acquired issue locks twice");
-            // Recovery keeps coordinator -> issue -> run order after config locks.
-            await lockRunBudgetRecoveryOwnerInTransaction(typedTx, input.companyId, input.runId, input.recoveryLeaseOwner);
-            if (hintedIssueId) {
-              await typedTx.select({ id: issues.id }).from(issues)
-                .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId))).for("update");
-            }
-            issueLocked = true;
-          };
-          if (configurationFence) await configurationFence(typedTx, hintedIssueId, lockIssue);
-          else await lockIssue();
-          if (!issueLocked) throw new Error("run-dispatch: configuration fence skipped issue validation/locks");
-
           run = await typedTx
             .select()
             .from(heartbeatRuns)
@@ -380,17 +408,73 @@ export function createPostgresRunDispatchAdapter(
             .for("update")
             .then((rows) => rows[0] ?? null);
         }
-        if (!run) return { kind: "missing" as const };
-
-        const lockedIssueId = issueToLock(run.contextSnapshot);
-        if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
-        return { kind: "value" as const, value: await operation(typedTx, run, publications) };
+        return finishLocked(typedTx, run, publications);
       };
-      const result: { kind: "missing" | "retry" } | { kind: "value"; value: T } = mode === "accounting"
-        ? await withOperationAccountingTransaction(db, input.companyId, locked,
-          isolation === "read committed" ? { isolationLevel: "read committed" } : {})
-        : await db.transaction(tx => locked(tx as unknown as Db, []),
-          isolation === "read committed" ? { isolationLevel: "read committed" } : undefined);
+
+      const isolationOptions = isolation === "read committed" ? { isolationLevel: "read committed" as const } : {};
+      const result: { kind: "missing" | "retry" } | { kind: "value"; value: T } =
+        mode === "accounting" && !input.recoveryLeaseOwner && !configurationFence
+          ? await withPipelinedCompanyLockAccountingTransaction(
+              db,
+              input.companyId,
+              async (typedTx) => {
+                // Pipeline shared admission fences + agent/issue/run locks using lazy
+                // Drizzle queries so lock acquisition order stays strictly:
+                // companies -> projects -> agents -> issues -> heartbeat_runs.
+                // Select the budget scope fields on these locked rows so Phase 1
+                // admission reuses them without re-querying companies/projects/agents.
+                const [companyRows, projectRows, agentRows] = await Promise.all([
+                  typedTx.select({ id: companies.id, ...companyScopeFields }).from(companies)
+                    .where(eq(companies.id, input.companyId)).for("share"),
+                  hint!.projectId
+                    ? typedTx.select({ id: projects.id, ...projectScopeFields }).from(projects)
+                        .where(and(eq(projects.id, hint!.projectId), eq(projects.companyId, input.companyId))).for("share")
+                    : Promise.resolve(null),
+                  typedTx.select({ id: agents.id, lifecycleState: agents.lifecycleState, ...agentScopeFields }).from(agents)
+                    .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
+                ]);
+                const company = companyRows[0] ?? null;
+                if (!company || company.id !== input.companyId) {
+                  return { company: null, project: null, agent: null, run: null };
+                }
+                const [, runRows] = await Promise.all([
+                  hintedIssueId
+                    ? typedTx
+                        .select({ id: issues.id })
+                        .from(issues)
+                        .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+                        .for("update")
+                    : Promise.resolve(null),
+                  typedTx
+                    .select()
+                    .from(heartbeatRuns)
+                    .where(
+                      and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)),
+                    )
+                    .for("update"),
+                ]);
+                return {
+                  company,
+                  project: projectRows?.[0] ?? null,
+                  agent: agentRows[0] ?? null,
+                  run: runRows[0] ?? null,
+                };
+              },
+              async (typedTx, locks, publications) => {
+                if (hint!.projectId && !locks.project) throw notFound("Budget project not found");
+                const retainedScopeRows: RetainedBudgetScopeRows = {
+                  company: locks.company,
+                  ...(locks.agent ? { agent: locks.agent } : {}),
+                  ...(locks.project ? { project: locks.project } : {}),
+                };
+                return finishLocked(typedTx, locks.run, publications, retainedScopeRows);
+              },
+              isolationOptions,
+            )
+          : mode === "accounting"
+            ? await withOperationAccountingTransaction(db, input.companyId, lockedFallback, isolationOptions)
+            : await db.transaction(tx => lockedFallback(tx as unknown as Db, []),
+              isolation === "read committed" ? isolationOptions : undefined);
 
       if (result.kind === "missing") return onMissing();
       if (result.kind === "value") return result.value;
@@ -412,7 +496,12 @@ export function createPostgresRunDispatchAdapter(
   function withIssueThenRunLocks<T>(
     input: { runId: string; companyId: string; recoveryLeaseOwner?: string; enforceContinuationOwnership?: boolean },
     onMissing: () => T,
-    operation: (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => Promise<T>,
+    operation: (
+      tx: Db,
+      run: HeartbeatRun,
+      publications: ActivityPublication[],
+      retainedScopeRows?: RetainedBudgetScopeRows,
+    ) => Promise<T>,
     isolation: "snapshot" | "read committed" = "snapshot",
   ) {
     return withRunOwnershipLocks(input, onMissing, operation, "accounting", isolation);
@@ -864,6 +953,10 @@ export function createPostgresRunDispatchAdapter(
       isAgentBlockingQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
         && await agentBlockingQuestionState(dbOrTx, { companyId: input.companyId, issueId,
           agentId: input.agentId, context })),
+      // Fork: only the verified answer whose own settlement moved the task
+      // to todo. A later decision, version change, or Stop still vetoes it.
+      liftedForAnswer: isResolvedInteractionContinuation && !decisionChanged && input.saved?.kind === "answer"
+        && input.saved.status === "todo" && input.saved.liftedForAnswer === true,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
@@ -979,6 +1072,9 @@ export function createPostgresRunDispatchAdapter(
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
+        // Gate refusals bypass the normal run lifecycle. Give the status
+        // worker notified above a durable cancellation to publish on commit.
+        executionStatusDeliveryId: randomUUID(),
         finishedAt: input.now,
         error: input.removalWait ? null : input.reason,
         errorCode: input.errorCode,
@@ -1110,8 +1206,13 @@ export function createPostgresRunDispatchAdapter(
 
       let gate = decideScheduledRetryGate(factsResult.facts, now);
       if (beforeCapTurn(run)) {
-        const result = await capStart(tx, run, gate.allowed ? "check" : "refusal", publications);
-        if (result === "restored" || (gate.allowed && result === "superseded")) {
+        // Fork: the stopped run can still hold the task. capStart tells its lock from another run's.
+        const result = await capStart(tx, run, gate.allowed || gate.errorCode === "issue_execution_lock_changed" ? "check" : "refusal", publications);
+        // Fork: the stopped run's clean-up isn't done. The same attempt waits for it.
+        if (result === "cleanup" && await deferRetryForCleanupInTx(tx, run, run.issueId!, now, capCleanup(run))) {
+          return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+        }
+        if (result === "restored" || result === "handed_over" || (gate.allowed && result === "superseded")) {
           gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
             reason: CAP_START_MESSAGE, details: {} };
         }
@@ -1217,12 +1318,7 @@ export function createPostgresRunDispatchAdapter(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
       )).for("update");
       if (!parent?.wakeupRequestId) return null;
-      const recovery = parseObject(parent.resultJson?.executionRecovery);
-      const unstarted = parent.errorCode === WORKSPACE_BUSY_RETRY_REASON
-        ? recovery.kind === "workspace_wait" && recovery.providerWorkStarted === false
-        : isAgentDirectoryPreparationWait(parent)
-        || (parent.errorCode === "execution_reconciliation_required" && await isPreDispatchExecutionWaitVerified(tx, parent));
-      if (!unstarted) return null;
+      if (!await isUnstartedAttempt(tx, parent)) return null;
       const [wake] = await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
         eq(agentWakeupRequests.id, parent.wakeupRequestId), eq(agentWakeupRequests.runId, parent.id),
@@ -1405,7 +1501,8 @@ export function createPostgresRunDispatchAdapter(
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }
       const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
-        ? await deferUnstartedUserComment(tx, row, issueId, now) : null);
+        // Fork: or the comment by which another agent broke the last turn off.
+        ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
@@ -1539,6 +1636,9 @@ export function createPostgresRunDispatchAdapter(
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
+  // Fork: capStart has seen that the stopped run still cleans up. Its answer stands for the read of deferRetryForCleanupInTx.
+  const capCleanup = (run: HeartbeatRun) => ({ cause: "execution_owner_active", runId: run.retryOfRunId }) as Awaited<ReturnType<typeof getExecutionBlocker>>;
+
   /**
    * Keep the existing attempt durable while the previous execution releases
    * ownership. Only an unstarted legacy conversation retry can wait here;
@@ -1555,7 +1655,7 @@ export function createPostgresRunDispatchAdapter(
     if (
       run.runtimeMode !== "legacy" || !run.retryOfRunId || run.startedAt ||
       run.processPid || run.processGroupId ||
-      !hasConversationContinuationPolicy(run.resultJson) ||
+      (!hasConversationContinuationPolicy(run.resultJson) && !beforeCapTurn(run)) || // Fork: or the continuation after a limit.
       !["scheduled_retry", "queued"].includes(run.status)
     ) return null;
     // Use the dispatch gate's observation when supplied. A second read could
@@ -1599,6 +1699,27 @@ export function createPostgresRunDispatchAdapter(
       });
     }
     return { outcome: "deferred" as const, postCommitEffects: [statusEffect(waiting, run.status)] };
+  }
+
+  /** Fork: the hold of a review that the system stopped for a newer one refused that newer review before it started. Its request
+   * is input that nobody has read, so it waits again as it did before its run was made. The held-review pass starts it once
+   * the hold is settled: only that pass can read the pull request's head, so the hold is not settled here. */
+  async function returnNewerReviewRequest(tx: Db, run: HeartbeatRun, issueId: string,
+    blocker: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, now: Date): Promise<boolean> {
+    if (!run.wakeupRequestId || run.startedAt || !blocker.runId || blocker.runId === run.id) return false;
+    const [stopped] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, blocker.runId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, issueId)));
+    if (!stopped || !isSupersededReviewStop(stopped) || stopped.wakeupRequestId === run.wakeupRequestId) return false;
+    const [returned] = await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null,
+      finishedAt: null, error: null, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.id, run.wakeupRequestId),
+      eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "skipped"),
+      sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).returning({ id: agentWakeupRequests.id });
+    if (!returned) return false;
+    await notifyDeferredExecutionWork(tx, { companyId: run.companyId });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+    return true;
   }
 
   async function settleOlderRunHold(tx: Db, run: HeartbeatRun, issueId: string,
@@ -1698,10 +1819,14 @@ export function createPostgresRunDispatchAdapter(
       // A retained lease may enter cleanup after promotion. Do not strand
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
-        const result = await capStart(tx, run, decision.stale ? "refusal" : "check", publications);
-        if (result === "restored" || (!decision.stale && result === "superseded")) {
+        const result = await capStart(tx, run, decision.stale && decision.errorCode !== "issue_execution_lock_changed" ? "refusal" : "check", publications);
+        if (result === "cleanup") { // Fork: as at promotion.
+          const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, capCleanup(run));
+          if (deferred) return deferred;
+        }
+        if (result === "restored" || result === "handed_over" || (!decision.stale && result === "superseded")) {
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
-            errorCode: result === "restored" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
+            errorCode: result === "restored" || result === "handed_over" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
         }
       }
       if (!decision.stale || !issueId) {
@@ -1724,7 +1849,8 @@ export function createPostgresRunDispatchAdapter(
         if (deferred) return deferred;
       }
       const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
-      if (cancelled.outcome === "cancelled" && executionBlocker) await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
+      if (cancelled.outcome === "cancelled" && executionBlocker && !await returnNewerReviewRequest(tx, run, issueId, executionBlocker, input.now))
+        await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
       return cancelled;
     };
 
@@ -1743,8 +1869,8 @@ export function createPostgresRunDispatchAdapter(
   async function dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>> {
-    // Full continuation checks already include pendingResponse. For a plain
-    // workspace retry, check only the linked approval at both handoffs.
+    // A workspace retry without full continuation ownership still has to
+    // check its linked approval at both handoffs.
     const cancelForApproval = async (tx: Db, run: HeartbeatRun) => {
       const context = parseObject(run.contextSnapshot);
       const issueId = readNonEmptyString(context.issueId);
@@ -1754,40 +1880,36 @@ export function createPostgresRunDispatchAdapter(
         details: { issueId, pendingResponse: "approval" },
       }, input.expectedStatus, input.now, true);
     };
-    const dispatchLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
+    const dispatchLockedRun = async (
+      tx: Db,
+      run: HeartbeatRun,
+      publications: ActivityPublication[],
+      retainedScopeRows?: RetainedBudgetScopeRows,
+    ) => {
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
       if (run.status !== input.expectedStatus || (dispatchStopped(run) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
       if (!stopRecovery && input.enforceContinuationOwnership !== false) {
-        const { issueId, decision: initialDecision } = await decideCurrentRunStaleness(
+        const { issueId, facts, decision: initialDecision } = await decideCurrentRunStaleness(
           tx,
           run,
           input.now,
           publications,
         );
         const decision =
-          !initialDecision.stale && issueId
-            ? await tx
-                .select({ executionRunId: issues.executionRunId })
-                .from(issues)
-                .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
-                .then((rows) => rows[0] ?? null)
-                .then((issue) =>
-                  issue?.executionRunId === run.id
-                    ? initialDecision
-                    : {
-                        stale: true as const,
-                        errorCode: "issue_execution_lock_changed" as const,
-                        reason:
-                          "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
-                        details: {
-                          issueId,
-                          expectedExecutionRunId: run.id,
-                          currentExecutionRunId: issue?.executionRunId ?? null,
-                        },
-                      },
-                )
+          !initialDecision.stale && issueId && facts?.issueExecutionRunId !== run.id
+            ? {
+                stale: true as const,
+                errorCode: "issue_execution_lock_changed" as const,
+                reason:
+                  "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
+                details: {
+                  issueId,
+                  expectedExecutionRunId: run.id,
+                  currentExecutionRunId: facts?.issueExecutionRunId ?? null,
+                },
+              }
             : initialDecision;
 
         if (decision.stale && issueId) {
@@ -1808,7 +1930,7 @@ export function createPostgresRunDispatchAdapter(
       }
 
       const admissionBlockReason = await recheckRunBudgetReservationInTransaction(
-        tx, publications, run, input.reservationId, input.recoveryLeaseOwner,
+        tx, publications, run, input.reservationId, input.recoveryLeaseOwner, retainedScopeRows,
       );
       // Commit budget-owned hold/enforcement changes before the caller handles
       // denial. Throwing here would roll back the very stop intent we found.
@@ -1856,15 +1978,47 @@ export function createPostgresRunDispatchAdapter(
         || claim.admittedAt !== admission.claim.admittedAt || claim.handedOffAt)
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
 
-      const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
-        lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
-        reservationAmountCents: budgetReservations.amountCents,
-        projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
-        .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
-        .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
-          eq(budgetReservations.id, input.reservationId), eq(budgetReservations.agentId, run.agentId), eq(budgetReservations.state, "held")))
-        .leftJoin(projects, and(eq(projects.companyId, companies.id), eq(projects.id, budgetReservations.projectId)))
-        .where(eq(companies.id, run.companyId));
+      const contextSnapshot = parseObject(run.contextSnapshot);
+      const continuationIssueId = !stopRecovery && input.enforceContinuationOwnership !== false
+        ? readNonEmptyString(contextSnapshot.issueId)
+        : null;
+      const [[scope], preloadedPolicies, continuation] = await Promise.all([
+        tx.select({ companyStatus: companies.status, agentStatus: agents.status,
+          lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
+          reservationAmountCents: budgetReservations.amountCents,
+          projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
+          .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
+          .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
+            eq(budgetReservations.id, input.reservationId), eq(budgetReservations.agentId, run.agentId), eq(budgetReservations.state, "held")))
+          .leftJoin(projects, and(eq(projects.companyId, companies.id), eq(projects.id, budgetReservations.projectId)))
+          .where(eq(companies.id, run.companyId)),
+        stopRecovery
+          ? Promise.resolve(undefined)
+          : loadActiveHardStopBudgetPoliciesForReservation(tx, {
+              companyId: run.companyId,
+              agentId: run.agentId,
+              runId: run.id,
+              reservationId: input.reservationId,
+            }),
+        continuationIssueId
+          ? removalForRun(tx, run).then(async (removal) => {
+              const facts = await loadStalenessFacts({
+                runId: run.id,
+                companyId: run.companyId,
+                agentId: run.agentId,
+                saved: savedDecision(run),
+                requireExecution: true,
+                requiresRemovalCheckout: Boolean(removal),
+                responsibleUserId: run.responsibleUserId,
+                conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+                issueId: continuationIssueId,
+                contextSnapshot,
+                scheduledRetryReason: run.scheduledRetryReason,
+              }, input.now, tx);
+              return { removal, facts };
+            })
+          : Promise.resolve(null),
+      ]);
       if (!scope || scope.reservationId !== input.reservationId)
         return { dispatched: false as const, admissionBlockReason: "Provider dispatch no longer owns a held budget reservation" };
       if (!stopRecovery && scope.projectId && !scope.currentProjectId)
@@ -1873,46 +2027,36 @@ export function createPostgresRunDispatchAdapter(
         || ["paused", "terminated", "pending_approval"].includes(scope.agentStatus)))
         return { dispatched: false as const, admissionBlockReason: "Execution scope is paused or no longer ready for work" };
 
-      if (!stopRecovery && input.enforceContinuationOwnership !== false) {
-        const contextSnapshot = parseObject(run.contextSnapshot);
-        const issueId = readNonEmptyString(contextSnapshot.issueId);
-        if (issueId) {
-          // These facts read current issue authority. The reconstruction/source
-          // coordinator validation remains in the accounting phase, avoiding a
-          // source coordinator lock after issue/run in this final phase.
-          const removal = await removalForRun(tx, run);
-          const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-            saved: savedDecision(run), requireExecution: true, requiresRemovalCheckout: Boolean(removal), responsibleUserId: run.responsibleUserId,
-            conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
-          const semantic = decideQueuedRunStaleness(facts, input.now);
-          // A new wait can leave both checkout and execution ownership intact.
-          if (!semantic.stale && removal) {
-            const ready = await settleRemovalReadiness(tx, removal, issueId, "dispatch");
-            if (ready !== true) {
-              const wait = ready === false ? undefined : ready;
-              return { dispatched: false as const, cancellation: await cancelStaleRunInTx(tx, run, issueId, {
-                stale: true, errorCode: "issue_dependencies_blocked",
-                reason: wait ? `Waiting for ${wait.waitFor} before starting work` : "The task is no longer ready for this dependency wake",
-                details: { issueId },
-              }, input.expectedStatus, input.now, true, wait) };
-            }
+      if (continuationIssueId && continuation) {
+        const { facts: continuationFacts, removal } = continuation;
+        const semantic = decideQueuedRunStaleness(continuationFacts, input.now);
+        // A new wait can leave both checkout and execution ownership intact.
+        if (!semantic.stale && removal) {
+          const ready = await settleRemovalReadiness(tx, removal, continuationIssueId, "dispatch");
+          if (ready !== true) {
+            const wait = ready === false ? undefined : ready;
+            return { dispatched: false as const, cancellation: await cancelStaleRunInTx(tx, run, continuationIssueId, {
+              stale: true, errorCode: "issue_dependencies_blocked",
+              reason: wait ? `Waiting for ${wait.waitFor} before starting work` : "The task is no longer ready for this dependency wake",
+              details: { issueId: continuationIssueId },
+            }, input.expectedStatus, input.now, true, wait) };
           }
-          const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
-            stale: true as const, errorCode: "issue_execution_lock_changed" as const,
-            reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
-            details: { issueId, expectedExecutionRunId: run.id, currentExecutionRunId: facts.issueExecutionRunId },
-          };
-          if (decision.stale) return { dispatched: false as const,
-            cancellation: await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now, true) };
         }
-      } else if (!stopRecovery) {
+        const decision = semantic.stale || continuationFacts.issueExecutionRunId === run.id ? semantic : {
+          stale: true as const, errorCode: "issue_execution_lock_changed" as const,
+          reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
+          details: { issueId: continuationIssueId, expectedExecutionRunId: run.id, currentExecutionRunId: continuationFacts.issueExecutionRunId },
+        };
+        if (decision.stale) return { dispatched: false as const,
+          cancellation: await cancelStaleRunInTx(tx, run, continuationIssueId, decision, input.expectedStatus, input.now, true) };
+      } else if (!stopRecovery && input.enforceContinuationOwnership === false) {
         const cancellation = await cancelForApproval(tx, run);
         if (cancellation) return { dispatched: false as const, cancellation };
       }
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,
         runId: run.id, projectId: scope.projectId, reservationId: input.reservationId,
         reservationAmountCents: scope.reservationAmountCents ?? undefined,
+        preloadedPolicies,
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {
@@ -1947,7 +2091,8 @@ export function createPostgresRunDispatchAdapter(
         const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
         if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
-          return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
+          return { admitted: false as const, reason: "Provider dispatch no longer owns this run", withdrawn: withdrawnBeforeTurn(run),
+            ...(dispatchStopped(run) && { stopped: true }) };
         if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || savedDecision(run))) {
           const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
             eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));

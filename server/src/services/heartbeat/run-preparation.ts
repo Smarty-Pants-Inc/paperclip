@@ -1,3 +1,4 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -34,6 +35,9 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
   CONNECTION_RUNTIME_TOOL_NAMES,
@@ -70,6 +74,7 @@ import {
   toolConnections,
   toolProfileEntries,
   toolProfiles,
+  userCompanyPreferences,
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
@@ -92,6 +97,8 @@ import {
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
+import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
+import { finishedCallsOfRefusedTurns } from "../native-runtime/native-provider-failure-evidence.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -353,12 +360,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     input.environmentEnv,
     input.managedGitHubCredentials,
   );
+  // Fork: AGENT_HOME names one agent's own directory, so a project or a routine, which many people change, can't set it.
+  const { AGENT_HOME: _projectAgentHome, ...projectValues } = parseObject(input.projectEnv);
+  const { AGENT_HOME: _routineAgentHome, ...routineValues } = parseObject(input.routineEnv);
   const projectEnv = stripForbiddenEnvBindings(
-    input.projectEnv,
+    projectValues,
     input.managedGitHubCredentials,
   );
   const routineEnv = stripForbiddenEnvBindings(
-    input.routineEnv,
+    routineValues,
     input.managedGitHubCredentials,
   );
   const agentEnv = parseObject(executionRunConfig.env);
@@ -821,6 +831,22 @@ export interface WakeupOptions {
     agentId: string;
     issueId: string;
     requestId: string;
+    idempotencyKey: string;
+    requestedAt: Date;
+  };
+  /**
+   * Server-owned receipt of the one wake a delivered primary agent link message owes its primary agent; never
+   * accepted from API payloads. Its id is derived from the link and the message, so asking again makes no second wake.
+   */
+  durablePrimaryAgentLinkRequest?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    linkId: string;
+    messageId: string;
+    /** Server-set from the receiving half's local user; never taken from the message or a caller's actor. */
+    responsibleUserId: string;
     idempotencyKey: string;
     requestedAt: Date;
   };
@@ -2421,7 +2447,21 @@ export async function attestReviewedExternalChatRun(input: {
   throw new ReviewedChatBindingNotReadyError();
 }
 
-export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
+/**
+ * Fork: a wake can name any comment of the company, with or without its task. A comment of a person's primary agent link
+ * thread goes only to the agent that thread is assigned to and that is still this person's primary agent, and only into a
+ * run of that thread: the saved context of a run without a task is open to everyone in the company.
+ */
+function linkThreadCommentCondition(issueId: string | null, agentId: string | null) {
+  const reader = issueId && agentId ? sql`t.assignee_agent_id = ${agentId} and exists (
+      select 1 from ${userCompanyPreferences} p join ${companyMemberships} m on m.company_id = p.company_id
+        and m.principal_type = 'user' and m.principal_id = p.user_id and m.status = 'active'
+      where p.company_id = t.company_id and p.user_id = t.responsible_user_id and p.primary_agent_id = ${agentId})` : sql`false`;
+  return sql`not exists (select 1 from ${issues} t where t.id = ${issueComments.issueId} and t.company_id = ${issueComments.companyId}
+    and t.origin_kind = ${PRIMARY_AGENT_LINK_ORIGIN_KIND} and not coalesce(${reader}, false))`;
+}
+
+export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[], agentId: string | null = null) {
   if (commentIds.length === 0) return [];
   return db
     .select({
@@ -2449,6 +2489,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         eq(issueComments.companyId, companyId),
         issueId ? eq(issueComments.issueId, issueId) : undefined,
         inArray(issueComments.id, commentIds),
+        linkThreadCommentCondition(issueId, agentId),
       ),
     );
 }
@@ -2681,7 +2722,7 @@ export async function buildPaperclipWakePayload(input: {
 
   const commentRows = input.wakeCommentRows
     ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && commentIds.includes(row.id))
-    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds);
+    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds, input.agentId ?? null);
 
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
@@ -2897,6 +2938,21 @@ export async function buildPaperclipWakePayload(input: {
           )
       : Promise.resolve([]),
   ]);
+  // Fork: an interrupted opening can have been taken without an explicit
+  // history read. Only count the source's own input, never an edit since.
+  const previous = readNonEmptyString(input.contextSnapshot.previousRunId);
+  if (comments.length > 1 && previous && isUuidLike(previous) && issueId && input.agentId &&
+      input.contextSnapshot.source === "execution.reconciled") {
+    const taken = await input.db.select({ id: issueComments.id }).from(heartbeatRuns)
+      .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId),
+        inArray(issueComments.id, commentIds), sql`${issueComments.updatedAt} <= ${heartbeatRuns.startedAt}`,
+        sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${issueComments.id}::text
+          or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${issueComments.id}::text)`))
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, previous),
+        sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`));
+    for (const row of taken) readByEarlierTurn.add(row.id);
+  }
   for (const comment of comments) {
     if (typeof comment.id === "string" && readByEarlierTurn.has(comment.id)) {
       comment.readByEarlierTurn = true;
@@ -3141,6 +3197,11 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    runnerLost: issueId && input.agentId
+      ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
+    // Fork: after refused turns, the calls they had finished.
+    finishedCalls: issueId && input.agentId
+      ? await finishedCallsOfRefusedTurns(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
@@ -3221,7 +3282,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,
@@ -3367,6 +3430,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         workMode: issues.workMode,
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
+        visibility: issues.visibility,
         projectId: issues.projectId,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
@@ -3421,6 +3485,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       workMode: checkedOut.workMode,
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
+      visibility: checkedOut.visibility,
       projectId: checkedOut.projectId,
       projectWorkspaceId: checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,
@@ -3607,6 +3672,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       source?: WakeupOptions["source"] | null;
       triggerDetail?: WakeupOptions["triggerDetail"] | null;
       existingRunResponsibleUserId?: string | null;
+      durablePrimaryAgentLinkRequest?: WakeupOptions["durablePrimaryAgentLinkRequest"] | null;
       reader?: Pick<Db, "select">;
     } & (
       | {
@@ -3621,6 +3687,21 @@ export function createHeartbeatRunPreparation(db: Db) {
         }
     ),
   ) {
+    // A link-message wake belongs to the receiving link's own local person, set by the server. It comes before
+    // every other source (comment author, retry origin, context, existing run, routine, actor, issue, default).
+    if (input.contextSnapshot.wakeReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON) {
+      const serverLinkPerson = readNonEmptyString(input.contextSnapshot.primaryAgentLinkResponsibleUserId);
+      if (serverLinkPerson) return serverLinkPerson;
+    }
+    if (input.durablePrimaryAgentLinkRequest) {
+      const linkResponsibleUserId = readNonEmptyString(input.durablePrimaryAgentLinkRequest.responsibleUserId);
+      if (!linkResponsibleUserId) {
+        throw new HttpError(409, "Primary agent link wake has no responsible person.", {
+          code: PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES.responsiblePersonMissing,
+        });
+      }
+      return linkResponsibleUserId;
+    }
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );

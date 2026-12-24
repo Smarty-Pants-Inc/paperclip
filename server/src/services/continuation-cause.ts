@@ -20,6 +20,7 @@ import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-a
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
+import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownership.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -43,6 +44,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
   // An input only the person can shorten.
   "native_turn_prompt_exceeds_command_bound",
+  // Fork: a mode, or another setting of the turn, this agent's provider cannot do; it never gets better by itself.
+  "native_turn_start_refused",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -74,6 +77,7 @@ export const PERMANENT_FAILURE_CODES = [
   // Ours (T11c): a fresh continuation would replace a Pi conversation whose checkpoint is stale or missing.
   NATIVE_CHECKPOINT_RESUME_REFUSED,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
@@ -140,7 +144,7 @@ export function isLegacyLaunchUnpreparedFailure(cause: string | null | undefined
 }
 
 const REUSABLE_SANDBOX_RESUME_FAILED = "reusable_sandbox_resume_failed";
-const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
+export const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
   "provider_unavailable"] as const;
 const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
@@ -153,7 +157,7 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
-  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE,
+  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;

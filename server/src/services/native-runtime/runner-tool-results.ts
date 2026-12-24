@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import type { RunnerApiIo } from "./runner-api-client.js";
-import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 
 export const READ_TOOL_RESULT = "read_tool_result";
 // PRP permits ~510 KiB per command after encryption framing. Measure encoded
@@ -44,8 +44,9 @@ export async function captureRunnerToolResult(
     const byteSize = Buffer.byteLength(json);
     if (byteSize <= maxBytes) return result;
     if (byteSize > RUNNER_API_RESPONSE_MAX_BYTES) throw new Error("App-tool result exceeds the capture limit");
+    // Fork: copy the result only once it has its place.
+    settle = await io.reserveResponseCapture?.(undefined, byteSize);
     const bytes = Buffer.from(json);
-    settle = await io.reserveResponseCapture?.();
     const artifact = await io.saveResponse(bytes, "application/json");
     await settle?.(bytes.length, true);
     if (presentation === "claude") {
@@ -74,6 +75,29 @@ export async function captureRunnerToolResult(
     await settle?.(undefined, true).catch(() => undefined);
     throw new SemanticToolOutcomeUnknownError("The completed app-tool result could not be saved.", { cause: error });
   }
+}
+
+/**
+ * Fork: the answer to a completed call whose large result could not be saved. The outcome is known, so the call is
+ * settled like an API write whose response body was not captured: the answer is not an error, which would invite the
+ * agent to repeat the action. It holds nothing of the result.
+ */
+export function unsavedRunnerToolResult(error: unknown, result: unknown, options: { readOnly: boolean; presentation?: "claude" }) {
+  const cause = error instanceof Error ? error.cause : undefined;
+  const resultBytes = Buffer.byteLength(JSON.stringify(result));
+  const maxResultBytes = options.presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
+  const outcome = result as { error?: unknown; data?: { isError?: unknown } } | null;
+  const toolFailed = Boolean(outcome?.error) || outcome?.data?.isError === true;
+  const size = `Its result (${resultBytes} bytes) is larger than one tool result can carry (${maxResultBytes} bytes) and could not be saved.`;
+  return {
+    responseCaptureError: cause instanceof RunnerApiResponseLimitError ? cause.code : "tool_result_not_saved",
+    resultBytes, maxResultBytes,
+    guidance: toolFailed
+      ? `The tool answered with an error. ${size} Inspect the current state before you try again.`
+      : options.readOnly
+      ? `The tool completed. ${size} Ask for less, such as a smaller part, a filter or a lower limit, or read it again later.`
+      : `The action has been carried out. ${size} Do not repeat it to retrieve its result; inspect the current state instead.`,
+  };
 }
 
 function utf8Boundary(bytes: Buffer, end: number) {

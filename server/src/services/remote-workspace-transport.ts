@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -22,7 +22,7 @@ import {
   sandboxSyncTimeoutMsForBytes,
   type SandboxSyncOperation,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH } from "./remote-workspace-archive-io.js";
+import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
@@ -34,6 +34,10 @@ async function transferArchive(target: RemoteWorkspaceTarget, direction: "syncIn
   return target.runner![direction]!(operations, { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
 }
 
+// Fork: a branch the task worked on before is taken as the remote has it now. Without it there, nothing changes.
+const checkoutPushedBranchScript = String.raw`if(input.pushedBranch){await git(['check-ref-format','--branch',input.pushedBranch]);
+ if(await git(['rev-parse','--verify','--quiet','refs/remotes/origin/'+input.pushedBranch+'^{commit}']).then(()=>true,()=>false))
+  await git(['checkout','-B',input.pushedBranch,'--track','refs/remotes/origin/'+input.pushedBranch]);}`;
 const checkoutConfiguredRefScript = String.raw`if(input.ref){const remoteRef=input.ref.replace(/^refs\/heads\//,'');
  const selected=await git(['rev-parse','--verify','--end-of-options',input.ref+'^{commit}'])
    .catch(()=>git(['rev-parse','--verify','--end-of-options','refs/remotes/origin/'+remoteRef+'^{commit}']));
@@ -95,6 +99,9 @@ const SANDBOX_PREPARE_DISK_FULL =
 const SANDBOX_PREPARE_GIT_AUTH_FAILED =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=auth_failed(?: |$)/;
 
+const SANDBOX_PREPARE_GIT_REFUSED =
+  /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=clone(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=(?:auth_failed|repository_not_found)(?: |$)/;
+
 const SANDBOX_PREPARE_GIT_NETWORK_FAILED =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=network(?: |$)/;
 
@@ -117,6 +124,21 @@ export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
     current = current.cause;
   }
   return false;
+}
+
+/** Fork: the remote itself answered that it doesn't let this clone in, or doesn't have the repository. No network fault. */
+export function isRemoteWorkspaceCloneRefusedError(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_REFUSED.test(current.message)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
+/** Fork: a repository that the saved folder should hold isn't in it. */
+export function isRepositoryNotInSaveError(error: unknown): boolean {
+  return error instanceof RemoteWorkspaceOperationError && /; remote_workspace_repository_failed: stage=inspect reason=repository_missing(?: |$)/.test(error.message);
 }
 
 export function isRemoteWorkspaceGitNetworkFailedError(error: unknown): boolean {
@@ -413,7 +435,7 @@ const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.
   return {...value,manifestPath:manifest};};
 const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=await ensureCaptureCacheDir(root),crypto=require('node:crypto');
   await fs.rm(path.join(dir,'record.json'),{force:true});const handle=await fs.open(archive,'r');let manifestBytes;
-  try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
+  try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||!/^PCWS[12]\n$/.test(head.subarray(0,6).toString()))throw Error('invalid');
    const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');const body=Buffer.alloc(size);if((await handle.read(body,0,size,10)).bytesRead!==size)throw Error('truncated');
    if(crypto.createHash('sha256').update(body).digest('hex')!==receipt.manifestDigest)throw Error('invalid');
    const temp=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,Buffer.concat([head,body]),{mode:0o600,flag:'wx'});
@@ -610,6 +632,7 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
    stage='checkout_ref';
    ${checkoutConfiguredRefScript}
    if(input.branchName)await git(['checkout','-B',input.branchName]);
+   ${checkoutPushedBranchScript}
   }
   stage='configure';await fs.mkdir(path.join(staged,'.git','info'),{recursive:true,mode:0o700});
   await fs.appendFile(path.join(staged,'.git','info','exclude'),'\n/.paperclip-runtime/\n/.paperclip-repositories/\n');
@@ -636,6 +659,8 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
 export async function prepareRemoteWorkspaceDirectory(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; source: RemoteWorkspaceSource; resolveGitAuth: GitRemoteAuthProvider;
   preparationIdentity: string; reportCreated?: boolean;
+  /** Fork: the branch to stand on when the remote has it. */
+  pushedBranch?: string;
 }): Promise<true | undefined> {
   if (input.source.kind === "git") {
     const prior = JSON.parse(await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
@@ -649,6 +674,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}),
+      ...(input.pushedBranch ? { pushedBranch: input.pushedBranch } : {}),
       ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env);
   const result = JSON.parse(output) as { cwd: string; created?: unknown };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
@@ -762,6 +788,8 @@ export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
 export async function prepareRemoteRepository(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null;
   pinnedCommit?: string; restoreBranch?: string | null; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
+  /** Fork: the branch to stand on when the remote has it. */
+  pushedBranch?: string;
 }) {
   const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
@@ -785,6 +813,7 @@ export async function prepareRemoteRepository(input: {
       await git(['check-ref-format','--branch',input.restoreBranch]);
       await git(['checkout','-B',input.restoreBranch,input.pinnedCommit]);
     }
+    ${checkoutPushedBranchScript}
     stage='publish';await fs.rename(staged,root);
    }finally{await fs.rm(staged,{recursive:true,force:true});}}
   const git=async args=>(await exec('git',['-c','core.hooksPath=/dev/null','-C',root,...args],opts)).stdout.trim();
@@ -819,6 +848,8 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
   return treeBytes;
 }
 
+// The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
+// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -1200,7 +1231,7 @@ async function transferCapturedManifest(target: RemoteWorkspaceTarget, operation
   const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");
   const extract = String.raw`const fs=require('node:fs/promises'),path=require('node:path');(async()=>{
    const [archive,file]=process.argv.slice(1),handle=await fs.open(archive,'r');let temp;
-   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
+   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||!/^PCWS[12]\n$/.test(head.subarray(0,6).toString()))throw Error('invalid');
     const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');
     await fs.mkdir(path.dirname(file),{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
     const dir=await fs.lstat(path.dirname(file)),existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});
@@ -1229,7 +1260,7 @@ async function downloadVerifiedManifest(target: RemoteWorkspaceTarget, operation
     await transferArchive(target, "syncOut", [{ operationId, files: [{ kind: "file", sourcePath: manifestPath, targetPath: archivePath }] }],
       copied.byteSize);
     const bytes = await readFile(archivePath);
-    if (bytes.length !== copied.byteSize || bytes.subarray(0, 6).toString() !== "PCWS1\n" || bytes.readUInt32BE(6) !== bytes.length - 10
+    if (bytes.length !== copied.byteSize || !workspaceArchiveFormat(bytes) || bytes.readUInt32BE(6) !== bytes.length - 10
       || createHash("sha256").update(bytes.subarray(10)).digest("hex") !== manifestDigest) {
       throw new Error("remote_workspace_manifest_capture_invalid");
     }
@@ -1496,16 +1527,16 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   if (reclaimOutput.trim() === "already_restored") {
     return { operationId, stagingRoot: parent, cleanupPending: true };
   }
-  let archiveBytes: number | null = null;
+  let expandedBytes: number | null = null;
   const [helperResult, uploadResult] = await Promise.allSettled([
     installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
       throw error instanceof Error && error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? restoreDiskFull("archive_helper", "helper") : error;
     }),
-    measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => {
-      archiveBytes = source.size;
+    measureRunPhase("workspace.snapshot.sandbox_upload", () => inspectWorkspaceArchiveFile(input.archivePath).then(source => {
+      expandedBytes = source.expandedBytes;
       return transferArchive(input.target, "syncIn", [{ operationId,
         files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
-      }], source.size);
+      }], source.byteSize);
     })).catch((error: unknown) => {
       if (sandboxDiskFull(error)) throw restoreDiskFull("upload", "upload");
       noteProviderRefusal("upload", error); throw error;
@@ -1514,8 +1545,8 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   if (helperResult.status === "rejected") throw helperResult.reason;
   if (helperResult.value.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
   if (uploadResult.status === "rejected") throw uploadResult.reason;
-  // Extraction writes and verifies every file of the archive: its budget follows the archive's size.
-  const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(archiveBytes);
+  // Extraction writes and verifies every file of the archive: its budget follows the archive's expanded size.
+  const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(expandedBytes);
   await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
     undefined, extractTimeoutMs));
   // Publish the restored location before cleanup can fail, stall, or lose its

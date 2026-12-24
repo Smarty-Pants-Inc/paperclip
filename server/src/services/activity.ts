@@ -1,6 +1,7 @@
 import { ISSUE_RUN_PREVIEW_LIMIT, queryWorkPreviewsForRuns, type WorkMark } from "./heartbeat/run-work-preview.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isReadableEventHint } from "./public-mcp/event-hints.js";
 import { skillAccessService } from "./skill-access.js";
 import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
 import {
@@ -17,7 +18,7 @@ import {
   queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -539,6 +540,7 @@ export function activityService(db: Db) {
       const {
         _resultBundle,
         _ctxBundle,
+        _automaticSuccessorRunId: _asr,
         _driverKind: _dk,
         _executionControlDeadlineAt: _ecda,
         _lastOutputAt: _loa,
@@ -608,15 +610,21 @@ export function activityService(db: Db) {
         then ${scheduledActivityVisibility(filters.readCondition)} else true end`);
     }
     if (joinsIssues) {
-      conditions.push(or(
-        sql`${activityLog.entityType} != 'issue'`,
-        and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
-      )!);
+      conditions.push(sql<boolean>`(${activityLog.entityType} != 'issue' or ${filters.readCondition
+        ? sql`${issues}.feed_readable`
+        : sql`coalesce(${issues}.feed_readable, true)`})`);
     }
 
+    // `offset 0` keeps this lookup per row. Joined plainly, PostgreSQL misjudges the read rule's cost and joins, checks
+    // and sorts every task row of the company to keep one page. Reading the rule inside lets it remember each task's answer.
     const optionalIssuesJoinSql = joinsIssues
-      ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
-          and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
+      ? sql`left join lateral (
+          select ${issues.id}, ${issues.originKind}, ${issues.originId}, ${issues.responsibleUserId},
+            ${and(visibleIssueCondition(), filters.readCondition)} as feed_readable
+          from ${issues}
+          where ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}
+          offset 0
+        ) ${issues} on ${activityLog.entityType} = 'issue'`
       : sql``;
     return sql`(
       select inner_matched.matched_id,
@@ -996,7 +1004,8 @@ export function activityService(db: Db) {
     },
 
     create: (data: typeof activityLog.$inferInsert) => db.transaction(async tx => {
-      if (data.entityType === "issue") await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${data.entityId}`);
+      const hint = `task:${data.entityId}`; // Fork: the caller chooses the id; see isReadableEventHint.
+      if (data.entityType === "issue" && isReadableEventHint(hint)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, hint);
       const [row] = await tx.insert(activityLog).values(data).returning();
       return row;
     }),

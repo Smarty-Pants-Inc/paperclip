@@ -4,7 +4,7 @@ import { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
 export { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
 import type { ChatRunMilestoneScope } from "./chat-run-milestone-notifications.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { and, asc, eq, gt, gte, inArray, isNull, ne, notExists, or, sql, desc } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, ne, notExists, or, sql, desc, Subquery } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -464,14 +464,13 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
       })
       .from(chatRunMilestoneSweepSource(since, scope, true))
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
-      .leftJoin(
-        chatPublications,
-        and(
-          eq(chatPublications.companyId, heartbeatRuns.companyId),
-          sql`${chatPublications.endpointId} = ${chatRunMilestoneEndpointId}`,
-          eq(chatPublications.idempotencyKey, chatRunMilestoneKey(chatRunMilestoneEndpointId)),
-        ),
-      )
+      // Fork: a look-up of one row by its unique key for each run and chat. As a plain join PostgreSQL could read all
+      // published news of the company to check the few runs of one task.
+      .leftJoinLateral(new Subquery(sql`select ${chatPublications.id} from ${chatPublications}
+        where ${chatPublications.companyId} = ${heartbeatRuns.companyId}
+          and ${chatPublications.endpointId} = ${chatRunMilestoneEndpointId}
+          and ${chatPublications.idempotencyKey} = ${chatRunMilestoneKey(chatRunMilestoneEndpointId)}
+        limit 1`, { id: chatPublications.id }, "chat_publications"), sql`true`)
       .where(
         and(
           inArray(heartbeatRuns.status, [...CHAT_MILESTONE_RUN_STATUSES]),

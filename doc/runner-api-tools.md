@@ -114,7 +114,12 @@ Successful REST reads can wait up to two seconds for a slot, with at most two
 waiting reads per company and eight per server process. A release lets an eligible
 read finish its existing response. If the queue is full or the wait expires, the
 read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
-responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
+responses still fail immediately at slot contention. The large result of an
+assigned app tool waits up to 30 seconds, because the tool has already run; these
+waiting results do not count against the bounds for reads, and a stop of the run
+ends the wait. If the result still cannot be saved, the call is answered with
+`responseCaptureError`, `resultBytes`, `maxResultBytes` and guidance, and the
+tool is not run again. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
 unattached reservations. Admission uses a company database lock, so runs and
 server processes share the same quota. Existing snapshots from before this
 change count too. Attaching an asset converts its reservation to actual stored
@@ -190,9 +195,41 @@ only the requested window, with at most two extra bytes for UTF-8/EOF handling.
 The client validates `Content-Range`, the total size, and the received byte count;
 it rejects unsupported or inconsistent ranges instead of downloading the whole
 asset for every page. Other GET routes are fetched once in full to create the
-snapshot, so use the returned asset for subsequent pages. S3 uses streamed
+snapshot, so use the returned asset for subsequent pages. A caller that instead
+repeats its original GET with a later `offsetBytes` gets its page from that
+snapshot too; see [Repeated reads in one run](#repeated-reads-in-one-run). S3 uses streamed
 multipart uploads for large snapshots. Asset sizes are stored as PostgreSQL
 `bigint`, preserving the existing numeric API shape.
+
+### Repeated reads in one run
+
+The server remembers, per run, which GET answers it saved. This saves work in two cases:
+
+- **A later page.** The same operation, path and query with `offsetBytes` above 0
+  is cut from the file that the run saved. There is no new request to the route, no
+  new file and no new reservation. The reply names the same artifact as the first
+  page, `savedAt` gives the time when the file was saved, and `guidance` says how to
+  get the current state. So all pages belong to one state.
+- **The same bytes again.** A fresh read whose size, SHA-256 and content type equal
+  a file that the run saved names that file. First the server reads the stored file
+  whole and compares its SHA-256. If the file is missing or damaged, or cannot be
+  checked within 10 seconds, the answer is saved as a new file. Otherwise nothing is
+  uploaded, and the company reservation is given back. The run is still charged for the read, because the
+  server made the whole answer again. Files under `runner-api/keep/` are compared
+  only with each other.
+
+`offsetBytes: 0`, or no `responseText`, always reads fresh and replaces what the
+run remembered for that request. Each saved page goes through the asset content
+route, which checks access again. The server checks the received bytes against
+digests taken when the file was saved. If the file is missing, damaged or refused,
+the page comes from a fresh read and not as an error.
+
+The memory holds at most 128 requests and 128 files. It belongs to one run on one
+server process and ends with the run. Another run, agent or company never uses it.
+After a move to another process it is empty. If the run begins to act for another
+responsible user, earlier answers are not used. Credential-bearing responses are
+never remembered, because they are never saved. A run that may not read saved
+files directly does not get pages from them either.
 
 ### Verified artifact installation
 

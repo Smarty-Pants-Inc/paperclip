@@ -36,6 +36,7 @@ import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
+import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
 import {
@@ -408,6 +409,18 @@ function admitTaskRetry(input: TaskRetryRequest) {
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
+    // A Retry is not a new message from the owner. A hand-back keeps the
+    // original deferred input until its owner actually responds to the notice.
+    const [waiting] = await tx.select({ note: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
+      .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, issue.companyId),
+        eq(agentWakeupRequests.agentId, issue.assigneeAgentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,savedInputFreshContinuation,sourceRunId}' =
+          ${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}'`))
+      .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+        eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+        sql`${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'saved_session_unverified'`)).limit(1);
+    if (waiting) throw conflict(waiting.note, { code: "saved_session_unverified" });
     // An automatic Retry acts on behalf of the user, but isn't a new
     // request from that user. A direct click or comment still is.
     if (input.initiatedBy && input.initiatedBy !== "person_comment" && await refuseCapRetry(db, latest)) {
@@ -603,7 +616,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
         };
       }
     }
-    if (chat && !active && latest.status === "succeeded") {
+    // Fork: a review that the system stopped for a newer version is history too. Its Retry is for the newest saved request.
+    if (chat && !active && (latest.status === "succeeded" || isSupersededReviewStop(latest))) {
       const [savedInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.runId} is null`,

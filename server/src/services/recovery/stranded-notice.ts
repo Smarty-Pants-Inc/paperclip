@@ -1,4 +1,5 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
+import { NATIVE_TURN_START_REFUSED, NATIVE_TURN_START_REFUSED_ACTION, NATIVE_TURN_START_REFUSED_TITLE } from "../native-runtime/native-turn-start-refusal.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
@@ -23,6 +24,19 @@ import {
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
+
+/** Fork: the task's save is not there, and no other saved folder was found that proves the store to be the right one. A person decides. */
+export const REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION =
+  "This task's saved files can't be found, and no other saved files of this organization either. The storage is probably not set up "
+  + "right, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and the task goes on "
+  + "with its files. Press Retry only if you can do without them: it goes on in a new folder.";
+
+/** Fork: many folders have lost their newest save within an hour. What Retry then takes depends on what is there. */
+export const REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION =
+  "The newest saved files of this task can't be found, and the same happened to other tasks within the last hour. The storage itself "
+  + "probably has a problem, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and "
+  + "the task goes on with all its files. Press Retry only if you can't wait: the task then goes on from an older save, or in a new "
+  + "folder if there is none, and the newest changes don't come back by themselves.";
 
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
@@ -93,6 +107,8 @@ export function classifiedRunFailure(run: {
     if (["runner.ingress.acquire", "runner.transport.connect"].includes(run.failedStage ?? "")) code = "agent_machine_unreachable";
     else if (["environment.acquire", "environment.resume"].includes(run.failedStage ?? "")) code = "agent_machine_unavailable";
   }
+  // Fork: the one answer to a refused start; the run's own error names the mode.
+  if (code === NATIVE_TURN_START_REFUSED) return { code, title: NATIVE_TURN_START_REFUSED_TITLE, detail: NATIVE_TURN_START_REFUSED_ACTION };
   if (code === "agent_machine_unreachable") return { code, title: "Couldn't connect to the agent's machine",
     detail: "No agent work started. Your message is saved." };
   if (code === "agent_machine_unavailable") return { code, title: "The agent's machine was unavailable",
@@ -141,6 +157,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
 };
 
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
+  [NATIVE_TURN_START_REFUSED]: { title: NATIVE_TURN_START_REFUSED_TITLE, body: NATIVE_TURN_START_REFUSED_ACTION,
+    nextAction: "Change the task's mode or choose another agent, then press Retry.", tone: "danger" },
   runner_revision_mismatch: {
     title: "Remote Runner is out of date",
     body: "The remote Runner does not match this Paperclip version, which is expected for a few minutes while a release updates the Runner. "
@@ -180,6 +198,16 @@ export function buildNoRunningExecutionNoticeSeed(input: {
         + "Press Retry to start it again from the saved work.",
     title: NO_RUNNING_EXECUTION_NOTICE_TITLE,
     tone: "danger",
+  };
+}
+
+/** Fork: the run could not be set up, and the assigned-work sweep tries the task again without a person. */
+export function buildWaitingForSetupNoticeSeed(card: { title: string; message: string }): StrandedRecoveryNoticeSeed {
+  return {
+    body: card.message,
+    title: card.title,
+    tone: "warning",
+    nextAction: "Paperclip tries again by itself.",
   };
 }
 
@@ -590,10 +618,13 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
     failedStage?: string | null;
     previousSessionUnconfirmed?: boolean;
+    /** Fork: the store didn't have the run's saved folder, and a person's Retry goes on without it. */
+    savedFilesMissing?: boolean | "many_at_once";
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const scanNotice = input.sourceRun?.savedFilesMissing
+    ? { title: "Saved files are missing", nextAction: input.sourceRun.savedFilesMissing === "many_at_once" ? REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION : REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }

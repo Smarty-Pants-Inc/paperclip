@@ -1,4 +1,6 @@
 import pino from "pino";
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
+import { postgresErrorCode } from "../services/transient-lock-contention.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
@@ -11,8 +13,12 @@ import {
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
   isPrivateToolCallHttpRequest,
+  isPrivateChatMessageHttpRequest,
   shouldSilenceHttpSuccessLog,
   isPrivatePersonTextHttpRequest,
+  isPrivateWorkHttpRequest,
+  isPrivatePrimaryAgentLinkHttpRequest,
+  primaryAgentLinkLogUrl,
 } from "./http-log-policy.js";
 import {
   redactSensitive,
@@ -75,7 +81,22 @@ function prettyTransport() {
 // unchanged: its message, stack, causes and every own enumerable field. That
 // serializer is not bounded.
 // Read pino's serializer when an error is logged, not when this module loads.
-const errorSerializer = boundedErrorSerializer((error: unknown) => pino.stdSerializers.err(error as Error));
+// With tasks.privacy set, a database error is logged without its words: it quotes the values of the failed statement, such
+// as a task's title, and work after a request (a run's summary of its task) logs it too.
+const errorSerializer = boundedErrorSerializer((error: unknown) => {
+  if (!isDatabaseError(error) || !newPrivateRootsDisabled()) return pino.stdSerializers.err(error as Error);
+  const { name, ...rest } = contentFreeErrorCause(error);
+  return { type: name, message: "Database request failed", ...rest };
+});
+
+function isDatabaseError(error: unknown): boolean {
+  for (let value = error, depth = 0; value && typeof value === "object" && depth < 4; depth += 1) {
+    const { name, message, cause } = value as { name?: unknown; message?: unknown; cause?: unknown };
+    if (name === "PostgresError" || (typeof message === "string" && message.includes("Failed query:"))) return true;
+    value = cause;
+  }
+  return false;
+}
 
 export const logger = isProduction
   ? pino({
@@ -128,6 +149,7 @@ function requestLogUrl(req: {
   if(isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)))return "/mcp/runner/oauth/cloud-principal";
   if(isPrivateMuseHttpRequest(requestClassificationUrl(req)))return "/api/muse/:protocol";
   if (isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))) return "/api/companies/:companyId/observability";
+  if (isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) return primaryAgentLinkLogUrl(requestClassificationUrl(req));
   return isPrivateWebhook(req)
     ? privateWebhookLogUrl(requestClassificationUrl(req))
     : stripSecretBearingUrlParts(typeof req.url === "string" ? req.url : "");
@@ -149,10 +171,11 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   if (!error || typeof error !== "object") return { name: "Error" };
   const record = error as { name?: unknown; message?: unknown; code?: unknown; stack?: unknown };
   const name = typeof record.name === "string" && record.name ? record.name : "Error";
-  const code = typeof record.code === "string" || typeof record.code === "number" ? record.code : undefined;
+  const code = typeof record.code === "string" || typeof record.code === "number" ? record.code
+    : newPrivateRootsDisabled() ? postgresErrorCode(error) ?? undefined : undefined;
   // The frames come only from what follows the stack's exact "<name>: <message>" header. A message can span lines
   // (a database error quotes its bound parameters, such as a comment's text) and a line of it can even look like a
-  // frame, so a stack that does not start with that exact header keeps no frames at all. Causes are never read.
+  // frame, so a stack that does not start with that exact header keeps no frames at all. A cause gives only a database code.
   const message = typeof record.message === "string" ? record.message : "";
   const header = message ? `${name}: ${message}` : name;
   let frames = "";
@@ -165,6 +188,41 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
 }
 
+// The SDK can repeat a database message in an event, a rejected promise or a session
+// callback, including in a nested stack. Keep the plugin's own words before the query.
+function withoutQueryText(value: string): string {
+  const start = value.indexOf("Failed query:");
+  return start === -1 ? value : value.slice(0, start) + "Failed query: [REDACTED]";
+}
+
+function cleanWorkerField(value: unknown): unknown {
+  if (typeof value === "string") return withoutQueryText(value);
+  if (Array.isArray(value)) return value.map(cleanWorkerField);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cleanWorkerField(item)]));
+}
+
+/** Only change what goes to the server log, never the worker's error reply or job result. */
+export function logPluginMessage(log: Logger, fields: Record<string, unknown>, message: string, workerLevel?: string) {
+  const level = workerLevel === "warn" || workerLevel === "debug" || workerLevel === "error"
+    ? workerLevel : workerLevel === undefined ? "error" : "info";
+  if (!newPrivateRootsDisabled()) return log[level](fields, message);
+  if (workerLevel !== undefined) {
+    return log[level](cleanWorkerField(fields) as Record<string, unknown>, withoutQueryText(message));
+  }
+  const { err, ...context } = fields;
+  log.error({ ...context, errorContext: contentFreeErrorCause(err) }, message);
+}
+
+/** The same as an Error, for a sink that takes one: its type, code and frames under a fixed message. */
+export function contentFreeError(error: unknown): Error {
+  const cause = contentFreeErrorCause(error);
+  const bare = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
+  bare.name = cause.name;
+  bare.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
+  return bare;
+}
+
 export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
@@ -173,6 +231,10 @@ export function createHttpLogger(baseLogger: Logger) {
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentObservabilityHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: "/api/companies/:companyId/observability" };
+        }
+        // A closed projection: no headers (the link statement), no params, no body copies.
+        if (isPrivatePrimaryAgentLinkHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
+          return { id: req.id, method: req.method, url: primaryAgentLinkLogUrl(req.url as string) };
         }
         if(isPrivateDotPrincipalHttpRequest(typeof req.url === "string" ? req.url : undefined))return {id:req.id,method:req.method,url:"/mcp/runner/oauth/cloud-principal"};
         if(isPrivateMuseHttpRequest(typeof req.url === "string" ? req.url : undefined))return {id:req.id,method:req.method,url:"/api/muse/:protocol"};
@@ -248,6 +310,8 @@ export function createHttpLogger(baseLogger: Logger) {
       if (
         isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
         || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -268,13 +332,13 @@ export function createHttpLogger(baseLogger: Logger) {
       if (isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
       }
-      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
+      if (isPrivateChatMessageHttpRequest(requestClassificationUrl(req))) {
+        return { ...value, err: { type: "Error", message: "Chat message request failed" } };
+      }
+      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) {
         // An Error, so the logger's error serializer keeps its stack and code; its message and stack header are generic.
-        const cause = contentFreeErrorCause(_err ?? (_res as any).err);
-        const err = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
-        err.name = cause.name;
-        err.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
-        return { ...value, err };
+        return { ...value, err: contentFreeError(_err ?? (_res as any).err) };
       }
       // pino-http serializes res.err independently of customProps/errorContext.
       // Do not rely on a particular error handler having sanitized an SDK Error.
@@ -292,7 +356,9 @@ export function createHttpLogger(baseLogger: Logger) {
           return { reqBody: "[REDACTED]", ...(ctx ? { errorContext: { name: "Error" } } : {}) };
         }
         if (isPrivateWebhook(req) || isPrivateMuseHttpRequest(requestClassificationUrl(req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))
-          || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
+          || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
+          || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+          || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))) {
           // Omit, rather than recursively redact, the entire provider payload.
           // This applies equally before/after parsing and with/without context.
           return {
@@ -301,7 +367,8 @@ export function createHttpLogger(baseLogger: Logger) {
               ? {
                   // A server fault on a person-text route keeps its root cause (type, code, stack frames), never
                   // its message, which may quote what the person wrote.
-                  errorContext: res.statusCode >= 500 && isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                  errorContext: res.statusCode >= 500 && (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                    || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req)))
                     ? contentFreeErrorCause((res as any).err ?? ctx?.error)
                     : { name: "Error" },
                 }
@@ -309,6 +376,7 @@ export function createHttpLogger(baseLogger: Logger) {
           };
         }
         const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
+        const hideBody = toolCall || isPrivateWorkHttpRequest(req.method, requestClassificationUrl(req));
         if (ctx) {
           const secretSensitiveRoute = isSecretSensitiveHttpRequest(
             req.method,
@@ -321,14 +389,14 @@ export function createHttpLogger(baseLogger: Logger) {
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
               : redactSensitive(ctx.error),
-            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
+            reqBody: hideBody ? "[REDACTED]" : redactSensitive(ctx.reqBody),
             reqParams: redactSensitive(ctx.reqParams),
             ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
         }
         const props: Record<string, unknown> = {};
         const { body, params } = req as any;
-        if (toolCall) {
+        if (hideBody) {
           props.reqBody = "[REDACTED]";
         } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
           props.reqBody = redactSensitive(body);

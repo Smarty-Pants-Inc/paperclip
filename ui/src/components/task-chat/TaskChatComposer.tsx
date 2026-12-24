@@ -49,6 +49,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
+import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
@@ -79,6 +80,7 @@ import {
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
+import { planModeNote } from "@/lib/plan-mode-note";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -220,7 +222,7 @@ interface TaskChatComposerProps {
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
-  queuedEdit?: { commentId: string; body: string; stale?: boolean } | null;
+  queuedEdit?: { commentId: string; body: string; original?: string; stale?: boolean } | null;
   onSaveQueuedEdit?: (commentId: string, body: string) => Promise<void>;
   onCancelQueuedEdit?: () => void;
   pause?: TaskComposerPause | null;
@@ -642,6 +644,7 @@ export function TaskChatComposer({
   queuedEditRef.current = queuedEdit;
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
+  useKeptQueuedEdit(draftKey, queuedEdit, body, submitting);
 
   useLayoutEffect(() => {
     setTakeoverBusy(false);
@@ -790,6 +793,7 @@ export function TaskChatComposer({
   );
   const assigneeValue = creation || conversationMode ? currentAssigneeValue : pendingAssignee ?? suggestedAssigneeValue ?? currentAssigneeValue;
   const conversationAgent = modelAgents?.get(assigneeValue.slice(6));
+  const planNote = pendingMode === "planning" && !queuedEdit ? planModeNote(conversationAgent, conversationMode) : null;
   // A Pi chat's owner can always correct a refused level in the chat, in either workspace.
   const showConversationModel = conversationMode && (coordinator || composerCatalogProvider(conversationAgent) === "pi_rpc")
     && supportsComposerModel(conversationAgent);
@@ -2324,6 +2328,7 @@ export function TaskChatComposer({
             </div>
             </div>
           </div>
+          {planNote ? <p className="mt-1 text-xs text-muted-foreground" data-testid="task-chat-plan-note">{planNote}</p> : null}
           {stopControl.error ? (
             <p role="alert" className="text-xs text-destructive">
               {stopControl.error}

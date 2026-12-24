@@ -1,4 +1,5 @@
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { personStoppedAfterDirection, readAgentDirection } from "./agent-direction.fork.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
@@ -30,7 +31,7 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, readRunCancellation, recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
 import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor } from "./cancelled-native-startup.js";
-import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeGatedRunNeverLaunched, nativeRunNeverLaunched, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
+import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeGatedRunNeverLaunched, nativeRunNeverLaunched, nativeRunOnlyWaitedForPredecessor, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
 import { completeTerminatedLocalNativeSessionCleanup, completeTerminatedRemoteNativeSessionCleanup, nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeaseCleanupScope } from "./remote-execution-termination.js";
 import { z } from "zod";
@@ -54,7 +55,9 @@ import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
-import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
+import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
+import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
@@ -245,16 +248,22 @@ export async function admitExplicitNativeContinuation(input: {
   queuedCommentInterruptId?: string;
   /** Internal delivery of an unconsumed, user-authored saved queue entry. */
   queuedCommentRequestId?: string;
+  /** Fork: only the locked, re-verified question receipt can take this path. */
+  resumingSavedResultAnswer?: boolean;
   durableChatRequest?: DurableChatWakeupRequest;
   interactionPayload?: unknown;
   dryRun?: boolean;
   onBlocked?: (reason: string, message: string) => void;
-}): Promise<{ previousRunId: string; commentId: string | null; failedRunId?: string; taskRetryRequestId?: string; queuedCommentInterruptId?: string; readiness?: ContinuationReadiness } | null> {
+}): Promise<{ previousRunId: string; commentId: string | null; failedRunId?: string; taskRetryRequestId?: string; queuedCommentInterruptId?: string;
+  readiness?: ContinuationReadiness; savedAnswerActionId?: string } | null> {
   const { db, companyId, issueId, agentId, actorId, commentId } = input;
   const blocked = (reason: string, message: string) => { input.onBlocked?.(reason, message); return null; };
   let blocker: Awaited<ReturnType<typeof getExecutionBlocker>> = null;
   const refused = (reason: string, message: string) => blocker ? blocked(reason, message) : null;
-  if (input.actorType !== "user" || !actorId) return null;
+  // Fork: the agent that broke this one's turn off with a comment gave it a new direction. That one comment goes a person's message's way.
+  const direction = input.actorType === "agent" && actorId && commentId && isUserCommentContinuationReason(input.reason)
+    ? await readAgentDirection(db, { companyId, issueId, agentId, actorId, commentId }) : null;
+  if (!actorId || input.actorType !== "user" && !direction) return null;
   const retry = input.reason === "retry_failed_run" &&
     z.string().guid().safeParse(input.failedRunId).success;
   const decisionResponse = !retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId &&
@@ -328,7 +337,9 @@ export async function admitExplicitNativeContinuation(input: {
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
     const context = readObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
-    if (context?.source === "chat:github") savedGitHubConversationId = readWakeChatConversationId(context);
+    // Fork: a person's comment that joined this receipt renamed its source, but not its conversation. The stopped run must
+    // be the GitHub review of the same conversation (isSavedGitHubReviewReplacement).
+    if (context) savedGitHubConversationId = readWakeChatConversationId(context);
   }
   let partiallyDeliveredQueue = false;
   if (queuedRequest) {
@@ -339,7 +350,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (undelivered.at(-1) !== commentId) return null;
     partiallyDeliveredQueue = undelivered.length !== ids.length;
   }
-  const [comment] = retry || taskRetry || response ? [] : await db.select().from(issueComments).where(and(
+  const [comment] = direction ? [direction.comment] : retry || taskRetry || response ? [] : await db.select().from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.id, commentId!), eq(issueComments.authorType, "user"),
     queuedInterrupt ? undefined : eq(issueComments.authorUserId, actorId), isNull(issueComments.createdByRunId),
@@ -370,7 +381,14 @@ export async function admitExplicitNativeContinuation(input: {
     not(restoreHoldReleasedForCurrentOwnerPredicate()),
     or(executionBlockerPredicate(), and(
       inArray(issueRecoveryActions.cause, ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"]),
-      sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' = 'recovered'`,
+      // A saved run reference can precede settlement of its preservation
+      // operation. Keep its result in the decision throughout that window.
+      or(sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' = 'recovered'`, and(
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled','running','awaiting_evidence')`,
+        sql`exists (select 1 from ${nativeRunFinalizations} f
+          where f.company_id = ${companyId} and f.issue_id = ${issueId} and f.phase = 'terminal_failure'
+            and f.run_id::text = ${issueRecoveryActions.evidence}->>'runId' and f.result_id is not null)`)),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'explicitUserContinuation' is null`,
       sql`not exists (select 1 from ${heartbeatRuns} completed
@@ -444,6 +462,7 @@ export async function admitExplicitNativeContinuation(input: {
     remote: boolean; leaseIds: string[] }> = [];
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
+  const superseded = new Map<string, SavedResultRetirement>();
   for (const action of sourceChecks) {
     // R53: a live hold resting on the workspace's Git state continues only through the
     // fallback after a person's refused Retry, never through a strategy chosen here,
@@ -482,10 +501,18 @@ export async function admitExplicitNativeContinuation(input: {
     run = lockedRun;
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
-    const stoppedAt = userStopBoundaryAt(run)!;
+    if (direction && await personStoppedAfterDirection(db, { companyId, issueId, agentId, comment: direction.comment }))
+      return blocked("message_predates_stop", "A person has stopped the task since. Send a message to continue.");
+    if (direction && run.id !== direction.runId && !(run.errorCode === "execution_reconciliation_required" && !run.startedAt))
+      return blocked("message_predates_stop", "Another run of this task has to settle first.");
+    const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
-      return blocked("message_predates_stop",
+      // Fork: a Retry of this failed opening may precede the same run's
+      // final recovery write. It can never predate a person's Stop.
+      const failed = taskRetry?.sourceRunId === run.id && run.status === "failed" && !recordedUserStop(run)
+        ? await (await import("./native-runtime/pre-turn-session.js")).preTurnFailure(db, { companyId, agentId, issueId, runId }) : null;
+      if (!failed || failed.person !== actorId || !("retiredLeases" in failed)) return blocked("message_predates_stop",
         "This message arrived before the previous run stopped. Send a new message to continue.");
     }
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)
@@ -549,6 +576,15 @@ export async function admitExplicitNativeContinuation(input: {
         sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'succeeded'`,
       )).limit(1);
       const recovery = readSystemRecovery(action.evidence);
+      // Fork: only the old writer's own completed save can retire its hold.
+      // The newer run is a reason not to apply the result, never a save receipt.
+      const newer = completedResult && coordinator.phase === "terminal_failure" && run.runnerProfileJson?.remoteWorkspace != null &&
+        ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
+        ? await newerResultAttempt(db, companyId, issueId, run) : null;
+      if (newer && coordinator.failureCode === action.cause && run.runtimeMode === "native" && run.status === "failed") {
+        const proof = await savedResultRetirementProof(db, issueId, run, action, newer, coordinator.resultId);
+        if (proof) superseded.set(run.id, proof);
+      }
       const snapshotSettled = completedResult && freshIntent && action.id && recovery?.state === "complete"
         && await verifiedWorkspaceSnapshotReceipt(db, { companyId, issueId, runId: run.id,
           actionId: action.id, operationIds: recovery.preservationOperationIds });
@@ -560,11 +596,11 @@ export async function admitExplicitNativeContinuation(input: {
       // The wait ends when preserved-result finalization coalesces this intent
       // (resumeTaskRetry or the recovery sweep). Records that do not prove an
       // applicable result (Stop, newer run, other owner) keep today's turn.
-      if (repairedTerminal && taskRetry?.sourceRunId === run.id && taskRetry.strategy === "evaluate"
+      if (completedResult && !newer && taskRetry?.sourceRunId === run.id && taskRetry.strategy === "evaluate"
         && await canResumePreservedResultFinalization(db, companyId, run.id,
           ["scheduled", "running", "awaiting_evidence"].includes(recovery?.state ?? "") ? "pending" : "ready"))
         return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
-      if (completedResult && !repairedTerminal && !(freshIntent && snapshotSettled)) {
+      if (completedResult && !superseded.has(run.id) && !repairedTerminal && !(freshIntent && snapshotSettled)) {
         // Nothing finishes the saved result while a stopped copyback owner is
         // unverified. The run's live retained recovery records that hold; name
         // its board action instead of an endless finalizing wait (RC-50).
@@ -585,7 +621,9 @@ export async function admitExplicitNativeContinuation(input: {
         // starts one new recovery generation (task-retry), so name that action
         // instead of an endless finalizing wait (RC-50b, s14).
         if (!live.length || !live.every(row => row.recoveryState === "exhausted"))
-          return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
+          return newer ? blocked("workspace_repair_required",
+            "Your last run's files are not saved yet. Your request is saved and will continue when file recovery is verified.")
+            : blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
         // A save the workspace's Git state refuses cannot succeed again, and a
         // person cannot repair that state inside the sandbox (R53). Only a
         // person's authorized Retry clears it: its own recovery generation saves
@@ -607,7 +645,7 @@ export async function admitExplicitNativeContinuation(input: {
     // A repaired export no longer blocks execution. Its machine receipt still
     // binds the saved user turn; finalized file state alone is insufficient.
     if (["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
-      && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) return blocked("workspace_repair_required",
+      && !superseded.has(run.id) && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
     if ((run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson))
       && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) {
@@ -644,6 +682,10 @@ export async function admitExplicitNativeContinuation(input: {
       && canActorRetryConversation(task, actorId)
       && (taskRetry?.sourceRunId === run.id
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+    // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
+    // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
+    const supersededReviewTurn = committedCancelledNativeRun
+      && await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId);
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
@@ -666,13 +708,16 @@ export async function admitExplicitNativeContinuation(input: {
     if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !cancelledConversationTurn)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");
     if (cancelledStartup) cancelledStartupIds.add(run.id);
-    if (run.runtimeMode !== "native" && !unusedAdmission && !legacyUserTurn && !cancelledStartup) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
+    // Fork: a run that only waited for the turn before it, in whatever mode it was then, started nothing that could still run.
+    const onlyWaited = await nativeRunOnlyWaitedForPredecessor(db, { companyId, runId: run.id });
+    if (run.runtimeMode !== "native" && !unusedAdmission && !legacyUserTurn && !cancelledStartup && !onlyWaited) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
     // A provider failure can finish the normal result/assessment commit path.
     // Its accepted failed, owner-continued or unrequested cancelled result is immutable history, not a live controller.
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn
+        || supersededReviewTurn)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
@@ -712,13 +757,21 @@ export async function admitExplicitNativeContinuation(input: {
     const remote = leases.some(lease => lease.provider !== "local");
     if (remote) {
       // Never interpret remote PIDs using the control-plane host's process table.
-      if (!leases.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease))) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
-      if (run.runtimeMode === "native" && !input.dryRun && !leases.every(lease => completeTerminatedRemoteNativeSessionCleanup({
+      const stopped = (lease: (typeof leases)[number]) => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease);
+      // Fork: a run that only waited for the turn before it, and gave its box back, never ran anything there. The next run
+      // meets that turn's own Runner itself, and closes it before it starts one.
+      const gaveBoxBack = !leases.every(stopped) && leases.every(lease => stopped(lease) || lease.releasedAt
+        && ["released", "expired", "failed"].includes(lease.status) && lease.cleanupStatus !== "failed" && lease.metadata?.pendingCleanupInFlight !== true)
+        && await nativeRunNeverLaunched(db, run);
+      if (!gaveBoxBack && !leases.every(stopped)) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
+      if (run.runtimeMode === "native" && !input.dryRun && !leases.filter(stopped).every(lease => completeTerminatedRemoteNativeSessionCleanup({
         companyId, runId: run.id, remoteCleanupScope: remoteLeaseCleanupScope(lease)!,
       }))) return refused("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
     } else {
       if (leases.some(lease => !lease.releasedAt || lease.cleanupStatus === "failed")) return blocked("local_cleanup", "Waiting for the previous environment to finish cleanup. Your message will start automatically.");
-      if (!unusedAdmission && !cancelledStartup && !failedPreparation) {
+      // Fork: a run that only waited for the turn before it has no process of its own to ask for: a recorded one is that turn's,
+      // which can still live, and which the next run closes itself.
+      if (!unusedAdmission && !cancelledStartup && !failedPreparation && !onlyWaited) {
         if (freshIntent && (run.processPid || run.processGroupId) && !await recordedLocalExecutionStopped(db, run))
           return blocked("process_identity_missing", "Paperclip is verifying that the previous session stopped.");
         // A missing process identity is not evidence that a provider exited.
@@ -789,13 +842,16 @@ export async function admitExplicitNativeContinuation(input: {
     // captured: the Retry waits for the capture and continues from it, or starts fresh once the capture is exhausted.
     if (freshIntent && await pendingFailedWriterCapture(db, run)) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
-    if (freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) {
+    if (freshIntent && !superseded.has(run.id) && !await hasVerifiedWorkspaceRepair(db, run)) {
       freshSources.set(run.id, freshIntent);
       freshCandidates.push({ run, intent: freshIntent, cause: action.cause, evidence: strategyEvidence, remote,
         leaseIds: leases.map(lease => lease.id) });
     }
     sources.push(run);
   }
+  if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
+  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
+    return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
     // contained and the directory is safe to reuse. Otherwise start the fresh
@@ -816,6 +872,13 @@ export async function admitExplicitNativeContinuation(input: {
       workspaceId: retained.id, cwd: retained.cwd }
       : { mode: "fresh_isolated_workspace", retryIntentId: last.intent, sourceRunId: last.run.id,
         retainedSourceIds: [...new Set(freshCandidates.flatMap(candidate => candidate.leaseIds))] };
+  }
+  for (const { isolatedWriterId } of superseded.values()) {
+    if (isolatedWriterId && !(taskRetry?.sourceRunId === isolatedWriterId && readiness?.mode === "fresh_isolated_workspace"
+      && readiness.sourceRunId === isolatedWriterId && actions.some(action => {
+        const recovery = readSystemRecovery(action.evidence);
+        return recovery?.sourceRunId === isolatedWriterId && recovery.state === "exhausted";
+      }))) return blocked("workspace_repair_required", "The later run's files are not saved yet. Your request is saved.");
   }
   const nativeSources = sources.filter(run => run.runtimeMode === "native");
   const executedSources = sources.filter(run => run.runtimeMode === "native" || run.errorCode !== "execution_reconciliation_required" || run.startedAt);
@@ -849,7 +912,7 @@ export async function admitExplicitNativeContinuation(input: {
         ...(input.taskRetryRequestId ? { taskRetryRequestId: input.taskRetryRequestId } : {}) },
     });
   }
-  const authorization = { ...continuation, actorId, commentId, ...(response ? { interactionId: response.source.interactionId } : {}), ...(retry ? { failedRunId: input.failedRunId } : {}),
+  const authorization = { ...continuation, actorId, commentId, ...(direction ? { actorType: "agent" } : {}), ...(response ? { interactionId: response.source.interactionId } : {}), ...(retry ? { failedRunId: input.failedRunId } : {}),
     ...(comment ? { commentUpdatedAt: comment.updatedAt.toISOString(),
       commentBodyHash: createHash("sha256").update(comment.body).digest("hex") } : {}),
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId } : {}),
@@ -872,6 +935,7 @@ export async function admitExplicitNativeContinuation(input: {
       }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     }
   });
+  for (const proof of superseded.values()) await retireSavedResult(db, task, proof);
   if (nativeSources.length) await db.update(nativeRunFinalizations).set({
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "explicit_user_continuation" })}::jsonb`,
     updatedAt: new Date(),
@@ -916,7 +980,7 @@ export async function admitExplicitNativeContinuation(input: {
     }, tx);
   }
   });
-  await persistActivity(db, { companyId, actorType: "user", actorId,
+  await persistActivity(db, { companyId, actorType: direction ? "agent" : "user", actorId,
     action: "issue.execution_recovery_settled", entityType: "issue", entityId: issueId,
     details: { continuation: retry ? "explicit_user_retry" : "explicit_user_message", ...authorization,
       recoveryActionIds: actions.map(action => action.id), previousRunIds: sources.map(run => run.id) },
@@ -937,6 +1001,10 @@ export async function admitExplicitNativeContinuation(input: {
     }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.taskRetryRequestId)));
   }
   await liftInterruptionBlock(db, task, actions, sources, input.successorRunId);
+  // Fork: a saved answer needs the hold we actually settled, not an id
+  // supplied by a wake. The worker uses it to return an unstarted receipt.
+  if (decided?.source.interactionKind === "ask_user_questions" && superseded.size && (input.resumingSavedResultAnswer || task.status === "blocked"))
+    return { ...continuation, savedAnswerActionId: superseded.values().next().value?.actionId };
   return continuation;
 }
 

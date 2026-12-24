@@ -1,5 +1,5 @@
 import { and, eq, ne, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
@@ -22,7 +22,8 @@ type Source = { companyId: string; issueId: string; runId: string; actionId: str
  * settled, holds unsaved writer state, or has an ambiguous owner keeps its
  * protection. Returns the lease IDs returned to reuse.
  */
-export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source): Promise<string[]> {
+export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source,
+  unchanged?: { leaseId: string; providerLeaseId: string; snapshotId: string }): Promise<string[]> {
   const [run] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   if (!run) return [];
@@ -38,7 +39,35 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     eq(issueRecoveryActions.id, input.actionId), completedWorkspaceRecoveryCondition(run.id))).limit(1);
   const operationIds = (action?.evidence.systemRecovery as { preservationOperationIds?: unknown } | undefined)?.preservationOperationIds;
-  if (!action || !Array.isArray(operationIds)) return [];
+  // Fork: a proved unchanged release in this transaction kept the committed
+  // snapshot, so there is no export operation. Only the stopped sign-in
+  // attempt's own lease can return, never an older hold or another task.
+  if (unchanged) {
+    if (!remote.success || remote.data.state !== "saved" || remote.data.snapshotId !== unchanged.snapshotId
+      || remote.data.leaseId !== unchanged.leaseId || run.nativeIssueId !== input.issueId) return [];
+    const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+    const proof = await preTurnFailure(db, input);
+    if (proof?.detail?.piSignInWait !== "await_remote_stop" || !("retiredLeases" in proof)) return [];
+  } else if (!action || !Array.isArray(operationIds)) return [];
+  // A failed attachment already rotated its predecessor's Runner out of the live
+  // directory. Saving the workspace did not put it back. Leave the stopped lease
+  // retired so the next box can take the verified publication instead.
+  if (!unchanged && run.driverKind === "pi_rpc" && (run.errorCode === "native_continuation_requires_reconciliation" ||
+    run.errorCode === "runner_ingress_startup_failed")) {
+    const { missedRunnerSignIns, preTurnFailure, preTurnRetrySession, repeatedSignInMiss } = await import("./native-runtime/pre-turn-session.js");
+    // A new conversation makes both starts in one run. That box stayed silent twice as well.
+    const [own] = await db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
+    if (missedRunnerSignIns(own?.history) > 1) return [];
+    const source = { ...input, agentId: run.agentId };
+    const proof = await preTurnFailure(db, source);
+    if (proof && "retiredLeases" in proof && proof.journal) {
+      if (run.errorCode === "native_continuation_requires_reconciliation") return [];
+      // A full save must honor the same second-miss limit as unchanged recovery.
+      const writer = proof.detail?.piSignInWait === "await_remote_stop" && await preTurnRetrySession(db, source);
+      if (writer && await repeatedSignInMiss(db, source, writer)) return [];
+    }
+  }
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, run.id),
     eq(environmentLeases.leasePolicy, "retain_on_failure"), eq(environmentLeases.status, "released"),
@@ -56,13 +85,15 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     // The stop that the hold required is confirmed and nothing is reopening it.
     if (!hasConfirmedSandboxStopAndRetain(lease)) continue;
     // These files were saved by this recovery, from this exact allocation.
-    const [saved] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    if (unchanged && (marker.originalLeasePolicy !== "reuse_by_environment" || lease.issueId !== input.issueId
+      || lease.id !== unchanged.leaseId || lease.providerLeaseId !== unchanged.providerLeaseId)) continue;
+    const [saved] = unchanged ? [] : await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
       eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
       eq(workspaceOperations.status, "succeeded"),
       sql`${workspaceOperations.id}::text in (select jsonb_array_elements_text(${JSON.stringify(operationIds)}::jsonb))`,
       sql`${workspaceOperations.metadata}->>'leaseId' = ${lease.id}`,
       sql`${workspaceOperations.metadata}->>'providerLeaseId' = ${lease.providerLeaseId}`)).limit(1);
-    if (!saved) continue;
+    if (!unchanged && !saved) continue;
     // No unsaved writer or pending native export may remain on the allocation.
     if (await nativeWorkspaceExportPendingForLease(db, lease)) continue;
     // A single verified owner chain: any other live owner keeps the hold.
@@ -72,7 +103,8 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     const { [LEGACY_WORKSPACE_RECOVERY_KEY]: _held, ...metadata } = lease.metadata!;
     const [updated] = await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment", updatedAt: new Date(),
       metadata: { ...metadata, [SETTLED_WORKSPACE_RESTORE_HOLD_KEY]: { ...marker, actionId: input.actionId,
-        snapshotOperationId: saved.id, restoredLeasePolicy: "reuse_by_environment", settledAt: new Date().toISOString() } },
+        ...(unchanged ? { snapshotId: unchanged.snapshotId } : { snapshotOperationId: saved!.id }),
+        restoredLeasePolicy: "reuse_by_environment", settledAt: new Date().toISOString() } },
     }).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id),
       eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.leasePolicy, "retain_on_failure"),
       eq(environmentLeases.status, "released"), sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,

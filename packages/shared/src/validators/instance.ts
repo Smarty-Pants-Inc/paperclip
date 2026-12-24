@@ -22,6 +22,39 @@ export const backupRetentionPolicySchema = z.object({
   monthlyMonths: presetSchema(MONTHLY_RETENTION_PRESETS, "monthlyMonths").default(DEFAULT_BACKUP_RETENTION.monthlyMonths),
 });
 
+const routeModelSchema = z.string().max(200).regex(/^[^/\s]+\/\S+$/, "Name the route and the model: route/model");
+const modelAfterRefusalEntrySchema = z.object({
+  from: routeModelSchema,
+  to: routeModelSchema,
+  effort: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  connectionId: z.string().uuid().optional(),
+  review: z.literal(true).optional(),
+  contextWindow: z.number().int().min(1_000).max(10_000_000).optional(),
+  perDay: z.number().int().min(1).max(1_000).optional(),
+}).strict().refine(entry => entry.connectionId === undefined || entry.contextWindow !== undefined, "Name the contextWindow of the model on another connection");
+
+const modelAfterRefusalModelsSchema = z.array(modelAfterRefusalEntrySchema).max(50);
+const modelAfterRefusalListSchema = z.union([modelAfterRefusalModelsSchema, z.object({
+  models: modelAfterRefusalModelsSchema,
+  reviewers: z.object({
+    agents: z.array(z.string().uuid()).max(200).optional(),
+    taskLabel: z.object({ key: z.string().min(1).max(200), value: z.string().min(1).max(200) }).strict().optional(),
+  }).strict().optional(),
+}).strict()]);
+
+/** The saved lists, read one by one: a damaged entry is dropped alone, and never costs another entry, company or setting. Where what
+ * counts as a review cannot be read, the company's whole list is dropped: without it a review could follow the entries of other work. */
+export function readSavedModelAfterRefusal(raw: unknown): Record<string, z.infer<typeof modelAfterRefusalListSchema>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).flatMap(([companyId, saved]) => {
+    if (!z.string().uuid().safeParse(companyId).success || !saved || typeof saved !== "object") return [];
+    const models = (Array.isArray(saved) ? saved : Array.isArray((saved as { models?: unknown }).models) ? (saved as { models: unknown[] }).models : [])
+      .flatMap(entry => modelAfterRefusalEntrySchema.safeParse(entry).data ?? []).slice(0, 50);
+    const list = modelAfterRefusalListSchema.safeParse(Array.isArray(saved) ? models : { ...saved, models });
+    return list.success ? [[companyId, list.data]] : [];
+  }));
+}
+
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
   feedbackDataSharingPreference: feedbackDataSharingPreferenceSchema.default(
@@ -31,6 +64,14 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
+  reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
+  // Kill switch for links between a person's primary agents in two companies. On: every link on this server
+  // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
+  // Absent means off.
+  primaryAgentLinksStopped: z.boolean().optional(),
+  // Fork: per company, the model and effort a task goes on with after a refused turn. Absent or empty = none.
+  modelAfterRefusal: z.record(z.string().uuid(), modelAfterRefusalListSchema).optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z
@@ -106,6 +147,9 @@ export const instanceExperimentalSettingsSchema = z.object({
   // off the host keeps the file bridge for every run with no manifest change and
   // no redeploy. The host reads this per run before it selects the transport.
   enableSandboxDuplexBridge: z.boolean().default(false),
+  // Guard for links between a person's primary agents in two companies. Off until an instance admin turns it on;
+  // from then on a signed-in person links their own accounts without an admin. Off (or the kill switch) pauses every link.
+  enablePrimaryAgentLinks: z.boolean().default(false),
   // MCP Tasks (io.modelcontextprotocol/tasks): durable long provider calls.
   // Off: Paperclip never declares the extension, so servers never return tasks.
   enableMcpTasks: z.boolean().default(false),

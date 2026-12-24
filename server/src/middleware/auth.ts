@@ -1,5 +1,6 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { onPrimaryAgentLinkMembershipChanged } from "../services/primary-agent-links.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
@@ -26,7 +27,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
-import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
+import { callersLinkThread, loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
@@ -310,6 +311,13 @@ interface ActorMiddlewareOptions {
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
+
+/** Fork: a key names its run in a header. The link thread that run works on, when it is this agent's run in this company; otherwise none. */
+async function linkThreadOfRun(db: Db, input: { companyId: string; agentId: string; runId: string | undefined }): Promise<string | null> {
+  if (!input.runId || !isUuidLike(input.runId)) return null;
+  const [run] = await loadAgentRunAuthentication(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId });
+  return callersLinkThread(run);
+}
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
@@ -605,6 +613,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,
         onBehalfOfMemberships,
+        linkThreadId: callersLinkThread(identityRun),
         source: "agent_jwt",
       };
       next();
@@ -658,6 +667,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         userId: responsibleUserId,
       }),
       runId: runIdHeader || undefined,
+      linkThreadId: await linkThreadOfRun(db, { companyId: key.companyId, agentId: key.agentId, runId: runIdHeader }),
       source: "agent_key",
     };
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {
@@ -839,6 +849,10 @@ async function resolveCloudTenantActorOnce(
         if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
           await notifyChatCompanyAuthorityChange(tx, { companyId });
           await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
+        }
+        // Reactivation advances the person's link history; it never clears a stored end.
+        if (existing && existing.status !== "active") {
+          await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
         }
         return tx
           .insert(companyMemberships)
