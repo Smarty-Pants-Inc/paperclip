@@ -1,16 +1,27 @@
 // Fork: what one run decided about the turns its conversation has to do without (last-saved-turn.fork.ts). It binds that run
 // alone: every later run looks for itself.
-import { eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" };
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted"
+  /** Nothing was lost: somebody ordered the way back into this conversation (ordered-way-back.fork.ts). */ | "ordered" };
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
     .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   return run?.pin?.schema === "paperclip.last-saved-turn.v1" ? run.pin : null;
+}
+
+/** An ordered start whose conversation can't go on with what the agent has now: its error begins like this. */
+export const ORDERED_NOT_ACCEPTED = "ordered_conversation_not_opened";
+
+/** An ordered start that had no turn in the conversation it was to go back to. */
+export async function fellOnWayBack(db: Pick<Db, "select">, run: { id: string; companyId: string; runnerProfileJson: Record<string, unknown> | null }): Promise<boolean> {
+  if ((run.runnerProfileJson?.[LAST_SAVED_TURN_KEY] as LastSavedTurnPin | undefined)?.sandbox !== "ordered") return false;
+  return (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "turn.started"))).limit(1)).length === 0;
 }
 
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";
@@ -40,6 +51,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
   if (!pin) return null;
   if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
     + "its files are in your folder and may be half done. Look at them before you go on.";
+  if (pin.sandbox === "ordered") return pin.answers
+    ? `Another conversation worked here since (run ${pin.lostRunId}). What was said in it is in the messages of this turn. Look at your files before you go on.`
+    : "You are back in this conversation. Nobody has worked on the task since your last turn. What was written since is in the messages of this turn.";
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
     : `${one ? "it was" : "they were"} not saved, and the sandbox with ${one ? "it" : "them"} can't be reached right now`;
@@ -54,6 +68,7 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
  */
 export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
   if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+  if (sandbox === "ordered") return `Your agent is back in the earlier conversation of this task, as it was ordered.${answers ? " It gets what was said in the other one since." : ""}`;
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
 }

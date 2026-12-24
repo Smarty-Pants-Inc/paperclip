@@ -214,11 +214,12 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
 
 const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_checkpoint_resume_refused", "runner_harness_state_mismatch"], MOST_TRIES = 2;
 
-/** The runs that already went back behind this turn. */
+/** The runs that already went back behind this turn, because it was lost. One that was ordered back into another conversation says nothing about this one. */
 async function triesBehind(db: Db, input: { companyId: string; agentId: string; issueId: string; turnRunId: string }) {
   return db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(boundRunIssueIdSql(), input.issueId),
-    sql`${heartbeatRuns.runnerProfileJson}#>'{${sql.raw(LAST_SAVED_TURN_KEY)},missingRunIds}' @> ${JSON.stringify([input.turnRunId])}::jsonb`));
+    sql`${heartbeatRuns.runnerProfileJson}#>'{${sql.raw(LAST_SAVED_TURN_KEY)},missingRunIds}' @> ${JSON.stringify([input.turnRunId])}::jsonb`,
+    sql`${heartbeatRuns.runnerProfileJson}#>>'{${sql.raw(LAST_SAVED_TURN_KEY)},sandbox}' <> 'ordered'`));
 }
 
 /** Since when the sandbox is up, by this server's clock and the sandbox's own uptime: two clocks need not agree for that. NaN: nobody knows. */
@@ -257,7 +258,7 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
 }
 
 /** The conversation can hold what was read with that person's access. The words count too, not only who sent them on. */
-async function actsForTheSamePerson(db: Db, input: { companyId: string; runId: string; context: Record<string, unknown> }, actedFor: string | null): Promise<boolean> {
+export async function actsForTheSamePerson(db: Db, input: { companyId: string; runId: string; context: Record<string, unknown> }, actedFor: string | null): Promise<boolean> {
   const { companyId, runId, context } = input;
   const [run] = await db.select({ actsFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   if (!run || run.actsFor !== actedFor) return false;
@@ -274,14 +275,15 @@ export async function goOnFromCrashedTurn(db: Db, input: Session & { runId: stri
 }
 
 /** Writes the decision into the run that goes on. It is said once the conversation has opened (missing-turns-handoff.fork.ts). */
-async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; /** The newest turn that is lost. */ lostRunId: string },
+export async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; /** The newest turn that is lost. */ lostRunId: string },
   turns: Omit<LastSavedTurnPin, "schema" | "lostRunId">, from: "store" | "server"): Promise<boolean> {
   const { companyId, agentId, runId } = input, pin: LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1", lostRunId: input.lostRunId, ...turns };
   const [bound] = await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ [LAST_SAVED_TURN_KEY]: pin })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
-    message: pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
+    message: pin.sandbox === "ordered" ? "The conversation goes on from an earlier run, as it was ordered."
+      : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
       : "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });
   return true;
@@ -296,16 +298,26 @@ export async function tellPersonOfMissingTurns(db: Db, input: { companyId: strin
 
 /** Once for each turn that is given up, however often the next one is tried. A deleted notice stays deleted. */
 async function tellPerson(db: Db, input: { companyId: string; issueId: string; runId: string; lostRunId: string }, pin: LastSavedTurnPin): Promise<void> {
-  const { companyId, issueId, runId } = input, key = `last-saved-turn:${input.lostRunId}`;
-  const [told] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
-    eq(issueComments.issueId, issueId), eq(issueComments.clientRequestId, key))).limit(1);
-  if (told) return;
+  const { companyId, issueId } = input, key = `last-saved-turn:${input.lostRunId}`;
+  if (await saidInTask(db, input, key)) return;
   const written = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), ne(issueComments.authorType, "system"));
   const [answer] = await db.select({ at: issueComments.createdAt }).from(issueComments)
     .where(and(written, eq(issueComments.createdByRunId, input.lostRunId))).orderBy(desc(issueComments.createdAt)).limit(1);
   const [between] = answer ? await db.select({ id: issueComments.id }).from(issueComments).where(and(written, gt(issueComments.createdAt, answer.at))).limit(1) : [];
+  await sayInTask(db, input, key, lastSavedTurnPersonNotice(pin, between ? answer!.at : null));
+}
+
+async function saidInTask(db: Db, { companyId, issueId }: { companyId: string; issueId: string }, key: string): Promise<boolean> {
+  return (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), eq(issueComments.clientRequestId, key))).limit(1)).length > 0;
+}
+
+/** One line of the system in the task, once for each key. */
+export async function sayInTask(db: Db, input: { companyId: string; issueId: string; runId: string }, key: string, body: string): Promise<void> {
+  const { companyId, issueId, runId } = input;
+  if (await saidInTask(db, input, key)) return;
   const [notice] = await insertIssueComment(db, { companyId, issueId, authorType: "system", noSync: true, clientRequestId: key,
-    body: lastSavedTurnPersonNotice(pin, between ? answer!.at : null), presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true }, metadata: { version: 1, sections: [] } });
+    body, presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true }, metadata: { version: 1, sections: [] } });
   await logActivity(db, { companyId, actorType: "system", actorId: "system", action: "issue.comment_added", entityType: "issue", entityId: issueId,
     details: { commentId: notice!.id, source: "last_saved_turn", sourceRunId: runId } });
 }

@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { managedAiSessionIdentity } from "./ai-connection-session.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
 import { secretService } from "./secrets.js";
@@ -582,7 +583,8 @@ export async function prepareManagedAiRuntime(
       .digest("hex")
       .slice(0, 16);
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const sessionIdentity = managedAiSessionIdentity({ ...selection, person: input.responsibleUserId,
+      secret: credentialRef && freshness ? { secretId: credentialRef.secretId, epoch: freshness.epoch } : null })!;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
