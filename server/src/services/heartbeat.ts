@@ -3722,9 +3722,10 @@ export function heartbeatService(
         ...identityRedactor.protectedValues,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
+      let freshByServer = false;
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
-        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        task: { context, freshByServer, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
         session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
@@ -3864,7 +3865,7 @@ export function heartbeatService(
           return null;
         }) === false) {
           delete context.preTurnRetrySession;
-          context.forceFreshSession = true;
+          context.forceFreshSession = freshByServer = true;
           preparedSession = await prepareSession();
         }
       }

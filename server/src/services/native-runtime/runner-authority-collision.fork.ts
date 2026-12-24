@@ -183,10 +183,10 @@ export async function conversationBehindStoppedStart(input: StoppedStartLook): P
  * Put a copy of that state in the place; the one aside stays as it is, and the next start's own move settles two equal ones. The caller has
  * proved that this start did nothing, and `prior` names the state. The copy is written whole under a name of its own and then linked, so that a
  * file that lies in the place by now is never replaced: "taken". False: nothing whole of `prior` lies aside, or a Runner works on this folder,
- * or the sandbox couldn't tell, or gave no answer. Nothing is written twice. */
-export async function putBackStateSetAside(input: Omit<StoppedStartLook, "live" | "current">): Promise<"back" | "taken" | false> {
+ * or the sandbox couldn't tell. Null: no answer. The copy may lie in the place then, and a second call says "taken". */
+export async function putBackStateSetAside(input: Omit<StoppedStartLook, "live" | "current">): Promise<"back" | "taken" | false | null> {
   const aside = await stateSetAside(input);
-  if (!aside) return false;
+  if (!aside) return aside;
   const result = await input.runner.execute({ command: "node", args: ["-e", `
 const fs = require('node:fs'), [aside, folder, sha256, name] = process.argv.slice(1), copy = folder + '/' + name;
 for (const id of fs.readdirSync('/proc').filter(entry => Number(entry))) {
@@ -204,7 +204,9 @@ try {
 } finally { fs.rmSync(copy, { force: true }); }
 process.stdout.write(answer);
 `, asidePath(input), input.stateDirectory, aside.sha256, `runner-state.put-back-${randomUUID()}`], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
-  return result?.exitCode === 0 && !result.timedOut && (result.stdout === "back" || result.stdout === "taken") ? result.stdout : false;
+  // The script itself ends with 0 or 1. Anything else ended it from outside.
+  if (!result || result.timedOut || result.exitCode !== 0 && result.exitCode !== 1) return null;
+  return result.exitCode === 0 && (result.stdout === "back" || result.stdout === "taken") ? result.stdout : false;
 }
 
 // Only after the stock script refuses two different regular copies. Use the same box and

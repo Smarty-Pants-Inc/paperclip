@@ -9,7 +9,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { authUsers, companyMemberships, createDb, environmentLeases, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { authUsers, companyMemberships, createDb, environmentLeases, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
@@ -299,6 +299,60 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       await heardOnce("Only April, please.", "the same");
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", ...times === "twice" ? ["cancelled"] : [], "succeeded"]);
     }, 500_000);
+
+  /** Why a new conversation began, as the person reads it. */
+  const toldWhy = async () => (await t.db.select({ metadata: issueComments.metadata }).from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+    .flatMap(({ metadata }) => metadata?.sections ?? []).filter(section => section.title === "Conversation").flatMap(section => section.rows).flatMap(row => row.type === "key_value" && row.label === "Reason" ? [row.value] : []);
+
+  // A sandbox can leave the server without an answer: its disk is still coming back, or it is busy. It is asked a second time. When it stays silent
+  // nobody knows what lies there, and a start that went on with the conversation would fail and leave the message unheard. So a new one answers it.
+  // With a note it is on record that the Runner stopped in order. Without one, nothing but the state put aside is left of the conversation there.
+  const looksAt = { "the Runner's state": (args: string[]) => args.length === 3 && args[2]!.endsWith("/runner/runner-state.json"),
+    "the state put aside": (args: string[]) => args.length === 3 && args[2]!.includes("/authority-epochs/"),
+    "the place where it puts that state back": (args: string[]) => args.some(arg => arg.startsWith("runner-state.put-back-")) };
+  boxIt.each([
+    ["a note", "the Runner's state", "is silent once", "the server that has the files", "the same"],
+    ["a note", "the Runner's state", "stays silent", "the server that has the files", "a new"],
+    ["a note", "the Runner's state", "stays silent", "a server without files", "a new"],
+    ["a note", "the Runner's state", "fails each time", "a server without files", "a new"],
+    ["a note", "the state put aside", "stays silent", "a server without files", "a new"],
+    ["no note", "the Runner's state", "is silent once", "a server without files", "the same"],
+    ["no note", "the Runner's state", "stays silent", "the server that has the files", "a new"],
+    ["no note", "the Runner's state", "stays silent", "a server without files", "a new"],
+    ["no note", "the Runner's state", "fails each time", "the server that has the files", "a new"],
+    ["no note", "the state put aside", "is silent once", "the server that has the files", "the same"],
+    ["no note", "the state put aside", "stays silent", "a server without files", "a new"],
+    ["no note", "the place where it puts that state back", "is silent once", "a server without files", "the same"],
+    ["no note", "the place where it puts that state back", "does it, and only the answer is lost", "the server that has the files", "the same"],
+  ] as const)("is heard behind a stopped start with %s when the server asks for %s and the sandbox %s: %s takes the message", async (note, what, how, who, conversation) => {
+    if (note === "a note") { await slowStart("the same", "is whole"); await as(t.owner).stop(); }
+    else await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    let other: Awaited<ReturnType<Task["otherServer"]>> | null = null;
+    if (who === "a server without files") {
+      const end = endWork;
+      endWork = async () => {};
+      await end();
+      other = await t.otherServer({ sharesWork: true });
+    }
+    await allEnded();
+    expect((await t.runs()).find(run => run.id === slow)!.resultJson?.providerStartEndedByStop === true).toBe(note === "a note");
+    let asked = 0, folder: string | undefined;
+    t.provider.around = async (args, run) => {
+      // From that question on, whatever is asked about the states of the old conversation's Runner, also by the start itself. A new conversation has
+      // a folder of its own in the same sandbox.
+      if (folder === undefined && args[0] === "-e" && looksAt[what](args)) folder = args.join(" ").match(/\S*\/sessions\/[0-9a-f]{64}\//)![0];
+      if (folder === undefined || !args.some(arg => arg.startsWith(folder!) && /\/runner-state\.json$|\/authority-epochs\//.test(arg))) return run();
+      if (asked++ > 0 && conversation === "the same") return run();
+      if (how.startsWith("does it")) await run();
+      if (how === "fails each time") throw new Error("the sandbox can't be reached");
+      return { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: true };
+    };
+    if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", conversation);
+    expect(asked, "the server asked again").toBeGreaterThan(1);
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+    await expect.poll(toldWhy, { timeout: 30_000 }).toEqual(conversation === "the same" ? [] : ["the saved conversation could not be continued"]);
+  }, 500_000);
 
   // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes
   // in between waits for that. A server that never lets go, because it died, keeps nobody waiting for long. When the task has kept a hold of its own,
