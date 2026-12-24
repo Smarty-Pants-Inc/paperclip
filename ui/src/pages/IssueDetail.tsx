@@ -2166,16 +2166,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
-  // A run's rows say `legacy` until runtime selection commits; its native event frames come
-  // after that commit. On such a frame, read the run rows again (one read at a time) until they say native.
+  // Rows say `legacy` until runtime selection commits. The turn starts after that commit and every page hears it;
+  // native frames reach only a page that asked for the run. On either, read the run rows again until they say native.
   const modeReadRunIds = useRef(new Set<string>());
   useCompanyLiveEvent((event) => {
-    const runId = event.payload.runId;
-    if (event.type !== "heartbeat.run.event" || typeof runId !== "string") return;
-    const inner = event.payload.payload;
-    if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
+    const { runId, payload: inner, stage, issueId: eventIssueId } = event.payload;
+    const turnStarted = event.type === "heartbeat.run.startup_stage" && stage === null && eventIssueId === issueId;
+    const nativeFrame = event.type === "heartbeat.run.event" && !!inner && typeof inner === "object" && "prpEvent" in inner;
+    if (typeof runId !== "string" || !(turnStarted || nativeFrame)) return;
     const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
-    if (!row || row.runtimeMode === "native" || modeReadRunIds.current.has(runId)) return;
+    if ((row ? row.runtimeMode === "native" : !turnStarted) || modeReadRunIds.current.has(runId)) return;
     modeReadRunIds.current.add(runId);
     // A read already in flight may predate the selection commit: read again after it settles.
     void Promise.all([queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)]
