@@ -1,5 +1,6 @@
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
+import { carriesPersonMessageSql, notifyCancelledPersonMessageWakes } from "../person-wake-notices.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
@@ -2788,7 +2789,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // lifecycle worker repeats while the pause cannot yet prove its stop (pausing-new-messages.ts).
       if (options.preservePauseDeferred) await saveMessagesArrivedWhilePausing(tx as unknown as Db, uniqueAgentIds);
       const wakeups = await tx
-        .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
+        .select({
+          id: agentWakeupRequests.id,
+          companyId: agentWakeupRequests.companyId,
+          payload: agentWakeupRequests.payload,
+          personMessage: sql<boolean>`${carriesPersonMessageSql}`,
+        })
         .from(agentWakeupRequests)
         .where(and(
           inArray(agentWakeupRequests.agentId, uniqueAgentIds),
@@ -2816,6 +2822,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
+      if (!options.preservePauseDeferred) {
+        const cancelledIds = new Set(cancelled.map(row => row.id));
+        const droppedPersonWakes = wakeups.filter(row => row.personMessage && cancelledIds.has(row.id));
+        if (droppedPersonWakes.length > 0) {
+          await notifyCancelledPersonMessageWakes(tx as unknown as Db, droppedPersonWakes, reason);
+        }
+      }
       return cancelled.length;
     });
   }

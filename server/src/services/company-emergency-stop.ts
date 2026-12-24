@@ -24,7 +24,8 @@ import { notifyGitHubCompanyChange } from "./github-connection-notifications.js"
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
-import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
+import { carriesPersonMessageSql } from "./person-wake-notices.js";
+import { deferredWorkIntentWait, promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
 const TERMINAL_BROWSER_SESSION_STATUSES = ["stopped", "closed", "failed", "cancelled", "expired"] as const;
@@ -250,7 +251,13 @@ export async function emergencyStopCompany(
 
     await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused");
 
-    // Cancel pending unstarted wakeup requests so nothing promotes after commit.
+    // Cancel pending unstarted wakeup requests so nothing promotes after commit. A wake that
+    // carries a person's message is held as deferred instead, and RESUME releases it.
+    const pendingWakeScope = and(
+      eq(agentWakeupRequests.companyId, companyId),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+      isNull(agentWakeupRequests.runId),
+    );
     await tx
       .update(agentWakeupRequests)
       .set({
@@ -259,13 +266,26 @@ export async function emergencyStopCompany(
         finishedAt: now,
         updatedAt: now,
       })
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, companyId),
-          inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
-          isNull(agentWakeupRequests.runId),
-        ),
-      );
+      .where(and(pendingWakeScope, sql`not (${carriesPersonMessageSql})`));
+    const heldPersonWakeWait = deferredWorkIntentWait(
+      "company.inactive",
+      "Company is emergency-stopped. Your message is saved until the company resumes.",
+      { status: "paused", reason: "emergency_stop" },
+    );
+    await tx
+      .update(agentWakeupRequests)
+      .set({
+        status: "deferred_issue_execution",
+        error: null,
+        finishedAt: null,
+        claimedAt: null,
+        updatedAt: now,
+        payload: sql`case when ${agentWakeupRequests.payload}->'executionWait' is null
+          then coalesce(${agentWakeupRequests.payload}, '{}'::jsonb)
+            || jsonb_build_object('executionWait', ${JSON.stringify(heldPersonWakeWait)}::jsonb)
+          else ${agentWakeupRequests.payload} end`,
+      })
+      .where(and(pendingWakeScope, carriesPersonMessageSql));
 
     // Collect runs to cancel via heartbeat control post-commit (and immediately cancel queued/scheduled_retry if no hook).
     const runsToCancel = await tx
