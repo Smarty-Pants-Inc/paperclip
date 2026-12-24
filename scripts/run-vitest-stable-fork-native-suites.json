@@ -108,6 +108,7 @@
   "server/src/services/native-runtime/managed-sandbox-switch-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/model-change-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-after-answer-in-outage.fork.integration.test.ts",
+  "server/src/services/native-runtime/stop-during-save.fork.integration.test.ts",
   "server/src/services/native-runtime/message-during-rescue.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-while-preparing-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/comment-breaks-off-turn.fork.integration.test.ts",
