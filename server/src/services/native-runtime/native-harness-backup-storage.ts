@@ -181,6 +181,8 @@ type PersistNativeHarnessBackupInput = {
   scopeDigest: string; root: string; signal?: AbortSignal; maxArchiveBytes?: number;
   inactiveSource?: { normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
   providerArtifacts?: NativeProviderArtifactSource;
+  /** An unchanged save of a restored harness after a failed start (native-restored-harness-marker.ts). */
+  restoredFromManifestSha256?: string;
 };
 
 export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInput & {
@@ -234,7 +236,8 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await tx.insert(nativeHarnessBackups).values({ ...binding, issueId: input.owner.issueId, runId: input.owner.runId,
-        manifestSha256, reference: ref });
+        manifestSha256, reference: ref,
+        ...(input.restoredFromManifestSha256 ? { restoredFromManifestSha256: input.restoredFromManifestSha256 } : {}) });
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
