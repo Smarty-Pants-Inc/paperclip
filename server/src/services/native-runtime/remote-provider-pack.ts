@@ -252,8 +252,14 @@ export class ProviderPackReadUnfinishedError extends Error {
   }
 }
 
+/** The first Stop that is still to come. A signal that is over already, such as that of the run before, would hide it. */
+export function stopToCome(signals: readonly AbortSignal[]): AbortSignal | undefined {
+  const live = signals.filter(signal => !signal.aborted);
+  return live.length ? AbortSignal.any(live) : undefined;
+}
+
 /** The answer, or the reason of a Stop as soon as there is one: a slow read must not hold a Stop. */
-async function untilStopped<T>(answer: Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function untilStopped<T>(answer: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return answer;
   answer.catch(() => undefined);
   signal.throwIfAborted();

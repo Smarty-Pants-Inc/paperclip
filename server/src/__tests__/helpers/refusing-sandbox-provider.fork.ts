@@ -647,6 +647,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700).catch(() => undefined);
       }
-      await rm(root, { recursive: true, force: true });
+      // A process of the box that is just ending may still write a last file.
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } };
 }
