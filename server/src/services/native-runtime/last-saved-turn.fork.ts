@@ -165,6 +165,20 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
 /** How a turn ends. When only the connection to its Runner broke, this server writes a "turn.failed" itself, in the Runner's name: that is no end. */
 const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"], ONLY_THE_CONNECTION = "notification_transport_failed";
 
+/** Another agent can have worked on the task in between. */
+const NEWEST_RUNS_OF_TASK = 10;
+/**
+ * Whether the start before this one was stopped before it had chosen a conversation, for example while it waited for the files of an ended
+ * turn. It did nothing, so the message after it counts as an ordinary one, and nothing says that the turn before was given up.
+ * Every start of a task with a conversation asks this, so it reads only the newest few, by the index on company, task and time.
+ */
+export async function startBeforeWasStopped(db: Db, { companyId, agentId, issueId, runId }: { companyId: string; agentId: string; issueId: string; runId: string }): Promise<boolean> {
+  const newest = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))).orderBy(desc(heartbeatRuns.createdAt)).limit(NEWEST_RUNS_OF_TASK);
+  const before = newest.find(run => run.agentId === agentId && run.id !== runId);
+  return before?.status === "cancelled" && before.sessionId === null;
+}
+
 /**
  * The sandbox stopped in the middle of the newest turn and started again: its disk is whole and nothing runs in it. That turn
  * never ended, it is in no save, and its Runner's files are cut off at any point, so nobody opens them. The run after it used to
@@ -202,13 +216,14 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const cut = earlier.find(run => run.turn !== null);
   if (!cut || cut.driver !== "pi_rpc") return null;
   const tries = await triesBehind(db, { companyId, agentId, issueId, turnRunId: cut.id });
-  // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again.
-  const no = kept && tries.length ? "given_up" as const : null;
+  const stopped = { companyId, issueId, runId: cut.id, providerLeaseId: lease.providerLeaseId };
+  const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }), ended = !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
+  // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again, and so is one after
+  // a turn that somebody ended and that is in no save.
+  const no = kept && (tries.length || ended) ? "given_up" as const : null;
   // A save that was refused stays refused. Another failure gets one more try. Then the message is answered in a new conversation.
   if (tries.length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
     || !await actsForTheSamePerson(db, input, cut.actedFor)) return no;
-  const stopped = { companyId, issueId, runId: cut.id, providerLeaseId: lease.providerLeaseId };
-  const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }), ended = !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
   if (cut.turn !== "turn.started" && !ended) return !kept && (tries.length || saved) ? "again" : null;
   if (!cut.startedAt || !["failed", "interrupted", "timed_out", "cancelled"].includes(cut.status)) return no;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, cut.id)));

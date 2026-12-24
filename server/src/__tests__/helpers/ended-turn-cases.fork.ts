@@ -16,7 +16,8 @@ const BY_PERSON = "A person ended your last turn before it was finished, and you
 const TOOLS = "You had already used tools in it, and what they did is not undone.", SAID = "March looks right so far.";
 
 type How = { way: "Done" | "Cancelled" | "an agent's Cancelled" | "a Stop that is not confirmed" | "a message that interrupts"; saved: boolean;
-  but?: "another person writes" | "a tool lives on" | "its files never load" | "its files load for long" | "it is still being saved" | "the server ends while it is saved" | "no turn before it" };
+  but?: "another person writes" | "a tool lives on" | "its files never load" | "its files load for long" | "it is still being saved" | "the server ends while it is saved" | "no turn before it"
+    | "the start that waits for its files is stopped" | "the start that waits for its files is stopped, and another person writes" };
 
 /** `ways`: the ways to end a turn, and nothing else happens. `others`: something happens between the end of the turn and the answer. */
 export function endedTurnCases(processes: "one server process" | "several", which: "ways" | "others") {
@@ -48,6 +49,7 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
     { way: "an agent's Cancelled", saved: false },
     { way: "Done", saved: true, but: "another person writes" }, { way: "Done", saved: false, but: "another person writes" },
     { way: "Done", saved: false, but: "a tool lives on" }, { way: "Done", saved: false, but: "its files never load" }, { way: "Done", saved: false, but: "its files load for long" },
+    { way: "Done", saved: false, but: "the start that waits for its files is stopped" }, { way: "Done", saved: false, but: "the start that waits for its files is stopped, and another person writes" },
     ...(["Done", "Cancelled"] as const).map(way => ({ way, saved: true, but: "it is still being saved" as const })), { way: "Done", saved: true, but: "the server ends while it is saved" }, { way: "Done", saved: false, but: "no turn before it" },
     { way: "Done", saved: true, but: "no turn before it" }, { way: "a message that interrupts", saved: true, but: "no turn before it" },
   ];
@@ -82,13 +84,15 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
     const losing = how.saved ? undefined : setInterval(() => conversation.loseNextSave(), 5);
     if (how.but === "a tool lives on") t.letToolLiveOn();
     if (how.but === "its files never load") t.letFilesLoad(Number.POSITIVE_INFINITY, "silent");
-    if (how.but === "its files load for long") t.letFilesLoad(110_000, "answers");
+    const stopsTheStart = how.but?.startsWith("the start that waits for its files is stopped");
+    if (how.but === "its files load for long" || stopsTheStart) t.letFilesLoad(110_000, "answers");
     const writer: Record<string, string> = {};
-    if (how.but === "another person writes") {
+    const another = async () => {
       const id = writer["x-test-user"] = randomUUID(), now = new Date();
       await db.insert(authUsers).values({ id, name: "Other", email: `${id}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
       await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "admin" });
-    }
+    };
+    if (how.but === "another person writes") await another();
     const say = async (more: Record<string, unknown> = {}) =>
       expect(await call("POST", `${api}/issues/${issueId}/comments`, { body: "Check April too.", ...more }, writer)).toMatchObject({ status: 201 });
     if (how.way === "a message that interrupts") await say({ interrupt: true });
@@ -127,7 +131,21 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
       }
       await say({ reopen: true });
     }
-    const saidAt = Date.now(), answered = async () => (await conversation.heard()).some(turn => turn.text!.includes("Check April too.")) && (await runs()).at(-1)!.status === "succeeded";
+    let words = "Check April too.";
+    if (stopsTheStart) {
+      for (const end = Date.now() + 90_000; conversation.askedForFiles() < 2 && Date.now() < end; await new Promise(done => setTimeout(done, 500))) await holds.pass().catch(() => undefined);
+      expect(conversation.askedForFiles(), "the start waits for the files").toBeGreaterThan(1);
+      const waits = (await runs()).at(-1)!;
+      expect(waits.status).toBe("running");
+      expect(await call("POST", `${api}/heartbeat-runs/${waits.id}/cancel`, {})).toMatchObject({ status: 200 });
+      await waitForCondition("the start to end", async () => (await runs()).find(run => run.id === waits.id)!.status === "cancelled", 60_000);
+      t.letFilesLoad(0, "answers");
+      if (how.but!.endsWith("another person writes")) await another();
+      // The Stop gave the first message back. This one stands for it.
+      words = "Check June instead.";
+      expect(await call("POST", `${api}/issues/${issueId}/comments`, { body: words, reopen: true }, writer)).toMatchObject({ status: 201 });
+    }
+    const saidAt = Date.now(), answered = async () => (await conversation.heard()).some(turn => turn.text!.includes(words)) && (await runs()).at(-1)!.status === "succeeded";
     while (Date.now() - saidAt < 200_000 && !await answered()) { await holds.pass().catch(() => undefined); await new Promise(done => setTimeout(done, 500)); }
     clearInterval(losing);
 
@@ -141,9 +159,9 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
     expect((await saves()).includes(endedRun), "the ended turn has a save of its own").toBe(saved);
     // The ended turn isn't taken up again, and the message is worked on once, with the files of that turn.
     expect(heard, seen).toHaveLength(earlier + 2);
-    expect(last.text).toContain("Check April too.");
+    expect(last.text).toContain(words);
     expect(last.files).toEqual(["march.txt"]);
-    const sameConversation = how.but === "nothing else" || how.but === "no turn before it" && how.saved || how.but === "its files load for long" || how.but === "it is still being saved" || how.but === "the server ends while it is saved", withoutIt = sameConversation && !saved;
+    const sameConversation = how.but === "nothing else" || how.but === "no turn before it" && how.saved || how.but === "its files load for long" || how.but === "the start that waits for its files is stopped" || how.but === "it is still being saved" || how.but === "the server ends while it is saved", withoutIt = sameConversation && !saved;
     expect.soft(opens.at(-1), seen).toEqual(sameConversation ? { event: "resume", thread: opens[0]!.thread } : { event: "start", thread: expect.not.stringMatching(opens[0]!.thread) });
     expect.soft(last.before, "the turns that the agent knows").toBe(!sameConversation ? 0 : saved ? earlier + 1 : earlier);
     // Nobody is told of a loss that isn't one, and nobody is left without a word about one.

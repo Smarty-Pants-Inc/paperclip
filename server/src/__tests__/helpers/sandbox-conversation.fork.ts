@@ -241,7 +241,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** When a sandbox was stopped, and when one that had been stopped was started again. */
   const stops: { box: string; at: number }[] = [], restarted = new Map<string, string>(), asleep = new Set<string>();
   let loseNextSave = false;
-  let toolLivesOn = false, filesLoadUntil = 0, silent = false, namesRestarts = true, saveTakes = 0, slowSaves = 0;
+  let toolLivesOn = false, filesLoadUntil = 0, silent = false, namesRestarts = true, saveTakes = 0, slowSaves = 0, askedForFiles = 0;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -313,6 +313,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       stops.push({ box: id, at: Date.now() });
       return { state: "stopped", providerLeaseId: id };
     }
+    if (method === "environmentInspectLease" && Date.now() < filesLoadUntil) askedForFiles++;
     if (method === "environmentInspectLease") return boxes.has(id) ? { state: asleep.has(id) ? "stopped" : "active", providerLeaseId: id, files: Date.now() < filesLoadUntil ? "loading" : "whole",
       ...(namesRestarts && restarted.has(id) ? { lastReboot: { at: restarted.get(id), reason: "resume", observedAt: new Date().toISOString() } } : {}) } : { state: "absent", providerLeaseId: id };
     if (method === "environmentDestroyLease") {
@@ -375,6 +376,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     loseNextSave: () => { loseNextSave = true; },
     /** The provider says for so long that the files of its sandboxes are still being loaded. It names no restart: a sandbox that rested goes on where it stood. Silent: the sandbox doesn't say how long it is up. */
     letFilesLoad: (ms: number, says: "answers" | "silent") => { filesLoadUntil = Date.now() + ms; silent = says === "silent"; namesRestarts = false; },
+    /** How often a server asked for them while they were being loaded. */
+    askedForFiles: () => askedForFiles,
     /** Every saved folder takes so long to fetch from now on. */
     slowSaves: (ms: number) => { saveTakes = ms; },
     /** How many of them were begun. */
