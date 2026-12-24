@@ -510,3 +510,60 @@ it.each([
   expect(await isStored(older)).toBe(stays);
   expect(warningsNaming(log, older)).toEqual(lastError ? [lastError] : []);
 }, 60_000);
+
+/** Ten old saves of one task that fall due a day apart, and the newest one. */
+async function tenOld() {
+  const workspaceId = randomUUID(), old: Saved[] = [];
+  for (let n = 0; n < 10; n++) old.push(await save(workspaceId, n + 1, old.at(-1) ?? null, { ...replaced, deleteAfter: new Date(DUE.getTime() + n * 1440 * MINUTE) }));
+  return { old, newest: await save(workspaceId, 11, old.at(-1)!) };
+}
+const daysLater = (day: number) => new Date(DUE.getTime() + (day * 1440 + 1) * MINUTE);
+
+it("reads the newest save once for ten old ones that fall due day after day, restarts included", async () => {
+  const { old, newest } = await tenOld(), saves = { newest, ...Object.fromEntries(old.map((saved, n) => [`old${n}`, saved])) };
+  const requests: string[] = [];
+  // Four servers one after the other, the last ones for several days.
+  for (const days of [[0], [1], [2, 3, 4], [5, 6, 7, 8, 9]]) requests.push(...await asked(saves, () => cleanUp("on", days.map(daysLater))));
+  for (const saved of old) expect([(await row(saved)).status, await isStored(saved)]).toEqual(["deleted", false]);
+  expect([(await row(newest)).status, await isStored(newest)]).toEqual(["committed", true]);
+  expect(requests.filter(request => request.startsWith("GET "))).toEqual(["GET newest"]);
+  // Nothing goes before that read, and the store is asked for the newest save's name before every deletion.
+  expect(requests.indexOf("GET newest")).toBeLessThan(requests.findIndex(request => request.startsWith("DELETE")));
+  let asksSinceDelete = 0;
+  for (const request of requests) {
+    if (request === "HEAD newest") asksSinceDelete++;
+    if (request.startsWith("DELETE")) { expect(asksSinceDelete).toBeGreaterThan(0); asksSinceDelete = 0; }
+  }
+}, 120_000);
+
+it("reads the newest save again once the store shows another object for it, and deletes nothing when that one is bad", async () => {
+  const { old, newest } = await tenOld(), days = (...numbers: number[]) => asked({ newest }, () => cleanUp("on", numbers.map(daysLater)));
+  expect((await days(0)).filter(request => request === "GET newest")).toHaveLength(1);
+  await put(newest, await stored(newest)); // The same bytes, as another version.
+  expect((await days(1)).filter(request => request === "GET newest")).toHaveLength(1);
+  expect((await days(2)).filter(request => request === "GET newest")).toEqual([]);
+  await damage(newest);
+  expect((await days(3)).filter(request => request === "GET newest")).toHaveLength(1);
+  expect(await Promise.all(old.slice(0, 5).map(isStored))).toEqual([false, false, false, true, true]);
+}, 120_000);
+
+it("deletes nothing when the newest save's record can't be opened any more, although it was read before", async () => {
+  const { old, newest } = await tenOld();
+  await cleanUp("on", [daysLater(0)]);
+  const other = await save(randomUUID(), 1, null);
+  await db.update(snapshots).set({ key: (await row(other)).key }).where(eq(snapshots.id, newest.id));
+  const requests = await asked({ newest }, () => cleanUp("on", [daysLater(1)]));
+  expect(requests).not.toContain("GET newest");
+  expect(await Promise.all(old.slice(0, 2).map(isStored))).toEqual([false, true]);
+}, 120_000);
+
+it("uses what a real run has read in a dry run, and writes nothing down itself", async () => {
+  const { old, newest } = await tenOld(), fresh = await pair();
+  await cleanUp("on", [daysLater(0)], [`${companyId}/${fresh.older.workspaceId}`]);
+  const before = await ledger();
+  let preview: Array<Record<string, unknown>> = [];
+  const requests = await asked({ newest, fresh: fresh.newer }, async () => { preview = await cleanUp("dry-run", [daysLater(1)]); });
+  expect(requests.filter(request => request.startsWith("GET "))).toEqual(["GET fresh"]);
+  expect(listedIn(preview).map(entry => entry.snapshotId).sort()).toEqual([old[1]!.id, fresh.older.id].sort());
+  expect(await ledger()).toEqual(before);
+}, 120_000);

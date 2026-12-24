@@ -16,6 +16,7 @@ import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
+import { storedObjectName } from "./remote-workspace-full-read.fork.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
@@ -143,7 +144,7 @@ export async function storedRetentionObject(storage: StorageService, row: Snapsh
   try { ref = reference(row); } catch { return null; }
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
   if (!head.exists || head.contentLength !== ref.byteSize) return null;
-  return JSON.stringify([head.versionId ?? null, head.etag ?? null, head.lastModified?.getTime() ?? null, head.contentLength]);
+  return storedObjectName(head);
 }
 
 /** Whether the save's own record can still be opened. Reads nothing from the store. */
@@ -156,9 +157,10 @@ export async function verifyRetentionRecord(row: SnapshotRow) {
 /** Never use a cached restore to prove that the replacement still exists.
  * The normal download verifies size, ciphertext digest, authentication and
  * the bound plaintext digest before its scratch files are discarded. That
- * proves the stored object; "restore" also proves that its files come back. */
+ * proves the stored object; "restore" also proves that its files come back.
+ * Gives back the name of the object that was read. */
 export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
-  role: "read" | "restore", signal?: AbortSignal) {
+  role: "read" | "restore", signal?: AbortSignal): Promise<string> {
   const { ref, wrapped } = await verifyRetentionRecord(row);
   // Both restores stage under .workspace-restore-XXXXXX in the target's parent.
   // Give the proof at least as long a parent as a standard sandbox's <root>.restoring-XXXXXX.
@@ -167,9 +169,10 @@ export async function verifyRetentionSnapshot(storage: StorageService, row: Snap
   const scratch = await mkdtemp(path.join(os.tmpdir(), role === "restore" ? prefix.padEnd(255 - 6, "-") : prefix));
   try {
     const archivePath = path.join(scratch, "archive");
-    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
+    const object = await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
     if (role === "restore") await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(scratch, "files"),
       expectedManifestDigest: ref.manifestDigest, signal });
+    return object;
   } finally {
     // A restored folder can be read-only, which a plain removal cannot empty.
     await removeTaskDirectoryTree(scratch);
@@ -726,8 +729,9 @@ async function downloadDecryptAndVerifyToFile(input: {
   signal?: AbortSignal;
   temporaryParent?: string;
   timing?: WorkspaceSnapshotStorageTiming;
-}): Promise<void> {
+}): Promise<string> {
   const { ref, wrapped } = input;
+  let name = "";
   const scratch = await mkdtemp(path.join(input.temporaryParent ?? os.tmpdir(), "pc-workspace-decrypt-"));
   try {
     input.signal?.throwIfAborted();
@@ -749,6 +753,7 @@ async function downloadDecryptAndVerifyToFile(input: {
           await rm(ciphertext, { force: true });
         }
         const object = await input.storage.getObject(ref.companyId, ref.objectKey, { signal });
+        name = storedObjectName(object);
         const bounded = new Transform({
           highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES,
           transform(bytes, _encoding, callback) {
@@ -836,6 +841,7 @@ async function downloadDecryptAndVerifyToFile(input: {
     if (opened.plaintextSha256 !== wrapped.plaintextSha256 || opened.plaintextBytes !== wrapped.plaintextBytes) {
       failure("plaintext_hash_mismatch");
     }
+    return name;
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -847,6 +853,8 @@ export async function loadWorkspaceSnapshotArchive(input: {
   /** Receives per-step durations and storage request counts. */
   timing?: WorkspaceSnapshotStorageTiming;
   bypassCache?: boolean;
+  /** Called with the stored object's name if this call fetched it and it passed every check, not if the cache had it. */
+  onFetched?: (object: string) => void;
 }): Promise<void> {
   return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("restoring the workspace", () => loadWorkspaceSnapshotArchiveTimed(input))));
 }
@@ -898,7 +906,7 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
           const cacheDir = await ensureSnapshotCacheDir(cache);
           cacheTemp = path.join(cacheDir, `.incoming-${randomUUID()}.pcws`);
           cacheFinal = path.join(cacheDir, `${randomUUID()}.pcws`);
-          await downloadDecryptAndVerifyToFile({
+          const fetched = await downloadDecryptAndVerifyToFile({
             storage: input.storage,
             ref,
             wrapped,
@@ -907,6 +915,7 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
             temporaryParent: cacheDir,
             timing: input.timing,
           });
+          input.onFetched?.(fetched);
           await rename(cacheTemp, cacheFinal);
           const stat = await lstat(cacheFinal);
           await storeSnapshotCacheEntry(cache, {
@@ -950,7 +959,7 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
   }
   const staged = path.join(path.dirname(input.targetPath), `.workspace-snapshot-${randomUUID()}.tmp`);
   try {
-    await downloadDecryptAndVerifyToFile({
+    const fetched = await downloadDecryptAndVerifyToFile({
       storage: input.storage,
       ref,
       wrapped,
@@ -959,6 +968,7 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
       temporaryParent: input.temporaryParent,
       timing: input.timing,
     });
+    input.onFetched?.(fetched);
     await timedStep(input.timing, "publishMs", "storage.snapshot.publish", async () => {
       input.signal?.throwIfAborted();
       await link(staged, input.targetPath);

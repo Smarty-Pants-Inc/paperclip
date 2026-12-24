@@ -10,6 +10,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
 import { retainedRecoveryAncestor } from "./recovery-run-ancestry.js";
+import { fullReadOf, recordFullRead } from "./remote-workspace-full-read.fork.js";
 import { WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
@@ -441,8 +442,10 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
       if (quiet && quiet.until > now().getTime()) throw quiet.error;
       const object = await storedObject(storage, save, signal);
       if (!object) throw new ReplacementMissing(save);
-      const proof = proved.get(key(save));
-      if (proof?.object !== object || restores && !proof.restores) throw new ProveFirst(save, object, restores);
+      // Fork: the row keeps the proof, so that a restart, another server or the next old save does not fetch it again.
+      if (![proved.get(key(save)), fullReadOf(save)].some(proof => proof?.object === object && (proof.restores || !restores))) {
+        throw new ProveFirst(save, object, restores);
+      }
     },
     /** Reads the whole replacement, outside every transaction. */
     async prove({ save, object, restores }: ProveFirst, signal?: AbortSignal) {
@@ -460,10 +463,11 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
         sql`${snapshot.metadata}->'restoreRefusal' = ${JSON.stringify(expected)}::jsonb`)).returning({ id: snapshot.id });
       // Another worker is at it: its reservation is on the row that the caller reads next.
       if (prior && claim && !(await replace(prior, claim, eq(snapshot.status, "committed"))).length) return;
+      let read: string;
       const giveBack = async () => { if (prior && claim) await replace(claim, prior, ne(snapshot.status, "deleted")); };
       try {
         const stop = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline ?? signal;
-        await verifyRetentionSnapshot(storage, save, restores ? "restore" : "read", stop);
+        read = await verifyRetentionSnapshot(storage, save, restores ? "restore" : "read", stop);
       } catch (error) {
         // A rejected GET (including access denied) cannot prove that the replacement is bad.
         if (preview && recordedStorageFailureDiagnostics(error)) throw error;
@@ -476,6 +480,8 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
       }
       await giveBack();
       proved.set(key(save), { object, restores, until: until() });
+      // The name comes from the read itself, not from the question before it. A preview changes no row.
+      if (!preview) await recordFullRead(db, save, { object: read, restores });
     },
     /** A deletion behind this replacement ends its count. A read alone does not: the store can still show another object. */
     async forgetRefusals(save: Snapshot) {

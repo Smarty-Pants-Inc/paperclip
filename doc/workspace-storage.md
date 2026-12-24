@@ -560,8 +560,13 @@ claim and twice before deletion. If a third is needed, this try has failed.
 
 **One successful read serves the other saves in a pass** while the object
 stays the same and the check is strong enough. A restore also proves a plain
-read, not the reverse. The worker can reuse a proof for 15 minutes across
-passes, but checks the object's identity again before each deletion.
+read, not the reverse. The save's row keeps the proof (`fullRead`: which object,
+whether it was restored too, when), so later passes, a restart or another server
+don't read it again. They ask for the object's identity before each deletion, and
+the save's record must still open. Another object is read again. A restore into a
+sandbox that really fetched the save writes the same proof, as a plain read. A dry
+run uses the proof and writes none. If the row is held just then, nothing is
+written, and the save is read once more later.
 
 **Every check that cleanup repeats by itself has six tries.** After the first it
 waits at least 15 minutes, then 1, 4, 16 and 64 hours. The counts are in the

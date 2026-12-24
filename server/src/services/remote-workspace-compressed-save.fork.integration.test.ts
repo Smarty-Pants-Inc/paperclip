@@ -478,6 +478,18 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     return { workspaceId, older, latest, due: (await snapshot(older.id)).deleteAfter!.getTime() };
   };
 
+  it("does not fetch the newest save again when a sandbox has just been restored from it", async () => {
+    const { workspaceId, saved: older } = await saveNext(null, "first\n", false), { saved: newest } = await saveNext(workspaceId, "second\n", false);
+    const fetched: string[] = [];
+    beforeGet = async key => { if (key === newest.objectKey) fetched.push("GET"); };
+    const { root } = await (await nextRun(workspaceId)).prepare();
+    expect(await fs.readFile(path.join(root, "notes.txt"), "utf8")).toBe("second\n".repeat(2000));
+    expect(fetched).toEqual(["GET"]);
+    await cleanUpInOwnFolder(() => cleanUpWhenDue(older.id));
+    expect(await state(older)).toEqual(["deleted", false]);
+    expect(fetched).toEqual(["GET"]);
+  }, 120_000);
+
   it("deletes a compressed save that its owner retires, without a replacement that restores", async () => {
     const { workspaceId, saved: retired } = await saveNext(null, "first\n", true);
     const { saved: latest } = await saveNext(workspaceId, "second\n", false);
@@ -703,10 +715,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await cleanUp(new Date(due + 75 * 60_000));
     expect(reads).toEqual([true]);
     await cleanUpWhenDue(older.id);
-    expect(reads).toEqual([true, true]);
+    // The row keeps the proof of that restore, so a week later it is not made again.
+    expect(reads).toEqual([true]);
     expect(await state(older)).toEqual(["deleted", false]);
     // The deletion ends the count of the earlier refusals.
-    expect(await snapshot(replacement.id)).toEqual(before);
+    expect(await snapshot(replacement.id)).toEqual({ ...before, metadata: { ...before.metadata, fullRead: expect.objectContaining({ restores: true }) } });
   }, 120_000);
 
   it("does not charge a store outage or a stopped worker against the six refusals", async () => {
@@ -786,11 +799,12 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     "stops after six deletions that the store refuses %s (%i), keeps the save, and deletes it once %s", async (_, status, then) => {
     const { workspaceId, older, latest, due } = await replaced({ older: true, latest: false });
     refuseDelete = status;
-    // One download of the replacement serves the claim and the deletion. The provider itself repeats a 503.
+    // One download of the replacement serves every claim and deletion. The provider itself repeats a 503.
     const looked = ["HEAD older", "HEAD latest"], sent = Array.from({ length: status === 503 ? 3 : 1 }, () => "DELETE older");
-    const refused = [...looked, "GET latest", ...looked, ...looked, "LIST older", "LIST older", ...sent];
+    const refused = [...looked, ...looked, "LIST older", "LIST older", ...sent];
     // After the last try the store still shows the older save, so that counts as committed again.
-    expect(await scan(due, { older, latest })).toEqual({ ...eachTry(...refused), [TRIES.at(-1)!]: [...refused, "HEAD older"] });
+    expect(await scan(due, { older, latest })).toEqual({ ...eachTry(...refused), [TRIES[0]!]: [...looked, "GET latest", ...refused],
+      [TRIES.at(-1)!]: [...refused, "HEAD older"] });
     await expectKept(older.id);
     await expectFirstNote(workspaceId, older.id);
 
