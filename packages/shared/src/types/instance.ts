@@ -40,6 +40,10 @@ export interface InstanceGeneralSettings {
   executionMode?: InstanceExecutionMode;
   /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
   reasoningDisplayDefault?: ReasoningDisplay;
+  /** Fork: `true` leaves Plan mode out of the message boxes on this server. Absent or `false` = offered. */
+  planModeHidden?: boolean;
+  /** Fork: `true` leaves the names of skills and routines out of the "/" list. Absent or `false` = listed. */
+  skillCommandsHidden?: boolean;
   /**
    * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
    * this server in both directions while it is set; absent or `false` means off.
@@ -88,6 +92,8 @@ export interface InstanceExperimentalSettings {
   enableIsolatedWorkspaces: boolean;
   /** Enroll eligible native sandbox workspaces in remote, snapshot-backed storage. */
   remoteWorkspaceStorageEnabled: boolean;
+  /** Fork: let the silent active-run watchdog stop a turn that makes no progress. Off stops nothing new, without a restart. */
+  enableStalledRunStop: boolean;
   /**
    * Move the execution workspace default for a project that carries no policy
    * of its own from the shared project checkout to an isolated per-task

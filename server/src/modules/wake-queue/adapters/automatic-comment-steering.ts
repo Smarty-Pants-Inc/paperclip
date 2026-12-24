@@ -88,7 +88,7 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
 }
 
 /** The steering request this worker sends: an automatic one, so every locked recheck applies the automatic
- * delivery rules (a message saved before the run was created, a multi-input opening), never a person's Steer rules. */
+ * delivery rules (a message saved before the run was created, a report run), never a person's Steer rules. */
 export function automaticSteeringInput<Input extends Omit<SteerQueuedCommentInput, "automatic">>(input: Input) {
   return { ...input, automatic: true as const };
 }
@@ -111,7 +111,9 @@ export async function steerCommittedQueuedComment(
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
-  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
+  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop
+      // Fork: a turn that is being stopped because it stalled takes no more input either.
+      || row.run.resultJson?.stallTurnStop) return;
   const split = crossProcessWorkEnabled();
   if (!split) {
     const manual = await resumePendingManualSteer(db, row.issue, row.run);

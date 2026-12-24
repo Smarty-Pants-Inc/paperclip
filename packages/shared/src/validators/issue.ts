@@ -1144,6 +1144,9 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /** Fork: reject a text write if the title or description changed after the caller read it. */
+    expectedTitle: z.string().optional(),
+    expectedDescription: z.string().nullable().optional(),
     /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
     expectedExecutionStageId: z.string().guid().optional(),
     /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */

@@ -1,7 +1,7 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import type { StopGate } from "./stop-gate.js";
-import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { BLOCKER_CANCELLED_WAKE_SOURCE, waiterHasPersonHold, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -50,6 +50,7 @@ import {
 } from "../claude-code-version-failure.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
+import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -265,6 +266,7 @@ import {
 } from "./disposition-repair.js";
 import {
   createActiveRunWatchdog,
+  stalledTurnLimits,
   WatchdogDecisionApplicationError,
   type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
@@ -3038,6 +3040,8 @@ export function recoveryService(
     suspicionThresholdMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
     criticalThresholdMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
     continueRearmMs: ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
+    // Fork: how long a turn may make no progress before the watchdog stops it (stalled-turn.fork.ts).
+    stalledTurnLimits: stalledTurnLimits(process.env),
   });
 
   async function buildRunOutputSilence(
@@ -5773,6 +5777,34 @@ export function recoveryService(
         continue;
       }
 
+      // Fork: the agent was told that a task it waits for was cancelled, or its turn for that failed, and the task still waits
+      // for it. Nothing can go on from here, so the board gets the task now, as it does when the gate cancels a wake for this reason.
+      // After a failed turn the newest run can be its continuation, which the gate has cancelled for this reason.
+      const refusedAfterwards = latestRun?.status === "cancelled" && latestRun.errorCode === "issue_dependencies_blocked";
+      if (issue.status === "in_progress" && latestRun && (refusedAfterwards || (["succeeded", "failed", "timed_out"].includes(latestRun.status) &&
+        latestRun.contextSnapshot?.source === BLOCKER_CANCELLED_WAKE_SOURCE)) &&
+        !issue.monitorNextCheckAt && !(await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) &&
+        await waitsForCancelledDependency(issue, refusedAfterwards) && !(await waiterHasPersonHold(db, issue.companyId, issue.id)) &&
+        personStopOutcome(latestRun.resultJson) !== "pending" &&
+        (await readChatControlRecoveryStop(db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: latestRun.id })).kind === "clear") {
+        const updated = await escalateStrandedAssignedIssue({
+          issue,
+          previousStatus: "in_progress",
+          latestRun,
+          notice: {
+            title: "Waiting for a cancelled task",
+            body: "This task waits for a task that was cancelled. Remove that task from its blockers, then press Retry.",
+            tone: "danger",
+          },
+        });
+        if (updated) {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
       if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
@@ -5943,7 +5975,8 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
-      if (activeRecoveryAction?.ownerType === "board") {
+      // Fork: nor may it race the person who decides on a task in Plan mode whose agent was reminded once and still saved no plan.
+      if (activeRecoveryAction?.ownerType === "board" || waitsForPersonsPlanChoice(issue, activeRecoveryAction, latestRun?.id)) {
         result.skipped += 1;
         continue;
       }
@@ -7248,6 +7281,20 @@ export function recoveryService(
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
+  }
+
+  /** `told`: only if the agent also had a turn since that cancellation in which it was told of one. */
+  async function waitsForCancelledDependency(issue: RecoveryIssue, told: boolean) {
+    const [cancelled] = await db.select({ id: issues.id }).from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
+        eq(issueRelations.type, "blocks"), eq(issues.status, "cancelled"),
+        told ? sql`exists (select 1 from heartbeat_runs told where told.company_id = ${issue.companyId}
+          and (told.context_snapshot->>'issueId') = ${issue.id} and told.context_snapshot->>'source' = ${BLOCKER_CANCELLED_WAKE_SOURCE}
+          and told.finished_at is not null and (told.created_at >= ${issues.cancelledAt}
+            or told.context_snapshot#>>'{blockerStall,recoveryAction,id}' = 'cancelled:' || ${issues.statusVersion}::text
+              and told.context_snapshot#>>'{blockerStall,stalledIssueId}' = ${issues.id}::text))` : undefined)).limit(1);
+    return Boolean(cancelled);
   }
 
   /** Whether every dependency of a task can still end in a wake. An open one can. A done one can while its workspace is

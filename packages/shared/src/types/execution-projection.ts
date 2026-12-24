@@ -103,6 +103,9 @@ export const EXECUTION_RECONCILIATION_CAUSES = [
   "native_continuation_requires_reconciliation",
   "native_provider_side_effect_pending",
   "legacy_execution_requires_reconciliation",
+  // Fork: a stalled turn's stop holds its task (services/stalled-turn.fork.ts). Only a person's message goes on from it.
+  "stalled_conversation_kept",
+  "stalled_stop_unsettled",
 ] as const;
 export function requiresExecutionReconciliation(
   cause: string | null | undefined,
@@ -163,6 +166,8 @@ export interface TaskInterruptionPresentation {
    * work started (`native_run_payload_too_large`). Plain-language copy only;
    * never raw internal IDs, file paths, or stack traces.
    */
+  /** Fork: the conversation could not be saved in time this often within an hour, so the task waits for Retry. The page words it. */
+  historyCutStop?: { cuts: number; lastSavedAt: string | null; place: "task" | "agent_chat" | "outside_chat" };
   configurationLimitFailure?: {
     message: string;
     manageSkills?: boolean;
@@ -216,6 +221,8 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
   observedRunPersonStopped?: boolean;
+  /** That attempt fell and the server starts again by itself: a Stop of that attempt ends that start, although no run is live. */
+  observedRunStartOwed?: true;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

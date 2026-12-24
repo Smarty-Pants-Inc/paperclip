@@ -40,6 +40,31 @@ export function classifySilenceLevel(input: ClassifySilenceLevelInput): SilenceL
   return "ok";
 }
 
+/**
+ * Fork: how long a native run's turn may go without progress before the platform stops it. Progress is the provider's
+ * own work (an event from the runner), never an outside action such as a steered message's acknowledgement. A tool call
+ * that is open may be quiet for longer, as a long build is. 0 minutes turns the stop off: for every turn, or for a turn
+ * with an open call. An Agent Chat is stopped only when its own setting says so.
+ */
+export type StalledTurnLimits = { turnMs: number; toolCallMs: number; agentChat: boolean };
+export const STALLED_TURN_LIMITS_OFF: StalledTurnLimits = { turnMs: 0, toolCallMs: 0, agentChat: false };
+
+export function stalledTurnLimits(env: Record<string, string | undefined>): StalledTurnLimits {
+  const minutes = (raw: string | undefined, fallback: number) => {
+    const value = raw?.trim() ? Number(raw) : Number.NaN;
+    return Math.round((Number.isFinite(value) && value >= 0 ? value : fallback) * 60_000);
+  };
+  return { turnMs: minutes(env.PAPERCLIP_STALLED_RUN_STOP_MINUTES, 30),
+    toolCallMs: minutes(env.PAPERCLIP_STALLED_TOOL_CALL_STOP_MINUTES, 87),
+    agentChat: env.PAPERCLIP_STALLED_RUN_STOP_AGENT_CHAT === "true" };
+}
+
+/** When a turn with this progress counts as stalled; null when the stop is off for it. */
+export function stalledTurnDueAt(progress: { lastProgressAt: Date; toolCallOpen: boolean }, limits: StalledTurnLimits): number | null {
+  const limitMs = progress.toolCallOpen ? limits.toolCallMs : limits.turnMs;
+  return limits.turnMs > 0 && limitMs > 0 ? progress.lastProgressAt.getTime() + limitMs : null;
+}
+
 export type SuppressionSignals = {
   snoozedOrContinued?: boolean;
   recoveryOriginSource?: boolean;

@@ -16,9 +16,12 @@ import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../.
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
+import { hasRunAfterStalledRun, heldAfterSecondStall, stalledTurnContinuationSource } from "../../../services/stalled-turn.fork.js";
+import { returnedByPersonStop } from "../../../services/steered-wake-release.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision, applyReleasingRetry, closedByAwaitedResult } from "../../../services/saved-receipt-authority.js";
+import { savedStopMessageMayStart } from "../../../services/saved-stop-message.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -28,6 +31,8 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-wo
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
+import { emptyStartupStop } from "../../../services/native-runtime/startup-stop-release.fork.js";
+import { notifyEnvironmentCleanup } from "../../../services/environment-cleanup-notifications.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
@@ -36,6 +41,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
+import { unreadSaveActionOf, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -105,6 +111,7 @@ import { readContinuationAttempt } from "../../../services/recovery/run-liveness
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
+import { markRolledBack } from "../../../services/transient-lock-contention.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
@@ -155,6 +162,8 @@ export type IssueAdmissionTarget = {
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
   deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
+  /** Asked once, after every gate, when admission starts nothing: false rolls back what the gates wrote. */
+  keepsRefusal?: (tx: IssueAdmissionDbTransaction) => Promise<boolean>;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -316,16 +325,17 @@ async function deferredRunRetrySource(tx: Db, issueId: string, wake: DeferredWak
 }
 
 export type WakeQueuePostgresAdapterDeps = {
-  resolveResponsibleUserId: WakeQueueHost["resolveResponsibleUserId"];
-  getRoutineEnv: WakeQueueHost["getRoutineEnv"];
-  resolveSessionBeforeForWakeup: WakeQueueHost["resolveSessionBeforeForWakeup"];
+  [Port in keyof WakeQueueHost]: (
+    input: Parameters<WakeQueueHost[Port]>[0],
+    reader: Pick<Db, "select">,
+  ) => ReturnType<WakeQueueHost[Port]>;
 };
 
-function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
+function buildHost(tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   return {
-    resolveResponsibleUserId: deps.resolveResponsibleUserId,
-    getRoutineEnv: deps.getRoutineEnv,
-    resolveSessionBeforeForWakeup: deps.resolveSessionBeforeForWakeup,
+    resolveResponsibleUserId: (input) => deps.resolveResponsibleUserId(input, tx),
+    getRoutineEnv: (input) => deps.getRoutineEnv(input, tx),
+    resolveSessionBeforeForWakeup: (input) => deps.resolveSessionBeforeForWakeup(input, tx),
   };
 }
 
@@ -337,6 +347,8 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || !run.nativeIssueId || !run.wakeupRequestId ||
     cancellation?.source !== "unknown" || cancellation.expected || cancellation.initiator.type !== "system" ||
     nativeRunHasStopRequest(run.resultJson) || run.resultJson?.personStop || run.resultJson?.pauseTurnStop ||
+    // Fork: the end of a stalled turn owes its own next run.
+    run.resultJson?.stallTurnStop ||
     run.resultJson?.startupCancellation || run.resultJson?.reassignmentStopRequested) return false;
 
   const sources = await tx.select({ id: chatActions.id, automatic: sql<boolean>`
@@ -381,7 +393,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds = [] }) {
+      const passedOver = [...excludedWakeIds];
+      // Fork: after a second stall in a row only a person's message starts a run. The other saved wakes wait on.
+      const onlyPersonsWakes = await heldAfterSecondStall(tx, companyId, issueId) !== null;
       while (true) {
         const row = await tx
           .select()
@@ -393,7 +408,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-              excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              passedOver.length ? notInArray(agentWakeupRequests.id, passedOver) : undefined,
+              onlyPersonsWakes ? eq(agentWakeupRequests.requestedByActorType, "user") : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -411,6 +427,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // Fork: also when a run that a hold refused releases the queue. It can be newer than the stopped review.
         if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
           && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
+        // Fork: the run that a stalled turn owed is not started once another run went on with the task.
+        const stalledRunId = stalledTurnContinuationSource(row.payload);
+        if (stalledRunId && await hasRunAfterStalledRun(tx, companyId, issueId, stalledRunId)) {
+          await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+            error: "Another run already went on with the task" }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
+          continue;
+        }
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
@@ -420,7 +443,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             row.reason === "issue_execution_deferred" && !row.payload?.executionWait;
           const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);
           let decision: SavedDecision | null = null;
-          if (dependency && onlyWakeIds) {
+          // A person's message saved behind a stopped run's workspace hold. The drain promotes it, but never lifts the
+          // hold's block: the recovery callback and the resolved-hold pass hand that message to admission.
+          const stopMessage = await savedStopMessageMayStart(tx, { companyId, issueId, wake: row, releasedBy: run });
+          if (stopMessage) {
+            // This message alone waits for its person: the requests behind it do not.
+            if (!stopMessage.start && stopMessage.reason === "changed_since_hand_back") { passedOver.push(row.id); continue; }
+            if (!stopMessage.start || stopMessage.lift) return null;
+            decision = stopMessage.decision;
+          } else if (dependency && onlyWakeIds) {
             decision = { kind: "dependency", sourceRunId: run.id, wakeId: row.id, status: task.status,
               statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
           } else if (dependency && sourceRunId !== run.id &&
@@ -444,15 +475,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
             decision = await heldPersonDecision(tx, task, row);
             if (!decision) return null;
+            // Fork: then the drain's ordinary rule for a finished task decides: a person's message reopens it.
+            if (await closedByAwaitedResult(tx, task, row, decision)) decision = null;
           }
           if (decision) {
-            if (run.status === "succeeded" && run.agentId === row.agentId && decision.kind !== "dependency") {
-              const at = await explicitRetryAt(tx, run, issueId);
-              if (at && (!decision.explicitRetryAt || at > decision.explicitRetryAt)) {
-                decision.explicitRetryAt = at;
-                decision.explicitRetryRunId = run.id;
-              }
-            }
+            await applyReleasingRetry(tx, decision, run, issueId, row.agentId);
             if (!await savedReceiptCurrent(tx, task, row.agentId, decision)) return null;
             decisions.set(row.id, decision);
           }
@@ -554,9 +581,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, queryableCommentIds), currentConversationCommentCondition()));
       const targetsFinishingRunAgent = wakeAgentId === finishingRunAgentId;
+      // Fork: a message that a person's Stop gave back to their input box after its wake was saved is theirs to send again.
+      const returned = await returnedByPersonStop(tx, companyId, queryableCommentIds);
       const liveAndUnauthored = queryableCommentIds.filter((commentId) => {
         const row = rows.find((candidate) => candidate.id === commentId);
-        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
+        return Boolean(row && !row.deletedAt && !returned.has(commentId.toLowerCase()) && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
       });
       // Promoting a saved wake whose comments a completed run already
       // received would deliver them twice and can reopen finished work.
@@ -914,6 +943,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Only the settled-hold release can authorize a checked dependency continuation.
       delete input.contextSnapshot.settledDependencyDecision;
       delete input.contextSnapshot.savedPersonDecision;
+      // Fork: deferred input never inherits the automatic carrier's authority.
+      delete input.contextSnapshot.recordedContinuationDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
       const newRun = await tx
@@ -1367,7 +1398,7 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
         inner join status_decision_effects retry_effect on retry_effect.company_id = retry_decision.company_id
           and retry_effect.issue_id = retry_decision.issue_id and retry_effect.decision_id = retry_decision.id
         where retry_decision.company_id = ${agentWakeupRequests.companyId}
-          and retry_decision.issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
+          and retry_decision.issue_id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}
           and retry_decision.run_id::text = ${runId}::text
           and retry_effect.effect_kind = 'schedule_retry' and retry_effect.target_type = 'agent_wakeup_request'
           and retry_effect.target_id = substr(${agentWakeupRequests.requestedByActorId}, ${"native-status-wake-dispatch:".length + 1})
@@ -1403,13 +1434,15 @@ async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; iss
   return owned;
 }
 
-async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
+async function recordNativeTerminalRecoveryIfNeeded(
+  tx: Db, run: ReleaseRun, issue: IssueRow, now: Date, acknowledgedNativeStop: boolean,
+): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
     ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
-  if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  if (!applies || acknowledgedNativeStop || isAcknowledgedNativeReassignmentStop(run)) return false;
   // Fork: a continuation withdrawn for waiting input before its turn is no incident. The input's own run goes on (cap-start.fork.ts).
   if (run.errorCode === CAP_START_REFUSED && issue.status === "in_progress" && run.resultJson?.firstTurnDispatchCommitted !== true) return false;
   // Fork: the same Stop, only so early that there was nothing to deliver it to.
@@ -1478,6 +1511,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   const pin = parseObject(run.contextSnapshot?.preTurnRetrySession);
   const refused = run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && pin.receivingRunId === run.id && !!pin.failedStartId;
   const cause = refused ? NATIVE_CHECKPOINT_RESUME_REFUSED : "native_continuation_requires_reconciliation";
+  const unread = await unreadSaveActionOf(tx, run);
   // Fork: a superseded review is never the board's.
   const ownerType = refused || (committed && !supersededReview) ? "board" : "system";
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
@@ -1533,7 +1567,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
         ...(supersededReview ? { [AWAITS_REVIEW_STOP_KEY]: true } : {}) }, // Fork: cleared by the proof of its stop.
-      nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
+      nextAction: unread ? unread : refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -1723,9 +1757,14 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
       // A park can still cancel a removal before or after retry promotion.
       // Keep incoming work on its own deliverable receipt instead.
-      if ((current.status === "scheduled_retry" || current.status === "queued") &&
-          (savedDecision(current) ||
-            (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
+      if (current.status === "scheduled_retry" || current.status === "queued") {
+        if (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
+        // Fork: comments can still join a current restart. Never fold a new
+        // decision (especially an unblock) into a run that must be cancelled.
+        const saved = savedDecision(current);
+        if (saved && (saved.kind !== "recorded" || !input.payload?.commentId ||
+            !await savedRunCurrent(tx, current, "claim"))) return null;
+      }
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
@@ -1953,14 +1992,14 @@ export type IssueWakeContinuationResult = NonNullable<Awaited<ReturnType<typeof 
 
 export class FreshIssueAdmissionRollbackError extends Error {
   constructor() {
-    super("wake-queue: fresh issue admission aborted after continuation write");
+    super("wake-queue: issue admission started no run and is rolled back");
     this.name = "FreshIssueAdmissionRollbackError";
   }
 }
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused, keepsRefusal }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -2013,7 +2052,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
-        return evaluate(tx, {
+        const outcome = await evaluate(tx, {
           lockedIssue,
           lockIssue,
           recovery: {
@@ -2056,9 +2095,13 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           writer: createWakeAdmissionWriter(tx, companyId),
           fresh: createFreshIssueRunStore(tx, companyId),
         });
+        if ((outcome.kind === "skipped" || outcome.kind === "deferred") && await keepsRefusal?.(tx) === false)
+          throw new FreshIssueAdmissionRollbackError();
+        return outcome;
       }));
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
+      markRolledBack(error);
       throw error;
     }
   };
@@ -2240,6 +2283,21 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           cancellation?.source === "operator" && cancellation.expected;
         runSnapshot.configurationRestored = Boolean(issueRow && await projectGitAuthorizationService(tx as unknown as Db)
           .hasAcceptedPreparationAuthorization(input.companyId, issueRow.id, run));
+        // Only the original release is the Stop. A later stranded-queue pass
+        // has already checked its own authority (e.g. a settled hold and its
+        // exact waiting wakes). Preserve its existing dispatched-Stop rule.
+        const stoppedEmptyStart = !input.resumeStrandedQueue && await emptyStartupStop(tx, run, issueRow?.id);
+        if (stoppedEmptyStart) {
+          // A hold would have ended the stopped run's claim. Without one, its sandbox stayed held until the claim ran out, 60 s
+          // later, and the person's next message waited for that.
+          const claimOf = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), isNull(nativeRunFinalizations.resultId));
+          // The start is settled here as its own executor settles it (giveBackClaimOfStoppedStart), whichever comes first.
+          await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
+            controlDeadlineAt: null, recoveryState: null }).where(and(claimOf, eq(nativeRunFinalizations.phase, "observed")));
+          await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: input.now }).where(claimOf);
+          await notifyEnvironmentCleanup(tx, { companyId: run.companyId, runId: run.id });
+        }
+        const acknowledgedNativeStop = isAcknowledgedNativeStop(run) || stoppedEmptyStart;
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
           executionRunIdMatchesRun: !issueRow || !issueRow.executionRunId || issueRow.executionRunId === run.id,
@@ -2256,7 +2314,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           executionCancellationAcknowledged:
             isAcknowledgedNativeReassignmentStop(run) ||
             (run.status === "cancelled" &&
-            (queuedOperatorStop || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" || isAcknowledgedNativeStop(run)) &&
+            (queuedOperatorStop || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" || acknowledgedNativeStop) &&
             !interruptedQueue),
         };
         const preDrain = decidePreDrain(preDrainFacts);
@@ -2340,13 +2398,18 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
+        // Fork: a start that only couldn't read the saved conversation, in an outage, tries again by itself.
+        // There is nothing to reconcile, and an incident would cancel that wait.
+        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && await unreadSaveOf(tx, run) === "waits") {
+          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
         const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
           && !settledHoldRelease && !obsoleteStall && !refusedWaiterEnd;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
           Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
-        if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
+        if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -2375,7 +2438,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const result = await fn(locked, { host: buildHost(tx, deps),
           transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds, issueRow) });
         if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
-          await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now);
+          await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop);
         }
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy
@@ -2454,7 +2517,14 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      // Fork: a run that takes saved messages with it leaves out those that a person's Stop gave back since.
+      const returned = blocked ? new Set<string>() : await returnedByPersonStop(tx, companyId,
+        candidates.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike));
+      const kept = returned.size === 0 ? candidates : candidates.flatMap(wake => {
+        const ids = queuedCommentIdsFromWakePayload(wake.payload), left = ids.filter(id => !returned.has(id.toLowerCase()));
+        return left.length === ids.length ? [wake] : left.length ? [{ ...wake, payload: withQueuedCommentIdsInWakePayload(wake.payload, left) }] : [];
+      });
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : kept };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);

@@ -1,5 +1,5 @@
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isNativeSessionId } from "../native-runtime/index.js";
+import { isNativeSessionId, stalledSettingsWriter } from "../native-runtime/native-session-resume.js";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, projectWorkspaces, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON, type AiConnectionBinding, type AiRuntimeConnectionBinding, type ConnectionInstructionsSnapshot } from "@paperclipai/shared";
@@ -28,7 +28,7 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
-import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
@@ -46,6 +46,8 @@ export interface HeartbeatSessionPreparationInput {
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
+    /** Fork: the server itself asks for a new conversation, because the saved one can't go on. The person is told so. */
+    freshByServer?: boolean;
     issueRef: (Pick<typeof issues.$inferSelect, "id"> & { projectId?: string | null }) | null;
     issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
     taskProjectContext: (Pick<typeof projects.$inferSelect, "env"> & { id?: string }) | null;
@@ -334,8 +336,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // closed list and the reasons). The exact-match replays below are asked only when this rule does not keep the session.
   const account = { managed: managedAiRuntime !== undefined, routing: runtimeConfig.managedAiRouting, env: runtimeConfig.env, manifest: secretManifest };
   if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
+  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  const previousRunId = parseObjectValue(context.explicitUserContinuation).previousRunId;
+  const stalledWriterId = piSession && settingsDiffer && conversationKeepRuleIsOn() && taskSessionCredentialCompatible &&
+    !earlyResetTaskSession && !explicitResume && issueRef && taskSession?.lastRunId && isNativeSessionId(taskSessionId) &&
+    typeof previousRunId === "string" && previousRunId !== taskSession.lastRunId
+    ? await stalledSettingsWriter(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+      currentRunId: run.id, beforeCreatedAt: run.createdAt, normalizedSessionId: taskSessionId, previousRunId,
+      pointerId: taskSession.id, lastRunId: taskSession.lastRunId }) : undefined;
   const keepRule = piSession && taskSession ? await decideConversationKeep(db, {
-    companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer,
+    companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer, stalledWriterId,
     storedModel: storedModel ?? null, configuredModel: configuredModel ?? null,
     sameModelRule: piModelMaySwitch || (storedModel ?? null) === (configuredModel ?? null),
     // The person and the managed account are decided there, word for word as before. Without its yes this rule keeps nothing.
@@ -370,7 +380,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const expandedMetadata = await Promise.all(expandedWriters.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)));
   const storedFingerprintDiffers = differsFromRouting && !expandedMetadata.some(candidate => candidate.fingerprint === storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
-  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
   const priorSources = taskSession?.sessionParamsJson?.__paperclipConnectionSources as Record<string, string> | undefined;
   const legacySourceRunId = taskSession?.sessionParamsJson?.__paperclipConnectionSourceRunId ?? taskSession?.lastRunId;
@@ -559,7 +568,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: what the person is told in the "New session" line. Without one the line names no reason, as before.
   const personResetReason = keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
     wake: { forceFresh: context.forceFreshSession === true,
-      byServer: Boolean(run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
+      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
     modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null),
   }) : null;
@@ -669,6 +678,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
+    notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

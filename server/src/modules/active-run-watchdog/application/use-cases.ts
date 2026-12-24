@@ -5,6 +5,9 @@ import {
   shouldFoldTerminalSource,
   silenceAgeMs,
   silenceStartedAt,
+  stalledTurnDueAt,
+  STALLED_TURN_LIMITS_OFF,
+  type StalledTurnLimits,
 } from "../domain/policy.js";
 import { WatchdogDecisionApplicationError } from "./types.js";
 import type { RunProcessController, WatchdogRunReader, WatchdogWriter } from "./ports.js";
@@ -19,6 +22,7 @@ import type {
   TerminalEvidence,
   WatchdogDecisionActor,
   WatchdogDecisionRecord,
+  StopStalledRun,
 } from "./types.js";
 
 export type BuildRunOutputSilenceDeps = {
@@ -294,6 +298,8 @@ export type ScanSilentActiveRunsDeps = {
   reader: WatchdogRunReader;
   foldSourceResolvedRun: ReturnType<typeof createFoldSourceResolvedRun>;
   suspicionThresholdMs: number;
+  /** Fork: how long a turn may make no progress. Without them no turn is stopped. */
+  stalledTurnLimits?: StalledTurnLimits;
 };
 
 export type ScanSilentActiveRunsOptions = {
@@ -303,12 +309,17 @@ export type ScanSilentActiveRunsOptions = {
   companyId?: string;
   issueCreatedAtGte?: Date | null;
   controllerBootId?: string;
+  /** Fork: the stop of a stalled turn. Without it a stalled run is only reported, as before. */
+  stopStalledRun?: StopStalledRun;
+  /** Fork: with `runId`, read the run even when it has recent output, because its stall limit is due. */
+  ignoreOutputSilence?: boolean;
 };
 
 type InspectOutcome =
   | { kind: "skipped"; retryAt?: number }
-  | { kind: "existing"; evaluationIssueId: string }
-  | { kind: "folded"; evaluationIssueId: string | null };
+  | { kind: "existing"; evaluationIssueId: string; retryAt?: number }
+  | { kind: "folded"; evaluationIssueId: string | null }
+  | { kind: "stopped"; retryAt?: number };
 
 export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
   async function resolveSourceIssue(run: RunSnapshot): Promise<SourceIssueSnapshot | null> {
@@ -316,11 +327,28 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
     return deps.reader.findSourceIssue(run.companyId, run.sourceIssueId);
   }
 
+  /**
+   * Fork: a native run whose turn makes no provider progress is stalled: a tool call that never returns keeps it `running`
+   * for ever, and the task's messages wait behind it. Before its limit, ask to be checked again when it is reached.
+   */
+  async function stopIfStalled(input: { run: RunSnapshot; now: Date; dismissedFalsePositive: boolean; stopStalledRun?: StopStalledRun }):
+    Promise<{ stopped: boolean; retryAt?: number }> {
+    const limits = deps.stalledTurnLimits ?? STALLED_TURN_LIMITS_OFF;
+    // A person or the recovery owner said this run's silence is not a fault: never stop it.
+    if (!input.stopStalledRun || !deps.reader.findRunProgress || input.dismissedFalsePositive) return { stopped: false };
+    const progress = await deps.reader.findRunProgress(input.run.companyId, input.run.id);
+    const dueAt = progress && (progress.stopCheckAt?.getTime() ?? stalledTurnDueAt(progress, limits));
+    if (!dueAt || limits.turnMs <= 0) return { stopped: false };
+    if (dueAt > input.now.getTime()) return { stopped: false, retryAt: dueAt };
+    return input.stopStalledRun({ companyId: input.run.companyId, runId: input.run.id, limits });
+  }
+
   async function inspectSilentActiveRun(input: {
     run: RunSnapshot;
     now: Date;
     dismissedFalsePositive: boolean;
     admission?: FoldSourceResolvedRunUseCaseInput["admission"];
+    stopStalledRun?: StopStalledRun;
   }): Promise<InspectOutcome> {
     const runningAgent = await deps.reader.findRunningAgent(input.run.companyId, input.run.agentId);
     if (!runningAgent || runningAgent.companyId !== input.run.companyId) return { kind: "skipped" };
@@ -373,12 +401,16 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
       return { kind: "skipped" };
     }
 
-    return existing ? { kind: "existing", evaluationIssueId: existing.id } : { kind: "skipped" };
+    const stall = await stopIfStalled({ run: input.run, now: input.now,
+      dismissedFalsePositive: input.dismissedFalsePositive, stopStalledRun: input.stopStalledRun });
+    const retryAt = stall.retryAt === undefined ? {} : { retryAt: stall.retryAt };
+    if (stall.stopped) return { kind: "stopped", ...retryAt };
+    return existing ? { kind: "existing", evaluationIssueId: existing.id, ...retryAt } : { kind: "skipped", ...retryAt };
   }
 
   return async function scanSilentActiveRuns(opts?: ScanSilentActiveRunsOptions): Promise<ScanSilentActiveRunsResult> {
     const now = opts?.now ?? new Date();
-    const suspicionBefore = new Date(now.getTime() - deps.suspicionThresholdMs);
+    const suspicionBefore = opts?.ignoreOutputSilence && opts.runId ? now : new Date(now.getTime() - deps.suspicionThresholdMs);
     const candidates = await deps.reader.findCandidateSilentRuns({
       companyId: opts?.companyId,
       runId: opts?.runId,
@@ -395,6 +427,7 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
       folded: 0,
       snoozed: 0,
       skipped: 0,
+      stopped: 0,
       evaluationIssueIds: [],
     };
 
@@ -410,10 +443,14 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
         dismissedFalsePositive: decisionState.dismissedFalsePositive,
         ...(opts?.controllerBootId
           ? { admission: { controllerBootId: opts.controllerBootId, quietMs: deps.suspicionThresholdMs } } : {}),
+        ...(opts?.stopStalledRun ? { stopStalledRun: opts.stopStalledRun } : {}),
       });
-      if (outcome.kind === "skipped" && outcome.retryAt !== undefined) opts?.onDeferredDeadline?.(outcome.retryAt);
+      if (outcome.kind !== "folded" && outcome.retryAt !== undefined) {
+        opts?.onDeferredDeadline?.(outcome.retryAt);
+      }
       if (outcome.kind === "existing") result.existing += 1;
       else if (outcome.kind === "folded") result.folded += 1;
+      else if (outcome.kind === "stopped") result.stopped += 1;
       else result.skipped += 1;
       if ("evaluationIssueId" in outcome && outcome.evaluationIssueId) {
         result.evaluationIssueIds.push(outcome.evaluationIssueId);

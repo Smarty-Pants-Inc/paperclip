@@ -36,6 +36,9 @@ repeating the failed step. A Retry never silently drops the agent's work:
   kept when the sandbox that holds it resumes; otherwise preparation restores
   the last committed save into a root on the new sandbox. Otherwise the Retry
   starts a fresh attempt as below.
+  A run that ended before it had that workspace, because the store or the
+  sandbox provider refused, changed nothing in it. Its Retry chooses the
+  workspace as a person's message does.
   A workspace choice still waiting for the task's next start also keeps that
   fresh attempt.
 - Otherwise the Retry continues in a fresh isolated attempt seeded from
@@ -143,6 +146,62 @@ preservation action does not discard the canonical Retry source. The same
 request resumes through normal admission and current repository access checks.
 Unknown execution, operator Stop, changed ownership and missing receipts keep
 the request held. Preservation alone does not authorize automatic replay.
+
+A person can stop a Pi run before any provider turn and write again while that
+run's files are still being saved. The comment route does not reopen a task
+whose workspace repair is unverified, so the message is saved behind the stopped
+run's no-replay hold. Once the save is verified and the stopped run's log is
+final, `savedStopMessageMayStart` decides whether the message may start a run.
+The recovery callback, admission and the release drain all ask it, under the
+task lock:
+
+- The message may start while the task is Todo, In progress or In review, or
+  while it is blocked only by that hold. Any newer block, and Done, Cancelled or
+  Backlog, keep the message saved.
+- Nobody reopens a chat for a new message, as the comment route reopens a task.
+  So when a person blocks a chat or moves it to Backlog, the saved messages wait,
+  and a message that the person writes after that step lets them go on: admission
+  reopens the chat with the run, and the oldest message starts first. A message
+  written before the step does not count.
+- The hold is the one the message's wait names, also under a Pause. It stays
+  locked until the decision commits. A message is matched to a hold by time only
+  when its wait names none.
+- Admission lifts the hold's block as its last step, together with the run it
+  queues. When a gate refuses (a daily limit, a budget, a paused agent, another
+  run of the task), the task keeps its block and the message stays saved. A gate
+  that blocks the task itself, for workspace settings that cannot run, replaces
+  the hold's block with its own, and the message then waits for a person.
+- Once the save is verified, the message's wait carries `awaitsStart`. The
+  periodic pass over resolved holds sends the message by that mark until it
+  starts, also when a gate has written its own reason into the wait. The first
+  refusal stays as the record. A later one that leaves the task as it was is
+  rolled back, so trying again adds no request, activity or comment.
+- The recovery callback makes the stopped run's log final once the save is
+  verified, whatever else refuses the message then. If that fails, admission asks
+  for the log again after each refusal for it, outside the task lock, and the next
+  pass starts the message. A failed repair pauses first, for 30 seconds up to ten
+  minutes, so the message can start that much later.
+- A saved conversation that cannot be verified is not such a refusal. The message
+  is handed back once, with one notice, and that stays also when the task did not
+  change. The owner's next message then starts it, in a new conversation.
+- The run carries the task version it was admitted at, and dispatch checks it
+  until the first turn. If dispatch hands the message back, the run records the
+  version it still owned, its own checkout included. The message starts again by
+  itself only while the task is still at that version. After any other change it
+  waits for new input from a person: their next message, a Retry, or a move that
+  starts a run of its own, which takes the message along.
+- A chat's turn moves the chat to In progress itself, before any checkout. Under
+  the same task lock it first asks whether the saved decision still holds. If a
+  person changed the chat since the claim, it writes nothing, and dispatch hands
+  the message back. Otherwise the run's decision moves to the version that the
+  turn's own step made, so no later check takes that step for a person's change.
+  That step also clears the text of the block it ends. A text left on an open chat
+  would make the next hold's block look like a person's, and nothing would lift it.
+- A newer message that already waits is such input, whether it was written before
+  or after the change. The older message then starts first, so a newer one never
+  overtakes it.
+
+The hold keeps refusing replay of the stopped work.
 
 Preparation can initialize an object run log before provider dispatch. A finalized
 log with zero bytes and the SHA-256 digest of empty content is compatible with
