@@ -66,7 +66,8 @@ function agentWrote(entry: Entry): SQL {
       'issue.work_product_updated')
     or (${entry.action} like 'issue.document%' and ${entry.action} <> 'issue.document_annotation_remapped')
     or (${entry.action} = 'issue.updated' and not coalesce(${entry.details} ? 'interactionId', false)
-      and ${entry.details} ?| array['title', 'description', 'assigneeUserId', 'assigneeAgentId']))`;
+      and (${entry.details} ?| array['title', 'description', 'assigneeUserId', 'assigneeAgentId']
+        or (not ${entry.details} ? '_previous' and ${entry.details} ->> 'status' = ${entry.details} ->> 'previousStatus'))))`;
 }
 
 /**
@@ -306,6 +307,8 @@ export async function decidedSince(
   const turns = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(issueComments, messages).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     or(isNull(heartbeatRuns.finishedAt), sinceMessage(heartbeatRuns.finishedAt)), hadMessage));
+  // A comment on a task in a channel, and what comes from the command line, keeps no run. There its time says that it belongs to the message.
+  const byTheseTurns = (runId: PgColumn, at: PgColumn) => or(inArray(runId, turns), and(isNull(runId), sinceMessage(at)));
   // The press is on record before the runner has it (activity), and an answer from elsewhere only as the runner's event.
   const prompt = sql`coalesce(${heartbeatRunEvents.payload} #> '{prpEvent,payload}', ${heartbeatRunEvents.payload})`;
   const declined = (of: SQL) => sql`(coalesce(${of} ->> 'requestKind', 'permission_approval') like '%approval' and ${of} ->> 'action' not like 'accept%')`;
@@ -388,7 +391,7 @@ export async function decidedSince(
     .innerJoin(issues, and(eq(issues.id, askedInWords.issueId), eq(issues.companyId, askedInWords.companyId)))
     .innerJoin(issueComments, messages)
     .where(and(eq(askedInWords.companyId, input.companyId), eq(askedInWords.authorAgentId, input.agentId), inArray(askedInWords.issueId, wroteOnTasks),
-      inArray(askedInWords.createdByRunId, turns), wroteOn(askedInWords.issueId, askedInWords.createdAt)))
+      byTheseTurns(askedInWords.createdByRunId, askedInWords.createdAt), wroteOn(askedInWords.issueId, askedInWords.createdAt)))
     .limit(1);
   if (replied) return `task ${replied.task ?? replied.id}`;
 
@@ -449,10 +452,10 @@ export async function decidedSince(
       and(eq(issues.createdByAgentId, input.agentId), or(sinceMessage(issues.createdAt), openForThem), answeredOn(issues.createdAt)),
       exists(db.select({ id: given.id }).from(given).where(and(eq(given.companyId, input.companyId), eq(given.entityType, "issue"),
         sql`${given.entityId} = ${issues.id}::text`, eq(given.agentId, input.agentId), agentWrote(given), answeredOn(given.createdAt),
-        or(inArray(given.runId, turns), openForThem)))),
+        or(byTheseTurns(given.runId, given.createdAt), openForThem)))),
       // Asked in a comment: whatever they do there answers it, not only another comment.
       exists(db.select({ id: askedThere.id }).from(askedThere).where(and(eq(askedThere.companyId, input.companyId), sql`${askedThere.issueId} = ${issues.id}`,
-        eq(askedThere.authorAgentId, input.agentId), inArray(askedThere.createdByRunId, turns), answeredOn(askedThere.createdAt)))),
+        eq(askedThere.authorAgentId, input.agentId), byTheseTurns(askedThere.createdByRunId, askedThere.createdAt), answeredOn(askedThere.createdAt)))),
       // Asked by a card, an approval or a decision that stands on it: their words count there wherever they put them, also as the
       // reason of a cancel or a pause, and also when the approval's link to the task was taken away afterwards.
       exists(db.select({ id: did.id }).from(did).where(and(eq(did.companyId, input.companyId), eq(did.entityType, "issue"),

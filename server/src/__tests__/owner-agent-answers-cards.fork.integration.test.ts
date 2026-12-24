@@ -59,6 +59,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { decisionRoutes } from "../routes/decisions.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -149,7 +150,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   let gateway: ReturnType<typeof createToolGatewayService> | null = null;
   const gatewayFor = (db: typeof ctx.db) => (gateway ??= createToolGatewayService(db,
     { ...gatewayOptions, toolActionSigningSecret: `row25-gateway-${randomUUID()}` }));
-  const mounts = [(db: typeof ctx.db) => supportSessionChanges(db), primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
+  // The channel routes stand before the task routes, as in the server: they take the comments of a task in a channel.
+  const mounts = [(db: typeof ctx.db) => supportSessionChanges(db), primaryConversationWriteGate, (db: typeof ctx.db) => headlessChannelsSchemasRoutes(db), issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
     (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db)), (db: typeof ctx.db) => issueTreeControlRoutes(db), (db: typeof ctx.db) => headlessQueuesEventsRoutes(db),
     (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: async () => null } as never)] as never[];
@@ -3405,7 +3407,35 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ...Object.fromEntries([["changes_requested", null], ["waived", null], ["approved", NO]].map(([decision, words]) =>
         [`a record's review: he decides ${decision}, and it is asked for again`, [null, async (w: World) => record(w, decision!, words!)]])),
     });
+    /** A task of P's in a channel where both may write. The server saves an agent's comment there without its run. */
+    const inChannel = async (w: World) => {
+      const [made] = await ctx.db.insert(channels).values({ companyId: w.companyId, path: "plans", visibility: "private" }).returning();
+      await ctx.db.insert(channelAccessMembers).values(([["user", w.P], ["agent", w.SP]] as const).map(([subjectType, subjectId]) =>
+        ({ companyId: w.companyId, channelId: made!.id, subjectType, subjectId })));
+      return task(w, { ...madeBy(w.P), channelId: made!.id, scope: "channel" });
+    };
+    /** SP asks in a comment, which is then on record without a run. */
+    const withoutRun = async (w: World, sp: Turn, issueId: string, how: Record<string, unknown> = {}) => {
+      await go(sp.actor, "post", `/issues/${issueId}/comments`, { body: ASK, ...how });
+      const kept = await ctx.db.select({ run: issueComments.createdByRunId, by: issueComments.authorAgentId }).from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(kept).toEqual([{ run: null, by: w.SP }]);
+    };
+    Object.assign(refused, {
+      "a comment of its on his task in a channel: he writes there": [inChannel, async (w: World, sp: Turn, issueId: string) => {
+        await withoutRun(w, sp, issueId); return write(w, issueId); }],
+      "a comment of its on his task in a channel: he cancels the task": [inChannel, async (w: World, sp: Turn, issueId: string) => {
+        await withoutRun(w, sp, issueId); return change(w, issueId, { status: "cancelled" }); }],
+      "a comment of its from the command line, on his own task: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
+        await withoutRun(w, sp, issueId, { idempotencyKey: randomUUID() }); return write(w, issueId); }],
+      "his own task, whose text it changes together with a label: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
+        await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK, labels: { topic: "cards" } }); return write(w, issueId); }],
+    });
     const goesOn: typeof refused = {
+      "his task in a channel, where it wrote nothing: he writes there": [inChannel, (w, _sp, issueId) => write(w, issueId)],
+      "a comment of its from an earlier turn, on his task in a channel: he writes there": [async w => {
+        const issueId = await inChannel(w); return before(w, async sp => { await withoutRun(w, sp, issueId); return issueId; }); }, (w, _sp, issueId) => write(w, issueId)],
+      "his task in a channel: he writes there, and only then it does": [inChannel, async (w, sp, issueId) => {
+        await write(w, issueId); return go(sp.actor, "post", `/issues/${issueId}/comments`, { body: ASK }); }],
       "nothing is asked": [null, async () => null],
       "a message in the chat: he votes for it": [null, async w => vote(w, { vote: "up" })],
       "a record's review that only another agent asked for: he sends it back": [null, async w => record(w, "changes_requested", NO, w.X, w.X)],
