@@ -212,7 +212,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const pack = await sealPack(join(root, "pack"), shared);
 
   const boxes = new Map<string, Box>();
-  let loseNextSave = false;
+  let loseNextSave = false, refuseSaves = false;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -228,6 +228,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
           loseNextSave = false;
           throw new Error("Boat signed download failed");
         }
+        if (refuseSaves && direction === "out" && file.kind === "directory") throw new Error("Boat signed download failed");
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -320,7 +321,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), finish: () => ask("finish"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -332,6 +333,16 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   return { db, companyId, issueId, startController,
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
+    /** From now on every download of a saved folder fails, or none does. */
+    refuseSaves: (on: boolean) => { refuseSaves = on; },
+    /** The conversations whose lines still lie in a box, also in a folder that was put aside. */
+    async inBoxes() {
+      const found = new Set<string>();
+      for (const box of boxes.values()) for (const path of await readdir(box.outside(HOME), { recursive: true }))
+        if (path.endsWith(".jsonl") && path.includes("pi-sessions")) for (const [id] of (await readFile(join(box.outside(HOME), path), "utf8")).matchAll(/[0-9a-f-]{36}/g)) found.add(id);
+      return found;
+    },
+    boxes: () => boxes.size,
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
     stopRunner: () => { for (const box of boxes.values()) box.halt(); },
     async loseBox() {

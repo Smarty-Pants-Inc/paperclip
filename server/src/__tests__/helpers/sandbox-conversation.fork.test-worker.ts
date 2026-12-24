@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { and, asc, eq } from "drizzle-orm";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { redactSensitiveText } from "../../redaction.js";
 import type { WarmNativeSessionCloseResult } from "../../services/native-runtime/native-session-executor.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
@@ -14,6 +14,8 @@ export type Controller = {
   say(words: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** The task is done, and what the board's route then does with its boxes. Answers what became of each lease. */
+  finish(): Promise<{ status: string; cleanupStatus: string | null }[]>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
 };
@@ -45,9 +47,9 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
   provider: (method: string, params: unknown) => Promise<unknown>): Promise<Controller> {
   const { companyId, agentId, issueId, owner, environmentId } = ids;
   const [{ heartbeatService }, { registerAssignedMcpGateway }, { createToolGatewayService }, { closeWarmNativeSessionsForEnvironment },
-    { registerLocalRuntimeApiServer }] = await Promise.all([
+    { registerLocalRuntimeApiServer }, { environmentRuntimeService }] = await Promise.all([
     import("../../services/heartbeat.js"), import("../../services/native-runtime/assigned-mcp-tools.js"), import("../../services/tool-gateway.js"),
-    import("../../services/native-runtime/native-session-executor.js"), import("../../runtime-api.js")]);
+    import("../../services/native-runtime/native-session-executor.js"), import("../../runtime-api.js"), import("../../services/environment-runtime.js")]);
   const api = createServer();
   registerLocalRuntimeApiServer(api);
   await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
@@ -56,10 +58,11 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
-  const heartbeat = heartbeatService(db, { pluginWorkerManager: { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
+  const options = { pluginWorkerManager: { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
     call: (_plugin: string, method: string, params: unknown) => provider(method, params).catch((error: Error) => {
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
-    }) } as unknown as PluginWorkerManager });
+    }) } as unknown as PluginWorkerManager };
+  const heartbeat = heartbeatService(db, options);
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
@@ -88,6 +91,13 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       return settled();
+    },
+    async finish() {
+      await db.update(issues).set({ status: "done", completedAt: new Date() }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      await environmentRuntimeService(db, options).destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_terminal_done" });
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      return db.select({ status: environmentLeases.status, cleanupStatus: environmentLeases.cleanupStatus }).from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId))).orderBy(asc(environmentLeases.acquiredAt));
     },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
   };

@@ -1,0 +1,100 @@
+// Fork: a box is not destroyed while it alone holds the last lines of a conversation that was replaced in it.
+import { and, asc, eq } from "drizzle-orm";
+import { afterEach, expect } from "vitest";
+import { environmentLeases } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { replacedSandboxUnsaved } from "../replaced-sandbox-cleanup.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../reusable-sandbox-kept-marker.js";
+import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
+
+describeEmbeddedPostgres("the box of a task that is done, after its conversation was replaced", () => {
+  let t: Awaited<ReturnType<typeof sandboxConversation>>;
+  afterEach(async () => { await t?.close(); });
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const succeeded = { status: "succeeded", errorCode: null }, saved = { closed: 1, busy: 0, failed: 0 };
+  type Server = Awaited<ReturnType<typeof t.startController>>;
+
+  async function firstTurn() {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    expect(await server.wake()).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    return server;
+  }
+  /** The provider refuses to resume the conversation, and the Retry opens another one in the same box. */
+  async function replaced(server: Server) {
+    await t.refuseNextResume();
+    expect(await server.say("Check May.")).toMatchObject({ status: "failed" });
+    expect(await server.retry()).toMatchObject(succeeded);
+    const threads = (await t.opens()).filter(({ event }) => event === "start").map(({ thread }) => thread);
+    expect(threads).toHaveLength(2);
+    return threads as [string, string];
+  }
+  const leases = () => t.db.select().from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, t.companyId), eq(environmentLeases.issueId, t.issueId))).orderBy(asc(environmentLeases.acquiredAt));
+  /** The other place that asks before a destroy: the box was replaced by another one, and nothing needs it any more. */
+  async function unsavedIfTheBoxWereReplaced() {
+    const lease = (await leases()).at(-1)!;
+    return replacedSandboxUnsaved(t.db, { ...lease, metadata: { ...lease.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } });
+  }
+
+  boxIt.each(["", ", also by a server that started since"])("is kept, stopped, when the old conversation's last turn was never saved%s", async restarted => {
+    let server = await firstTurn();
+    t.refuseSaves(true);
+    expect(await server.say("Check April.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject({ closed: 0, failed: 1 });
+    await server.kill();
+    server = await t.startController();
+    const [first, second] = await replaced(server);
+    t.refuseSaves(false);
+    expect(await server.say("Check June.")).toMatchObject(succeeded);
+    expect(await server.say("Check July.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    // April is known to the first conversation only, and its lines lie nowhere but in this box.
+    expect((await t.turns()).map(({ thread, before }) => [thread === first ? 1 : 2, before])).toEqual([[1, 0], [1, 1], [2, 0], [2, 1], [2, 2]]);
+    if (restarted) {
+      await server.kill();
+      server = await t.startController();
+    }
+    expect(await unsavedIfTheBoxWereReplaced()).toBe(true);
+    await server.finish();
+    expect(t.boxes()).toBe(1);
+    const left = await t.inBoxes();
+    expect([first, second].map(thread => left.has(thread))).toEqual([true, true]);
+    expect((await leases()).filter(({ metadata }) => (metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "stopped")).not.toEqual([]);
+    // It stays kept, whoever asks next.
+    await server.finish();
+    expect(t.boxes()).toBe(1);
+  }, 300_000);
+
+  boxIt("goes when the old conversation was saved after its last turn", async () => {
+    const server = await firstTurn();
+    expect(await server.say("Check April.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    await replaced(server);
+    expect(await server.say("Check June.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    expect(await unsavedIfTheBoxWereReplaced()).toBe(false);
+    await server.finish();
+    expect(t.boxes()).toBe(0);
+  }, 300_000);
+
+  boxIt("goes when there was only one conversation, and all of it is saved", async () => {
+    const server = await firstTurn();
+    expect(await server.say("Check April.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    await server.finish();
+    expect(t.boxes()).toBe(0);
+  }, 300_000);
+
+  boxIt("is kept, stopped, when its one conversation is not saved", async () => {
+    const server = await firstTurn();
+    t.refuseSaves(true);
+    expect(await server.say("Check April.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject({ closed: 0, failed: 1 });
+    await server.finish();
+    expect(t.boxes()).toBe(1);
+  }, 300_000);
+});
