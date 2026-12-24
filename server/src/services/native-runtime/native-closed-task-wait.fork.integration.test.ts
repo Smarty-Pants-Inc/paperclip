@@ -99,13 +99,13 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
     const second = (await t.runs())[1]!;
     const claim = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id)))[0]!;
     expect((await claim()).failureDetail, "it waits for the other server").toMatchObject({ waitingForOwner: { runId: first!.id } });
+    // Its next look isn't due before the case asks for it: the task changes while the run still waits.
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() + 300_000) }).where(eq(nativeRunFinalizations.runId, second.id));
     await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!.failureDetail,
       { timeout: 30_000, interval: 250 }).toMatchObject({ warmSessionClosed: {} });
     // Its preparation reached the comparison of settings (heartbeat/workspaces.ts), not a command of the project.
     await t.db.insert(workspaceOperations).values({ companyId: t.companyId, heartbeatRunId: second.id, phase: "workspace_config_freshness",
       status: "succeeded", finishedAt: new Date() });
-    // Its next look isn't due before the case asks for it: the task changes while the run still waits.
-    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() + 300_000) }).where(eq(nativeRunFinalizations.runId, second.id));
     return { second, claim };
   }
 
