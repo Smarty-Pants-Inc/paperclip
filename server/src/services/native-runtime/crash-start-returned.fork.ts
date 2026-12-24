@@ -184,6 +184,9 @@ export async function returnOthersInputOfStoppedFall(db: Db, scope: { id: string
     settled: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
   if (!run || run.settled || !await runFellOpeningConversation(db, { companyId, runId: scope.id })) return;
+  // The task has another agent now: that one reads the messages in the task, and nothing goes back to this one.
+  const [task] = await db.select({ agentId: issues.assigneeAgentId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  if (task?.agentId !== run.agentId) return;
   const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
     eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
   const owed: UnreadMessage[] = [];
@@ -207,6 +210,19 @@ export function waitsAfterStoppedStart(wake: Pick<Wake, "payload">): boolean {
 }
 
 const decidedTaskFields = { id: issues.id, companyId: issues.companyId, status: issues.status, blockedTransitionAt: issues.blockedTransitionAt };
+/** Whether a message starts now that waited for a start which a person's Stop then ended, also one that came back with that Stop. The Stop is the
+ * word of the person who pressed it: it does not start again what a person had set aside before, and gives nothing back to an agent that does not
+ * have the task any more. The message stays saved, and starts when the task goes on. `runId` is the run whose start was owed. */
+export async function mayStartAfterStoppedStart(db: Pick<Db, "select">, scope: { companyId: string; issueId: string; runId: unknown }, wake: { id: string }): Promise<boolean> {
+  const { companyId, issueId, runId } = scope;
+  if (typeof runId !== "string" || !isUuidLike(runId)) return true;
+  const [found] = await db.select({ task: decidedTaskFields, assignee: issues.assigneeAgentId, agentId: heartbeatRuns.agentId, run: { startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt } })
+    .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  if (!found) return true;
+  const [said] = await db.select({ at: saidAt }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+  return found.assignee === found.agentId && !await personDecidedSince(db, found.task, found.run, said ? new Date(said.at) : new Date(0));
+}
+
 /** Whether a person set the task aside while that start opened, after `at`. What was said before that does not start by itself. */
 async function personDecidedSince(db: Pick<Db, "select">, task: Parameters<typeof personBlockedTaskDuringRun>[1], run: Parameters<typeof personBlockedTaskDuringRun>[2], at: Date): Promise<boolean> {
   return task.status === "backlog" || !(task.blockedTransitionAt && at > task.blockedTransitionAt) && await personBlockedTaskDuringRun(db, task, run);

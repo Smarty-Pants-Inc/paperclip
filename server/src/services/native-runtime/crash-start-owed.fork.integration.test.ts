@@ -669,6 +669,34 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
   }, 300_000);
 
+  // A Stop is the word of the person who pressed it. It does not start again what another person had set aside or given to another agent.
+  realProcessIt.each((["backlog", "blocked", "handed over"] as const).flatMap(to => ([["carried", "during the wait"], ["carried", "while the run falls"], ["waited", "during the wait"]] as const)
+    .map(([what, when]) => [to, what, when] as const)))("a person had set the task to %s when somebody else stops the server's start: nothing starts (the messages were %s, Stop %s)", async (to, what, when) => {
+    const t = await task("exit", what === "carried" ? "opening-two" : "opening"), stopper = await t.person();
+    if (what === "waited") await t.write(ORANGE, await t.person());
+    const read = async () => { const [row] = await t.db.select().from(issues).where(eq(issues.id, t.issueId)); return { status: row!.status, version: row!.statusVersion, agent: row!.assigneeAgentId }; };
+    if (to === "handed over") {
+      const [other] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Other", role: "engineer", status: "paused", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+      await t.db.update(issues).set({ assigneeAgentId: other!.id }).where(eq(issues.id, t.issueId));
+    } else await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: to, ...(to === "blocked"
+      ? { unblockDescriptor: { owner: { userId: t.owner }, action: "Wait for the April report." } } : {}) } as never);
+    const asSet = await read();
+    if (when === "during the wait") await pressStop(t, t.crashed.id, stopper);
+    else await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+      personStop: { requestedAt: new Date().toISOString(), userId: stopper } })}::jsonb` }).where(eq(heartbeatRuns.id, t.crashed.id));
+    await writeFile(t.mode, "ok");
+    await t.passes(true, 5);
+    expect({ now: await read(), runs: (await t.runs()).map(run => run.errorCode ?? run.status) }).toEqual({ now: asSet, runs: ["succeeded", "native_provider_process_crashed"] });
+    // What the fallen run carried for a task that a person blocked while it fell is not queued again: it stays in the task, for the board's Retry.
+    if (to === "handed over" || to === "blocked" && when === "while the run falls") return;
+    // Both are still saved, and are answered as soon as a person sets the task going again.
+    expect((await t.waiting()).length).toBe(2);
+    await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "todo" } as never);
+    await t.passes(true, 5);
+    await answered(t, 1, 2);
+    expect((await t.took()).slice(2), "a run for each of them").toEqual([[1], [2]]);
+  }, 300_000);
+
   realProcessIt.each(["message", "answer to a card"])("the files of the fallen run are saved already, and another person's Stop ends the wait: the %s that waited is answered", async what => {
     const t = await task("exit", "opening"), second = await t.person();
     if (what === "message") await t.write(ORANGE); else await t.answerCard(ORANGE, t.owner, card => `interaction:${card}:answered`);
