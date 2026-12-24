@@ -3,10 +3,12 @@
 // before it chooses its box, and goes on in the same conversation. Before, it got a new box while the stop was open, could not open
 // the conversation there (backup_without_reusable_lease), and the task went on in a new one. Real queue, worker, PostgreSQL,
 // executor and Runner. Only the provider and the model are stand-ins.
+// The next start may be on another server, a process of its own. That one has no files of the failed start, whose Runner had signed in,
+// and that start wrote no session record of its own. It goes on from the run that saved the conversation.
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, ne, sql, TransactionRollbackError } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agents, companies, environmentLeases, environments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentTaskSessions, companies, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -15,7 +17,9 @@ import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
+import { writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { findNativeSessionRunBefore } from "./native-session-resume.js";
 
 const WORDS = "Check April too.", STOP = "environmentStopLease";
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -98,6 +102,7 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       await t.drain();
     }
   }
+  const server = async (which: string) => (which === "this server" ? t.heartbeat.wakeup : (await t.otherServer()).wakeup) as Task["heartbeat"]["wakeup"];
   async function expectSameConversation(first: Awaited<ReturnType<Task["runs"]>>[number]) {
     const runs = await t.runs(), seen = JSON.stringify(runs.map(run => [run.status, run.errorCode, run.error]));
     expect.soft(runs, "at the first try").toHaveLength(3);
@@ -107,16 +112,16 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
   }
 
-  boxIt("asks for that stop itself, and nothing else, and goes on in the same conversation", async () => {
-    const wakeup = t.heartbeat.wakeup, { first, asked } = await fallen(async () => await started() ? "yes" : "no");
+  boxIt.each(["this server", "another server"])("asks for that stop itself, and nothing else, and goes on in the same conversation: on %s", async which => {
+    const wakeup = await server(which), { first, asked } = await fallen(async () => await started() ? "yes" : "no");
     await minutes(answered, wakeup);
     await expectSameConversation(first);
     expect([...new Set(asked)], "never to remove the box, and nobody works in it").toEqual([STOP]);
   }, 280_000);
 
-  boxIt.each(["says no", "never answers"] as const)(
-    "changes nothing in the open stop when the provider %s, and the message is heard all the same", async how => {
-    const wakeup = t.heartbeat.wakeup, { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
+  boxIt.each((["says no", "never answers"] as const).flatMap(how => ["this server", "another server"].map(which => [how, which] as const)))(
+    "changes nothing in the open stop when the provider %s, and the message is heard all the same: on %s", async (how, which) => {
+    const wakeup = await server(which), { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
     const order = async () => {
       const { status, leasePolicy, cleanupStatus, providerLeaseId, heartbeatRunId, metadata } = await owing();
       const { pendingCleanupAttemptId: _id, pendingCleanupController: _who, pendingCleanupLeaseExpiresAtMs: _until, ...rest } = metadata!;
@@ -132,8 +137,8 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(asked).not.toContain("environmentDestroyLease");
   }, 280_000);
 
-  boxIt("waits while a server still has that box, and doesn't ask a second time", async () => {
-    const wakeup = t.heartbeat.wakeup;
+  boxIt.each(["this server", "another server"])("waits while a server still has that box, and doesn't ask a second time: on %s", async which => {
+    const wakeup = await server(which);
     const waiting = new Set<() => void>(), end = () => { for (const go of waiting) go(); waiting.clear(); };
     // The clean-up of this server asks, and the provider lets it wait until the next start has looked again and again.
     const looks = new Set<string>();
@@ -155,6 +160,48 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     await sweep;
     await expectSameConversation(first);
     expect(events.slice(events.indexOf("looked")), "one answer, and the new box only after it").toEqual(["looked", "yes", "new box"]);
+  }, 280_000);
+
+  boxIt("goes back only over starts in which no turn began, and only for the start that its own hold delivered", async () => {
+    const { first } = await fallen(async () => await started() ? "yes" : "no");
+    await minutes(answered, t.heartbeat.wakeup);
+    const [, fell, next] = await t.runs(), session = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, normalizedSessionId: first.nativeSessionId! };
+    // As it stood when the third start began.
+    await t.db.update(agentTaskSessions).set({ lastRunId: fell!.id }).where(eq(agentTaskSessions.companyId, t.companyId));
+    const seen = async (change: (db: typeof t.db) => Promise<unknown>, currentRunId = next!.id) => {
+      let id: string | null | undefined;
+      await t.db.transaction(async tx => {
+        const db = tx as unknown as typeof t.db;
+        await change(db);
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fell!.id));
+        id = (await writerBeforeFallenOpening(db, { ...session, currentRunId }, run as unknown as Parameters<typeof writerBeforeFallenOpening>[2], skipped =>
+          findNativeSessionRunBefore(db, { ...session, currentRunId, beforeCreatedAt: next!.createdAt, includeProgressBarrier: true }, skipped)))?.id ?? null;
+        tx.rollback();
+      }).catch(error => { if (!(error instanceof TransactionRollbackError)) throw error; });
+      return id;
+    };
+    const run = (values: object) => (db: typeof t.db) => db.update(heartbeatRuns).set(values).where(eq(heartbeatRuns.id, fell!.id));
+    const finalization = (values: object) => (db: typeof t.db) => db.update(nativeRunFinalizations).set(values).where(eq(nativeRunFinalizations.runId, fell!.id));
+    expect(await seen(async () => undefined), "the run that saved the conversation").toBe(first.id);
+    expect(await seen(async () => undefined, first.id), "a start that no hold delivered").toBeNull();
+    // Another start before it that fell for another reason.
+    const before = (began: boolean) => async (db: typeof t.db) => {
+      const id = randomUUID(), [end] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fell!.id));
+      await db.insert(heartbeatRuns).values({ ...fell!, id, errorCode: "runner_ingress_startup_failed", createdAt: new Date(fell!.createdAt.getTime() - 1),
+        resultJson: { ...fell!.resultJson, firstTurnDispatchCommitted: began } });
+      await db.insert(nativeRunFinalizations).values({ ...end!, runId: id });
+    };
+    expect(await seen(before(false)), "two failed starts in a row").toBe(first.id);
+    expect(await seen(before(true)), "a turn was sent in the one before").toBeNull();
+    for (const [what, change] of Object.entries({
+      "a turn was sent": run({ resultJson: { ...fell!.resultJson, firstTurnDispatchCommitted: true } }),
+      "a turn began": db => db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: fell!.id, agentId: t.agentId, seq: 100_000, eventType: "turn.started" }),
+      "a tool was called": db => db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: fell!.id, agentId: t.agentId, seq: 100_000, eventType: "tool.call.started" }),
+      "it kept a session of its own": run({ sessionIdAfter: "talk-2" }),
+      "it still runs": run({ status: "running" }),
+      "a server still ends it": finalization({ leaseOwner: "another server" }),
+      "its end is tried again": finalization({ phase: "retryable_failure" }),
+    } satisfies Record<string, (db: typeof t.db) => Promise<unknown>>)) expect(await seen(change), what).toBeNull();
   }, 280_000);
 
   boxIt("looks only at the box of its own task, and only for a stop", async () => {
