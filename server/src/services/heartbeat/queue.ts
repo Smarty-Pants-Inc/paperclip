@@ -807,7 +807,7 @@ const nativeStatusWakeDeliverUpdateStatement = preparedStatement<any, HeartbeatT
       error: sql`${sql.placeholder("error")}`,
       updatedAt: sql`${columnPlaceholder("updatedAt", agentWakeupRequests.updatedAt)}`,
     })
-    .where(eq(agentWakeupRequests.id, sql.placeholder("id")))
+    .where(and(eq(agentWakeupRequests.id, sql.placeholder("id")), isNull(agentWakeupRequests.runId)))
     .prepare("heartbeat_native_status_wake_deliver_update"),
 );
 
@@ -8889,6 +8889,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const finalError = delivered?.error ?? null;
         await db.transaction(async tx => {
           await notifyChatRunMilestones(tx, { companyId: candidate.companyId, issueId: issueId ?? undefined });
+          // Fork: a held run's continuation that started meanwhile can have settled this wake already.
           if (supportsPreparedStatements(tx)) {
             await nativeStatusWakeDeliverUpdateStatement(tx).execute({
               id: candidate.id,
@@ -8908,7 +8909,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 error: finalError,
                 updatedAt: deliverNow,
               })
-              .where(eq(agentWakeupRequests.id, candidate.id));
+              .where(and(eq(agentWakeupRequests.id, candidate.id), isNull(agentWakeupRequests.runId)));
           }
         });
 
