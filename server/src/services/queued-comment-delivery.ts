@@ -486,7 +486,7 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
  * run in the same chat and session after it took the message. That reply
  * answers the run's opening, and nothing is steered into a report run that
- * took a message (queued-comment-board-postgres.ts waitsForCarriedOpening).
+ * took a message (queued-comment-board-postgres.ts heldFromRun).
  * A progress note (report_progress) and a failed run's result summary are
  * never an answer (conversation-owed-input.ts). A report run that fails, or
  * ends with its final reply refused (a superseded report saves none), leaves
