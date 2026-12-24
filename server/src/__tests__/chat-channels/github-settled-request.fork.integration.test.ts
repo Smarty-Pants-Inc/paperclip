@@ -162,14 +162,14 @@ describe.each(MODES)("a settled GitHub request on a real server process: $databa
   }
 
   /** One accepted request, acknowledged and waiting for its result. */
-  async function request(name: string, where = pull): Promise<Request> {
+  async function request(name: string, where = pull, providerMessageId?: string): Promise<Request> {
     const { issueId, conversationId } = where;
     const deliveryId = randomUUID(), commentId = randomUUID(), actionId = randomUUID(), createdAt = new Date();
     await db.insert(chatDeliveries).values({ id: deliveryId, companyId, endpointId, conversationId, principalId,
       providerEventId: deliveryId, deduplicationKey: deliveryId, eventKind: "message", state: "processed", normalizedEvent: {}, createdAt });
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: sponsor, body: name });
     await db.insert(chatMessageLinks).values({ companyId, endpointId, conversationId, deliveryId, commentId,
-      providerMessageId: commentId, direction: "inbound" });
+      providerMessageId: providerMessageId ?? commentId, direction: "inbound" });
     await db.insert(chatActions).values({ id: actionId, companyId, endpointId, deliveryId, conversationId, principalId,
       kind: "github_response_comment", providerActionId: `github_response:${deliveryId}`, status: "processed",
       payload: { agentId, botExternalId: "111" },
@@ -370,4 +370,39 @@ describe.each(MODES)("a settled GitHub request on a real server process: $databa
     ]);
     expect(github.unexpected).toEqual([]);
   }, 600_000);
+
+  it.each(["overtaken", "already answered"])("stages removal of the eyes receipt once when the settled request is %s", async why => {
+    const where = { issueId: randomUUID(), conversationId: randomUUID() };
+    const threadId = `github:synthetic/repository:${why === "overtaken" ? 418 : 419}`, messageId = "41801";
+    await conversation(where, threadId);
+    const first = await request("first", where, messageId);
+    // A status notice settled this delivery but its eyes reaction is still there. Check the durable
+    // removal order, not the reaction worker's later decision about the original runtime.
+    const { deliveryId, conversationId } = first;
+    const runtimeContext = { generation: 1, credentialFingerprint: "original" };
+    const githubReceipt = { botUserId: "111", reactionId: "7001" };
+    await db.update(chatDeliveries).set({ normalizedEvent: { acknowledgement: { receiptReactionSupported: true }, runtimeContext } })
+      .where(eq(chatDeliveries.id, deliveryId));
+    await db.insert(chatActions).values({ companyId, endpointId, deliveryId, conversationId, kind: "receipt_reaction",
+      providerActionId: `receipt_reaction:${deliveryId}`, status: "processed", result: { githubReceipt },
+      payload: { version: 1, operation: "add", reaction: "eyes", threadId, messageId,
+        runtimeGeneration: runtimeContext.generation, credentialFingerprint: runtimeContext.credentialFingerprint } });
+    const versionAt = (await resultOf(first.actionId)).result!.versionAt;
+    await db.update(chatActions).set({ result: { final: true, statusNotice: true, versionAt } })
+      .where(eq(chatActions.id, first.actionId));
+    if (why === "overtaken") await request("newer", where);
+    const later = await run(first, "running");
+    if (why === "already answered") await db.insert(chatActions).values({ companyId, endpointId, conversationId, deliveryId,
+      kind: "github_review_publication", providerActionId: `github_publication:${later}`, status: "processed",
+      payload: { operation: "comment", session: { companyId, agentId, issueId: first.issueId, runId: later } },
+      result: { id: "900001", url: "https://github.com/synthetic/repository/pull/419#issuecomment-" + "900001" } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() }).where(eq(heartbeatRuns.id, later));
+    await sweep(first);
+    await expect.poll(async () => (await resultOf(first.actionId)).result?.revisitParkedAt, { timeout: 90_000 }).toEqual(expect.any(String));
+    await sweep(first);
+    await laterSweep();
+    const actions = await db.select().from(chatActions).where(eq(chatActions.deliveryId, deliveryId));
+    expect(actions.filter(action => action.kind === "receipt_reaction" && action.payload.operation === "remove"))
+      .toMatchObject([{ providerActionId: `receipt_reaction_remove:${deliveryId}`, payload: { reaction: "eyes", threadId, messageId, githubReceipt } }]);
+  }, 240_000);
 });
