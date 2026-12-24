@@ -1,4 +1,5 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
+import { wakeOfNoUnknownAnswer } from "../answer-delivery-states.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -567,7 +568,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
     .where(and(
       shape[0] === "c" ? eq(agentWakeupRequests.companyId, sql.placeholder("companyId")) : undefined,
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
-      sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+      sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, wakeOfNoUnknownAnswer,
       isNull(issues.executionRunId),
       sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
       or(
@@ -3745,7 +3746,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
             .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
               scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-              sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+              sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, wakeOfNoUnknownAnswer,
               isNull(issues.executionRunId),
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
               or(and(
@@ -3883,7 +3884,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
     if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) return null;
     // A later request hint is not permission to overtake an earlier person.
-    const saved = await db.select().from(agentWakeupRequests).where(and(
+    const saved = await db.select().from(agentWakeupRequests).where(and(wakeOfNoUnknownAnswer,
       eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
       eq(agentWakeupRequests.requestedByActorType, "user"),
