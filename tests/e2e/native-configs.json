@@ -79,6 +79,10 @@
       "server": "authenticated",
       "port": 3105,
       "reason": "needs an authenticated-mode server; start-e2e-server.ts only writes local_trusted"
+    },
+    {
+      "config": "playwright-invite-role-copy.fork.config.ts",
+      "mode": "strict"
     }
   ]
 }
