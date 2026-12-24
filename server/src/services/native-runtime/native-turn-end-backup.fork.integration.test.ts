@@ -13,7 +13,7 @@ import { activityLog, companies, completionContracts, environmentLeases, environ
   nativeRunFinalizations } from "@paperclipai/db";
 import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, waitForCondition } from "../../__tests__/helpers/native-restart.js";
-import { ingress, installProvider, sandbox, unseal } from "../../__tests__/helpers/warm-pi-box.js";
+import { ingress, installProvider, sandbox, unseal } from "../../__tests__/helpers/warm-pi-sandbox.fork.js";
 import { getStorageService } from "../../storage/index.js";
 import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";

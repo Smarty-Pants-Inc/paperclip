@@ -9,6 +9,7 @@ import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, RUN_END_CLOCK_DIFFERENCE, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
@@ -48,7 +49,8 @@ async function manualPauseStoppedBeforeProviderWork(tx: Pick<Db, "select">, run:
 
 /** Settle passive receipts on delivery proof, independently of the run outcome. */
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
-  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  issue: typeof issues.$inferSelect, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">
+    & { contextSnapshot: { conversationSessionGeneration?: unknown } | null }) {
   const person = issue.conversationUserId ?? run.responsibleUserId;
   if (issue.assigneeAgentId !== run.agentId || issue.executionRunId && issue.executionRunId !== run.id ||
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
@@ -334,12 +336,23 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       // With routed Stops, the task's queued wakes come before the run (THE RULE's order).
       await lockQueuedStopWakes(tx, { companyId: scope.companyId, agentId: owner.agentId, issueId: issue.id });
     }
-    const [row] = await tx.select({ run: heartbeatRuns, config: agents.adapterConfig }).from(heartbeatRuns)
+    // Most ended runs owe nothing here, so lock the run with the few columns that
+    // decide it and read the whole row, under the same lock, only for a failed or cancelled one.
+    const [locked] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, run: {
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["conversationSessionGeneration"]),
+    }, config: agents.adapterConfig }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
       .for("update", { of: heartbeatRuns });
-    if (!row || row.config.provider !== "pi_rpc") return;
-    if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
+    if (!locked || locked.config.provider !== "pi_rpc") return;
+    if (locked.finishedAt) await settlePassiveInput(tx, issue, locked.run);
+    // A pause stop is a cancelled run (isGovernancePauseStop), so no other status reaches the checks below.
+    if (locked.status !== "failed" && locked.status !== "cancelled") return;
+    const [row] = await tx.select({ run: heartbeatRuns }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+    if (!row) return;
     const result = parseObject(row.run.resultJson);
     const stop = parseObject(result.personStop);
     // A manual Pause may already have cancelled a turn while its owner's Stop was settling.

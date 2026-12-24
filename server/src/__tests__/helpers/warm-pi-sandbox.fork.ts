@@ -6,13 +6,14 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "../../services/native-runtime/off-loop-file-work.js";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
+import { PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { createRunnerTestTlsTunnel } from "./docker-command-runner.js";
 import { fakeCodexAppServer } from "./native-restart.js";
 
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+// Fork. A local stand-in for a sandbox with a warm Pi session: the real Runner daemon, reached over TLS.
+export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // The Runner speaks the app-server protocol to the Pi facade. Only that external process is a fixture.
 export async function installProvider(pack: string, workspace: string, history: string, mapped: boolean, turnOption: string) {
@@ -62,6 +63,14 @@ export async function unseal(root: string) {
   for (const item of await readdir(root, { recursive: true, withFileTypes: true })) {
     if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
   }
+}
+
+export async function treeBytes(root: string) {
+  let bytes = 0;
+  for (const file of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (file.isFile()) bytes += (await stat(join(file.parentPath, file.name))).size;
+  }
+  return bytes;
 }
 
 export function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boolean, gone: () => boolean,

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { pinned } from "../prepared-pins.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
@@ -49,6 +50,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
+import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -816,7 +818,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
     const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
       ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
-      : issues.id;
+      // Fork: a check of two to five issues by id is one text for each number of them, and holds a pinned slot for each.
+      : scope.companyId && scope.issueIds && scope.issueIds.length <= 5 && !scope.createdAfter && !scope.changed && !cursor
+        ? sql<string>`${pinned("assigned-work.issue-list")} ${issues.id}`
+        : issues.id;
     return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,
@@ -1277,6 +1282,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     | "returnOwnerAgentId" | "resolutionNote" | "nextAction" | "wakePolicy" | "monitorPolicy">;
 
   type Claimed = { kind: "claimed"; nextCheckAt: Date; activityId: string; publications: ActivityPublication[];
+    issue: IssueRow; source: AssignedWorkFacts["latestRun"];
     verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>; reason: ViolationReason;
     restoredTo: "todo" | "in_progress" | "in_review" | null; restoredStatusVersion: number | null;
     blockedTransitionAt: Date | null; originalUpdatedAt: Date; unblockDescriptor: IssueRow["unblockDescriptor"];
@@ -1323,7 +1329,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const attempts = await taskAutomaticAttempts(tx as unknown as Db, issue.companyId, issue.id, at);
       const recent = attempts.continuations;
       const allowance = continuationAllowance(attempts.started, at, attempts.all);
-      if (!allowance.allowed) return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
+      if (!allowance.allowed) {
+        // A cap can predate this process. Only a full band of actual refusals is owed a handoff.
+        if (allowance.capped) await relayContinuationRefusal(tx as unknown as Db, current, fresh.latestRun, true);
+        return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
+      }
       let restoredTo: Claimed["restoredTo"] = null;
       let restoredStatusVersion: number | null = null;
       let resolvedHold: ResolvedHoldSnapshot | null = null;
@@ -1371,6 +1381,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       }, publications);
       const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
       return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
+        issue: current, source: fresh.latestRun,
         restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
         unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
         nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };
@@ -1405,7 +1416,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   /** Put back a block lifted for a continuation that admission refused, when
    * nothing changed the task since: same status version, nothing pending. */
   async function revertRestoredBlock(issue: IssueRow, claimed: Claimed) {
-    await db.transaction(async tx => {
+    const reverted = await db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion) return;
@@ -1421,12 +1432,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // blockedTransitionAt was null so the 7-day stale window never resets), its
       // updatedAt, its declared unblock action, that its owner was told, and any
       // continuedBySweep recovery hold resolved for the refused claim.
-      await tx.update(issues).set({
+      const [restored] = await tx.update(issues).set({
         blockedTransitionAt: claimed.blockedTransitionAt ?? claimed.originalUpdatedAt,
         updatedAt: claimed.originalUpdatedAt,
         unblockDescriptor: claimed.unblockDescriptor,
         blockedOwnerNotifiedAt: claimed.blockedOwnerNotifiedAt,
-      }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+      }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+        .returning({ statusVersion: issues.statusVersion });
       if (claimed.resolvedHold) {
         const hold = claimed.resolvedHold;
         await tx.update(issueRecoveryActions).set({
@@ -1449,19 +1461,34 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           eq(issueRecoveryActions.resolutionNote, STRANDED_TRANSIENT_CONTINUED_OUTCOME),
         ));
       }
+      return restored;
     });
+    // The sweep can put back a block with no hold to notify anyone. Only our
+    // own committed revert advances the version used to check this refusal.
+    if (reverted) claimed.issue.statusVersion = reverted.statusVersion;
   }
 
   /** The claim's activity entry says what happened only once the wake was
    * admitted or refused; it is published then, never before. A refused
    * continuation stays a violation and is tried again under the same cap. */
-  async function settleContinuationActivity(claimed: { activityId: string; publications: ActivityPublication[] },
+  async function settleContinuationActivity(claimed: Claimed,
     reason: ViolationReason, outcome: "queued" | "not_started" | "restored_to_review", extra: Record<string, string> = {}) {
     const update = outcome === "queued" ? { outcome, message: continuationActivityMessage(reason), ...extra }
       : outcome === "restored_to_review" ? { outcome, message: CONTINUATION_REVIEW_MESSAGE }
         : { outcome, message: CONTINUATION_REFUSED_MESSAGE, ...extra };
-    await db.update(activityLog).set({ details: sql`coalesce(${activityLog.details}, '{}'::jsonb) || ${JSON.stringify(update)}::jsonb` })
+    const settle = (tx: Db, details: typeof update & { refusalEpisode?: string }) => tx.update(activityLog)
+      .set({ details: sql`coalesce(${activityLog.details}, '{}'::jsonb) || ${JSON.stringify(details)}::jsonb` })
       .where(eq(activityLog.id, claimed.activityId));
+    // Only an actual admission refusal carries the state key, never a backoff or a saved-work wait.
+    if (outcome === "not_started" && extra.stateKey) {
+      const { issue, source } = claimed;
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
+          eq(issues.id, issue.id))).for("update");
+        await settle(tx as unknown as Db, { ...update, refusalEpisode: refusalEpisode(issue, source) });
+        await relayContinuationRefusal(tx as unknown as Db, issue, source);
+      });
+    } else await settle(db, update);
     for (const publication of claimed.publications) {
       const details = json(publication.payload.details);
       publishActivity({ companyId: publication.companyId, pluginEvent: publication.pluginEvent,
