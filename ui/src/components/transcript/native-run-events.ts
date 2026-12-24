@@ -8,6 +8,7 @@ import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing
 import { canonicalRunnerItemId as normalizedItemId, canonicalRunnerToolResult, canonicalRunnerItemText, canonicalRunnerEventId, canonicalRunnerContentVersion, canonicalRunnerChannel, suppressStructuredFinalDelta, structuredResultSummary } from "@/adapters/paperclip-runner/canonical-runner-items";
 import { workspaceChangeEntry } from "@/adapters/paperclip-runner/workspace-change-entry";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
+import { classifyTurnOutcome, lastToolName, type TurnOutcome, type TurnOutcomeEvent } from "@/lib/asked-turn";
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -799,6 +800,46 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
   return connection ?? (requests.size ? "Waiting for you" : label);
 }
 
+/**
+ * Classifies the native run's ending from its durable event stream using the
+ * shared asked-turn helper (the same helper task-protocol-surfaces reads).
+ */
+export function nativeRunTurnOutcome(events: readonly HeartbeatRunEvent[]): TurnOutcome {
+  const ordered = [...events].sort((a, b) => a.seq - b.seq);
+  const outcomeEvents: TurnOutcomeEvent[] = ordered.map((event) => ({
+    eventType: event.eventType,
+    seq: event.seq,
+    payload: event.payload,
+  }));
+  let turnEventType: string | null = null;
+  let turnError: unknown = null;
+  let terminalRunSucceeded = false;
+  for (const event of ordered) {
+    const envelope = record(event.payload?.prpEvent);
+    const payload = record(envelope?.payload);
+    if (event.eventType === "run.result.accepted") {
+      terminalRunSucceeded = true;
+      continue;
+    }
+    if (event.eventType === "turn.completed" || event.eventType === "turn.failed"
+      || event.eventType === "turn.cancelled" || event.eventType === "turn.interrupted") {
+      turnEventType = event.eventType;
+      turnError = payload?.error ?? null;
+      continue;
+    }
+    if (event.eventType === "run.terminal" && payload) {
+      if (payload.runTerminalState === "succeeded" || payload.turnTerminalState === "completed") terminalRunSucceeded = true;
+    }
+  }
+  return classifyTurnOutcome({
+    turnEventType,
+    turnError,
+    runSucceeded: terminalRunSucceeded,
+    events: outcomeEvents,
+    lastTool: lastToolName(outcomeEvents),
+  });
+}
+
 export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   // A subagent's spawning call also arrives as a tool lifecycle on some
@@ -1021,6 +1062,12 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (!payload) continue;
     const ts = timestamp(event, envelope);
     const contentVersion = canonicalRunnerContentVersion(envelope);
+    const runSucceeded = orderedEvents.some((item) => item.eventType === "run.result.accepted")
+      || orderedEvents.some((item) => {
+        const terminalPayload = record(record(item.payload?.prpEvent)?.payload);
+        return item.eventType === "run.terminal" && (terminalPayload?.runTerminalState === "succeeded"
+          || terminalPayload?.turnTerminalState === "completed");
+      });
     // Keep the read cursor and durable content version independently. Retain
     // object identity: later lifecycle/compaction receipts update these rows.
     const append = (...rows: TranscriptEntry[]) => {
@@ -1041,8 +1088,16 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
     const itemKind = itemIdentity.kind;
 
-    if (event.eventType === "turn.completed" || event.eventType === "turn.failed" || event.eventType === "turn.cancelled") {
-      append({ kind: "system", text: "", ts, steeringEvent: { kind: "end", turnId: text(envelope.turnId) } });
+    if (event.eventType === "turn.completed" || event.eventType === "turn.failed" || event.eventType === "turn.cancelled"
+      || event.eventType === "turn.interrupted") {
+      const turnOutcome = classifyTurnOutcome({
+        turnEventType: event.eventType,
+        turnError: payload.error ?? null,
+        runSucceeded,
+        events: orderedEvents.map((item) => ({ eventType: item.eventType, seq: item.seq, payload: item.payload })),
+        lastTool: lastToolName(orderedEvents.map((item) => ({ eventType: item.eventType, seq: item.seq, payload: item.payload }))),
+      });
+      append({ kind: "system", text: "", ts, steeringEvent: { kind: "end", turnId: text(envelope.turnId), turnOutcome } });
       if (event.eventType === "turn.failed" && record(payload.error)?.code === "provider_policy_refusal") {
         entries[entries.length - 1]!.providerPolicyRefusal = true;
       }

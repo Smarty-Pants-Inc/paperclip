@@ -1784,3 +1784,55 @@ describe("truncated progress completion snapshots", () => {
     expect(assistantEntries[0]?.text).toBe(truncatedOnly);
   });
 });
+
+describe("a turn that ended by asking the person", () => {
+  const askedEvents = () => [
+    event(1, "tool.execution.completed", {
+      schema: "paperclip.tool.execution.v1", executionId: "ask-1", transport: "builtin", operation: "execute",
+      name: "request_human_input", status: "completed", durationMs: 4, exitCode: 0,
+      output: null, outputBytes: 0, outputTruncated: false, outputDigest: null,
+    }),
+    event(2, "turn.cancelled", { status: "cancelled", error: null }),
+    event(3, "run.result.accepted", { result: {
+      schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Which window should I use?",
+      completionClaim: { contractRevision: "test-v1", objectiveSatisfied: false, criteria: [], remainingWork: [] },
+      continuation: { kind: "response_wake", idempotencyKey: "wait-for-answer", summary: "Waiting for the answer" },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [],
+    } }),
+    event(4, "run.terminal", {
+      schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded",
+      reportedWorkDisposition: "yielded",
+      stopReason: { schema: "paperclip.stop_reason.v1", code: "completed", message: "The turn ended on request_human_input." },
+    }),
+  ];
+
+  it("marks the cancelled turn as waiting for the person's answer, not cancelled", async () => {
+    const transcript = nativeRunEventsToTranscript(askedEvents());
+    const end = transcript.find(entry => entry.steeringEvent?.kind === "end");
+    expect((end?.steeringEvent as { turnOutcome?: string } | undefined)?.turnOutcome).toBe("waiting_for_answer");
+
+    const surfaces = await import("../task-chat/task-protocol-surfaces") as {
+      classifyTaskProtocolTurn?: (input: Record<string, unknown>) => string;
+      taskProtocolSurfaceForEvent?: (eventType: string, outcome?: Record<string, unknown>) => { surface: string };
+      TASK_PROTOCOL_EVENT_SURFACE_REGISTRY: Record<string, { surface: string }>;
+    };
+    expect(surfaces.TASK_PROTOCOL_EVENT_SURFACE_REGISTRY["turn.cancelled"]?.surface).toBe("system_notice");
+    const input = {
+      turnEventType: "turn.cancelled", turnError: null, runStatus: "cancelled",
+      stopReason: "completed", lastTool: "request_human_input",
+      events: askedEvents().map(item => ({ eventType: item.eventType, seq: item.seq, payload: item.payload })),
+    };
+    expect(surfaces.classifyTaskProtocolTurn?.(input)).toBe("waiting_for_answer");
+    expect(surfaces.taskProtocolSurfaceForEvent?.("turn.cancelled", input)?.surface).toBe("interaction");
+  });
+
+  it("keeps a person's Stop, an interrupted turn, and an errored turn as they were", async () => {
+    const surfaces = await import("../task-chat/task-protocol-surfaces") as {
+      classifyTaskProtocolTurn?: (input: Record<string, unknown>) => string;
+    };
+    const base = { runStatus: "cancelled", stopReason: "completed", lastTool: "request_human_input" };
+    expect(surfaces.classifyTaskProtocolTurn?.({ ...base, turnEventType: "turn.cancelled", turnError: null, personStopped: true })).toBe("cancelled");
+    expect(surfaces.classifyTaskProtocolTurn?.({ ...base, turnEventType: "turn.interrupted", turnError: null })).toBe("interrupted");
+    expect(surfaces.classifyTaskProtocolTurn?.({ ...base, turnEventType: "turn.cancelled", turnError: { code: "provider_failed" } })).toBe("failed");
+  });
+});

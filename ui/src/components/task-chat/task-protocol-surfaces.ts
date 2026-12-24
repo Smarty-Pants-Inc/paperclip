@@ -6,6 +6,8 @@
  * into an existing turn or keep it in DevTools. The contract test compares
  * these keys with the canonical JSON schemas.
  */
+import { classifyTurnOutcome, type TurnOutcome, type TurnOutcomeInput } from "@/lib/asked-turn";
+
 export type TaskProtocolDisposition = "inline" | "folded" | "debug-only";
 
 export interface TaskProtocolSurfaceRegistration {
@@ -61,7 +63,7 @@ const runnerLifecycleEvents = [
 
 const diagnosticEvents = [
   "runner.diagnostic", "harness.diagnostic", "session.failed", "turn.failed",
-  "turn.interrupted", "turn.cancelled", "item.failed",
+  "turn.interrupted", "item.failed",
 ] as const;
 
 const itemEvents = ["item.started", "item.delta", "item.completed", "usage.reported"] as const;
@@ -103,9 +105,13 @@ export const TASK_PROTOCOL_EVENT_SURFACE_REGISTRY: Readonly<Record<string, TaskP
   "run.result.proposed": inline("run_result", "Task Page/Runner Protocol/Results and terminal states", "Structured completion, evidence, verification, blockers, and artifacts remain inspectable."),
   "run.result.accepted": folded("run_result", "Acceptance updates the existing result without duplicating it."),
   "run.result.rejected": folded("run_result", "Rejected results remain part of run governance rather than a second completion card."),
+  "turn.cancelled": folded("system_notice", "Actionable cancellation text is folded into the run or system notice; a turn that ended asking the person waits on its card instead."),
   "run.terminal": inline("run_terminal", "Task Page/Runner Protocol/Results and terminal states", "Terminal outcome and stop reason remain visible."),
   ...Object.fromEntries(runnerLifecycleEvents.map((eventType) => [eventType, folded("turn", "Routine lifecycle transitions are summarized by the run turn and composer state.")])),
   ...Object.fromEntries(diagnosticEvents.map((eventType) => [eventType, folded("system_notice", "Actionable failure text is folded into the run or system notice.")])),
+  // A cancelled turn is a failure notice only when something failed or stopped it.
+  // A turn that ended on request_human_input while its run succeeded waits on the person
+  // (the open card owns that wait); the shared asked-turn helper decides which.
   ...Object.fromEntries(itemEvents.map((eventType) => [eventType, folded("conversation_or_tool", "Item payloads normalize into messages, reasoning, tools, diffs, or usage." )])),
   "runtime.activity.recorded": folded("task_panel", "The activated plugin view appears in the task side panel."),
   "auth.credentials.updated": debugOnly("run_debug", "Credential updates notify the host and remain in run details."),
@@ -138,6 +144,25 @@ export const TASK_PROTOCOL_TURN_TERMINAL_REGISTRY = Object.freeze({
   interrupted: "run_terminal",
   cancelled: "run_terminal",
 } as const);
+
+/** Classifies a protocol turn ending through the shared asked-turn helper. */
+export function classifyTaskProtocolTurn(input: TurnOutcomeInput): TurnOutcome {
+  return classifyTurnOutcome(input);
+}
+
+/**
+ * The surface that owns a protocol event's outcome. `turn.cancelled` read on
+ * its own is a failure notice, but when the shared helper classifies it as a
+ * turn waiting for the person's answer the open interaction card owns the
+ * wait, so no cancelled/failure notice is folded into the chat.
+ */
+export function taskProtocolSurfaceForEvent(eventType: string, outcome?: TurnOutcomeInput): TaskProtocolSurfaceRegistration {
+  if (eventType === "turn.cancelled" && classifyTurnOutcome({ ...outcome, turnEventType: "turn.cancelled" }) === "waiting_for_answer") {
+    return folded("interaction", "The open human-input card owns the wait; no cancelled or failed notice is shown.");
+  }
+  return TASK_PROTOCOL_EVENT_SURFACE_REGISTRY[eventType]
+    ?? folded("system_notice", "Unregistered protocol events fold into the run log.");
+}
 
 export const TASK_PROTOCOL_RUN_TERMINAL_REGISTRY = Object.freeze({
   succeeded: "run_terminal",

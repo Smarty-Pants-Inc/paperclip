@@ -7,6 +7,7 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
+import { askedTurnWaitLabel } from "@/lib/asked-turn";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatOwnMessageActions, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
 import { TaskChatSendCountdown, TaskChatSendWaitingMessage, TaskChatWaitingMessageActions } from "./task-chat/TaskChatWaitingMessageActions";
@@ -3893,13 +3894,30 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         !sourceAcceptedResponseWake;
       const sourcePendingWait = pendingRunWaitLabel(source.status, meta?.execution,
         props.interruption?.observedRunId === source.id ? props.interruption : null);
-      const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
+      const sourceVisibleInteractions = (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item));
+      const sourceResultJson = (meta?.resultJson ?? (source as { resultJson?: Record<string, unknown> | null }).resultJson ?? null);
+      const sourceTranscriptAskedWait = entries.some(entry =>
+        entry.steeringEvent?.kind === "end" && entry.steeringEvent.turnOutcome === "waiting_for_answer");
+      const sourceAskedWaitLabel = askedTurnWaitLabel({
+        runStatus: source.status,
+        resultJson: sourceResultJson,
+        stopReason: typeof sourceResultJson?.stopReason === "string" ? sourceResultJson.stopReason : null,
+        turnEventType: sourceTranscriptAskedWait ? "turn.cancelled" : null,
+        turnError: sourceResultJson?.error ?? null,
+        runSucceeded: sourceTranscriptAskedWait ? true : null,
+        lastTool: sourceTranscriptAskedWait ? "request_human_input" : null,
+        interactions: sourceVisibleInteractions,
+        runId: source.id,
+        personStopped: isUserStop(source.id),
+      });
+      const sourceWaitLabel = sourcePendingWait ?? sourceAskedWaitLabel ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
-        (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
+        sourceVisibleInteractions, source.id, currentUserId,
       ) : null);
       const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
       const sourceAllowSummaryFallback = !sourceIsPaperclipRunner ||
-        (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||
+        (source.status === "cancelled" && isUserStop(source.id)) || Boolean(sourceAskedWaitLabel) ||
+        terminalHydratedRunIds.has(source.id) ||
         entries.some((entry) => entry.kind === "run_terminal");
       const decidedCommentId = presentationDecisionCommentId(meta?.resultJson);
       const stoppedFinalReceipt = meta?.resultJson?.stoppedFinalReceipt as
@@ -3943,7 +3961,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (entry.kind === "run_result" && Boolean(entry.summary.trim())),
         ));
       const sourceHasNativeStop =
-        sourceIsPaperclipRunner && !sourcePendingWait &&
+        sourceIsPaperclipRunner && !sourcePendingWait && !sourceAskedWaitLabel &&
         (source.status === "failed" ||
           source.status === "timed_out" ||
           source.status === "cancelled" ||
@@ -4198,7 +4216,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The saved reply's native completion once the run has recorded it; no number before then.
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment
             ? sourcePresentationCommentId ? nativeAnswerEnds.byComment.get(sourcePresentationCommentId) : undefined : finishedAtMs;
-          const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
+          const failed = !sourcePendingWait && !sourceWaitLabel && (source.status !== "succeeded" || personStopped);
           const cancelled = failed && source.status === "cancelled";
           // A saved reply seals its turn at once: the run's later finish
           // (post-answer saving) neither delays nor changes its "Worked for".
@@ -4606,7 +4624,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
         // "Stopped after N" is fixed at the press, not at the run's later end.
         const stoppedAtMs = personStopped ? personStopPressedAtMs(meta) : NaN;
-        const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
+        const failed = !sourcePendingWait && !sourceWaitLabel && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const cancelled = failed && source.status === "cancelled";
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
@@ -4722,7 +4740,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           status: markerEnd && !isTerminalRunStatus(source.status) ? markerEnd.runState :
             segmentStreaming ? source.status : failed ? source.status : "succeeded",
           execution: meta?.execution,
-          pendingWaitLabel: sourcePendingWait,
+          pendingWaitLabel: sourcePendingWait ?? sourceAskedWaitLabel,
           startedAtMs: Number.isFinite(answerStartMs) ? answerStartMs : null,
           finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
           // Every answer of the run counts from the run's start: an answer must not change its

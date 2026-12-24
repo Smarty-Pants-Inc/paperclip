@@ -21,7 +21,7 @@ export type TranscriptEntry = SharedTranscriptEntry & {
   prpItemTurnId?: string;
   contentVersion?: TranscriptContentVersion;
   eventSeq?: number;
-  steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean };
+  steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean; turnOutcome?: import("@/lib/asked-turn").TurnOutcome };
   providerPolicyRefusal?: true;
   /** A native tool result can be interrupted even when the turn succeeds. */
   toolInterrupted?: true;

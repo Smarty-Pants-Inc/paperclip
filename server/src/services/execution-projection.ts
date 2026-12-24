@@ -33,6 +33,8 @@ import {
   type ExecutionProjectionRunInput,
 } from "./live-run-projection-columns.js";
 import { preparedStatement } from "./prepared-statements.js";
+import { ASKED_TURN_WAIT_LABEL, isAskedTurnWaiting } from "./native-runtime/native-asked-turn.js";
+import { nativeRunCompletionFieldsSql } from "./native-runtime/native-accepted-outcome.js";
 export type { ExecutionProjectionRunInput } from "./live-run-projection-columns.js";
 
 function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
@@ -183,7 +185,8 @@ export async function executionProjectionsForRuns(
         .filter((id): id is string => !!id),
     ),
   ];
-  // Pending thread interactions only affect `succeeded` runs in `projectExecution`.
+  // Pending thread interactions affect succeeded runs and native cancelled runs
+  // whose accepted result may prove a turn that ended asking the person.
   const succeededIssueIds = [
     ...new Set(
       runs
@@ -192,6 +195,14 @@ export async function executionProjectionsForRuns(
         .filter((id): id is string => !!id),
     ),
   ];
+  const askedTurnRunIds = runs
+    .filter((run) => run.status === "cancelled" && run.runtimeMode === "native" && issueIdOf(run))
+    .map((run) => run.id);
+  const askedTurnIssueIds = runs
+    .filter((run) => askedTurnRunIds.includes(run.id))
+    .map(issueIdOf)
+    .filter((id): id is string => !!id);
+  const interactionIssueIds = [...new Set([...succeededIssueIds, ...askedTurnIssueIds])];
   const externalRunIds = (driverKind: string) => runs
     .filter((run) => run.status === "running" && run.runtimeMode === "native" && run.driverKind === driverKind)
     .map((run) => run.id);
@@ -234,6 +245,7 @@ export async function executionProjectionsForRuns(
     routineHolders,
     lookedUpIssues,
     latestSettled,
+    askedTurnResults,
   ] = await timePhase("finalizations", () => Promise.all([
     coordinatorTargetRunIds.length
       ? read(async () =>
@@ -252,7 +264,7 @@ export async function executionProjectionsForRuns(
                 ),
               ))
       : Promise.resolve([]),
-    succeededIssueIds.length
+    interactionIssueIds.length
       ? read(async () => db
         .select({
           issueId: issueThreadInteractions.issueId,
@@ -262,7 +274,7 @@ export async function executionProjectionsForRuns(
         .where(
           and(
             eq(issueThreadInteractions.companyId, companyId),
-            inUuidArray(issueThreadInteractions.issueId, succeededIssueIds),
+            inUuidArray(issueThreadInteractions.issueId, interactionIssueIds),
             eq(issueThreadInteractions.status, "pending"),
           ),
         ))
@@ -444,6 +456,32 @@ export async function executionProjectionsForRuns(
         return [...rows];
       })
       : Promise.resolve([]),
+    // Execution projection strips resultJson to bounded Stop evidence. A
+    // cancelled native run needs its completed/accepted proof and person-stop
+    // markers to tell an asked turn apart from a real cancellation.
+    askedTurnRunIds.length
+      ? read(async () => db
+        .select({
+          id: heartbeatRuns.id,
+          resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} is null then null else
+            ${nativeRunCompletionFieldsSql(heartbeatRuns.resultJson)} || jsonb_build_object(
+            'stopReason', ${heartbeatRuns.resultJson}->'stopReason',
+            'nativeTerminal', ${heartbeatRuns.resultJson}->'nativeTerminal',
+            'error', ${heartbeatRuns.resultJson}->'error',
+            'personStop', ${heartbeatRuns.resultJson}->'personStop',
+            'nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
+            'cancelledByActorType', ${heartbeatRuns.resultJson}->>'cancelledByActorType',
+            'cancelledByUserId', ${heartbeatRuns.resultJson}->>'cancelledByUserId',
+            'cancellation', ${heartbeatRuns.resultJson}->'cancellation',
+            'executionCancellation', ${heartbeatRuns.resultJson}->'executionCancellation'
+          ) end`,
+        })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          inUuidArray(heartbeatRuns.id, askedTurnRunIds),
+        )))
+      : Promise.resolve([]),
   ]));
 
   const waitingByRun = new Map<string, WaitingExternalProvider>();
@@ -518,6 +556,7 @@ export async function executionProjectionsForRuns(
   }
 
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
+  const askedTurnResultByRun = new Map(askedTurnResults.map((row) => [row.id, row.resultJson]));
   const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
@@ -534,10 +573,14 @@ export async function executionProjectionsForRuns(
     );
     const action =
       matching.find((row) => row.status !== "resolved") ?? matching[0];
+    const askedTurnResult = askedTurnResultByRun.get(run.id);
+    const projectedRun = askedTurnResult
+      ? { ...run, resultJson: { ...(run.resultJson ?? {}), ...askedTurnResult } }
+      : run;
     projections.set(
       run.id,
       projectExecution(
-        run,
+        projectedRun,
         coordinatorByRun.get(run.id),
         pending.filter((row) => row.issueId === issueId),
         action,
@@ -776,6 +819,15 @@ export function projectExecution(
     projection.permittedActions.push("inspect_recovery");
     return set("recovery_needed", "Recovery needed");
   }
+  // A native turn that ended on request_human_input can record a cancelled turn
+  // (and so a cancelled run) before its accepted result on a completed run. The
+  // open card waits on the person; it is neither cancelled nor failed.
+  if (run.status === "cancelled" && !isAcknowledgedLegacyUserStop(run) && isAskedTurnWaiting({
+    runStatus: run.status,
+    resultJson: (run.resultJson ?? null) as Record<string, unknown> | null,
+    pendingKinds: pending.map((row) => row.kind),
+    turnError: run.errorCode ?? (run.resultJson as Record<string, unknown> | null)?.error ?? null,
+  })) return set("waiting_for_answer", ASKED_TURN_WAIT_LABEL);
   if (run.status === "succeeded") {
     if (pending.length)
       return set(
