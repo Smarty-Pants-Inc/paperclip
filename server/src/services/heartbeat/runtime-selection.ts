@@ -34,7 +34,7 @@ import {
   readNativeReviewAssignmentContext,
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
-import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
+import { isMonitorTurn, projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
@@ -657,6 +657,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               : undefined,
         },
       );
+      // A check can carry pending input, but history alone never adds a request to it.
+      const trigger = executionContinuation?.trigger;
+      if (executionContinuation && trigger && isMonitorTurn(trigger.reason, trigger.retriedReason)) {
+        return { requests: [executionContinuation.objective, ...requests], sources: [null, ...sources] };
+      }
       // Preserve every admitted pending chat request while also
       // retaining newer user direction materialized by recovery.
       // A file-only wake must not inherit an old task objective.
