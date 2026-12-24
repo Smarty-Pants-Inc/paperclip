@@ -329,12 +329,14 @@ export async function cancelHeartbeatNativeRun(input: {
   cancellationRequestId?: string;
   /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
+  /** Fork: see CancelRunOptions.nativeStopRecovery. */
+  beforeProviderTurn?: boolean;
   /** See CancelRunOptions.nativeAckWaitMs. */
   ackWaitMs?: number;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean; ackWaitMs?: number },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean; beforeProviderTurn?: boolean; ackWaitMs?: number },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -345,6 +347,7 @@ export async function cancelHeartbeatNativeRun(input: {
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
     ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+    ...(input.beforeProviderTurn ? { beforeProviderTurn: true } : {}),
     ...(input.ackWaitMs !== undefined ? { ackWaitMs: input.ackWaitMs } : {}),
   };
   const cancellation = input.cancel
@@ -809,7 +812,8 @@ export type CancelRunOptions = {
     suppressImmediateRecovery?: boolean;
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
-    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean;
+      /** Fork: the run's records show that no Runner was asked for, so no turn can have begun. */ askedForNoRunner?: boolean };
     /** Finish the Stop this caller already recorded on the run. Its fence keeps the run's
      * recorded cancellation, with any budget Stop committed since, instead of replacing it. */
     finishRecordedStop?: boolean;
@@ -2357,6 +2361,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
                   ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeStopRecovery?.askedForNoRunner ? { beforeProviderTurn: true } : {}),
                   ...(options.nativeAckWaitMs !== undefined ? { ackWaitMs: options.nativeAckWaitMs } : {}),
                 });
               } catch (error) {
