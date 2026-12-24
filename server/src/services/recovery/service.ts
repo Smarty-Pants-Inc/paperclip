@@ -7015,6 +7015,22 @@ export function recoveryService(
           continue;
         }
 
+        // The native finalizer refused this run's completion a second time (its one repair follow-up
+        // already ran) and recorded a recovery action instead of another wake. Another automatic turn
+        // repeats the same reply and the same refusal, so the action's owner, the board, decides now.
+        if (activeRecoveryAction?.ownerType === "agent" && activeRecoveryAction.cause === "completion_evidence_incomplete"
+          && activeRecoveryAction.evidence?.runId === successfulRun.id) {
+          await recoveryActionsSvc.upsertSourceScoped({
+            companyId: issue.companyId, sourceIssueId: issue.id, kind: activeRecoveryAction.kind,
+            ownerType: "agent", ownerAgentId: activeRecoveryAction.ownerAgentId, cause: activeRecoveryAction.cause,
+            fingerprint: activeRecoveryAction.fingerprint, nextAction: activeRecoveryAction.nextAction,
+            attemptCount: activeRecoveryAction.maxAttempts ?? activeRecoveryAction.attemptCount + 1,
+          });
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+
         if (isRepeatedProductiveContinuationRecovery(successfulRun)) {
           // GGU-809: skip escalation if the assignee has shown visible progress
           // (comment or attachment) within the exemption window. Falling
