@@ -1,7 +1,7 @@
 // Fork: a box is not destroyed while it alone holds the last lines of an earlier conversation.
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { environmentLeases } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { replacedSandboxUnsaved } from "../replaced-sandbox-cleanup.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../reusable-sandbox-kept-marker.js";
@@ -117,10 +117,22 @@ describeEmbeddedPostgres("the box of a task that is done, after its conversation
     expect(t.boxes()).toBe(0);
   }, 300_000);
 
-  boxIt("goes when there was only one conversation, and all of it is saved", async () => {
+  boxIt.each(["", ", though its start is on record twice"])("goes when there was only one conversation, and all of it is saved%s", async twice => {
     const server = await firstTurn();
-    expect(await server.say("Check April.")).toMatchObject(succeeded);
+    const { id: later } = await server.say("Check April.");
     expect(await server.pause()).toMatchObject(saved);
+    if (twice) {
+      const events = eq(heartbeatRunEvents.companyId, t.companyId);
+      const [started] = await t.db.select().from(heartbeatRunEvents).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
+        .where(and(events, eq(heartbeatRuns.nativeIssueId, t.issueId), eq(heartbeatRunEvents.eventType, "session.started")));
+      const { id: _id, seq: _seq, createdAt: _at, ...receipt } = started!.heartbeat_run_events;
+      const [last] = await t.db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(events, eq(heartbeatRunEvents.runId, later)))
+        .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+      await t.db.insert(heartbeatRunEvents).values({ ...receipt, runId: later, seq: last!.seq + 1, sourceSeq: null });
+      expect(await server.say("Check May.")).toMatchObject(succeeded);
+      expect(await server.pause()).toMatchObject(saved);
+      expect(await unsavedIfTheBoxWereReplaced()).toBe(false);
+    }
     await server.finish();
     expect(t.boxes()).toBe(0);
   }, 300_000);
