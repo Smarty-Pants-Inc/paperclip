@@ -3,7 +3,7 @@ import { and, asc, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { NativeSession } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 import { completingBackend } from "./helpers/completing-native-backend.js";
@@ -14,6 +14,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { issueService } from "../services/issues.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -25,7 +27,12 @@ const pending = "What is the build number?";
 
 describeEmbeddedPostgres("the request delivered on a task monitor", () => {
   const fixture = nativeRestartFixture();
-  it.each(["due", "manual", "due kept", "manual kept", "due without notes", "pending input"])("%s", async mode => {
+  it.each([
+    "due", "manual", "due kept", "manual kept", "due without notes", "pending input",
+    "due same-second", "due daily cap", "manual daily cap kept", "due orphan", "due during preparation",
+    "automatic retry", "automatic retry with other history", "automatic retry with daily cap",
+    "pending file", "pending document",
+  ])("%s", async mode => {
     const { companyId, temporary, runtimeRoot } = fixture.current;
     const db = createDb(temporary.connectionString);
     const crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true";
@@ -43,10 +50,35 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     });
     let orderId: string;
     const nextCheckAt = new Date(Date.now() + 3_600_000);
+    const capped = mode.includes("daily cap"), racing = mode.includes("same-second");
+    const questions = capped ? [pending, "Did the tests pass?"] : racing || mode.includes("orphan") ? [pending] : [];
+    const output = mode === "pending file" ? "Create report.pdf and attach it."
+      : mode === "pending document" ? "Save a document on this task." : null;
+    let feedback: string | undefined;
+    const saved: string[] = [];
+    const retry = mode.startsWith("automatic retry"), arriving = mode.includes("during preparation");
+    let otherId: string | undefined, lateId: string | undefined;
+    async function notify(id: string) {
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: id } });
+    }
     const turns: { id: string; text: string; requirements: string[] }[] = [];
     let scheduling = true;
     const complete = completingBackend(db, { finishesTask: true });
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory(execution) {
+    let delayedWake: string | undefined;
+    // In one race the message itself arrives after claim. In the other, only its notification does.
+    async function beforeRunAttempt() {
+      if (arriving && !scheduling && !lateId) {
+        lateId = (await issueService(db).addComment(issueId, pending, { userId: person }, { authorType: "user", clientRequestId: randomUUID() })).id;
+        await notify(lateId);
+      }
+      if (!delayedWake) return;
+      const id = delayedWake;
+      delayedWake = undefined;
+      await notify(id);
+    }
+    const heartbeat = heartbeatService(db, { beforeRunAttempt, nativeSessionBackendFactory(execution) {
       const backend = complete(execution);
       const capture = (session: NativeSession): NativeSession => ({ ...session,
         // A recorded acceptance lets the next turn use the compact continuation.
@@ -67,15 +99,24 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         },
         result: async () => {
           const answer = await session.result();
-          if (!scheduling || !answer) return answer;
+          if (!answer) return answer;
+          if (!scheduling) {
+            if (!output) return answer;
+            // No output was published. Ask the real finish gate; leave the work open on refusal.
+            try {
+              feedback = await nativeCompletionFeedback(db, execution.binding.runId, answer.result);
+              return answer;
+            } catch (error) { feedback = (error as Error).message; }
+          }
           const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId: execution.binding.runId });
+          const idempotencyKey = scheduling ? "watch" : "wait-for-publication";
           await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
-            idempotencyKey: "watch", monitor: { nextCheckAt: nextCheckAt.toISOString(), notes } } });
+            idempotencyKey, monitor: { nextCheckAt: new Date(nextCheckAt.getTime() + (scheduling ? 0 : 3_600_000)).toISOString(), notes } } });
           return { ...answer, terminal: { ...answer.terminal, reportedWorkDisposition: "yielded" },
             result: { ...answer.result, reportedWorkDisposition: "yielded", summary: "Notice sent. Waiting for the build.",
               completionClaim: { ...answer.result.completionClaim, objectiveSatisfied: false,
                 remainingWork: [{ description: "Inspect the build", blocksCompletion: true }] },
-              continuation: { kind: "monitor", summary: "Wait for the check", idempotencyKey: "watch" } } };
+              continuation: { kind: "monitor", summary: "Wait for the check", idempotencyKey } } };
         },
       });
       return { ...backend, openSession: async input => capture(await backend.openSession(input)),
@@ -97,9 +138,7 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     async function sendAndSchedule() {
       const comment = await issueService(db).addComment(issueId, order, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
       orderId = comment.id;
-      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: comment.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment.id } });
+      await notify(comment.id);
       const run = await settle();
       expect(delivered).toEqual([address]);
       const replies = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, run.id)));
@@ -123,10 +162,40 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         assigneeAgentId: agentId, createdByUserId: person, responsibleUserId: person });
       await sendAndSchedule();
       scheduling = false;
+      if (capped) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns: 1 } } }).where(eq(agents.id, agentId));
+      for (const body of questions) {
+        const comment = await issueService(db).addComment(issueId, body, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
+        saved.push(comment.id);
+        if (racing) delayedWake = comment.id;
+        if (capped) await notify(comment.id);
+      }
+      const wakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      if (capped) {
+        const skipped = (await wakes()).filter(w => w.status === "skipped" && w.reason === "heartbeat.daily_run_limit");
+        expect(skipped.map(w => w.payload?.commentId)).toEqual(expect.arrayContaining(saved));
+        await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, agentId));
+      }
       if (noNotes) await db.update(issues).set({ monitorNotes: null }).where(eq(issues.id, issueId));
-      if (mode === "pending input") {
+      if (retry) {
+        if (mode.includes("other history")) {
+          const other = randomUUID();
+          await db.insert(authUsers).values({ id: other, name: "Another writer", email: `${other}@example.test`, emailVerified: true,
+            createdAt: new Date(), updatedAt: new Date() });
+          await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", status: "active", membershipRole: "member" });
+          otherId = (await issueService(db).addComment(issueId, pending, { userId: other }, { authorType: "user", clientRequestId: randomUUID() })).id;
+        }
+        // A check failed in preparation. Let the server choose and promote its own retry, not a card Retry.
+        const failed = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: failed, companyId, agentId, scopeKind: "issue", issueId, responsibleUserId: person,
+          invocationSource: "automation", triggerDetail: "system", status: "failed", runtimeMode: "legacy", finishedAt: new Date(),
+          errorCode: "adapter_failed", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+          contextSnapshot: { issueId, taskId: issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", monitorNotes: notes } });
+        const scheduled = await heartbeat.scheduleBoundedRetry(failed, { random: () => 0 });
+        if (scheduled.outcome !== "scheduled" || !scheduled.run) throw new Error(`Retry: ${scheduled.outcome}`);
+        await heartbeat.promoteDueScheduledRetries(scheduled.run.scheduledRetryAt!);
+      } else if (mode === "pending input" || output) {
         // Control: a check with an explicitly admitted, still unanswered message.
-        const comment = await issueService(db).addComment(issueId, pending, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
+        const comment = await issueService(db).addComment(issueId, output ?? pending, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
         await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due",
           requestedByActorType: "system", requestedByActorId: "heartbeat_scheduler", payload: { issueId, monitorNotes: notes, commentId: comment.id },
           contextSnapshot: { issueId, wakeReason: "issue_monitor_due", source: "issue.monitor", monitorNotes: notes, wakeCommentIds: [comment.id] } });
@@ -147,10 +216,33 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         await request(app).post(`/api/issues/${issueId}/monitor/check-now`).send({}).expect(200);
       }
       const run = await settle();
-      expect(run.contextSnapshot?.wakeReason).toBe("issue_monitor_due");
+      expect(run.contextSnapshot?.wakeReason).toBe(retry ? "transient_failure_retry" : "issue_monitor_due");
+      if (retry) expect(run.contextSnapshot?.executionContinuation).toMatchObject({ trigger: { retriedReason: "issue_monitor_due" } });
       expect(run.contextSnapshot?.monitorNotes).toBe(noNotes ? null : notes);
       const turn = turns.at(-1)!;
       const envelope = JSON.parse(turn.text);
+      if (otherId) {
+        expect.soft((await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [otherId] })).has(otherId)).toBe(false);
+        expect.soft(turn.requirements).not.toContain(pending);
+      }
+      if (arriving) {
+        expect(lateId).toBeTruthy();
+        expect(turn.text).toContain("Handle each of them in this turn");
+        expect(turn.text).toContain(pending);
+        expect(run.contextSnapshot?.firstTurnQueuedInput).toMatchObject({ commentIds: [lateId] });
+        expect(turns).toHaveLength(2);
+      }
+      if (saved.length) {
+        const received = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: saved });
+        if (racing) expect((await wakes()).some(w => w.reason === "issue_execution_deferred")).toBe(true);
+        expect(run.responsibleUserId).toBe(person);
+        expect.soft(turn.requirements.slice(1)).toEqual(questions);
+        expect.soft(received).toEqual(new Set(saved));
+        expect.soft(turns).toHaveLength(2);
+        for (const body of questions) expect(turn.text.split(body)).toHaveLength(2);
+        if (kept) expect(JSON.parse(envelope.events).wake.pendingCommentIds).toEqual(saved);
+        else expect(envelope.completionContract.criteria.slice(1)).toMatchObject(saved.map(id => ({ source: { id, location: "task.prompt" } })));
+      }
       const target = noNotes ? "what you set this check for" : notes;
       expect.soft(delivered).toEqual([address]);
       expect.soft(turn.requirements.join("\n")).not.toContain(order);
@@ -164,9 +256,14 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         expect(envelope.task.prompt).toContain(target);
         expect(envelope.completionContract.criteria[0].requirement).toContain(target);
       }
-      if (mode === "pending input") {
-        expect(turn.requirements).toContain(pending);
-        expect(turn.text).toContain(pending);
+      if (mode === "pending input" || output) {
+        expect(turn.requirements).toContain(output ?? pending);
+        expect(turn.text).toContain(output ?? pending);
+      }
+      if (output) {
+        expect(feedback).toContain(mode === "pending file" ? "requested file has no accessible delivery evidence"
+          : "requested document has not been published");
+        expect((await task()).status).not.toBe("done");
       }
     } finally {
       vi.restoreAllMocks();

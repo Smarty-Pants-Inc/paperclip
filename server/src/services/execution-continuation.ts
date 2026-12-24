@@ -29,6 +29,12 @@ import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.j
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
+
+/** A server retry still owes the check. A person's Retry has its own instructions. */
+export function isMonitorTurn(reason: string, retriedReason?: string | null) {
+  return reason === "issue_monitor_due" || (retriedReason === "issue_monitor_due" && !retryWakeReasons.has(reason));
+}
+
 const maxRequeueChain = 32;
 const MAX_CONTINUATION_RECOVERY_OUTCOMES = 8;
 const MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES = 32 * 1024;
@@ -910,16 +916,16 @@ export async function buildExecutionContinuation(input: {
       lastTerminal.status === "interrupted" || lastTerminal.errorCode === "process_lost")
     ? lastTerminal.id : undefined);
   const triggerReason = string(input.context.wakeReason) ?? "task_execution";
+  const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
+  const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
+    ? retriedCandidate : null;
   // The dispatch captured this check's notes before consuming its one-shot schedule.
   // Neither the latest comment nor the task brief is the source of this objective.
-  const checkObjective = triggerReason === "issue_monitor_due"
+  const checkObjective = isMonitorTurn(triggerReason, retriedReason)
     ? `Scheduled check (task status: ${issue.status}): ${string(input.context.monitorNotes)?.trim() || "Look at what you set this check for and check its current state."}\n`
       + "Earlier messages are history. Do not repeat completed actions. Answer any pending messages delivered with this check. "
       + "Mark the task done only if the task itself is complete. This check is one-shot; schedule another if needed."
     : null;
-  const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
-  const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
-    ? retriedCandidate : null;
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
