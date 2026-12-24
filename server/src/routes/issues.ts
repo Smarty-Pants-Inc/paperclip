@@ -496,7 +496,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { privateRequestActor } from "./private-request-actor.js";
-import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
+import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -15192,6 +15192,7 @@ export function issueRoutes(
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
         visibility: createBody.visibility, parentId: createBody.parentId, projectId: createAssignmentScope.projectId,
+        placedParentId: createAssignmentScope.parentIssueId,
         runId: createBody.originRunId ?? actor.runId,
         rawChannel,
         kvLabels: createBody.kvLabels,
@@ -15668,6 +15669,7 @@ export function issueRoutes(
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
         visibility: createBody.visibility, parentId: parent.id, projectId: childAssignmentScope.projectId,
+        placedParentId: childAssignmentScope.parentIssueId,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -17109,6 +17111,8 @@ export function issueRoutes(
         return;
       }
     }
+      // The locked write decides again. A move refused here has not stopped a run, saved a comment or made a channel.
+      await assertMoveAllowed(db, existing, { projectId: updateFields.projectId, parentIds: [updateFields.parentId, plannedParentId] });
       if (existing.conversationAgentId && req.actor.type === "board" && commentBody) {
         throw unprocessable("Send conversation messages through the comments endpoint with a clientRequestId");
       }

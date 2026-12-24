@@ -1,3 +1,4 @@
+import { currentControllerProcess } from "./controller-process-identity.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
@@ -55,7 +56,9 @@ const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"
 const sandboxDiskFull = /No space left on device|Disk quota exceeded/i;
 export const SANDBOX_DISK_FULL_RECOVERY_CAUSE = { label: "sandbox_disk_full", code: "ENOSPC", status: null } as const;
 export const GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE = { label: "git_operation_in_progress", code: null, status: null } as const;
+export const GIT_OBJECT_MISSING_RECOVERY_CAUSE = { label: "git_object_missing", code: null, status: null } as const;
 export const UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE = { label: "unsupported_git_setting", code: null, status: null } as const;
+export const UNREADABLE_FILE_RECOVERY_CAUSE = { label: "unreadable_file", code: null, status: null } as const;
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
 type StopEvidenceSource = Omit<Source, "actionId"> & { actionId?: string };
@@ -294,6 +297,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       await observeActive();
       const inspected = await inspectWorkspaceRecoverySource(db, input);
       let sourceUnavailable = false;
+      // Fork: the claim on the sandbox names this server. When it ends in the middle, the next server sees that the holder is gone
+      // (settleEnvironmentTeardownClaim) and does not wait for the claim's fifteen minutes.
+      const claimHolder = { ...await currentControllerProcess(), attemptId: ownership.token };
       for (const source of inspected.sources) {
         const { lease, environment, remoteCwd } = source;
         if (hasRemoteTerminationReceipt(lease)
@@ -334,7 +340,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             if (!prepared) return null;
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
               ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
+                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder })}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -369,7 +375,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
           const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder,
           })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
           return claimed;
         });
@@ -507,6 +513,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           }
         }
       }
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupController'` }).where(and(
+        eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId),
+        sql`${environmentLeases.metadata}->'pendingCleanupController'->>'attemptId' = ${ownership.token}`,
+        sql`${environmentLeases.metadata}->'pendingCleanupInFlight' = 'false'::jsonb`));
       await ownership.assertHeld();
       if (sourceUnavailable) throw new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy");
       const next = { ...current!, revision: current!.revision + 1, phase: "reconcile_effects" as const,
@@ -544,10 +554,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const saveRestCause = error instanceof SystemRecoveryFailure ? null : workspaceSaveRestCause(error);
       const diskFull = saveRestCause === "sandbox_disk_full" && !cacheReclaimUnconfirmed;
       const gitOperationInProgress = saveRestCause === "git_operation_in_progress";
+      const gitObjectMissing = saveRestCause === "git_object_missing";
       // The same files refuse the same Git setting on every try: rest at once and name it.
       const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
+      // So does a file whose rights keep the save from reading it.
+      const unreadableFile = saveRestCause === "unreadable_file";
       const failure = error instanceof SystemRecoveryFailure ? error
-        : diskFull || gitOperationInProgress || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
+        : diskFull || gitOperationInProgress || gitObjectMissing || gitSettingRefusal || unreadableFile ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
         : classifyWorkspaceRestoreFailure(error) === "restore_invalid_metadata"
           ? new SystemRecoveryFailure("snapshot_verification_failed", "service_required")
         : classification.code === "workspace_sync_out_unsafe_archive"
@@ -567,8 +580,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE }
         : gitOperationInProgress
           ? { ...GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE }
+        : gitObjectMissing
+          ? { ...GIT_OBJECT_MISSING_RECOVERY_CAUSE }
         : gitSettingRefusal
           ? { ...UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE }
+        : unreadableFile
+          ? { ...UNREADABLE_FILE_RECOVERY_CAUSE }
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
