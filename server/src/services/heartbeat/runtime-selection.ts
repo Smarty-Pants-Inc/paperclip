@@ -270,6 +270,8 @@ export interface HeartbeatRuntimeSelectionInput {
     }) | null;
     isDotRun: boolean;
     projectRepositoryPaths: string[];
+    /** Fork: the provider's own look at the sandbox of an earlier lease. */
+    inspectLease?: Parameters<typeof import("../native-runtime/last-saved-turn.fork.js")["goBackToLastSavedTurn"]>[1]["inspect"];
     onCheckpoint?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onCheckpoint"];
     onPhase?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onPhase"];
   };
@@ -752,6 +754,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         executionTarget.leaseId === portableLease?.id ? executionTarget.runnerTask : undefined;
       const needProviderEvidenceKnown = Boolean(run.nativeSessionId || persistedNativeExecutionInput);
       const speculativeSessionId = isDotRun ? null : (run.nativeSessionId ?? taskResumeSessionId ?? null);
+      // Fork: this start keeps the conversation of the last good turn. A start that fell in between is not its source.
+      const passFallenStarts = context.preTurnRetrySession != null || typeof context.crashStartKept === "string";
       const canSpeculateResumeRun = Boolean(speculativeSessionId && isUnusedNativeSessionBootstrap(run, false));
       const readProviderEvidence = () => measureRunPhase("runtime_selection.resume", () => db
         .select({ id: heartbeatRunEvents.id })
@@ -811,6 +815,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               normalizedSessionId: speculativeSessionId!,
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
+              passFallenStarts,
             }))
           : Promise.resolve(null),
       ]);
@@ -856,6 +861,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               normalizedSessionId: requestedNativeSessionId!,
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
+              passFallenStarts,
             }));
       // Fork: the stock selector must independently find the pinned writer.
       // A late turn on the failed follower cannot promote its staged copy.
@@ -946,6 +952,15 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           )
         : Promise.resolve(undefined),
     ]);
+    // Fork: before anything is chosen from the newest turn, be sure that it can still be opened.
+    const savedSessionId = run.nativeSessionId ?? taskResumeSessionId;
+    if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
+      const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
+      const { goOnFromEarlierSave } = await import("../native-runtime/earlier-save.fork.js");
+      const earlier = await goOnFromEarlierSave(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id });
+      if (!earlier) await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
+        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
+    }
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
     resumeStatePromise.catch(() => {});

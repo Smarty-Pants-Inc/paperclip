@@ -27,6 +27,7 @@ import { readNativeHarnessBackupSource } from "./native-harness-backup-source.js
 import { pinNativeProviderArtifactsForBackup, restoreNativeProviderArtifacts, retainNativeProviderArtifacts,
   type NativeProviderArtifactReceipt, type NativeProviderArtifactSource } from "./native-provider-artifacts.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
+import { lastWorkedAt } from "./native-run-order.fork.js";
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -39,10 +40,15 @@ type Reference = NativeHarnessObjectReference;
 type Row = typeof nativeHarnessBackups.$inferSelect;
 type OfflineOwner = { kind: "offline_migration"; companyId: string; issueId: string; runId: string;
   writersStopped: true; terminalFailureOnly?: true };
+/** Fork: the record of a turn that broke off (broken-off-turn.fork.ts). It is never the copy a conversation goes on from. */
+export type BrokenOffTurnOwner = { kind: "broken_off_turn"; companyId: string; issueId: string; runId: string; whose: Record<string, unknown> };
 type InactiveSource = { root: string; manifestSha256: string; scopeDigest: string;
   normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
   eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.scopeDigest, binding.scopeDigest));
+
+/** Fork: whether this server keeps saves in an object store at all. */
+export const hasDurableNativeHarnessStorage = () => loadConfig().storageProvider === "s3";
 
 export function durableNativeHarnessStorage(): StorageService | null {
   if (loadConfig().storageProvider === "s3") return getStorageService();
@@ -74,7 +80,7 @@ export async function nativeHarnessBackupOwner(db: Db, input: { companyId: strin
   if (!row || !row.leaseOwner && (row.phase !== "committed" || !row.resultId)) fail("owner_missing");
   return { ...input, authorityRunId: input.runId, leaseOwner: row!.leaseOwner, generation: row!.controllerGeneration } satisfies NativeRunnerCheckpointFenceOwner;
 }
-async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner,
+async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner | BrokenOffTurnOwner,
   inactiveSource?: InactiveSource, signal?: AbortSignal) {
   if (inactiveSource && "kind" in owner) fail("prestage_requires_runtime_owner");
   if ("kind" in owner && owner.kind === "settled_native_harness_backup") {
@@ -83,6 +89,15 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
   }
   if ("kind" in owner && owner.kind === "settled_controller_archive") {
     await (await import("./native-controller-archive-source.js")).assertSettledControllerArchiveSource(tx as unknown as Db, owner);
+    return;
+  }
+  if ("kind" in owner && owner.kind === "broken_off_turn") {
+    // Fork: the turn is over, nobody finishes it any more, and nobody has recorded it yet.
+    const [ended] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+      .where(and(eq(heartbeatRuns.id, owner.runId), eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.nativeIssueId, owner.issueId), isNotNull(heartbeatRuns.finishedAt),
+        inArray(heartbeatRuns.status, ["cancelled", "failed", "interrupted", "timed_out"]), sql`${nativeRunFinalizations.resultId} is null and ${nativeRunFinalizations.leaseOwner} is null`,
+        sql`not exists (select 1 from native_harness_backups saved where saved.company_id = ${owner.companyId}::uuid and saved.run_id = ${owner.runId}::uuid and saved.status in ('current', 'superseded', 'broken_off'))`));
+    if (!ended) fail("broken_off_turn_changed");
     return;
   }
   const checkpointOwner = "kind" in owner ? null : await lockNativeRunnerCheckpointOwner(tx, owner);
@@ -177,7 +192,7 @@ export async function assertNativeHarnessBackupOwner(db: Db, owner: NativeRunner
 }
 
 type PersistNativeHarnessBackupInput = {
-  db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner;
+  db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner | BrokenOffTurnOwner;
   scopeDigest: string; root: string; signal?: AbortSignal; maxArchiveBytes?: number;
   inactiveSource?: { normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
   providerArtifacts?: NativeProviderArtifactSource;
@@ -225,7 +240,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       key, iv, aad: aad(binding) }, input.signal);
     if (sealed.authTag?.length !== 16) fail("seal_invalid");
     const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
-    const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...(providerArtifacts ? { providerArtifacts } : {}),
+    const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...("kind" in input.owner && input.owner.kind === "broken_off_turn" ? { brokenOff: input.owner.whose } : {}), ...(providerArtifacts ? { providerArtifacts } : {}),
       objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn`,
       sha256: sealed.sha256, byteSize: sealed.byteSize,
       material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ schema: SCHEMA, ...binding,
@@ -254,10 +269,18 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
+      if ("kind" in input.owner && input.owner.kind === "broken_off_turn") {
+        // Fork: beside the saves, never in their place.
+        await fence(tx, input.owner, undefined, input.signal);
+        await tx.update(nativeHarnessBackups).set({ status: "broken_off", updatedAt: new Date() }).where(eq(nativeHarnessBackups.id, ref.id));
+        return;
+      }
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
           eq(nativeHarnessBackups.status, "current"), sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
-          sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${input.owner.runId}::uuid)`)).limit(1);
+          // Fork: only a run that worked after this one supersedes its save; a later-made one can have run before it.
+          sql`${lastWorkedAt()} > coalesce((select ${lastWorkedAt(sql.raw("own"))} from ${heartbeatRuns} own
+            where own.company_id = ${ref.companyId}::uuid and own.id = ${input.owner.runId}::uuid), '-infinity'::timestamptz)`)).limit(1);
       if (successor) fail("owner_superseded");
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {
@@ -404,6 +427,8 @@ export interface NativeHarnessRestoreTimings {
 export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
+  /** Fork: an earlier save of the same conversation (earlier-save.fork.ts), not the current one. */
+  backupId?: string;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
   const progress: NativeHarnessRestoreProgress = { phase: "lookup", receivedBytes: 0, byteSize: null };
@@ -424,12 +449,13 @@ export async function restoreDurableNativeHarnessBackup(input: {
 
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; backupId?: string; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
 }): Promise<boolean> {
   const { progress } = input;
-  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  if (!row) return false;
+  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), input.backupId
+    ? and(eq(nativeHarnessBackups.id, input.backupId), eq(nativeHarnessBackups.status, "superseded")) : eq(nativeHarnessBackups.status, "current")));
+  if (!row) return input.backupId ? fail("earlier_save_missing") : false;
   const ref = reference(row);
   progress.byteSize = ref.byteSize;
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
