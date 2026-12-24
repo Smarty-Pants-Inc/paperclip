@@ -257,6 +257,7 @@
     "server/src/__tests__/chat-channels/github-read-binary-file.fork.integration.test.ts": 13430,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.fork-drain.integration.test.ts": 30815,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
+    "server/src/__tests__/chat-channels/github-response-reads.fork.integration.test.ts": 30000,
     "server/src/__tests__/chat-channels/github-review-check-retry.fork.integration.test.ts": 35000,
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
     "server/src/__tests__/chat-channels/github-review-label-gate.fork.integration.test.ts": 30000,
