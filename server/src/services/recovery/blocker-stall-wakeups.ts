@@ -232,6 +232,8 @@ type StallRow = Awaited<ReturnType<typeof readStalls>>[number] & { /** Fork: set
 
 /** Fork: the context source of a turn that tells an agent of a cancelled blocker. */
 export const BLOCKER_CANCELLED_WAKE_SOURCE = "issue.blocker_cancelled";
+/** Fork: who asks for that turn. */
+export const BLOCKER_CANCELLED_WAKE_ACTOR = "issue-blocker-cancelled";
 /** Fork: an older cancellation keeps its card, so an installation or an agent back after days does not start old tasks at once. */
 const CANCELLED_BLOCKER_WAKE_WINDOW = sql.raw("interval '24 hours'");
 const cancelledBlockerCursors = new Map<string, string>();
@@ -254,6 +256,23 @@ async function tellsCancellation(db: Db, stall: Partial<IssueBlockerStalledWakeC
   if (id === cancellationId(blocker.statusVersion) || stall.cancelledBlocker?.cancelledAt === at) return true;
   const told = await db.execute<{ id: string | null }>(toldAs(blocker.companyId, waiterId, blocker.id, at));
   return told.some(row => row.id !== null && row.id === id);
+}
+
+/**
+ * Fork: asked in the transaction that writes the request, under the waiting task's lock. A sweep reads the cancellations first and writes
+ * its requests later: meanwhile a newer sweep can have told this one, or the cancelled task was changed and is told as it is now. It stays
+ * as it is until the request stands, so a "cancelled" that is sent at this moment finds the request and moves its time along.
+ */
+export async function cancellationStillOwed(tx: Db, input: { companyId: string; waiterId: string; payload: Record<string, unknown> | null }): Promise<boolean> {
+  const stall = (input.payload ?? {}) as Partial<IssueBlockerStalledWakeContext>, at = stall.cancelledBlocker?.cancelledAt;
+  if (!at || !stall.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return false;
+  const [now] = await tx.select({ status: issues.status, cancelledAt: issues.cancelledAt, statusVersion: issues.statusVersion }).from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, stall.stalledIssueId))).for("share");
+  if (now?.status !== "cancelled" || isoDate(now.cancelledAt) !== at || cancellationId(now.statusVersion) !== stall.recoveryAction?.id) return false;
+  const [told] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.waiterId}`, sql`${agentWakeupRequests.payload}->>'stalledIssueId' = ${stall.stalledIssueId}`,
+    sql`${cancellationTimeOfRequest} = ${at}`, inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES))).limit(1);
+  return !told;
 }
 
 /** Fork: "cancelled" was sent for a task that is cancelled already. Whoever was told of that cancellation has been told of this one. */
@@ -786,7 +805,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
             payload: maker ? { issueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId }
               : { issueId: waiter.id, ...context }, idempotencyKey,
-            requestedByActorType: "system", requestedByActorId: stall.cancelledAt ? "issue-blocker-cancelled" : "issue-blocker-stall",
+            requestedByActorType: "system", requestedByActorId: stall.cancelledAt ? BLOCKER_CANCELLED_WAKE_ACTOR : "issue-blocker-stall",
             contextSnapshot: { issueId: waiter.id, taskId: waiter.id, wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
               // A top-level recoveryActionId would ask the maker to take over the refused task.
               source: stall.cancelledAt ? BLOCKER_CANCELLED_WAKE_SOURCE : "issue.blocker_stalled", blockerStall: context },
