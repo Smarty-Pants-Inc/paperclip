@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals, issues,
+import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals, issueRelations, issues,
   provisionProcessWorkClaims } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -250,5 +250,40 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     const next = (await runsOf(id)).find(run => run.id !== waiting.id)!;
     await ended(next.id);
     expect(t.started()).toContain(next.id);
+  }, 90_000);
+
+  /** The regular look for tasks whose awaited tasks are done, and whatever it starts. */
+  async function look(id: string) {
+    const heartbeat = heartbeatService(db);
+    await heartbeat.reconcileResolvedDependencyWakes({ issueId: id });
+    await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions();
+  }
+  const startedOf = async (t: T, id: string) => (await runsOf(id)).filter(run => t.started().includes(run.id) &&
+    ["issue_blockers_resolved", "issue_status_changed"].includes(String(run.contextSnapshot?.wakeReason)));
+
+  it.each<[string, Act, string | null]>([
+    ["Blocked, with what it waits for", (t, id) => block(t, id), ACTION.action],
+    ["Blocked once more, without a word", (t, id) => patch(t.person, id, { status: "blocked" }), null],
+    ["only what it waits for", (t, id) => patch(t.person, id, { unblockDescriptor: ACTION }), ACTION.action],
+  ])("the regular look for finished tasks doesn't start the task either, until the person sets it free: %s", async (_name, act, action) => {
+    const { t, id } = await play(dependency, act);
+    await look(id); await look(id);
+    const task = await now(id);
+    expect([task.status, task.unblockDescriptor?.action ?? null, (await runsOf(id)).length]).toEqual(["blocked", action, 1]);
+
+    await patch(t.person, id, { status: "todo" });
+    await expect.poll(async () => (await runsOf(id)).length, { timeout: 15_000 }).toBeGreaterThan(1);
+    await ended((await runsOf(id))[1]!.id); await look(id);
+    expect(await startedOf(t, id)).toHaveLength(1);
+  }, 90_000);
+
+  it("the same finished task starts it when the person names that task again", async () => {
+    const { t, id } = await play(dependency, (t, id) => block(t, id));
+    await look(id);
+    const [awaited] = await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, id));
+    await patch(t.person, id, { status: "blocked", blockedByIssueIds: [awaited!.issueId] });
+    await expect.poll(async () => (await runsOf(id)).length, { timeout: 15_000 }).toBeGreaterThan(1);
+    await ended((await runsOf(id))[1]!.id);
+    expect(await startedOf(t, id)).toHaveLength(1);
   }, 90_000);
 });
