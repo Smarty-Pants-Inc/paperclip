@@ -240,6 +240,7 @@ import {
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
+import { isKeptSandbox, packCheckLimitMs, packReplacementLimitMs, savedConversationReadLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -21664,7 +21665,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
     verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner, cwd: remoteTarget.remoteCwd, packRoot,
       manifest: expectedProviderPackManifest, ...(input.provider ? { provider: input.provider } : {}),
       acceptProvenance: acceptProvenance && input.acceptProvenanceDifferences === true,
-      ...(seal ? { seal } : {}) });
+      limitMs: packCheckLimitMs(remoteTarget), ...(seal ? { seal } : {}) });
   const discoverPreinstalledProviderPack = async () => {
     if (!remoteTarget || !remoteCommandRunner) return [];
     const expectedDigestHex = remoteTarget.transport === "ssh"
@@ -21789,6 +21790,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         targetPath: stagedRemoteProviderPackRoot,
         reuseRoots: preinstalledProviderPackRoots,
         trace: input.trace,
+        replacementLimitMs: packReplacementLimitMs(remoteTarget), // Fork
         verifyDirectory: async (sourceRoot) => { await verifyRemoteProviderPackManifest(sourceRoot); },
         stageDirectory: (sourceRoot) => stageRemoteRunnerDirectory({
           target: remoteTarget,
@@ -21815,6 +21817,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
               packRoot: stagedRemoteProviderPackRoot,
               manifest: expectedProviderPackManifest,
               provider: { kind: "opencode" },
+              limitMs: packCheckLimitMs(remoteTarget),
               ...(seal ? { seal } : {}),
             });
             return true;
@@ -25606,6 +25609,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // A lease created for this run holds no runtime bundle until its first
   // launch stages one, so that launch skips the on-box presence probe.
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
+  // Fork: this preparation put a new pack into a kept sandbox, so its disk is busy.
+  let newPackInKeptSandbox = false;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -25630,7 +25635,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const seal = remoteProviderPackSeal(remoteTarget);
     await verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner,
       cwd: remoteTarget.remoteCwd, packRoot, manifest: expectedProviderPackManifest,
-      ...(packProvider ? { provider: packProvider } : {}), ...(seal ? { seal } : {}) });
+      ...(packProvider ? { provider: packProvider } : {}), limitMs: packCheckLimitMs(remoteTarget), ...(seal ? { seal } : {}) });
     providerPackVerified = true;
   };
 
@@ -25822,6 +25827,7 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = prepared.manifest;
       }
       activeRemoteProviderPackRoot = prepared.root;
+      newPackInKeptSandbox = prepared.source === "uploaded" && isKeptSandbox(remoteTarget); // Fork
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -25968,7 +25974,7 @@ async function createRunnerdBackendWithinSessionClaim(
           : `base64 < '${escapedRunnerState}'`),
       ],
       bypassSession: true,
-      timeoutMs: 10_000,
+      timeoutMs: savedConversationReadLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
     });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {

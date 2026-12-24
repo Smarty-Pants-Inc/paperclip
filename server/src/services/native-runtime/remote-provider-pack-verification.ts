@@ -55,7 +55,7 @@ function sealKeyFor(
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
 
-export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal }: {
+export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal, limitMs = 30_000 }: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   packRoot: string;
@@ -72,6 +72,8 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
    * re-check only that identity instead of re-hashing every byte.
    */
   seal?: { targetKey: string };
+  /** Fork: how long each of these reads may take. */
+  limitMs?: number;
 }): Promise<T> {
   if (installation) {
     if (!provider) throw new Error("runner_remote_provider_artifact_incompatible: provider interface is required");
@@ -89,7 +91,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     const current = await runner.execute({
       command: providerNodeCommand,
       args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\n')`, packRoot],
-      cwd, bypassSession: true, timeoutMs: 30_000,
+      cwd, bypassSession: true, timeoutMs: limitMs,
     }).catch(() => null);
     if (current && current.exitCode === 0 && !current.timedOut && reportedIdentity(current.stdout) === sealed.identity) {
       return structuredClone(sealed.manifest) as T;
@@ -144,7 +146,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     args: verifyArgs,
     cwd: cwd,
     bypassSession: true,
-    timeoutMs: 30_000,
+    timeoutMs: limitMs,
   }), "provider pack verification"));
   const selected = acceptProvenance ? sameContentManifest(manifest, verified.stdout) : manifest;
   // A pi_rpc-only pack (Smarty seam) has no OpenCode to start.
@@ -158,7 +160,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     args: ["--version"],
     cwd: cwd,
     bypassSession: true,
-    timeoutMs: 30_000,
+    timeoutMs: limitMs,
   }), "OpenCode version verification"));
   if (
     opencodeVersion.stdout.trim() !== manifest.payload.pins.opencode
