@@ -1441,6 +1441,9 @@ const RUNNER_SUSPEND_RETRY_DELAY_MS = 250;
 
 const RUNNER_GONE_SETTLE_MS = 500;
 
+/** Fork: the host's mark on a refused command: it has stopped this Runner's sandbox itself, and nobody has the sandbox now. */
+const sandboxStopConfirmed = (error: unknown) => (error as { sandboxStopConfirmed?: unknown } | null)?.sandboxStopConfirmed === true;
+
 async function awaitRunnerSuspensionBarrier(input: {
   commands: () => readonly {
     commandId: string;
@@ -1533,8 +1536,9 @@ async function awaitRunnerSuspensionBarrier(input: {
         commitExit();
         return Date.now() < deadline();
       }
-    } catch {
+    } catch (error) {
       // The normal bounded barrier below handles unavailable state.
+      if (sandboxStopConfirmed(error)) return false;
     }
     existing = undefined;
   }
@@ -1592,9 +1596,10 @@ async function awaitRunnerSuspensionBarrier(input: {
         continue;
       }
       lifecycle = state.lifecycle;
-    } catch {
+    } catch (error) {
       // A remote filesystem can lag the command-result delivery by a small
       // amount. Keep the single close deadline as the fail-closed bound.
+      if (sandboxStopConfirmed(error)) return false;
     }
     input.pump();
     if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
