@@ -5049,17 +5049,22 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
   allowVerifiedBackup: boolean;
+  retainedWarmOwnerRunId?: string;
 }): Promise<"suspended" | "not_suspended" | "indeterminate"> {
   const direct = runnerdAuthorityLifecycle(input.root, input.identity);
   // Fork: a receipt that an older run left here says nothing about this one, whose own Runner state is in the save.
   if (direct !== "absent" && !(direct === "indeterminate" && await pluginRunnerReceiptNamesOlderRun(input, input.root, input.identity))) return direct;
   if (!input.allowVerifiedBackup) return "indeterminate";
-  const backup = await savedHarnessBackup({
+  const copy = {
     db: input.db,
     root: input.root,
     execution: input.execution,
     runnerInstanceId: input.identity.runnerInstanceId,
-  });
+  };
+  // Keep local suspension evidence, but the exact warm owner needs no download.
+  // The caller still checks that owner against the prior run and session scope.
+  const backup = input.retainedWarmOwnerRunId === input.identity.runId
+    ? await verifyNativeHarnessBackupStreamed(copy) : await savedHarnessBackup(copy);
   if (!backup) return "indeterminate";
   const backupLifecycle = runnerdAuthorityLifecycle(
     backup.root,
