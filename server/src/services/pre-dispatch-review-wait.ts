@@ -4,7 +4,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate, isUnclaimedControlPlaneCancellationCandidate, noRetainedExecutionPredicate,
   unclaimedControlPlaneCancellationPredicate } from "./pre-dispatch-execution-evidence.js";
-import type { QueuedRunStalenessErrorCode } from "../modules/run-dispatch/index.js";
+import type { QueuedRunStalenessErrorCode, ScheduledRetryGateErrorCode } from "../modules/run-dispatch/index.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type DispatchFields = "startedAt" | "runtimeModeResolvedAt" | "processPid" | "processGroupId" |
@@ -28,8 +28,10 @@ const staleDispatchReconciliationExemptions = {
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,
 } satisfies Record<QueuedRunStalenessErrorCode, boolean>;
-const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExemptions)
-  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
+// Fork: the scheduled-retry gate refuses a planned disposition repair whose task has moved on. That run never started either.
+const refusedPlannedRunErrorCodes: ScheduledRetryGateErrorCode[] = ["issue_disposition_repair_superseded"];
+const staleDispatchErrorCodes: string[] = [...Object.entries(staleDispatchReconciliationExemptions)
+  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode), ...refusedPlannedRunErrorCodes];
 
 /** A dispatch cancellation is not an interrupted provider attempt. Historical
  * rows need no new receipt, but every retained execution reference must agree. */
