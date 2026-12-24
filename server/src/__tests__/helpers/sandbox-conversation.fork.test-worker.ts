@@ -29,7 +29,7 @@ export type Controller = {
   reset(): Promise<void>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
-type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
+type Port = { send?(message: Message, sent?: (error: Error | null) => void): unknown; on(event: "message", listener: (message: any) => void): unknown };
 
 /** Calls in both directions between the two processes. */
 export function channel(port: Port, handle: (name: string, args: any[]) => Promise<unknown>) {
@@ -38,7 +38,8 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
     if (message.name) {
       const answer = await handle(message.name, message.args).then(result => ({ result }),
         error => ({ error: redactSensitiveText(error instanceof Error ? error.message : String(error)) }));
-      port.send!({ id: message.id, args: [], ...answer });
+      // A test can end a server in the middle of its work. Nobody hears the answer then.
+      port.send!({ id: message.id, args: [], ...answer }, () => undefined);
       return;
     }
     const { resolve, reject } = asked.get(message.id)!;
@@ -175,7 +176,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
-        req.actor = { type: "board", userId: owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never;
+        // Signed in as the owner, unless a test says who else asks.
+        const byAgent = req.header("x-test-agent"), byPerson = req.header("x-test-user");
+        req.actor = (byAgent ? { type: "agent", agentId: byAgent, companyId, runId: req.header("x-test-run"), source: "agent_key" }
+          : { type: "board", userId: byPerson ?? owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] }) as never;
         next();
       });
       app.use("/api", agentRoutes(db, { pluginWorkerManager }), issueRoutes(db, getStorageService(), { pluginWorkerManager }));
