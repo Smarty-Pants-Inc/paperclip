@@ -116,7 +116,7 @@ import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
-import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { beforeCapTurn, capStart, refuseCapRetry, CONTINUED_STOPS } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
@@ -6869,7 +6869,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (activeExecutionRun?.status === "running" && activeExecutionRun.driverKind === "pi_rpc") {
             const [successor] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, activeExecutionRun.id),
-              eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE), eq(heartbeatRuns.issueId, issue.id),
+              inArray(heartbeatRuns.scheduledRetryReason, CONTINUED_STOPS), eq(heartbeatRuns.issueId, issue.id),
               inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
             )).limit(1);
             if (successor) await cancelStaleScheduledRetry(successor);
