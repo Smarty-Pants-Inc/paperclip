@@ -195,7 +195,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
-import { returnedMessageKeepsConversation } from "../native-runtime/crash-start-returned.fork.js";
+import { messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -7682,7 +7682,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           const { explicitContinuation } = freshRecovery;
           if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
-          let differentCommenter = false;
+          let differentCommenter = false, stoppedFall = false;
           if (explicitContinuation) {
             // A verified explicit continuation owns its own run and adopts the
             // saved comments. Do not promote their carrier as another primary.
@@ -7699,7 +7699,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const samePerson = await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,
               personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: explicitContinuation.commentId ?? null });
             differentCommenter = !!explicitContinuation.commentId && !samePerson;
-            if (!taskRetryKeepsSession && !startRefused
+            // Fork: nor for a message after a Stop that met the start just as it fell by itself.
+            stoppedFall = Boolean(startupStopper) && await messageAfterStoppedFallKeepsConversation(tx as unknown as Db,
+              { id: explicitContinuation.previousRunId, companyId: issue.companyId, agentId }, issue.id,
+              { personId: opts.requestedByActorId, byPerson: true, commentId: explicitContinuation.commentId ?? null });
+            if (!taskRetryKeepsSession && !startRefused && !stoppedFall
               && !(samePerson && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
@@ -7732,7 +7736,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               delete enrichedContextSnapshot.forceFreshSession;
               enrichedContextSnapshot.crashStartKept = keptAfter;
             } else enrichedContextSnapshot.forceFreshSession = true;
-          }
+          } else if (stoppedFall && enrichedContextSnapshot.forceFreshSession !== true) enrichedContextSnapshot.crashStartKept = explicitContinuation!.previousRunId;
 
           // Recovery, Retry and a person's follow-up meet here under the task lock. Only
           // withdraw an implicit reset; /new and external chat isolation still win.

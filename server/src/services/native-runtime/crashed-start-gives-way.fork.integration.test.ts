@@ -229,6 +229,31 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await card()).toBeNull();
   }, 400_000);
 
+  boxIt.each(["as it gives up", "when it has just ended"])("a person stops a start that falls by itself, and their next message goes on in the saved conversation: the Stop comes %s", async when => {
+    const first = await sleepingConversation(), NEXT = "Check May as well.";
+    let live: string | undefined, pressed: Promise<void> | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await t.holdNextResume();
+    // The Runner writes down that the conversation didn't open before it tells the server.
+    if (when === "as it gives up") t.provider.cutOff = () => {
+      const state = live && existsSync(live) ? JSON.parse(readFileSync(live, "utf8")) : {};
+      if (Object.values<{ commandType: string; status: string }>(state.processedCommands ?? {}).some(command => command.commandType === "run.attach" && command.status === "failed"))
+        pressed ??= t.runs().then(runs => pressStop(runs[1]!.id));
+      return false;
+    };
+    await t.say(WORDS);
+    const fallen = (await t.drain()).at(-1)!;
+    delete t.provider.cutOff;
+    await (pressed ??= pressStop(fallen.id));
+    expect((await t.runs()).at(-1)!.resultJson, "the Stop is on record").toMatchObject({ personStop: { userId: t.owner } });
+    expect(await t.heard(WORDS)).toBe(0);
+    await t.say(NEXT);
+    await expect.poll(async () => { await periodicWork(); return t.heard(NEXT); }, { timeout: 120_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
+  }, 400_000);
+
   boxIt.each([false, true])("another server goes on with the saved conversation in the same sandbox, the fallen Runner cut off: %s", async cutOff => {
     const first = await sleepingConversation(), other = await t.otherServer();
     let live: string | undefined, archive: string | undefined;

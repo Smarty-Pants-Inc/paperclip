@@ -168,6 +168,16 @@ export async function returnedMessageKeepsConversation(db: Db, run: { id: string
   return retryKeepsSession(db, { companyId: run.companyId, issueId, agentId: run.agentId, adapterType: "paperclip_runner", sourceRunId: run.id });
 }
 
+/** A start can fall by itself in the very moment in which a person stops it. The run then says that it fell, and after a Stop the server starts
+ * nothing by itself. The next message of the person whom that start acted for goes on in the saved conversation, with the same proofs and as
+ * often as one that came back: once. */
+export async function messageAfterStoppedFallKeepsConversation(db: Db, run: { id: string; companyId: string; agentId: string }, issueId: string,
+  from: Parameters<typeof returnedMessageKeepsConversation>[3]): Promise<boolean> {
+  const [stopped] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+    eq(heartbeatRuns.status, "failed"), sql`${heartbeatRuns.resultJson}->'personStop' is not null`));
+  return stopped !== undefined && returnedMessageKeepsConversation(db, run, issueId, from);
+}
+
 /** The message or Retry that came back has been answered in a new conversation, by a run that ended well. The fallen start's hold asks a person for
  * nothing then, but nothing else ends it: the task goes on in that newer run. What that start carried itself and may have shown to the model
  * is still the person's to decide: then the hold stays. So does a hold of the same run with another cause, such as files that are not saved. */
