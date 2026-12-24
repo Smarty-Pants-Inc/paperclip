@@ -335,6 +335,41 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 180_000);
 
+  boxIt.each([["person", "agent"], ["agent", "person"], ["agent", "agent"]] as const)(
+    "in a chat also a message that an agent wrote for its person is brought along: %s, then %s", async (one, two) => {
+    await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" })
+      .where(eq(issues.id, t.issueId));
+    const first = await firstTurn(true), last = "Check the next month too.";
+    await t.upgradePack();
+    let failures = 0;
+    t.provider.refusePack = phase => phase === "extract" && failures < 1 && ++failures > 0 && 1;
+    const peer = randomUUID();
+    await t.db.insert(agents).values({ id: peer, companyId: t.companyId, name: "Peer", role: "engineer", status: "running", adapterType: "paperclip_runner" });
+    const say = async (who: string, body: string) => {
+      if (who === "person") return t.say(body, { conversationSessionGeneration: 0 });
+      const review = randomUUID();
+      await t.db.insert(heartbeatRuns).values({ id: review, companyId: t.companyId, agentId: peer, status: "succeeded", responsibleUserId: t.owner, startedAt: new Date(), finishedAt: new Date() });
+      const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: peer,
+        createdByRunId: review, onBehalfOfUserId: t.owner, body }).returning();
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "agent", requestedByActorId: peer, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented",
+          conversationSessionGeneration: 0 } });
+    };
+    await say(one, WORDS);
+    expect((await t.drain()).at(-1)!.error).toContain("runner_remote_provider_archive_extract_failed");
+    await say(two, last);
+    const answer = (await t.drain()).at(-1)!;
+    expect(answer.status, answer.error ?? "second start").toBe("succeeded");
+    for (let n = 0; n < 3; n++) await pass();
+    expect(await t.runs()).toHaveLength(3);
+    const [, turn] = await t.turns();
+    expect([await t.heard(WORDS), await t.heard(last)]).toEqual([1, 1]);
+    expect(turn!.text!.indexOf(WORDS)).toBeLessThan(turn!.text!.indexOf(last));
+    expect(answer.nativeSessionId).toBe(first.nativeSessionId);
+    expect(await t.answerCount()).toBe(2);
+  }, 180_000);
+
   boxIt.each(["upload in chat without input", "upload in chat and comment", "upload after earlier crash and comment",
     "upload with unverified folder and card", "upload and agent comment",
     "upload and Retry racing the save may begin anew", "sign-in and Retry racing the save may begin anew",
