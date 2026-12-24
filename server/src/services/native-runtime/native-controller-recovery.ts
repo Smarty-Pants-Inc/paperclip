@@ -35,6 +35,7 @@ import { runBeforeStoppedStarts } from "./stopped-start-proof.fork.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { notifyLiveResourceRecovery } from "../live-run-recovery-notifications.js";
 
 export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
 
@@ -306,6 +307,9 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   // What waited behind it (a person's saved message) is the task's next turn: hint each saved wake, as an obsolete
   // stall notification's end does, so none waits for a status change that may never wake the assignee.
   await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
+  // Fork: no attempt may be left to give its sandbox back and to close its debug trace.
+  await notifyLiveResourceRecovery(tx, { companyId: run.companyId, runId: run.id });
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.obsoleteStallTraceSeal);
   return ended;
 }
 
