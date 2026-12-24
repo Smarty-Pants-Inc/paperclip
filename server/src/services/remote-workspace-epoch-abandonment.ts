@@ -20,10 +20,14 @@ export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_
  * directory and never reuses or overwrites the root that holds the unverified
  * files. The caller holds the task, run and recovery locks; this locks the
  * workspace last.
+ *
+ * Fork: `keepPath` only when the provider no longer has that sandbox. Then no
+ * folder is left to protect, the next sandbox has none at that path, and a
+ * saved conversation opens at its own path only.
  */
 export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, input: {
   companyId: string; workspaceId: string; runId: string; epoch: number; snapshotId: string | null;
-  location: NonNullable<RemoteWorkspaceAuthority["location"]>;
+  location: NonNullable<RemoteWorkspaceAuthority["location"]>; keepPath?: boolean;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
     eq(executionWorkspaces.companyId, input.companyId))).for("update");
@@ -57,7 +61,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
   await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
-  const [saved] = await tx.update(executionWorkspaces).set({ providerRef: null, cwd: `/workspaces/${workspace.id}`, metadata,
+  const [saved] = await tx.update(executionWorkspaces).set({ providerRef: input.keepPath ? location.remoteCwd : null, cwd: `/workspaces/${workspace.id}`, metadata,
     updatedAt: new Date() }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, input.companyId))).returning();
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",
     action: "workspace.remote_epoch_abandoned", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,

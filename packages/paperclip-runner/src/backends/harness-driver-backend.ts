@@ -16,7 +16,7 @@ import type {
   OpenNativeSessionInput,
   PersistedNativeSession,
 } from "../contracts/native-session-backend.js";
-import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { NativeSessionProtocolIntegrityError, NativeStoppedTurnUnansweredError } from "../contracts/native-session-backend.js";
 import type { NativeRunRuntimeGrant } from "../contracts/runtime-context.js";
 import type {
   PrpEvent,
@@ -24,6 +24,8 @@ import type {
 } from "../protocol/replay-contract.js";
 
 const MAX_RECOVERY_TERMINAL_TURNS = 4_096;
+/** Fork: how long a stopped turn may take to say that it has ended. A Runner that hangs says nothing, and keeps its connection. */
+const STOPPED_TURN_LIMIT_MS = 120_000;
 const MAX_RECOVERY_TERMINAL_BYTES = 8 * 1024 * 1024;
 const MAX_RECOVERY_TERMINAL_FINGERPRINT_BYTES = 256 * 1024;
 const MAX_RECOVERY_SEMANTIC_RESULT_BYTES = 8 * 1024 * 1024;
@@ -468,6 +470,54 @@ class HarnessNativeSession implements NativeSession {
 
   readonly #steeringSupported: boolean;
 
+  /** Fork: ends the wait for this turn's events. Armed by a Stop, gone with the turn. */
+  #stoppedTurnTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The last turn has ended and no other has begun: a Stop has nothing to wait for. */
+  #betweenTurns = false;
+  #endEventWait: ((error: Error) => void) | null = null;
+
+  #limitStoppedTurn() {
+    if (this.#stoppedTurnTimer !== null) return;
+    const after = (wait: number) => {
+      this.#stoppedTurnTimer = setTimeout(() => {
+        // Nobody waits just now: the last event is still being written down. What has come in since is read first.
+        if (this.#endEventWait === null) after(1_000);
+        else this.#endEventWait(new NativeStoppedTurnUnansweredError());
+      }, wait);
+      this.#stoppedTurnTimer.unref?.();
+    };
+    after(STOPPED_TURN_LIMIT_MS);
+  }
+
+  #clearStoppedTurnLimit() {
+    if (this.#stoppedTurnTimer !== null) clearTimeout(this.#stoppedTurnTimer);
+    this.#stoppedTurnTimer = null;
+  }
+
+  /** Fork: the driver's events. After a Stop they are waited for until its limit, two minutes, is over, also when some still come. */
+  async *#eventsWithinStopLimit(): AsyncIterable<PrpEvent> {
+    const events = this.#session.events()[Symbol.asyncIterator]();
+    let silent = false;
+    try {
+      for (;;) {
+        const read = events.next();
+        const next = await new Promise<IteratorResult<PrpEvent>>((resolve, reject) => {
+          this.#endEventWait = error => { silent = true; reject(error); };
+          read.then(resolve, reject);
+        });
+        this.#endEventWait = null;
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      this.#endEventWait = null;
+      this.#clearStoppedTurnLimit();
+      // A read that never ends would hold the iterator's own end as well. The session's close ends both.
+      const ended = Promise.resolve(events.return?.()).catch(() => undefined);
+      if (!silent) await ended;
+    }
+  }
+
   constructor(
     input: OpenNativeSessionInput,
     session: HarnessSession,
@@ -553,6 +603,7 @@ class HarnessNativeSession implements NativeSession {
     this.#explicitlyCancelled = false;
     this.#stopRequested = false;
     this.#providerTurnWaitEnded = false;
+    this.#clearStoppedTurnLimit();
   }
 
   async release(): Promise<DurableRecoveryIdentity | false> {
@@ -579,7 +630,7 @@ class HarnessNativeSession implements NativeSession {
     let streamFailure: unknown = null;
     const observedPendingInputs = new Map<string, Record<string, unknown>>();
     try {
-      for await (const providerEvent of this.#session.events()) {
+      for await (const providerEvent of this.#eventsWithinStopLimit()) {
         // Stop may win publication after the provider result already settled.
         // Preserve that terminal proof, with the operator's cancelled disposition.
         let event = providerEvent;
@@ -647,6 +698,7 @@ class HarnessNativeSession implements NativeSession {
               : null;
           if (requestId) observedPendingInputs.delete(requestId);
         }
+        if (event.eventType === "turn.started") this.#betweenTurns = false;
         if (event.eventType === "turn.started"
           || (event.eventType === "turn.completed" && event.payload.awaitingProviderTurn === true)) {
           this.#providerTurnWaitEnded = false;
@@ -654,6 +706,7 @@ class HarnessNativeSession implements NativeSession {
         if (event.eventType === "item.completed"
           && event.payload.status === "provider_turn_wait_ended") {
           this.#providerTurnWaitEnded = true;
+          this.#clearStoppedTurnLimit();
           if (this.#explicitlyCancelled) {
             this.#terminal = {
               schema: "paperclip.prp.terminal.v1",
@@ -665,6 +718,7 @@ class HarnessNativeSession implements NativeSession {
         }
         if (event.eventType === "run.terminal") {
           sawTerminal = true;
+          this.#clearStoppedTurnLimit();
           this.#terminal = structuredClone(event.payload as PrpTerminalState);
         } else if (
           [
@@ -697,6 +751,8 @@ class HarnessNativeSession implements NativeSession {
                   : "cancelled",
             reportedWorkDisposition: disposition,
           };
+          this.#betweenTurns = event.payload.awaitingProviderTurn !== true;
+          this.#clearStoppedTurnLimit();
         }
         yield structuredClone(event);
       }
@@ -798,6 +854,9 @@ class HarnessNativeSession implements NativeSession {
       throw new Error("Per-turn reasoning is not supported by this provider");
     }
     this.#terminal = null;
+    // Fork: a Stop of the turn before must not cut this one.
+    this.#betweenTurns = false;
+    this.#clearStoppedTurnLimit();
     try {
       const started = await this.#session.startTurn(input);
       this.#assertProtocolIntegrity();
@@ -824,12 +883,23 @@ class HarnessNativeSession implements NativeSession {
   interrupt(input: { turnId?: string; reason?: string }) {
     if (this.#session.interrupt === undefined)
       throw new Error("interruption is unavailable");
-    return this.#session.interrupt(input);
+    if (input.reason !== "person_stop" || this.#betweenTurns) return this.#session.interrupt(input);
+    // Fork: the turn's end can come before the answer to this call, so the limit starts first. A refused Stop leaves the turn as it was.
+    const limited = this.#stoppedTurnTimer !== null;
+    this.#limitStoppedTurn();
+    const undo = () => { if (!limited && !this.#stopRequested) this.#clearStoppedTurnLimit(); };
+    try {
+      return Promise.resolve(this.#session.interrupt(input)).catch(error => { undo(); throw error; });
+    } catch (error) {
+      undo();
+      throw error;
+    }
   }
 
   revokeTurnPublication() {
     this.#explicitlyCancelled = true;
     this.#stopRequested = true;
+    this.#limitStoppedTurn();
   }
 
   settleCancelledTurn(input: { turnId: string; reason: string }) {
@@ -990,6 +1060,7 @@ class HarnessNativeSession implements NativeSession {
   }
 
   close(input: { reason: string }) {
+    this.#clearStoppedTurnLimit();
     return this.#session.close({ ...input, retainUnsettledRemoteRunner: !this.#stopRequested && this.#protocolIntegrityFailure === null });
   }
 }
