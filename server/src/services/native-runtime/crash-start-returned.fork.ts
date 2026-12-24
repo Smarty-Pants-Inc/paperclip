@@ -200,6 +200,12 @@ export async function returnOthersInputOfStoppedFall(db: Db, scope: { id: string
   await notifyDeferredWakesForIssue(db, { companyId, issueId });
 }
 
+/** Whether this request came back in that way and has had no turn since. Only it names the hold beside this reason. */
+export function waitsAfterStoppedStart(wake: Pick<Wake, "payload">): boolean {
+  const wait = wake.payload?.executionWait as { reason?: unknown; recoveryActionId?: unknown } | undefined;
+  return wait?.reason === CRASH_START_WAIT && typeof wait.recoveryActionId === "string";
+}
+
 const decidedTaskFields = { id: issues.id, companyId: issues.companyId, status: issues.status, blockedTransitionAt: issues.blockedTransitionAt };
 /** Whether a person set the task aside while that start opened, after `at`. What was said before that does not start by itself. */
 async function personDecidedSince(db: Pick<Db, "select">, task: Parameters<typeof personBlockedTaskDuringRun>[1], run: Parameters<typeof personBlockedTaskDuringRun>[2], at: Date): Promise<boolean> {

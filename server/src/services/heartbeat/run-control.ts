@@ -3,7 +3,7 @@ import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
-import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
+import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -1413,6 +1413,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
             eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
         if (!admitted && !settledBefore && !(!waitNamed && returned)) {
+          // Fork: a message that came back when somebody else's Stop ended the server's start waits for no recovery, only for the turns before it.
+          // It keeps the wait that says so: with the general one it would stay for good once the task is done.
+          if (!waitNamed && waitsAfterStoppedStart(wake)) continue;
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
           // R53: a person's message saved while recovery ran asks for the Retry that
           // clears a Git-state save rest once it reaches that wait, as a new message does.
