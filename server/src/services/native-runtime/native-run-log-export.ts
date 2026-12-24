@@ -247,18 +247,17 @@ export function createNativeRunLogCoverageVerifier(
       event.eventType !== expected.event.eventType
     )
       throw unproven();
-    if (options?.redactChunks) {
-      // JSONB reorders object keys. Compare the complete redacted event
-      // semantically while retaining the original published bytes.
-      try {
-        let matched = false;
-        for await (const form of sourceForms()) {
-          if (matchesPublishedEvent(form, event)) { matched = true; break; }
-        }
-        if (!matched) throw unproven();
-      } catch {
-        throw unproven();
+    // JSONB reorders object keys. Compare every paired canonical event
+    // semantically, with or without redaction forms, while retaining the
+    // original published bytes and the existing image omission allowance.
+    try {
+      let matched = false;
+      for await (const form of sourceForms()) {
+        if (matchesPublishedEvent(form, event)) { matched = true; break; }
       }
+      if (!matched) throw unproven();
+    } catch {
+      throw unproven();
     }
     cursor = expected.cursor;
     page.shift();
