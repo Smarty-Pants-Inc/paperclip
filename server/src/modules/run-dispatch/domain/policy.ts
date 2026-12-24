@@ -59,6 +59,7 @@ export type ScheduledRetryGateErrorCode =
   | "issue_not_in_progress"
   | "issue_execution_lock_changed"
   | "issue_blocked"
+  | "issue_in_backlog"
   | "issue_review_participant_changed"
   | "issue_paused"
   | "issue_dependencies_blocked"
@@ -98,6 +99,10 @@ export type ScheduledRetryFacts = {
   issueCheckoutRunId?: string | null;
 
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** True for a scheduled workspace-busy retry, which must still find a runnable task. */
+  isWorkspaceBusyRetry?: boolean;
+  /** Verified interaction or comment reply admitted on a blocked task. */
+  isDependencyBlockedInteractionAdmitted?: boolean;
   reviewParticipant: ReviewParticipantFacts;
   activePauseHold: PauseHoldFacts | null;
   dependenciesBlocked: DependencyBlockFacts | null;
@@ -159,12 +164,16 @@ export type QueuedRunFacts = {
   liftedForAnswer?: boolean;
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
+  /** A comment admitted for reply only, never a substitute for a verified card response. */
+  isDependencyBlockedComment?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** The retry reason is workspace_busy; recheck the task status before dispatch. */
+  isWorkspaceBusyRetry?: boolean;
   /**
    * Read by the gate (under the issue lock when it holds one): the run answers a card wake, and this card
    * is still pending and addressed to the run's agent, which is not the task's
@@ -234,6 +243,33 @@ function decideIssueStatus(facts: IssueStatusFacts): IssueStatusOutcome {
     return "not_in_progress";
   }
   return "ok";
+}
+
+const WORKSPACE_BUSY_RETRY_RUNNABLE_STATUSES = new Set([
+  "todo",
+  "in_progress",
+  "in_review",
+]);
+
+/**
+ * A workspace-busy retry may run only while the task is still actionable.
+ * Backlog is passive, and a blocked task is actionable only for a verified
+ * comment or interaction reply that was admitted under the block.
+ */
+function workspaceBusyRetryStatusAllowsRun(
+  status: string | null,
+  dependencyBlockedInteractionAdmitted: boolean,
+): boolean {
+  if (status === "blocked") return dependencyBlockedInteractionAdmitted;
+  return status !== null && WORKSPACE_BUSY_RETRY_RUNNABLE_STATUSES.has(status);
+}
+
+function workspaceBusyRetryStatusErrorCode(
+  status: string | null,
+): "issue_in_backlog" | "issue_blocked" | "issue_not_in_progress" {
+  if (status === "backlog") return "issue_in_backlog";
+  if (status === "blocked") return "issue_blocked";
+  return "issue_not_in_progress";
 }
 
 type ExecutionLockFacts = {
@@ -425,6 +461,17 @@ export function decideScheduledRetryGate(
         currentStatus: facts.issueStatus,
         requiredStatus: "in_progress",
       },
+    };
+  }
+
+  if (facts.isWorkspaceBusyRetry &&
+      !workspaceBusyRetryStatusAllowsRun(facts.issueStatus, facts.isDependencyBlockedInteractionAdmitted === true)) {
+    return {
+      allowed: false,
+      reason: `Scheduled workspace-busy retry suppressed because the task moved to a non-runnable status (${facts.issueStatus})`,
+      errorCode: workspaceBusyRetryStatusErrorCode(facts.issueStatus),
+      issueId: facts.issueId,
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus },
     };
   }
 
@@ -654,6 +701,20 @@ export function decideQueuedRunStaleness(
       stale: true,
       errorCode: "issue_in_backlog",
       reason: "Cancelled because the task moved to backlog before its assignment run could start",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus },
+    };
+  }
+
+  if (facts.isWorkspaceBusyRetry &&
+      !workspaceBusyRetryStatusAllowsRun(
+        facts.issueStatus,
+        facts.isDependencyBlockedComment === true ||
+          facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true,
+      )) {
+    return {
+      stale: true,
+      errorCode: workspaceBusyRetryStatusErrorCode(facts.issueStatus),
+      reason: `Cancelled because the task moved to a non-runnable status (${facts.issueStatus}) before its workspace-busy retry could start`,
       details: { issueId: facts.issueId, currentStatus: facts.issueStatus },
     };
   }
