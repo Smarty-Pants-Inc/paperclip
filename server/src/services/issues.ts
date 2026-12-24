@@ -13854,6 +13854,19 @@ export function issueService(db: Db) {
         assertTransition(existing.status, issueData.status);
       }
 
+      // Fork: a reassignment that omits assigneeAdapterOverrides clears the task override (upstream carries it to the new assignee).
+      // A reassignment starts the new assignee on its own settings unless the
+      // request names task overrides. Omitting the field must not carry the
+      // previous assignee's task model to the new assignee.
+      const assigneeChangedInRequest =
+        (issueData.assigneeAgentId !== undefined &&
+          issueData.assigneeAgentId !== existing.assigneeAgentId) ||
+        (issueData.assigneeUserId !== undefined &&
+          issueData.assigneeUserId !== existing.assigneeUserId);
+      if (assigneeChangedInRequest && issueData.assigneeAdapterOverrides === undefined) {
+        issueData.assigneeAdapterOverrides = null;
+      }
+
       const patch: Partial<typeof issues.$inferInsert> = {
         ...issueData,
         updatedAt: new Date(),

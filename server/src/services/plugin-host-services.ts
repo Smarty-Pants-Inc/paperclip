@@ -2244,9 +2244,10 @@ export function buildHostServices(
           await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
         }
         if (patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId) {
-          // Omission carries the saved override to a new assignee; an explicit clear does not.
+          // Fork: upstream carries the saved override to a new assignee on omission; the fork clears it (see issues.ts update).
+          // A reassignment without named overrides clears the saved task model in the shared update path.
           const overrides = patch.assigneeAdapterOverrides !== undefined
-            ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
+            ? patch.assigneeAdapterOverrides : null;
           await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
         }
         const updated = (await issues.update(params.issueId, {
