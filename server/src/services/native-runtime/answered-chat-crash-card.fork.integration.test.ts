@@ -1,8 +1,9 @@
-// Fork: Pi twice fails to open a chat's saved conversation, and the person gets a failure card. Then the person writes again and is
-// answered. The card stayed up in the chat, although nothing was left to do. In a task the same message takes it down. Real
-// queue, worker, PostgreSQL, executor and Runner; the sandbox provider and the model are stand-ins.
+// Fork: Pi twice fails to open a chat's saved conversation, and the person gets a failure card. The message comes back by itself and is
+// answered, or, when the model may have read it already, the person writes again and is answered. The card stayed up in the chat,
+// although nothing was left to do. In a task the same answer takes it down. Real queue, worker, PostgreSQL, executor and Runner; the
+// sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { authUsers, companyMemberships, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -65,17 +66,37 @@ describeEmbeddedPostgres("a failure card in a chat", () => {
     expect(await cards()).toMatchObject([{ cause: CRASHED, ownerType: "board" }]);
   }
 
-  boxIt("goes when the next message is answered, and not before", async () => {
-    await twoFalls();
-    for (const minutes of [5, 65]) await pass(minutes);
-    expect(await cards(), "nobody has answered yet").toHaveLength(1);
-    expect(await feed(), "the card").toHaveLength(1);
-    await say("Check May as well.");
+  /** The fourth run is there and has ended. */
+  async function answered() {
     let last;
     while (!(last = (await pass())[3])?.finishedAt) await new Promise(resolve => setTimeout(resolve, 100));
     expect(last.status, last.error ?? "answer").toBe("succeeded");
     await pass();
     expect(await cards()).toEqual([]);
     expect(await feed()).toEqual([]);
+  }
+
+  boxIt("goes when the message that came back by itself is answered", async () => {
+    await twoFalls();
+    expect(await feed(), "the card").toHaveLength(1);
+    await answered();
+    expect(await t.heard("Check April too.")).toBe(1);
+    expect(await t.runs()).toHaveLength(4);
+  }, 300_000);
+
+  boxIt("goes when the person's next message is answered, and not before, where nothing comes back by itself", async () => {
+    // The server's own start had committed its first turn to go to the model, so nothing is sent a second time.
+    await t.db.execute(sql.raw(`create function commit_first_turn() returns trigger language plpgsql as $$ begin
+      new.result_json = coalesce(new.result_json, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb; return new; end $$`));
+    await t.db.execute(sql.raw(`create trigger commit_first_turn before update of status on heartbeat_runs for each row
+      when (new.agent_id = '${t.agentId}' and new.retry_of_run_id is not null and new.status = 'failed') execute function commit_first_turn()`));
+    try { await twoFalls(); }
+    finally { await t.db.execute(sql.raw("drop trigger commit_first_turn on heartbeat_runs; drop function commit_first_turn()")); }
+    for (const minutes of [5, 65]) await pass(minutes);
+    expect(await cards(), "nobody has answered yet").toHaveLength(1);
+    expect(await feed(), "the card").toHaveLength(1);
+    await say("Check May as well.");
+    await answered();
+    expect(await t.heard("Check May as well.")).toBe(1);
   }, 300_000);
 });

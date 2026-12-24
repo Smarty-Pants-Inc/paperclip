@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { createInterface } from "node:readline";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -11,7 +12,7 @@ import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { ENDING_ORDERS, fellOpeningConversation } from "./fallen-start.fork.js";
 import { sandboxRunRunnerGone } from "./sandbox-runner-port-holders.js";
-import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
@@ -41,6 +42,41 @@ export async function savedConversationFiles(backup: string, sessionId: string |
   }
   return files;
 }
+
+/** The entries of a conversation file, one after the other: each by its own id, or whole when it has none. */
+async function* entriesOf(file: string) {
+  for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
+    let entry: { type?: unknown; id?: unknown } | null = null;
+    try { entry = JSON.parse(line); } catch { /* A line cut short is no entry. */ }
+    if (entry) yield { id: typeof entry.id === "string" ? entry.id : line, begins: entry.type === "session" };
+  }
+}
+
+/** Fork: what a new copy of this session is beside the current save. Null: it holds the whole conversation of the save, or
+ * another conversation. `older`: it lacks entries and has none that the save doesn't know. A sandbox that was just woken can
+ * show such a version for a while. `parted`: a turn was answered on an older version, so each has entries that the other
+ * lacks, and no later copy can hold them all. The file only grows; a newer Pi may write it anew, with the same entries. */
+export async function besideTheSave(saved: string, copy: string, sessionId: string | undefined): Promise<"older" | "parted" | null> {
+  for (const { path, bytes, sha256 } of await savedConversationFiles(saved, sessionId)) {
+    if (!bytes) continue;
+    const file = join(copy, "runner", path), hash = createHash("sha256");
+    if (!(await stat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; }))?.isFile()) return "older";
+    for await (const chunk of createReadStream(file, { end: bytes - 1 }) as AsyncIterable<Buffer>) hash.update(chunk);
+    if (hash.digest("hex") === sha256) continue;
+    const known: { id: string; begins: boolean }[] = [];
+    for await (const entry of entriesOf(join(saved, "runner", path))) known.push(entry);
+    const ids = new Set(known.map(entry => entry.id));
+    let held = 0, another = false, own = false;
+    for await (const entry of entriesOf(file)) {
+      if (held === 0 && entry.begins && known[0]?.begins && entry.id !== known[0].id) { another = true; break; }
+      if (entry.id === known[held]?.id) held++;
+      else if (!ids.has(entry.id)) own = true;
+    }
+    if (!another && held < known.length) return own ? "parted" : "older";
+  }
+  return null;
+}
+
 /** Every state a Runner writes for itself. */
 const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
 

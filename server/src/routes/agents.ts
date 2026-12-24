@@ -1,3 +1,4 @@
+import { stopCrashStart } from "../services/native-runtime/crash-start-stopped.fork.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -8360,6 +8361,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const provider = asRecord(asRecord(asRecord(existing.runnerProfileJson)?.nativeExecutionInput)?.provider);
     const preparing = existing.status === "running" && existing.runtimeMode === "legacy" && !existing.runtimeModeResolvedAt && existing.executionStage === "preparing" && claimedAdapterType(existing) === "paperclip_runner" && asRecord(existing.runnerProfileJson)?.nativeExecutionInput == null;
     const agent = preparing ? await svc.getById(existing.agentId) : null;
+    // Fork: this run fell while it opened the conversation, and the server still owes the task a start in it. Stop ends that.
+    if (existing.status === "failed") await stopCrashStart(db, existing, { userId: req.actor.userId ?? null, pressedAt });
     // Setup may have failed before this request even read the run. Stop still
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.

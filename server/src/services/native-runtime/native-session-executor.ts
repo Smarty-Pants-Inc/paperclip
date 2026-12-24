@@ -49,9 +49,11 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { runFellOpeningConversation } from "./fallen-start.fork.js";
+import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
-import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { outOfSightTooLong, saveHoldsLastTurn } from "./saved-history-out-of-sight.fork.js";
+import { giveUpConversation } from "./unsaved-last-turn.fork.js";
+import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -10995,9 +10997,10 @@ async function refreshFinishedPerTurnRunnerdProjection(
       if (!oldProof.finished) return refuse(oldProof.refused);
       const sourceProof = await inspectFinishedPerTurnRunnerdOwner({ ...input, db: tx as unknown as Db, root: sourceRoot, identity: sourceIdentity });
       if (!sourceProof.finished) return refuse(`source_${sourceProof.refused}`);
-      // Fork: a run made earlier can have been claimed later, after it waited.
-      if (reference.runId !== sourceRunId && !await startedAfter(tx as unknown as Db, { companyId: input.execution.binding.companyId,
-        runId: reference.runId, otherRunId: sourceRunId })) return refuse("source_not_newer");
+      // Fork: a run made earlier can have been claimed later, after it waited. Only one that has ended has a place
+      // before another; a late event of it changes nothing.
+      if (reference.runId !== sourceRunId && (!oldProof.run.finishedAt || !await startedAfter(tx as unknown as Db, {
+        companyId: input.execution.binding.companyId, runId: reference.runId, otherRunId: sourceRunId }))) return refuse("source_not_newer");
       for (const run of [oldProof.run, sourceProof.run]) {
         let previous: NativeExecutionInput;
         try { previous = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput); }
@@ -11114,6 +11117,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
+  // Fork: the state of a start that fell after this run and ended in order, but was not saved. It is no receipt of this run's
+  // end. That start gives way when its state is put aside, as one whose Runner was cut off does.
+  if (!movedAllocation && !stoppedFollowerOwner && typeof state.runId === "string" && state.runId !== prior.runId
+    && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: state.runId })) return;
   if (!readsControlPlaneSuspendSettlement(state, root)) {
     throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
   }
@@ -22442,11 +22449,15 @@ const REMOTE_RUNNER_IDENTITY_CHECK_SCRIPT =
 export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'set -eu; if test -L "$2" || { test -e "$2" && test ! -d "$2"; }; then exit 1; fi; ' +
   // Fork: after a crash a sandbox can show one file and hide its neighbour for minutes. Only the state of the run being
-  // put aside ($4) may take the archive's place. Any other run's state there means that the archive is out of sight.
+  // put aside ($4) may take the archive's place. Any other run's state there means that the archive is out of sight. A state
+  // can name earlier runs too, in what it still has to report. If it names more than this one, its own field decides.
+  'names_run() { test "$(grep -Eo "\\"runId\\"[[:space:]]*:[[:space:]]*\\"[^\\"]*\\"" "$1" | tr -d "[:space:]" | sort -u)" = "\\"runId\\":\\"$2\\"" ' +
+  '|| node -e "process.exit(JSON.parse(require(\'node:fs\').readFileSync(process.argv[1])).runId===process.argv[2]?0:1)" "$1" "$2" 2>/dev/null; }; ' +
   'if test -n "${4:-}" && test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3" && ' +
-  '! grep -Eq "\\"runId\\"[[:space:]]*:[[:space:]]*\\"$4\\"" "$1"; then printf runner_archive_out_of_sight; exit 1; fi; ' +
+  '! names_run "$1" "$4"; then printf runner_archive_out_of_sight; exit 1; fi; ' +
   'if test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then umask 077; install -d -m 0700 "$2"; mv -- "$1" "$3"; ' +
-  'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then :; ' +
+  // Fork: what was live here before may be out of sight. The word lets the caller ask about the conversation.
+  'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then printf runner_state_archived_before >&2; ' +
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
   // Fork: neither the live state nor its archive is here. Nothing was moved; the word tells it from every other refusal.
   'elif test ! -e "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then printf runner_state_absent; exit 1; ' +
@@ -22505,7 +22516,11 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       priorIdentity: input.priorIdentity }).catch((error: unknown) => { historyOutOfSight = error instanceof SavedHistoryOutOfSightError; return null; });
     if (resolved) return resolved;
   }
-  if (result.exitCode !== 0 || result.timedOut) {
+  if (result.exitCode === 0 && !result.timedOut && result.stderr?.includes("runner_state_archived_before")) {
+    await conversationHoldsSave({ runner: input.runner, runnerDirectory: input.remoteStateDirectory, savedHistories: input.current?.savedHistories })
+      .catch((error: unknown) => { historyOutOfSight = error instanceof SavedHistoryOutOfSightError; if (!historyOutOfSight) throw error; });
+  }
+  if (result.exitCode !== 0 || result.timedOut || historyOutOfSight) {
     throw Object.assign(new Error("runner_remote_authority_archive_failed"),
       { runnerStateAbsent: result.exitCode === 1 && !result.timedOut && result.stdout.trim() === "runner_state_absent",
         archiveOutOfSight: outOfSight(result) || historyOutOfSight });
@@ -26925,10 +26940,11 @@ async function createRunnerdBackendWithinSessionClaim(
                     let state = await inspectResumed();
                     // Fork: a server that did not put the good state aside itself meets the state of a start that fell after it.
                     // That start gives way here as it does anywhere else, and the good state is read in its place.
-                    if (state.incompleteReason === "not_suspended" && state.notSuspendedRunId && archiveExternalRunnerState && !unsentAttachPending()
-                      && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: state.notSuspendedRunId })) {
+                    const shownRunId = state.incompleteReason === "not_suspended" ? state.notSuspendedRunId : state.runnerState?.runId;
+                    if (typeof shownRunId === "string" && archiveExternalRunnerState && !archivedRotationRunnerStatePath && !unsentAttachPending()) {
                       const good = readRunnerdDurableIdentity(root) as DurableRecoveryIdentity | null;
-                      if (good) {
+                      if (good && good.runId !== shownRunId
+                        && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: shownRunId })) {
                         await archiveExternalRunnerState({ archiveKey: authorityArchiveKey(good), priorIdentity: good });
                         const archived = archivedRotationRunnerStatePath!;
                         archivedRotationRunnerStatePath = null;
@@ -27568,6 +27584,34 @@ async function createRunnerdBackendWithinSessionClaim(
                     throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
                   }
                   await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
+                }
+                // Fork: a copy that lacks a part of the saved conversation never becomes the save. The sandbox showed an older
+                // version of the file. A start without a turn added nothing: the save stays as it is. After a turn the copy is
+                // refused, and it is asked for again as after any transfer that failed. When the save holds that turn already, or
+                // the sandbox shows the older version for good, the session closes (saved-history-out-of-sight.fork.ts). When the turn itself
+                // was answered on the older version, waiting is of no use: the run is marked, and the next one begins a new conversation.
+                const pi = input.execution.provider.kind === "pi_rpc";
+                if (pi) await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
+                const beside = pi ? await besideTheSave(resolve(harnessBackupRoot(root), "current"), pendingRoot, nativeSessionKey(input.execution)) : null;
+                if (beside) {
+                  const { companyId, runId } = runCtx.execution.binding;
+                  if (!warm && !suspendedIdle && !await providerWorkedFor(input.db, { companyId, runId })) {
+                    await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
+                    return;
+                  }
+                  if (beside === "older" && await saveHoldsLastTurn(input.db, { companyId, issueId: runCtx.execution.binding.issueId, runId })) {
+                    await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save has the last turn and was kept.\n");
+                    if (!warm) onBackupStored();
+                    return;
+                  }
+                  const goneForGood = beside === "older" && !warm && await outOfSightTooLong(input.db, { companyId, issueId: runCtx.execution.binding.issueId, runId });
+                  if (goneForGood ? await giveUpConversation(input.db, runCtx.execution.binding)
+                    : beside === "parted" && !suspendedIdle && await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)) {
+                    await runCtx.onLog?.("stderr", goneForGood ? "[paperclip-runner] The sandbox shows an older version of the conversation for good, and the last turn is in no save; the next run begins a new one.\n"
+                      : "[paperclip-runner] The turn was answered on an older version of the conversation; its save was kept, and the next run begins a new one.\n");
+                    if (!warm) return;
+                  }
+                  throw new Error("runner_remote_checkpoint_failed: saved_history_out_of_sight");
                 }
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,

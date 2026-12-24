@@ -4,7 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
-import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 /** Fork: a start that fell while Pi opened the saved conversation. Its own settled rows say so, and no turn, provider
  * event or result of it exists: the conversation is where the last good turn left it. */
@@ -26,14 +26,19 @@ export async function fellOpeningConversation(db: Pick<Db, "select">, input: {
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
   if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return false;
   // Includes both acceptance events and every progress event, in this company only.
+  return !await providerWorkedFor(db, { companyId, runId });
+}
+
+/** Whether the provider did anything for this run. Asked while it ends, when its own rows may not be settled yet. */
+export async function providerWorkedFor(db: Pick<Db, "select">, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
-  return !event && !result;
+  return !!event || !!result;
 }
 
-/** The same question about a run of which only the id is at hand. */
+/** `fellOpeningConversation` for a run of which only the id is at hand. */
 export async function runFellOpeningConversation(db: Pick<Db, "select">, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
   const [run] = await db.select({ issueId: heartbeatRuns.nativeIssueId, agentId: heartbeatRuns.agentId, normalizedSessionId: heartbeatRuns.nativeSessionId })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -59,7 +64,8 @@ export async function savedFallenStart(db: Pick<Db, "select">, input: {
     || !await startedAfter(db, { companyId, runId: input.goodRunId, otherRunId: saved.runId })
     || !await fellOpeningConversation(db, { ...input, runId: saved.runId, runnerInstanceId: input.runnerInstanceId })) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: saved.runId });
-  if (!journal || journal.predecessor) return null;
+  if (!journal || journal.predecessor || journal.recoveryEvidence.runnerInstanceId !== input.runnerInstanceId
+    || journal.recoveryEvidence.normalizedSessionId !== input.normalizedSessionId) return null;
   const commands = [...journal.records].filter(([part]) => part.startsWith("command:")).map(([, value]) => JSON.parse(value) as { type?: string; status?: string });
   return commands.length === 3 && commands.every(({ type, status }) => type === "run.attach" ? status === "failed"
     : ENDING_ORDERS.includes(type ?? "") && status === "completed") ? journal : null;

@@ -1,3 +1,4 @@
+import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
@@ -30,7 +31,7 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -1182,7 +1183,8 @@ export async function carriesSettledPredecessorSession(
   if (typeof providerSessionId !== "string" || !providerSessionId || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
   )).limit(1);
@@ -1198,7 +1200,8 @@ export async function carriesSettledPredecessorSessionLineage(
   if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
     or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
@@ -1954,14 +1957,11 @@ export async function claimNativeRestartRecoveries(input: {
       // the ownership checks below resolve its controller.
       let supersededByRunId: string | null = null;
       if (failedRemoteRetry || lockLostBootstrapRetry) {
-        const source = alias(heartbeatRuns, "native_retry_source");
         const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .innerJoin(source, and(eq(source.companyId, row.run.companyId), eq(source.id, row.run.id)))
           .where(and(
-            eq(heartbeatRuns.companyId, row.run.companyId),
-            or(gt(heartbeatRuns.createdAt, source.createdAt), and(
-              eq(heartbeatRuns.createdAt, source.createdAt), gt(heartbeatRuns.id, source.id),
-            )),
+            eq(heartbeatRuns.companyId, row.run.companyId), ne(heartbeatRuns.id, row.run.id),
+            // Fork: a run made later can have worked before this one, while this one waited.
+            cameAfter(row.run.id),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,

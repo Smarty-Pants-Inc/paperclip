@@ -4,16 +4,23 @@ import { and, eq, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 
 /**
- * The end of the run's last delivered turn, or the last sign of a turn that was lost before its end. Null when no turn
- * reached the provider. Events carry the database's clock, so servers whose clocks differ agree on the order.
+ * Date a turn by the Runner's delivery, not when an event arrived here. An interruption can be reported even
+ * after another run answered. No closing event is a new delivery. A legacy delivery without a usable Runner
+ * time still counts at its receipt. A run with no delivery must still return null.
  */
 export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
-  return sql<Date | null>`(select turn.created_at from ${heartbeatRunEvents} turn
+  // A waking sandbox's clock can lag or lead. The database bounds each delivery by the run's claim and
+  // the receipt of that delivery, never by a later closing event. Receipt time is non-null on every row.
+  const emittedAt = sql`(jsonb_path_query_first(turn.payload,
+    'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
+    '{}'::jsonb, true) #>> '{}')::timestamptz`;
+  // A coordinator restored after the delivery cannot have been its claim. Do not use it as a lower bound.
+  const claim = lastClaimAt(run);
+  return sql<Date | null>`(select max(greatest(case when ${claim} <= turn.created_at then ${claim} end,
+      least(coalesce(${emittedAt}, turn.created_at), turn.created_at)))
+    from ${heartbeatRunEvents} turn
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
-      and turn.event_type in ('turn.accepted', 'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
-      and exists (select 1 from ${heartbeatRunEvents} delivered where delivered.company_id = ${run}.company_id
-        and delivered.run_id = ${run}.id and delivered.event_type in ('turn.accepted', 'turn.started'))
-    order by turn.seq desc limit 1)`;
+      and turn.event_type in ('turn.accepted', 'turn.started'))`;
 }
 
 /** The run's last claim: its coordinator row, which goes away when a run is put back and is written again at the next admission. */
@@ -60,17 +67,26 @@ export function openedAfterMade(runId: string): SQL<boolean> {
     and (${heartbeatRuns}.finished_at is null or ${recordedWorkAt()} is null))`;
 }
 
+/** Offline preservation also reads old successful snapshots with no delivered-turn events. Their coordinator
+ * rows can have been restored in any order. Keep those epochs in their original creation order; a dated turn
+ * still wins over creation, and a failed or stopped attachment still needs its claim. Never used for live admission. */
+export function archiveWorkAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
+  return sql<Date | null>`coalesce(${lastDeliveredTurnAt(run)}, case when ${run}.status = 'succeeded'
+    then ${run}.created_at else coalesce(${lastClaimAt(run)}, ${run}.finished_at) end)`;
+}
+
 /**
  * Whether `otherRunId` worked after `runId`. With `ownTurn`, only a turn that `runId` itself delivered counts: a run that
  * has delivered none begins now, after everything that has ended. Compared in SQL: a Date drops the microseconds.
  */
 export async function workedAfter(db: Pick<Db, "select">, input: {
-  companyId: string; runId: string; otherRunId: string; ownTurn?: true;
+  companyId: string; runId: string; otherRunId: string; ownTurn?: true; archive?: true;
 }): Promise<boolean> {
   const own = sql.raw("own");
+  const workAt = input.archive ? archiveWorkAt : lastWorkedAt;
   const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.otherRunId),
-    sql`${lastWorkedAt()} > coalesce((select ${input.ownTurn ? lastDeliveredTurnAt(own) : lastWorkedAt(own)} from ${heartbeatRuns} own
+    sql`${workAt()} > coalesce((select ${input.ownTurn ? lastDeliveredTurnAt(own) : workAt(own)} from ${heartbeatRuns} own
       where own.company_id = ${input.companyId}::uuid and own.id = ${input.runId}::uuid),
       ${sql.raw(input.ownTurn ? "'infinity'" : "'-infinity'")}::timestamptz)`)).limit(1);
   return other !== undefined;

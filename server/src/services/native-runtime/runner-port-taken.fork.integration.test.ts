@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import { nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -50,8 +50,8 @@ describeEmbeddedPostgres("a Runner whose port is taken", () => {
     return t.drain();
   }
 
-  /** One finished turn in a box that then slept, and a start that met the taken port at each of its tries. */
-  async function startWithoutPort() {
+  /** One finished turn in a box that then slept, and a start whose first try met the taken port. */
+  async function firstTryWithoutPort() {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id)))
@@ -66,6 +66,12 @@ describeEmbeddedPostgres("a Runner whose port is taken", () => {
     t.provider.beforeArchive = async path => { live = path; };
     await t.say(WORDS);
     await t.drain();
+    return { first: first!, live: live!, free };
+  }
+
+  /** The start met the taken port at each of its tries. */
+  async function startWithoutPort() {
+    const { first, live, free } = await firstTryWithoutPort();
     const state = async () => {
       const [row] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, (await t.runs())[1]!.id));
       return row!;
@@ -77,7 +83,7 @@ describeEmbeddedPostgres("a Runner whose port is taken", () => {
     expect(await state()).toMatchObject({ phase: "terminal_failure", attempt: 3,
       failureDetail: { message: expect.stringContaining("runner_ingress_bind_conflict"), runnerExitedBeforeSessionOpen: true, providerEventsExist: false } });
     await free();
-    return { first: first!, live: live! };
+    return { first, live };
   }
 
   /** The last start answered in the first turn's conversation and box, once. */
@@ -100,6 +106,20 @@ describeEmbeddedPostgres("a Runner whose port is taken", () => {
     } else if (next === "a message") await t.say("Check May as well.");
     await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
     await expectSameConversation(first);
+  }, 400_000);
+
+  boxIt("tries again when its run waited while one that was made later worked", async () => {
+    const { first, free } = await firstTryWithoutPort(), start = (await t.runs()).find(run => run.id !== first.id)!;
+    // No route makes a later-made run go first on demand, so the time at which this one was made is written by hand. When it
+    // was claimed is as it was: after the turn of the other one had ended.
+    await t.db.update(heartbeatRuns).set({ createdAt: new Date(first.createdAt.getTime() - 3_000) }).where(eq(heartbeatRuns.id, start.id));
+    await free();
+    await expect.poll(async () => { await pass(); return t.heard(WORDS); }, { timeout: 60_000 }).toBe(1);
+    const runs = await t.runs(), [opened] = await t.opens(), answer = runs.find(run => run.id === start.id)!;
+    expect(runs, "the same run tried again").toHaveLength(2);
+    expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
+    expect(await t.opens()).toEqual([opened, { event: "resume", thread: opened!.thread }]);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
   }, 400_000);
 
   boxIt("keeps its place while another Runner of this conversation is alive", async () => {

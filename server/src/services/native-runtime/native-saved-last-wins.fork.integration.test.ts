@@ -135,7 +135,7 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
 
   /** The turn runs and ends through the control plane port and the finalizer; a stop and a loss write what heartbeat writes. */
   async function end(f: Fixture, runId: string, begun: Awaited<ReturnType<typeof start>>, nickname: string, how: End,
-    beforeFinalizing?: () => Promise<unknown>) {
+    beforeFinalizing?: () => Promise<unknown>, runnerSkewMs = 0) {
     const db = ctx.db, { companyId, agentId, issueId } = f, row = await readRun(runId), adapterType = "paperclip_runner";
     const runner = row.runnerInstanceId!, { sessionId, execution } = begun, providerSessionId = begun.thread ?? `provider-${sessionId}`;
     const identity = { companyId, agentId, issueId, runId, sessionId };
@@ -151,9 +151,10 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       onCommittedEvent: observe, onDuplicateEvent: observe });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId: runner });
     let seq = 0;
-    const append = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>) => { seq += 1; return port.appendEvent({
+    const append = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
+      emittedAt = new Date(Date.now() + runnerSkewMs).toISOString()) => { seq += 1; return port.appendEvent({
       schema: "paperclip.prp.event.v2", schemaVersion: 2, sourceEventId: `${runner}:${runId}:${seq}`, sourceInstanceId: runner, sourceSeq: seq,
-      sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn", eventType, priority: 0, emittedAt: new Date().toISOString(), payload }); };
+      sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn", eventType, priority: 0, emittedAt, payload }); };
     await append(begun.thread ? "session.resumed" : "session.started", { providerSessionId });
     await append("turn.started", {});
     await append("turn.accepted", {});
@@ -193,7 +194,40 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       });
     }
     await tick();
+    // The dead Runner's final event may be observed or delivered long after its last turn.
+    if (how === "lost unsaved") {
+      const interruptedAt = new Date().toISOString();
+      return (observedLate: boolean) => append("turn.interrupted", { status: "interrupted" }, observedLate ? undefined : interruptedAt);
+    }
   }
+
+  const arrivals = ["on time", "delivered late", "observed late", "stored late with the whole turn"] as const;
+  it.each(arrivals)("keeps the next answer when an earlier turn's interruption is %s", async when => {
+    const f = await seed(), z = await queue(f, "Zero: hello.");
+    await claim(f, z);
+    await end(f, z, await start(f, z), "Z", "succeeded");
+    const y = await queue(f, "One: count green coins.");
+    await claim(f, y);
+    const first = await start(f, y);
+    const interrupt = await end(f, y, first, "Y", "lost unsaved");
+    if (!interrupt) throw new Error("missing lost turn");
+    if (when === "on time") await interrupt(false);
+    const w = await queue(f, "Two: count blue coins.");
+    await claim(f, w);
+    const next = await start(f, w);
+    expect(next.sessionId).toBe(first.sessionId);
+    await end(f, w, next, "W", "succeeded");
+    if (when !== "on time") await interrupt(when === "observed late");
+    if (when === "stored late with the whole turn") {
+      // Only the Runner's delivery time still says when Y worked: both the write and server settlement came later.
+      await ctx.db.update(heartbeatRunEvents).set({ createdAt: new Date() }).where(eq(heartbeatRunEvents.runId, y));
+      await ctx.db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, y));
+    }
+    const n = await queue(f, "Three: count amber coins.");
+    await claim(f, n);
+    expect((await readPointer(f))?.lastRunId).toBe(w);
+    expect(await start(f, n)).toMatchObject({ sourceId: w, state: "W", sessionId: next.sessionId });
+  }, 120_000);
 
   async function play(order: Order, first: End, waiting: End, change: "none" | "model") {
     const f = await seed(), names = new Map<string, string>();
@@ -260,6 +294,21 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     await claim(f, w);
     return { f, y, w, begun: await start(f, w) };
   }
+  it.each([-10, 10])("keeps the newest answer when a waiting run's sandbox clock is off by %i minutes", async skew => {
+    const { f, w, begun } = await waitingStarted("before");
+    expect(begun.state).toBe("Y");
+    await end(f, w, begun, "W", "succeeded", undefined, skew * 60_000);
+    const n = await queue(f, "Three: count the amber coins.");
+    await claim(f, n);
+    const next = await start(f, n);
+    // A slow clock must not lose W's answer; a fast one must not keep it ahead of N's.
+    expect(next).toMatchObject({ sourceId: w, state: "W", sessionId: begun.sessionId });
+    await end(f, n, next, "N", "succeeded");
+    const m = await queue(f, "Four: count the red coins.");
+    await claim(f, m);
+    expect(await start(f, m)).toMatchObject({ sourceId: n, state: "N", sessionId: begun.sessionId });
+  }, 120_000);
+
   const recovery = (f: Fixture, runId: string, normalizedSessionId: string) => resolveNativeControllerRecovery(ctx.db, {
     companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, normalizedSessionId, currentRunId: runId });
 
@@ -330,6 +379,19 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     expect(failed).toEqual({ phase: "retryable_failure", failureCode: "native_finalization_interrupted" });
     expect(await readCoordinator(w)).toMatchObject({ phase: "committed" });
     expect((await readRun(w)).status).toBe("succeeded");
+    expect(await decidedBy(f)).toBe(w);
+  }, 120_000);
+
+  it("keeps a later delivered answer over an earlier decision recorded only by its claim", async () => {
+    const { f, y, w, begun } = await waitingStarted("before");
+    expect(await decidedBy(f)).toBe(y);
+    // Only the deciding run lacks delivery history. Creation would put Y after W, but W delivered last.
+    await ctx.db.delete(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, f.companyId), eq(heartbeatRunEvents.runId, y)));
+    await end(f, w, begun, "W", "succeeded", async () => {
+      await recordNativeFinalizationFailure({ db: ctx.db, runId: w, error: new Error("native_finalization_interrupted"), projectRunStatus: true });
+      expect(await readCoordinator(w)).toMatchObject({ phase: "retryable_failure" });
+      await ctx.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, w));
+    });
     expect(await decidedBy(f)).toBe(w);
   }, 120_000);
 
