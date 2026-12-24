@@ -1,0 +1,83 @@
+import { expect, test } from "@playwright/test";
+
+const BASE_URL = "http://127.0.0.1:3199";
+
+test("an agents board route starts the session read before the entry module finishes loading", async ({ browser, request }) => {
+  test.setTimeout(120_000);
+  let companyId: string | null = null;
+  try {
+    const companyResponse = await request.post(`${BASE_URL}/api/companies`, {
+      data: { name: `Board route bootstrap ${Date.now()}` },
+    });
+    expect(companyResponse.ok(), `${companyResponse.status()} ${await companyResponse.text()}`).toBe(true);
+    const company = await companyResponse.json();
+    companyId = company.id;
+    const agentResponse = await request.post(`${BASE_URL}/api/companies/${company.id}/agents`, {
+      data: {
+        name: "Bootstrap verification agent",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: { command: "/bin/true", args: [] },
+      },
+    });
+    expect(agentResponse.ok(), `${agentResponse.status()} ${await agentResponse.text()}`).toBe(true);
+
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      storageState: {
+        cookies: [],
+        origins: [{ origin: BASE_URL, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
+      },
+    });
+    try {
+      const page = await context.newPage();
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Network.enable");
+      await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+      await cdp.send("Network.emulateNetworkConditions", {
+        offline: false,
+        latency: 100,
+        downloadThroughput: -1,
+        uploadThroughput: -1,
+      });
+      await page.goto(`${BASE_URL}/${company.issuePrefix}/agents`, { waitUntil: "domcontentloaded" });
+      await expect(page.locator('[data-canonical-toolbar="agents"]')).toBeVisible();
+      await page.waitForFunction(() => {
+        const resources = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
+        const session = resources.find((entry) => new URL(entry.name).pathname === "/api/auth/get-session");
+        const entrySrc = document.querySelector('script[type="module"][src]')?.getAttribute("src");
+        const entry = entrySrc ? resources.find((item) => new URL(item.name).pathname === entrySrc) : undefined;
+        return Boolean(session && session.responseEnd > 0 && entry && entry.responseEnd > 0);
+      }, undefined, { timeout: 30_000 });
+
+      const timing = await page.evaluate(() => {
+        const resources = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
+        const pick = (pathname: string) => resources.find((entry) => new URL(entry.name).pathname === pathname);
+        const session = pick("/api/auth/get-session");
+        const entrySrc = document.querySelector('script[type="module"][src]')?.getAttribute("src") ?? null;
+        const entry = entrySrc ? pick(entrySrc) : undefined;
+        return {
+          sessionStart: session?.startTime ?? null,
+          entryFetchStart: entry?.fetchStart ?? null,
+          entryResponseEnd: entry?.responseEnd ?? null,
+          entrySrc,
+        };
+      });
+
+      expect(timing.sessionStart, "missing /api/auth/get-session resource timing").not.toBeNull();
+      expect(timing.entryResponseEnd, "missing entry module resource timing").not.toBeNull();
+      // The entry module cannot begin evaluating before its response ends, so
+      // a session request starting before responseEnd starts before evaluation.
+      expect(
+        timing.sessionStart!,
+        `session started at ${timing.sessionStart} ms, after entry module ${timing.entrySrc} response ended at ${timing.entryResponseEnd} ms`,
+      ).toBeLessThan(timing.entryResponseEnd!);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    if (companyId) {
+      await request.patch(`${BASE_URL}/api/companies/${companyId}`, { data: { status: "archived" } }).catch(() => {});
+    }
+  }
+});
