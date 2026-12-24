@@ -1,3 +1,4 @@
+import { maskPatchAnswer } from "./masked-patches.fork.js";
 import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
 import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata, ToolRedactedValueSummary } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
@@ -609,16 +610,20 @@ export async function validateToolContent(input: {
   withholdShapeDigest?: boolean;
   /** The connection holds another party's data: the returned summary keeps no text, only the hash, the size and the notes. */
   keepNoText?: boolean;
+  /** Fork: a pull request's files. In a patch only keys and the values of `maskSummary` are masked (maskPatchAnswer). */
+  patches?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
   const preserveLiveCapabilities = input.direction === "result" && sensitiveMode === "redact";
   const preserveNotionUploadGrant =
     preserveLiveCapabilities && input.preserveNotionUploadGrant === true;
-  const auditValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
+  const redact = (value: Record<string, unknown>, options?: Parameters<typeof redactEventPayload>[1]) => input.patches
+    ? maskPatchAnswer(value, (part) => redactEventPayload(part, options), input.maskSummary) : redactEventPayload(value, options);
+  const auditValue = isPlainObject(input.value) ? redact(input.value) : input.value;
   const liveValue =
     preserveLiveCapabilities && isPlainObject(input.value)
-      ? redactEventPayload(input.value, {
+      ? redact(input.value, {
           preserveTransferCapabilities: true,
           preserveNotionUploadGrant,
         })
@@ -651,7 +656,9 @@ export async function validateToolContent(input: {
   if (promptInjectionMode !== "ignore") {
     // Wrapping allows the existing recursive redactor to handle root arrays and
     // strings, without changing the tool return value or its historical hash.
-    const outbound = redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
+    // Fork: for patches the model checks exactly the text that the agent gets.
+    const outbound = input.patches ? stableSerialize(auditValue)
+      : redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
     // A verdict cannot cover text hidden from the model but still delivered to
     // the caller by the legacy return contract. Compare against the fail-closed
     // audit copy so validated short-lived transfer tokens are never sent to the

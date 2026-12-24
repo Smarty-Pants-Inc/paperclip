@@ -113,14 +113,18 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
     and source.id = ${sourceRunKey(input.sourceRunId)} and ${condition})`;
   const refusedLater = sql`held.company_id = source.company_id and held.id <> source.id and ${runOfTask("held", input.issueId)}
     and (held.created_at, held.id) > (source.created_at, source.id) and ${cancelledAtDispatch("held")}`;
+  // Fork: a Retry bound to a saved chat request asks for that request, which has its own admission and stop proof. It is
+  // no order to continue beside a run that may still be alive.
   const personAsked = source(sql`(exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = source.company_id
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
+      and not (coalesce(retry.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
       and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at)
     or exists (select 1 from ${heartbeatRuns} held where ${refusedLater}
       and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
     or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
       and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
       and person_wake.requested_at > source.finished_at
+      and not (coalesce(person_wake.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
       and ${isPersonOwnWakeSql({ id: sql`person_wake.id`, companyId: sql`person_wake.company_id`,
         requestedByActorType: sql`person_wake.requested_by_actor_type`, payload: sql`person_wake.payload`,
         idempotencyKey: sql`person_wake.idempotency_key` })}))`);

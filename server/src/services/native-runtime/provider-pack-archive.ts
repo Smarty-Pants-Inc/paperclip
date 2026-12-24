@@ -49,6 +49,10 @@ export async function stageProviderPackArchive(input: {
   provider?: PackProvider;
   manifest?: Pick<ProviderPackIdentity, "payload">;
   supplementAssetsOnly?: boolean;
+  /** Fork: how long the unpacking may take in this sandbox. */
+  replacementLimitMs?: number;
+  /** Fork: how long the look for tar and zstd may take in this sandbox. */
+  probeLimitMs?: number;
 }): Promise<boolean> {
   if ("kind" in input.archive) return stageProviderPackLayers({ ...input, archive: input.archive, reuseRoots: input.reuseRoots ?? [] });
   const archive = input.archive;
@@ -65,7 +69,7 @@ export async function stageProviderPackArchive(input: {
   const measure = <T>(name: string, fn: () => Promise<T>) => input.trace ? input.trace.measure(name, fn) : fn();
   const capability = await measure("provider_pack.archive.probe", () => input.runner.execute({
     command: "sh", args: ["-c", providerPackExtractionProbe],
-    bypassSession: true, timeoutMs: 10_000,
+    bypassSession: true, timeoutMs: input.probeLimitMs ?? 10_000,
   }));
   if (capability.exitCode !== 0 || capability.timedOut) return false;
   try {
@@ -97,7 +101,7 @@ export async function stageProviderPackArchive(input: {
         ...installCommands,
       ].join(" ")],
       bypassSession: true,
-      timeoutMs: 120_000,
+      timeoutMs: input.replacementLimitMs ?? 120_000,
     }));
     if (result.exitCode !== 0 || result.timedOut) throw providerPackExtractionFailed(result); // Fork: with the command's own answer
     return true;
