@@ -20,7 +20,8 @@ import { offlineMigrationExecutionWhere } from "../offline-migration-execution.j
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
   NATIVE_WARM_OWNER_WEDGED } from "./native-recovery-wait-codes.js";
-import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
+import { readWarmOwnerAnswer } from "./warm-owner-answer.fork.js";
+import { endRefusedWait, endSaidWait, refusedWaitReason, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
@@ -114,8 +115,9 @@ const WARM_OWNER_WEDGED_WINDOW_MS = 60 * 60_000;
 /** The run stopped waiting on a warm owner that did not hand its session over; it ends before any provider turn. */
 export class NativeWarmOwnerHandoverTimeoutError extends Error {
   readonly code = NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
-  constructor(readonly owner: NativeRetainedOwnerWait, readonly waitedSeconds: number) {
-    super(`${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the controller holding this session did not hand it over in ${waitedSeconds} s`);
+  constructor(readonly owner: NativeRetainedOwnerWait, readonly waitedSeconds: number, /** Fork */ readonly refusedBy?: string) {
+    super(`${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: ${refusedBy ? `this run was not let in again for ${waitedSeconds} s (${refusedBy}): ${refusedWaitReason(refusedBy)}`
+      : `the controller holding this session did not hand it over in ${waitedSeconds} s`}`);
     this.name = "NativeWarmOwnerHandoverTimeoutError";
   }
 }
@@ -252,12 +254,14 @@ const RECORDED_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation
  */
 export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
+  /** Fork: the wait stands under a failed preparation's code (carriedOwnerWait). */ carriedWait?: boolean;
+  /** Fork: the check that refuses the run. */ refusedBy?: string;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const { run, coordinator, now } = input;
   const wait = record(record(coordinator.failureDetail).waitingForOwner);
   const since = typeof wait.since === "string" ? Date.parse(wait.since) : Number.NaN;
   if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
-    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
+    || (coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !input.carriedWait) || typeof wait.runId !== "string"
     || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
   // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
   // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
@@ -277,7 +281,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   if (authority || result || turn || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
   const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
     runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
-    waitingSince: wait.since as string, waitedMs, now });
+    waitingSince: wait.since as string, waitedMs, now, refusedBy: input.refusedBy });
   const [ended] = await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: now, errorCode: timeout.code,
     error: timeout.message, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
@@ -309,14 +313,14 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
  */
 async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
   companyId: string; agentId: string; issueId: string; runId: string; waitingForOwner: NativeRetainedOwnerWait;
-  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string;
+  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string; refusedBy?: string;
 }): Promise<NativeWarmOwnerHandoverTimeoutError> {
   const { run, waitingSince, waitedMs } = input;
   const clock = { now: input.now };
   // The owner was asked on every re-check and did not hand the session over. Stop waiting: the run ends before
   // any provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a
   // person (Stop on its run); it is never abandoned here, which could lose the turns it holds unsaved.
-  const timeout = new NativeWarmOwnerHandoverTimeoutError(input.waitingForOwner, Math.floor(waitedMs / 1000));
+  const timeout = new NativeWarmOwnerHandoverTimeoutError(input.waitingForOwner, Math.floor(waitedMs / 1000), input.refusedBy);
   const owner = { runId: input.waitingForOwner.runId, controllerBootId: input.waitingForOwner.controllerBootId };
   await tx.update(nativeRunFinalizations).set({
     phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null,
@@ -324,26 +328,35 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
     failureDetail: { originalFailureCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, message: timeout.message,
       recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
       providerSessionEstablished: false, providerEventsExist: false,
-      waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds },
+      waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds,
+      ...(input.refusedBy ? { refusedBy: input.refusedBy } : {}) },
     updatedAt: new Date(),
   }).where(eq(nativeRunFinalizations.runId, input.runId));
   await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
     .where(eq(heartbeatRuns.id, input.runId));
-  // Fork: only where the person had read that the run waits.
-  await endSaidWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "save_not_finished");
+  // Fork: only where the person had read that the run waits. A refused run says why it did not start.
+  if (input.refusedBy) await endRefusedWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, input.refusedBy);
+  else await endSaidWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "save_not_finished");
+  const holder = input.refusedBy ? null : await readWarmOwnerAnswer(tx, { companyId: input.companyId, waitingForOwner: { ...owner, since: waitingSince } });
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
-    message: `native continuation stopped waiting: the controller holding this session did not hand it over in ${
-      timeout.waitedSeconds} s; the task keeps its session`,
+    // Fork: with what the holder answered, if it did.
+    message: input.refusedBy ? `native continuation stopped waiting: not let in again for ${timeout.waitedSeconds} s (${input.refusedBy}); the task keeps its session`
+      : `native continuation stopped waiting: the controller holding this session did not hand it over in ${
+      timeout.waitedSeconds} s (${holder!.text}); the task keeps its session`,
     payload: { code: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, retryReasonCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
-      ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId, waitedSeconds: timeout.waitedSeconds } });
+      ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId, waitedSeconds: timeout.waitedSeconds,
+      ...(input.refusedBy ? { refusedBy: input.refusedBy } : {}), ...(holder?.answer ? { ownerAnswer: holder.answer } : {}) } });
+  // Fork: the owner of a refused run was perhaps never asked for: it is not named as wedged.
+  if (input.refusedBy) return timeout;
   // Repeated timeouts on one task within the hour name the owner once, for whoever watches for a wedged controller.
   const since = new Date(new Date(clock.now).getTime() - WARM_OWNER_WEDGED_WINDOW_MS);
   const recent = await tx.select({ code: sql<string>`${heartbeatRunEvents.payload}->>'code'` }).from(heartbeatRunEvents)
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
     .where(and(eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       eq(heartbeatRunEvents.eventType, "lifecycle"), gte(heartbeatRunEvents.createdAt, since),
-      inArray(sql`${heartbeatRunEvents.payload}->>'code'`, [NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, NATIVE_WARM_OWNER_WEDGED])));
+      inArray(sql`${heartbeatRunEvents.payload}->>'code'`, [NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, NATIVE_WARM_OWNER_WEDGED]),
+      sql`${heartbeatRunEvents.payload}->>'refusedBy' is null`));
   const timeouts = recent.filter(row => row.code === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT).length;
   if (timeouts >= WARM_OWNER_WEDGED_TIMEOUTS && !recent.some(row => row.code === NATIVE_WARM_OWNER_WEDGED)) {
     await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
