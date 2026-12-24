@@ -13,7 +13,7 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
-import { pendingHeldReview } from "../held-github-review.js";
+import { pendingHeldReview, queuedReviewReplacement, withHeldReviewHead } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
   isProcessRunAdmissionClosed,
@@ -1786,7 +1786,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
-    deferredCancellations?: Array<() => Promise<void>>,
+    afterDispatch?: Array<() => Promise<void>>,
     slots?: { refused: "agent" | "server" | null },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
@@ -2347,7 +2347,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await resumeIfPauseAlreadyReleased(db, { companyId: run.companyId, issueId,
               holdId: activePauseHold.holdId, wakeup: (agentId, opts) => trackWakeup(agentId, opts) });
           };
-          if (deferredCancellations) deferredCancellations.push(refuse);
+          if (afterDispatch) afterDispatch.push(refuse);
           else await refuse();
           return null;
         }
@@ -2629,7 +2629,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     class StaleClaimRollback extends Error {}
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
-        ? await db
+        ? await withHeldReviewHead(db, run.companyId, observed => db
             .transaction(async (tx) => {
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
@@ -2859,8 +2859,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
-              if (liveIds.length === 0) {
-                const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
+              // Fork: a newer push can already be waiting before the first
+              // claim. Never retire a started run, a retry or a mixed turn.
+              const replacement = issueClaim.ownsIssue && !lockedRun.startedAt && !lockedRun.retryOfRunId &&
+                lockedRun.contextSnapshot?.source === "chat:github" && wake.status === "queued" &&
+                liveIds.length === 1 && liveIds[0] === wake.payload?.wakeCommentId
+                ? await queuedReviewReplacement(tx as unknown as Db, {
+                    companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id,
+                    wakeId: wake.id, commentId: liveIds[0]!,
+                  }, claimedAt, observed)
+                : null;
+              if (replacement === "changed") return { kind: "stale" as const, run: null };
+              if (liveIds.length === 0 || replacement) {
+                if (replacement) await notifyDeferredExecutionWork(tx, { companyId: run.companyId });
+                const reason = replacement ? "A newer automatic review is queued for the current pull request head."
+                  : closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
                 await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -2873,7 +2886,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     status: "cancelled",
                     finishedAt: claimedAt,
                     error: reason,
-                    errorCode: closed ? "issue_terminal_status" : "queued_comment_discarded",
+                    errorCode: replacement ? "github_review_superseded" : closed ? "issue_terminal_status" : "queued_comment_discarded",
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -2886,9 +2899,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await tx
                   .update(agentWakeupRequests)
                   .set({
-                    status: "cancelled",
+                    status: replacement ? "skipped" : "cancelled",
                     finishedAt: claimedAt,
-                    error: reason,
+                    error: replacement ? "github_review_superseded" : reason,
                     updatedAt: claimedAt,
                   })
                   .where(eq(agentWakeupRequests.id, wake.id));
@@ -2910,6 +2923,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return {
                   kind: "cancelled" as const,
                   run: cancelled ?? lockedRun,
+                  replacement,
                 };
               }
 
@@ -2980,7 +2994,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (localDispatch) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
               return { kind: "claimed" as const, run: claimedRun };
-            })
+            }))
             .catch((error) => {
               if (error instanceof StaleClaimRollback || isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
@@ -2992,6 +3006,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             })
         : null;
     if (queuedCommentClaim?.kind === "cancelled") {
+      // Fork: admission of the saved wake requests another pass for this
+      // agent. Re-enter the inbound owner only after releasing dispatch.
+      const requestId = "replacement" in queuedCommentClaim && queuedCommentClaim.replacement;
+      if (requestId) {
+        const promote = () => resumeDeferredExecutionReceipts({ companyId: run.companyId, requestId });
+        if (afterDispatch) afterDispatch.push(promote);
+        else await promote();
+      }
       await appendRunEvent(queuedCommentClaim.run, {
         eventType: "lifecycle",
         stream: "system",
@@ -4290,7 +4312,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // next queued run, which asks for another pass of this agent.
     const rejectedClaims: Array<{ run: typeof heartbeatRuns.$inferSelect; err: HttpError }> = [];
     const deferredPostCommitEffects: WakeQueuePostCommitEffect[] = [];
-    const deferredCancellations: Array<() => Promise<void>> = [];
+    const afterDispatch: Array<() => Promise<void>> = [];
     let cancellationReason: string | undefined;
     const settle = async () => {
       // Dispatch promoted inputs after the pass has ended.
@@ -4299,9 +4321,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       } finally {
         if (cancellationReason) await cancelActiveForAgentInternal(agentId, cancellationReason);
         await cancelRejectedQueuedRuns(rejectedClaims);
-        for (const cancel of deferredCancellations) {
-          await cancel().catch((err) => logger.warn({ err, agentId },
-            "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
+        for (const action of afterDispatch) {
+          await action().catch((err) => logger.warn({ err, agentId },
+            "queued heartbeat post-dispatch action failed"));
         }
       }
     };
@@ -4509,14 +4531,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
           if (!localDispatch) {
-            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, afterDispatch, slots, { agent });
           } else {
             if (await localDispatch.deferToWarmOwner(queuedRun, agent.adapterType)) {
               await start.release();
               continue;
             }
             const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed(agentId) && !signal.aborted,
-              () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent }));
+              () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, afterDispatch, slots, { agent }));
             if (admission.full) {
               await start.release();
               // This process is full; a reserved run still passes, so keep looking for one (as for the server limit).
