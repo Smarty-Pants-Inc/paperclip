@@ -1,14 +1,14 @@
 // Fork: the server went on in a saved conversation after a crash, and that start fell too, before its turn began.
-import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
-import { canonicalExecutionUuid } from "../execution-identity.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { personBlockedTaskDuringRun } from "./person-block.fork.js";
 
@@ -147,16 +147,29 @@ export async function returnedMessageMayStart(db: Db, run: { id: string; company
 
 /** The message or Retry that came back has been answered in a new conversation, by a run that ended well. The fallen start's hold asks a person for
  * nothing then, but nothing else ends it: the task goes on in that newer run. What that start carried itself and may have shown to the model
- * is still the person's to decide: then the hold stays. */
+ * is still the person's to decide: then the hold stays. So does a hold of the same run with another cause, such as files that are not saved. */
 export async function settleAnsweredCrashStarts(db: Db, now: Date): Promise<void> {
-  await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
-    resolutionNote: "The message was answered in a new conversation." }).where(and(eq(issueRecoveryActions.status, "active"),
-    eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.ownerType, "board"),
-    sql`exists (select 1 from ${agentWakeupRequests} back join ${heartbeatRuns} answer on answer.id = back.run_id and answer.company_id = back.company_id
-      where back.company_id = ${issueRecoveryActions.companyId} and back.agent_id = ${issueRecoveryActions.returnOwnerAgentId}
-        and back.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
-        and back.payload->>'crashStartReturned' = ${issueRecoveryActions.evidence}->>'runId' and answer.status = 'succeeded')`,
-    sql`exists (select 1 from ${heartbeatRuns} fallen where fallen.id = ${canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)} and fallen.company_id = ${issueRecoveryActions.companyId}
-      and (fallen.result_json->'crashInputReturned' = 'true'::jsonb or fallen.context_snapshot->>'wakeCommentId' is null
-        and jsonb_array_length(coalesce(fallen.context_snapshot->'wakeCommentIds', '[]'::jsonb)) = 0))`));
+  // The provider fell again, or the saved conversation could not be resumed.
+  const causes = [NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_CHECKPOINT_RESUME_REFUSED];
+  const open = and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    eq(issueRecoveryActions.ownerType, "board"), inArray(issueRecoveryActions.cause, causes));
+  // In steps, from the few open holds on: as one statement the database can choose to read every run once for each hold.
+  const holds = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId, issueId: issueRecoveryActions.sourceIssueId,
+    agentId: issueRecoveryActions.returnOwnerAgentId, runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions).where(open);
+  const runIds = holds.map(hold => hold.runId).filter(isUuidLike);
+  const fallen = new Set(runIds.length ? (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(inArray(heartbeatRuns.id, runIds),
+    sql`(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' is null
+      and jsonb_array_length(coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb)) = 0)`))).map(run => run.id) : []);
+  const answerable = holds.filter(hold => hold.agentId && fallen.has(hold.runId));
+  if (!answerable.length) return;
+  const returnedOf = sql<string>`${agentWakeupRequests.payload}->>'crashStartReturned'`, taskOf = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+  const back = await db.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, issueId: taskOf, returnedOf, runId: agentWakeupRequests.runId })
+    .from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.companyId, [...new Set(answerable.map(hold => hold.companyId))]),
+      inArray(taskOf, answerable.map(hold => hold.issueId)), inArray(returnedOf, answerable.map(hold => hold.runId)), isNotNull(agentWakeupRequests.runId)));
+  const answers = new Map(back.length ? (await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
+    .where(and(inArray(heartbeatRuns.id, back.map(wake => wake.runId!)), eq(heartbeatRuns.status, "succeeded")))).map(run => [run.id, run.companyId]) : []);
+  const answered = answerable.filter(hold => back.some(wake => wake.companyId === hold.companyId && wake.agentId === hold.agentId && wake.issueId === hold.issueId
+    && wake.returnedOf === hold.runId && answers.get(wake.runId!) === hold.companyId));
+  if (answered.length) await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
+    resolutionNote: "The message was answered in a new conversation." }).where(and(open, inArray(issueRecoveryActions.id, answered.map(hold => hold.id))));
 }

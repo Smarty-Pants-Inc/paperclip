@@ -22,7 +22,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing";
-type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
@@ -295,14 +295,25 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
-    if (duringCrash === "opening") {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
-        body: "Check the violet ledger" }).returning();
-      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    if (duringCrash === "opening" || duringCrash === "opening-two") {
+      const say = async (person: string, body: string) => {
+        const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body }).returning();
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      };
+      // The run that crashes carries the words of two persons: the second one writes before it starts.
+      t.edits.holdClaim = duringCrash === "opening-two";
+      await say(owner, "Check the violet ledger");
+      if (duringCrash === "opening-two") {
+        const second = randomUUID();
+        await db.insert(authUsers).values({ id: second, name: "Second", email: `${second}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalId: second, principalType: "user", status: "active", membershipRole: "admin" });
+        await say(second, "Check the orange ledger");
+        t.edits.holdClaim = false;
+      }
     }
-    const [, crashed] = compaction || duringCrash === "opening" ? await drain() : await wake();
+    const [, crashed] = compaction || duringCrash?.startsWith("opening") ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     if (firstFault === "policy") {

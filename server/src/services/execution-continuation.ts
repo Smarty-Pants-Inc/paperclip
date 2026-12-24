@@ -356,8 +356,8 @@ export async function buildExecutionContinuation(input: {
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   // Fork: a message that waits for its own turn is no history yet, and no objective of somebody else's run.
-  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId }) : null;
-  const rows = (await db
+  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId }) : new Set<string>();
+  const allRows = await db
     .select()
     .from(issueComments)
     .where(
@@ -366,7 +366,8 @@ export async function buildExecutionContinuation(input: {
         eq(issueComments.issueId, issueId),
       ),
     )
-    .orderBy(asc(issueComments.createdAt), asc(issueComments.id))).filter(row => !left?.has(row.id));
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  const rows = left.size ? allRows.filter(row => !left.has(row.id)) : allRows;
   const interactions = await db
     .select()
     .from(issueThreadInteractions)
@@ -441,10 +442,12 @@ export async function buildExecutionContinuation(input: {
       ))
     : [];
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
+  // Fork: a source run can name what waits for its own turn as well: a fallen run that carried the words of several people gave them all back.
+  const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
   const originCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context),
+      ...continuationOriginCommentIds(sourceRun?.context).filter(id => !waits(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]

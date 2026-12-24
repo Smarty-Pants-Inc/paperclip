@@ -26,7 +26,7 @@ import { requestTaskRetry } from "../task-retry.js";
 const VIOLET = "Check the violet ledger", ORANGE = "Check the orange ledger";
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
-  async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | undefined = "workspace") {
+  async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | undefined = "workspace") {
     const t = await crash(fault, during);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
@@ -121,6 +121,23 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(JSON.stringify(notices), "nobody asked for a new one").toContain("the saved conversation could not be continued");
     // Nothing is left for a person to decide.
     expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
+  }, 180_000);
+
+  realProcessIt("another hold of the start that fell, with a cause of its own, stays when the message is answered", async () => {
+    const t = await task("exit", "opening");
+    await t.recover("exit");
+    const start = (await t.runs())[2]!, active = async () => (await t.holds()).filter(hold => hold.status === "active");
+    const [fall] = await active();
+    expect(fall).toMatchObject({ cause: "native_provider_process_crashed", ownerType: "board", evidence: { runId: start.id } });
+    await writeFile(t.mode, "ok");
+    await t.passes(false);
+    await answeredAnew(t);
+    // The fall's own hold is over, and the server has found since that files of that run are not saved: that is for a person still.
+    await t.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.id, fall!.id));
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog", cause: "native_workspace_finalization_owner_unverified",
+      fingerprint: `files:${start.id}`, ownerType: "board", returnOwnerAgentId: t.agentId, nextAction: "Check the files.", evidence: { runId: start.id } });
+    await settleUnrecoverableExecutions(t.db, new Date());
+    expect((await active()).map(hold => hold.cause)).toEqual(["native_workspace_finalization_owner_unverified"]);
   }, 180_000);
 
   realProcessIt("nothing comes back once the first turn was committed to go to the model, also when no event of it was written", async () => {
@@ -542,6 +559,22 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await onePersonEach(t);
     // The model may have read what that start carried itself: that stays a person's to decide.
     expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.ownerType)).toEqual(own ? ["board"] : []);
+  }, 240_000);
+
+  // Both come back, one request each. The fallen run names them both, but each new run carries one person's words only.
+  realProcessIt.each(["exit", "timeout"] as const)("the run that crashed carried the messages of two persons, and the server's start falls too (%s): each is answered once, in a run of its own", async fault => {
+    const t = await task("exit", "opening-two");
+    expect((await t.took())[1], "one run took both in").toEqual([1, 2]);
+    // The provider is well again from the new conversation on.
+    t.edits.afterOpen = () => writeFile(t.mode, "ok");
+    await t.recover(fault);
+    await t.passes();
+    await answered(t, 1, 2);
+    expect((await t.took()).slice(3)).toEqual([[1], [2]]);
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed", "failed", "succeeded", "succeeded"]);
+    const { violet, orange } = await t.heard();
+    expect({ violet: sum(violet), first: violet.findIndex(Boolean) < orange.findIndex(Boolean), orange: sum(orange) }).toMatchObject({ first: true, orange: 1 });
+    expect((await t.holds()).filter(hold => hold.status === "active"), "nothing is left for a person to decide").toEqual([]);
   }, 240_000);
 
   // A Stop holds back the words of the person who pressed it, and nobody else's.
