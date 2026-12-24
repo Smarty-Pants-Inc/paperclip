@@ -163,12 +163,12 @@ async function liveUserWakeComments(db: Pick<Db, "select">, companyId: string, i
   return { primaryLive: typeof commentId === "string" && present.has(commentId), ids: ids.filter(id => present.has(id)) };
 }
 
-/** Fork: what an agent wrote in a run for a person asks for that person. The comment keeps whom its run worked for. */
-export async function agentCommentPerson(db: Pick<Db, "select">, companyId: string, issueId: string, commentId: string): Promise<string | null> {
-  const [comment] = await db.select({ person: issueComments.onBehalfOfUserId }).from(issueComments).where(and(
+/** Fork: an agent's comment with a run on record. A start takes it in for the task's own person, whoever that run worked for. */
+export async function agentWroteInRun(db: Pick<Db, "select">, companyId: string, issueId: string, commentId: string): Promise<boolean> {
+  const [comment] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`,
     eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)));
-  return comment?.person ?? null;
+  return comment !== undefined;
 }
 
 /** A comment can win the issue lock before the restart Retry is requested or
@@ -217,7 +217,7 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
       eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(sql<string>`${issueComments.id}::text`, named),
       isNull(issueComments.deletedAt), or(
         and(eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId), isNull(issueComments.createdByRunId)),
-        and(eq(issueComments.authorType, "agent"), eq(issueComments.onBehalfOfUserId, userId), isNotNull(issueComments.createdByRunId))))) : [];
+        and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId))))) : [];
     const authors = new Map(comments.map(comment => [comment.id, comment.author])), ids = named.filter(id => authors.has(id));
     return ids.length ? { ids, agentIds: ids.filter(id => authors.get(id) === "agent"), heldRunId: null } : null;
   }

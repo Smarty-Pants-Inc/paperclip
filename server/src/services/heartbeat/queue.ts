@@ -7749,10 +7749,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           } else if (!personRetryQuestionSource && wakeCommentId && reason === "issue_commented" && !durableRequest &&
               !opts.queuedCommentInterruptId && !recovery.conversationResetCommentId &&
               (opts.requestedByActorType === "user" || opts.requestedByActorType === "agent") && opts.requestedByActorId) {
-            const { agentCommentPerson, interruptedCommentsForFollowup } = await import("./restart-interrupted-turn.js");
-            // Fork: also a message that an agent wrote for this person, be it the earlier one or the new one.
+            const { agentWroteInRun, interruptedCommentsForFollowup } = await import("./restart-interrupted-turn.js");
+            // Fork: also a message that an agent wrote in a run, be it the earlier one or the new one.
             const byAgent = opts.requestedByActorType === "agent";
-            const userId = byAgent ? await agentCommentPerson(tx, issue.companyId, issue.id, wakeCommentId) : opts.requestedByActorId;
+            const userId = !byAgent ? opts.requestedByActorId
+              : await agentWroteInRun(tx, issue.companyId, issue.id, wakeCommentId) ? issue.conversationUserId : null;
             const interrupted = userId ? await interruptedCommentsForFollowup(tx, {
               companyId: issue.companyId, issueId: issue.id, agentId, userId, byAgent,
             }) : null;

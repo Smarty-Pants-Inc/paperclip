@@ -335,22 +335,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 180_000);
 
-  boxIt.each([["person", "agent"], ["agent", "person"], ["agent", "agent"]] as const)(
-    "in a chat also a message that an agent wrote for its person is brought along: %s, then %s", async (one, two) => {
+  boxIt.each([["person", "agent"], ["agent", "person"], ["agent", "agent"], ["agent for another person", "person"], ["person", "agent for another person"]] as const)(
+    "in a chat also a message that an agent wrote is brought along: %s, then %s", async (one, two) => {
     await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" })
       .where(eq(issues.id, t.issueId));
     const first = await firstTurn(true), last = "Check the next month too.";
     await t.upgradePack();
     let failures = 0;
     t.provider.refusePack = phase => phase === "extract" && failures < 1 && ++failures > 0 && 1;
-    const peer = randomUUID();
+    const peer = randomUUID(), other = randomUUID();
+    await t.db.insert(authUsers).values({ id: other, name: "Second", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(agents).values({ id: peer, companyId: t.companyId, name: "Peer", role: "engineer", status: "running", adapterType: "paperclip_runner" });
     const say = async (who: string, body: string) => {
       if (who === "person") return t.say(body, { conversationSessionGeneration: 0 });
-      const review = randomUUID();
-      await t.db.insert(heartbeatRuns).values({ id: review, companyId: t.companyId, agentId: peer, status: "succeeded", responsibleUserId: t.owner, startedAt: new Date(), finishedAt: new Date() });
+      const review = randomUUID(), person = who.endsWith("another person") ? other : t.owner;
+      await t.db.insert(heartbeatRuns).values({ id: review, companyId: t.companyId, agentId: peer, status: "succeeded", responsibleUserId: person, startedAt: new Date(), finishedAt: new Date() });
       const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: peer,
-        createdByRunId: review, onBehalfOfUserId: t.owner, body }).returning();
+        createdByRunId: review, onBehalfOfUserId: person, body }).returning();
       await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "agent", requestedByActorId: peer, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
         contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented",
