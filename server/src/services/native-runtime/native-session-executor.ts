@@ -411,7 +411,7 @@ import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/wor
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
-import { idlePiHistory, IdlePiPrefixMismatch, savedPiHistory } from "./native-harness-session-export.js";
+import { holdsPiHistory, idlePiHistory, IdlePiPrefixMismatch, savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -26058,6 +26058,8 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerOverride?: CommandManagedRuntimeRunner,
     // Fork: whether this read accepts the stored copy of a conversation that this session replaced.
     afterReplacement = false,
+    // Fork: whether it also measures the conversation file, for a save that is about to copy it.
+    measureHistory = false,
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -26068,6 +26070,7 @@ async function createRunnerdBackendWithinSessionClaim(
     notSuspendedRunId?: string | null;
     runnerBytes?: string;
     providerBytes?: string;
+    piHistory?: { bytes: number; sha256: string };
   }> => {
     const activeRemoteCommandRunner = runnerOverride ?? remoteCommandRunner;
     if (!activeRemoteCommandRunner || !remoteStateDirectory) {
@@ -26095,13 +26098,19 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
+    // Fork: after the journals "#bytes sha256", or "#-" when the file isn't there or can't be read in time, or a tool is missing.
+    // An answer without either has lost its end.
+    const piHistoryMeasure = ` && { f='${posix.join(remoteStateDirectory, "pi-sessions", createHash("sha256").update(nativeSessionKey(input.execution)).digest("hex"),
+      "session.jsonl").replaceAll("'", "'\\''")}'; h=; if test -f "$f" && test ! -L "$f" && command -v head >/dev/null; then n=$(wc -c < "$f" | tr -d ' '); `
+      + `h=$(head -c "$n" "$f" | timeout 5 sha256sum) && h="$n \${h%% *}" || h=; fi; printf '#%s\\n' "\${h:--}"; }`;
+    const measured = (stdout: string) => /#(?:([0-9]+) ([0-9a-f]{64})|-)\s*$/.exec(stdout);
     const inspect = () => activeRemoteCommandRunner.execute({
       command: "sh",
       args: [
         "-c",
         `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept !== "suspended"
           ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
-          : `base64 < '${escapedRunnerState}'`),
+          : `base64 < '${escapedRunnerState}'`) + (measureHistory ? piHistoryMeasure : ""),
       ],
       bypassSession: true,
       timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
@@ -26132,6 +26141,9 @@ async function createRunnerdBackendWithinSessionClaim(
         throw reRunError;
       }
     }
+    const lostItsEnd = () => measureHistory && inspected.exitCode === 0 && !inspected.timedOut && !measured(inspected.stdout);
+    if (lostItsEnd()) inspected = await inspect();
+    if (lostItsEnd()) throw new Error("runner_harness_state_mismatch: checkpoint_answer_cut");
     if (inspected.exitCode !== 0 || inspected.timedOut) {
       const unpreparedBootstrapRunId = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
       if (unpreparedBootstrapRunId) {
@@ -26151,8 +26163,10 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(inspected.timedOut ? { readTimedOut: true } : {}), // Fork
       };
     }
-    const warmBytes = accept !== "suspended" ? inspected.stdout.trim().split("\n") : undefined;
-    const runnerBytes = Buffer.from((warmBytes?.[0] ?? inspected.stdout).replace(/\s+/g, ""), "base64").toString("utf8");
+    const [journals = ""] = inspected.stdout.split("#");
+    const [, historyBytes, historySha256] = measured(inspected.stdout) ?? [];
+    const warmBytes = accept !== "suspended" ? journals.trim().split("\n") : undefined;
+    const runnerBytes = Buffer.from((warmBytes?.[0] ?? journals).replace(/\s+/g, ""), "base64").toString("utf8");
     let runnerState: Record<string, unknown>;
     try {
       runnerState = record(
@@ -26284,6 +26298,7 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState,
       providerSessionIdentity,
       incompleteReason: null,
+      ...(Number(historyBytes) && historySha256 ? { piHistory: { bytes: Number(historyBytes), sha256: historySha256 } } : {}),
       ...(accept !== "suspended" ? { runnerBytes, providerBytes }
         : currentHandoverCapture(sessionScopeId)?.staging ? { runnerBytes } : {}),
     };
@@ -27338,7 +27353,8 @@ async function createRunnerdBackendWithinSessionClaim(
     const inspectCheckpointState = () => {
       // Fork: a save can find the stored copy of a conversation that this session replaced.
       const inspect = () => inspectRemoteHarnessState("live",
-        warm ? "idle_ready" : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner, true);
+        warm ? "idle_ready" : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner, true,
+        input.execution.provider.kind === "pi_rpc" && !idleSave); // the idle saves have their own, stricter check
       // Fork: this probe only tests paths and reads the two journals. An
       // unconfirmed archive command is NOT a probe and must not be repeated.
       return inspect().catch(error => {
@@ -27441,7 +27457,8 @@ async function createRunnerdBackendWithinSessionClaim(
               let handedOver = false;
               let lostDownload: Error | undefined;
               let livePrefix: SavedPiTurn["prefix"] | undefined;
-              const captureSettledState = async (attempt = 1) => {
+              let cameShort: { bytes: number; sha256: string } | undefined; // what the box had when a copy came short
+              const captureSettledState = async (attempt = 1): Promise<Record<string, unknown>> => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
@@ -27520,6 +27537,17 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
+                }
+                // Fork: a transfer can end well and still bring a conversation without its last lines. The copy has to begin
+                // with all that the box had just before. Else it is made once more, and a second short one is no save. When the
+                // box can't be measured then, its first measure holds: the conversation can only have grown.
+                const history = verified.piHistory ?? cameShort;
+                if (history && !await holdsPiHistory(pendingRoot, nativeSessionKey(input.execution), history)) {
+                  if (cameShort) throw new Error("runner_harness_state_mismatch: checkpoint_history_short");
+                  cameShort = history;
+                  logger.warn({ runId: runCtx.execution.binding.runId, bytes: history.bytes },
+                    "The saved conversation came short of the sandbox's; saving it again");
+                  return captureSettledState(attempt);
                 }
                 if (warm || suspendedIdle) {
                   const after = await inspectAgainst(verified);

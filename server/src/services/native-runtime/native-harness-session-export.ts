@@ -20,7 +20,7 @@
 // error carries a master-key fingerprint, and a JSON parse error quotes the
 // text it failed on. Only the fixed codes below leave this module.
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { link, lstat, mkdir, open, readdir, realpath, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Transform, Writable } from "node:stream";
@@ -438,6 +438,18 @@ export async function idlePiHistory(input: PiHistoryInput, priorRoots: string[] 
  * the complete saved prefix, even if the provider appended entries when it suspended. */
 export async function savedPiHistory(input: PiHistoryInput, priorRoots: string[] = []) {
   return readPiHistory(input, false, await requiredPiPrefixes(input, priorRoots));
+}
+
+/** Fork: whether a copied session begins with exactly these bytes of the conversation file. It can hold more, never less. */
+export async function holdsPiHistory(root: string, session: string, prefix: { bytes: number; sha256: string }): Promise<boolean> {
+  if (!await hasPiMember(root, session)) return false;
+  const hash = createHash("sha256");
+  let read = 0;
+  for await (const chunk of createReadStream(join(root, ...piMember(session)), { end: prefix.bytes - 1 })) {
+    hash.update(chunk as Buffer);
+    read += (chunk as Buffer).length;
+  }
+  return read === prefix.bytes && hash.digest("hex") === prefix.sha256;
 }
 
 // A Pi session header can have arbitrarily large metadata before or after
