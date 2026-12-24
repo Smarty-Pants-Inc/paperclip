@@ -244,6 +244,22 @@ export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label:
   }
 }
 
+/** The answer, or the reason of a Stop as soon as there is one: a slow read must not hold a Stop. */
+export async function untilStopped<T>(answer: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return answer;
+  answer.catch(() => undefined);
+  signal.throwIfAborted();
+  let stop = () => {};
+  try {
+    return await Promise.race([answer, new Promise<never>((_resolve, reject) => {
+      stop = () => reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+    })]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
 /** Retry only these read-only probes, never provider work or artifact mutations.
  * Each transport call enforces its own 30s timeout; two attempts is the hard cap.
  * A completed, failing verifier is incompatible. An interrupted probe proves no
