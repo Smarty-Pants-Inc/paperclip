@@ -688,7 +688,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
   const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }
-    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions">>,
+    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions" | "ancestors">>,
     otherTasks = heldElsewhere) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), otherTasks, standingChecks].filter(Boolean).join("\n\n")
@@ -698,9 +698,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
   // Comments and other live runs are per-wake events, not changes to the assignment. Keep both in the full opening.
-  const taskBriefSha256 = taskMarkdownAssignment
-    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] }, null)).digest("hex")
-    : null;
+  const briefSha256 = (options: Pick<Parameters<typeof markdown>[0], "ancestors"> = {}) => createHash("sha256")
+    .update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [], ...options }, null)).digest("hex");
+  const taskBriefSha256 = taskMarkdownAssignment ? briefSha256() : null;
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -730,6 +730,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   if (taskBriefSha256) context.paperclipTaskBriefSha256 = taskBriefSha256;
   else delete context.paperclipTaskBriefSha256;
+  // Fork: the same brief without the statuses of the tasks above, and those statuses beside it (assignment-statuses.fork.ts).
+  if (taskBriefSha256) context.paperclipTaskBriefStatuses = {
+    sha256: briefSha256({ ancestors: issueAncestors.map(ancestor => ({ ...ancestor, status: null })) }),
+    // As many of them as the brief names (task-markdown.ts).
+    parents: issueAncestors.slice(0, 6).map(ancestor => ({ task: ancestor.identifier ?? ancestor.id, status: ancestor.status ?? null })) };
+  else delete context.paperclipTaskBriefStatuses;
   if (taskMarkdownCompact && taskMarkdownCompact !== taskMarkdown) {
     context.paperclipTaskMarkdownCompact = taskMarkdownCompact;
   } else {
