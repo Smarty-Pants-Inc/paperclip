@@ -1551,6 +1551,8 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
           return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
         }
         reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt,
+          // A late receipt still needs the original activity details, not a new delivery identity.
+          ...(input.actor.actorType === "user" ? { steerUserId: input.actor.actorId, automatic: input.automatic === true } : {}),
           ...(expectedTurnId !== undefined ? { expectedTurnId } : {}), targetRunId: input.targetRunId, ownerId: localSteeringOwnerId,
           ...(openingInstruction?.combinedOpeningId ? { combinedOpeningId: openingInstruction.combinedOpeningId } : {}) };
         reservations[input.commentId] = reservation;

@@ -12,8 +12,10 @@ import { expect } from "vitest";
 import { agents, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -33,11 +35,19 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task;
   const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
-  let letGo = () => {}, stopServer = async () => {};
+  let letGo = () => {}, stopServer = async () => {}, leave = async () => {}, joined: ReturnType<typeof createDeliveryWorkCoordinator> | null = null;
+  async function join() {
+    joined = createDeliveryWorkCoordinator({ owner: t.db, crossProcessQueues: true, canRun: () => true, onError: () => undefined });
+    const parted = await joinSplitServers(t.db, fixture.current.temporary.connectionString, joined);
+    leave = async () => { leave = async () => {}; await parted(); };
+  }
   /** One case on a task of its own. With files of its own the agent's warm session is put away while the run is still being
    * prepared, before its executor. It ends here and not in a hook: the fixture closes the database before any hook of ours. */
   async function onTask(agentFiles: boolean, body: () => Promise<void>) {
     t = await refusingSandboxTask(fixture, { agentFiles });
+    // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+    joined = null;
+    if (crossProcessWorkEnabled()) await join();
     try { await body(); }
     finally {
       letGo();
@@ -46,6 +56,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       await stopServer();
       // The background work looks at every task: what a failed case left open must not run in the next one.
       await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await leave();
       await t.close();
     }
   }
@@ -79,7 +90,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
 
   /** The server's own background work, as index.ts registers it: a parked message is released by it and by nothing else. */
   async function startServer() {
-    const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    const work = joined ?? createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
     const run = () => true, { heartbeat } = t;
     const cleanup = registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
       sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } });
@@ -91,7 +102,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeResultCommitWork(work, run),
       heartbeat.registerUnsafeWorkspaceExportWork(work, run), heartbeat.registerCancelledWorkspacePreservationWork(work, run)];
     await Promise.all(passes.map(pass => pass.ready));
-    stopServer = async () => { stopServer = async () => {}; await work.stop(); };
+    stopServer = async () => { stopServer = async () => {}; if (joined) { await leave(); await join(); } else await work.stop(); };
   }
 
   /** Until the person's words were answered. How long that may take is the caller's bound. */

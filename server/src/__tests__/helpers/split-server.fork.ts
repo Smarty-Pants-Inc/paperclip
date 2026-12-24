@@ -9,8 +9,9 @@ import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
 import { registerNativeCommandTopics } from "../../services/native-runtime/native-command-delivery.js";
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
 
-export async function joinSplitServers(db: Db, directDatabaseUrl: string) {
-  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) });
+/** A server has one coordinator. A test that registers more work on it brings its own. Leaving stops it. */
+export async function joinSplitServers(db: Db, directDatabaseUrl: string, coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true,
+  canRun: () => true, onError: error => console.error(error) })) {
   await provisionProcessWorkClaims(db);
   registerControllerInstanceDb(db);
   registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined });
