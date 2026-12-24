@@ -3919,9 +3919,11 @@ export function heartbeatService(
       // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
       // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
       const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
-      if (acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
-          && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId)) {
-        const { crashedTurn, goOnFromCrashedTurn } = await import("./native-runtime/last-saved-turn.fork.js");
+      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
+        ? await import("./native-runtime/last-saved-turn.fork.js") : null;
+      if (lastSaved && acquired && issueId && cutSessionId && selectedEnvironmentForConfig && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId
+          || await lastSaved.startBeforeWasStopped(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id }))) {
+        const { crashedTurn, goOnFromCrashedTurn } = lastSaved;
         const session = { companyId: agent.companyId, agentId: agent.id, issueId, sessionId: cutSessionId, runId: run.id };
         const { signal } = executionControl.controller;
         const back = await crashedTurn(db, { ...session, context, lease: acquired, environment: selectedEnvironmentForConfig, target: preparedWorkspace.executionTarget, signal,
