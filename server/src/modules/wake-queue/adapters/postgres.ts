@@ -1,3 +1,4 @@
+import { personStopStands } from "../../../services/person-stop-result.js";
 import { wakeOfNoUnknownAnswer } from "../../../services/answer-delivery-states.fork.js";
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
@@ -183,6 +184,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     contextSnapshot: parseObject(row.contextSnapshot),
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
+    personStopped: personStopStands(row.resultJson),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
     executionRetryAccounting: carriedRetryAccounting(row),
   };

@@ -29,6 +29,8 @@ export type RunSnapshot = {
    * or an agent pause. Release must not immediately re-queue such a run.
    */
   operatorStopped?: boolean;
+  /** Fork: a person's Stop ended the turn, whatever the run ended as. */
+  personStopped?: boolean;
   automaticRecoveryRefused?: boolean;
   configurationRestored?: boolean;
   retryableBeforeProviderWork?: boolean;
