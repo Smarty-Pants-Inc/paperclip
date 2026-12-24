@@ -36,6 +36,7 @@ import {
   statusDecisionEffects,
   statusDecisions,
   workAssessments,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   executeNativeSession,
@@ -58,6 +59,8 @@ import { secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { nativeSha256 } from "./canonical.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { finalizeNativeRun, repairCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
+import { admitPersonStop } from "./native-person-stop-delivery.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { documentService } from "../documents.js";
@@ -3808,5 +3811,175 @@ describe("PaperclipControlPlanePort conformance", () => {
         expect.objectContaining({ status: "active", cause: "side_effect_planning_failed" }),
       ]);
     }
+  });
+
+  it("settles a retried recorded finalization error in one attempt when a newer run owns the task", async () => {
+    const objective = "Create a Markdown briefing document on this task.";
+    const { companyId, agentId, issueId, runId, port, result } = await prepareFirstTaskCompletion("ordinary task", objective);
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_status_changed", status: "claimed",
+      payload: { issueId, continuationIdempotencyKey: "native-completion-incomplete" },
+    }).returning();
+    await db.update(heartbeatRuns).set({ status: "running", wakeupRequestId: wake!.id }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(workspaceOperations).values({
+      companyId, heartbeatRunId: runId, issueId, phase: "workspace_finalize", status: "succeeded",
+    });
+    await port.completeRun({
+      result: { ...result, evidence: [], artifacts: [] },
+      terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+      callerResultId: "repair-incomplete-result",
+    });
+
+    // The repair turn reports done without publishing the requested document.
+    // Its recorded finalization error keeps one committed decision on A1.
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const [recorded] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    expect(recorded).toMatchObject({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete" });
+    const committedBefore = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId));
+    expect(committedBefore).toHaveLength(1);
+    expect(committedBefore[0]).toMatchObject({
+      assessmentId: recorded!.assessmentId,
+      reasonCode: "prior_status_preserved_no_live_path",
+    });
+    // During the back-off the recovery owner is the agent, never a board hold.
+    expect(await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.ownerType, "board"),
+    ))).toEqual([]);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+      .toContainEqual(expect.objectContaining({
+        ownerType: "agent", cause: "completion_evidence_incomplete", status: "active",
+      }));
+    expect(recorded!.nextAttemptAt).toBeInstanceOf(Date);
+
+    // The recorded error waits for a new action path; a newer run takes the
+    // task, and recovery wakes this run's finalizer to look again.
+    const [sourceRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const successorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: successorRunId, companyId, agentId, status: "running", runtimeMode: "native",
+      nativeIssueId: issueId, nativeSessionId: sourceRun!.nativeSessionId,
+      runnerInstanceId: randomUUID(), completionContractId: sourceRun!.completionContractId,
+      completionContractSha256: sourceRun!.completionContractSha256, contextSnapshot: { issueId },
+    });
+    await db.update(issues).set({ executionRunId: successorRunId, updatedAt: new Date(Date.now() + 60_000) }).where(eq(issues.id, issueId));
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+
+    const reconciled = await reconcileNativeFinalizations(db, [runId]);
+    const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    expect(settled).toMatchObject({ phase: "committed", failureCode: null, nextAttemptAt: null });
+    expect(reconciled).toContainEqual(expect.objectContaining({ runId, phase: "committed" }));
+    expect(settled!.decisionId).toEqual(expect.any(String));
+
+    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId))
+      .orderBy(asc(statusDecisions.decisionVersion));
+    expect(decisions.length === 1 || decisions.length === 2).toBe(true);
+    if (decisions.length === 1) {
+      expect(settled!.decisionId).toBe(committedBefore[0]!.id);
+    } else {
+      expect(decisions[1]!.assessmentId).not.toBe(committedBefore[0]!.assessmentId);
+      expect(settled!.decisionId).toBe(decisions[1]!.id);
+    }
+    const assessments = await db.select().from(workAssessments).where(eq(workAssessments.id, settled!.assessmentId!));
+    expect(assessments).toHaveLength(1);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect((run!.resultJson as Record<string, unknown>).finalizationFailureCount ?? 0).toBe(0);
+    expect(await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.ownerType, "board"),
+    ))).toEqual([]);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ status: "in_progress" });
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.id, settled!.decisionId!)))
+      .toMatchObject([{ assessmentId: settled!.assessmentId, toStatus: "in_progress" }]);
+  });
+
+  it("rewrites a 422 blocker refusal after a person's Stop into one preserved decision", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), blockerId = randomUUID();
+    const contractId = randomUUID(), runnerInstanceId = randomUUID();
+    const contractHash = `blocker-stop-${contractId}`;
+    await db.insert(companies).values({ id: companyId, name: "Stop blocker", issuePrefix: `SB${companyId.slice(0, 6).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Blocker agent", adapterType: "codex_local", status: "running" });
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Blocked task", status: "todo", assigneeAgentId: agentId, workMode: "standard" },
+      { id: blockerId, companyId, title: "Blocker", status: "todo", assigneeAgentId: agentId },
+    ]);
+    const sessionId = CONTROL_PLANE_CONFORMANCE_OPEN.identity.sessionId;
+    await db.insert(completionContracts).values({
+      id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1",
+      risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "phase6-v1", objective: "Complete the blocked task",
+        criteria: [{ id: "objective", requirement: "The task is complete" }] },
+      canonicalSha256: contractHash, createdByActorType: "system", createdByActorId: "test",
+    });
+    const openPortFor = async (runId: string) => {
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId, status: "running", runtimeMode: "native", startedAt: new Date(),
+        nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId,
+        completionContractId: contractId, completionContractSha256: contractHash,
+        contextSnapshot: { issueId },
+      });
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+      const port = new PaperclipControlPlanePort(db, {
+        companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
+        completionContractSha256: contractHash, sourceInstanceId: runnerInstanceId,
+        controlPlaneSourceInstanceId: `stop-blocker-${runId}`,
+      });
+      await port.openRun({ identity: { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, companyId, agentId, issueId, runId },
+        backendKind: "mock", sourceInstanceId: runnerInstanceId });
+      return port;
+    };
+    const stoppedRunId = randomUUID();
+    const stoppedPort = await openPortFor(stoppedRunId);
+    await stoppedPort.completeRun({
+      result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+      callerResultId: "stopped-result",
+    });
+    const [stoppedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stoppedRunId));
+    await expect(admitPersonStop(db, stoppedRun!, { pressedAt: new Date().toISOString(), userId: "board-user", requestId: null }))
+      .resolves.toMatchObject({ kind: "finalization" });
+    await db.insert(workspaceOperations).values({
+      companyId, heartbeatRunId: stoppedRunId, issueId, phase: "workspace_finalize", status: "succeeded",
+    });
+
+    // A later run reports a continuation while the task is still todo and
+    // blocked. Its move into work is refused with 422, rewritten to preserve.
+    const retryRunId = randomUUID();
+    const retryPort = await openPortFor(retryRunId);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    const yielded = {
+      ...CONTROL_PLANE_CONFORMANCE_RESULT,
+      reportedWorkDisposition: "yielded" as const,
+      completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false,
+        criteria: [], remainingWork: [{ description: "Finish the blocked task", blocksCompletion: true }] },
+      continuation: { kind: "same_agent" as const, summary: "Continue after unblocking", idempotencyKey: "after-stop-continue" },
+    };
+    await retryPort.completeRun({
+      result: yielded, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" },
+      callerResultId: "retry-yielded-result",
+    });
+    await db.insert(workspaceOperations).values({
+      companyId, heartbeatRunId: retryRunId, issueId, phase: "workspace_finalize", status: "succeeded",
+    });
+    const first = await finalizeNativeRun({ db, runId: retryRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    expect(first).toMatchObject({ phase: "committed", failureCode: null });
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, retryRunId));
+    expect(coordinator).toMatchObject({ phase: "committed", failureCode: null, nextAttemptAt: null });
+    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({
+      reasonCode: "dependency_blocked_status_preserved",
+      toStatus: "todo",
+      decisionJson: { statusAction: "preserve" },
+    });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "todo" });
+    expect(await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.ownerType, "board"),
+    ))).toEqual([]);
+
+    // Re-running committed finalization replays the decision instead of adding one.
+    await finalizeNativeRun({ db, runId: retryRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId))).toHaveLength(1);
   });
 });

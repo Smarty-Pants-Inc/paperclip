@@ -2435,6 +2435,10 @@ export async function finalizeNativeRun(input: {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       assessment,
       supersedesAssessmentId,
+      // A retry after a recorded finalization error must not reuse the
+      // assessment whose decision is already committed: a different decision
+      // on that assessment collides with status_decisions_company_assessment_uq.
+      supersedeCommittedAssessment: coordinator.decisionId !== null,
       workspaceFinalizeStatus: input.workspaceFinalizeStatus,
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
