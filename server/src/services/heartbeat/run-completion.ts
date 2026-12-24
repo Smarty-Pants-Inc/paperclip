@@ -91,6 +91,7 @@ import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "..
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
+import { isUnreadSave, savedConversationRetry } from "../native-runtime/unread-saved-conversation.fork.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -2086,7 +2087,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
         ? redactFailureText(providerFailure.message.trim())
       : !storageUnavailable ? thrownMessage
-        : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
+        : failureErrorCode === STORAGE_UNAVAILABLE_CODE
+          ? isUnreadSave(err) ? err.message : storageUnavailableMessage(err)
+          : storageUnavailableHeldMessage(err);
     // Fork: the workspace recovery reads this cause, also now that the failure has its own code.
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode)
       || (predecessorRetirementUnproven && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) ? thrownFailureCause : null;
@@ -2307,8 +2310,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
-        const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE && nativeTerminalFailureCode === null
-          ? await scheduleBoundedRetryForRun(livenessRun, agent, STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
+        // Fork: such a start changed no file. With the folder handed on, its next try finds no hold for unsaved files.
+        if (isUnreadSave(err)) preserveFailedWorkspace = !await releaseUnchangedFallbackWorkspace(db, livenessRun).catch(() => false);
+        const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
+          // Fork: a start that couldn't read its saved conversation has already settled its coordinator (unread-saved-conversation.fork.ts).
+          && (nativeTerminalFailureCode === null || isUnreadSave(err))
+          ? await scheduleBoundedRetryForRun(livenessRun, agent, isUnreadSave(err) ? await savedConversationRetry(livenessRun) : STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
             return null;
           })
@@ -2366,7 +2373,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               }) : undefined)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
         // The workspace may hold this run's setup files: the caller preserves it as today.
-        preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
+        preserveFailedWorkspace ||= nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
         // The predecessor fallback already asked the interaction continuation retry once.
         if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
@@ -2531,7 +2538,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     await db.update(heartbeatRunEvents).set({ message: error })
       .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
         eq(heartbeatRunEvents.eventType, "error"),
-        inArray(heartbeatRunEvents.message, [STORAGE_UNAVAILABLE_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE])))
+        inArray(heartbeatRunEvents.message, [STORAGE_UNAVAILABLE_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE,
+          ...(isUnreadSave(cause) ? [cause.message] : [])])))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to correct the storage failure event"));
   }
 
