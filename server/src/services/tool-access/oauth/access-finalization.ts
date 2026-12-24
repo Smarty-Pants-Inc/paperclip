@@ -395,6 +395,14 @@ async function finalizeOAuthAccess(
       typeof connection.config.sourceTemplateKey === "string"
         ? connection.config.sourceTemplateKey
         : null;
+    // A custom remote MCP server has no reviewed gallery defaults. OAuth
+    // access finalization enables read tools only; write and destructive tools
+    // wait for the board's finish step to enable them or make them ask-first.
+    const customRemoteMcp = connection.transport === "mcp_remote"
+      && !sourceTemplateKey;
+    const authCatalog = customRemoteMcp
+      ? catalog.filter((entry) => entry.riskLevel === "read")
+      : catalog;
     const galleryEntry = sourceTemplateKey
       ? getConnectableAppDefinition(sourceTemplateKey)
       : null;
@@ -415,8 +423,8 @@ async function finalizeOAuthAccess(
       companyId,
       connection.id,
       {
-        enabledCatalogEntryIds: catalog.map((entry) => entry.id),
-        askFirstCatalogEntryIds: catalog
+        enabledCatalogEntryIds: authCatalog.map((entry) => entry.id),
+        askFirstCatalogEntryIds: authCatalog
           .filter((entry) => askFirstRiskLevels.has(entry.riskLevel))
           .map((entry) => entry.id),
         access: setupAccess ?? (requestingAgentId
