@@ -99,9 +99,10 @@ describe.skipIf(!support.supported).each([["one process", false], ["servers that
     await s.waits(a, 50, "in_progress");
     const younger = await s.waits(a, 10);
     await s.waits(b, 30);
-    s.deps.issuesSvc.listDependencyReadiness.mockRejectedValueOnce(new Error("too many connections"));
+    const cause = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    s.deps.issuesSvc.listDependencyReadiness.mockRejectedValueOnce(new Error(`Failed query: select blockers for ${younger.task.id}`, { cause }));
     expect(await s.pass()).toEqual([younger.id]);
-    expect(warned).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("which queued runs wait for other tasks"));
+    expect(warned).toHaveBeenCalledWith({ errorCode: "57014" }, expect.stringContaining("which queued runs wait for other tasks"));
   }, 60_000);
 
   it("counts the run's whole time again once the other task is done", async () => {
