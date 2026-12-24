@@ -670,7 +670,7 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
   }, 300_000);
 
   // A Stop is the word of the person who pressed it. It does not start again what another person had set aside or given to another agent.
-  realProcessIt.each((["backlog", "blocked", "handed over"] as const).flatMap(to => ([["carried", "during the wait"], ["carried", "while the run falls"], ["waited", "during the wait"]] as const)
+  realProcessIt.each((["backlog", "blocked", "done", "handed over"] as const).flatMap(to => ([["carried", "during the wait"], ["carried", "while the run falls"], ["waited", "during the wait"]] as const)
     .map(([what, when]) => [to, what, when] as const)))("a person had set the task to %s when somebody else stops the server's start: nothing starts (the messages were %s, Stop %s)", async (to, what, when) => {
     const t = await task("exit", what === "carried" ? "opening-two" : "opening"), stopper = await t.person();
     if (what === "waited") await t.write(ORANGE, await t.person());
@@ -687,8 +687,8 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await writeFile(t.mode, "ok");
     await t.passes(true, 5);
     expect({ now: await read(), runs: (await t.runs()).map(run => run.errorCode ?? run.status) }).toEqual({ now: asSet, runs: ["succeeded", "native_provider_process_crashed"] });
-    // What the fallen run carried for a task that a person blocked while it fell is not queued again: it stays in the task, for the board's Retry.
-    if (to === "handed over" || to === "blocked" && when === "while the run falls") return;
+    // What the fallen run carried for a task that a person blocked or closed while it fell is not queued again: it stays in the task.
+    if (to === "handed over" || to !== "backlog" && when === "while the run falls") return;
     // Both are still saved, and are answered as soon as a person sets the task going again.
     expect((await t.waiting()).length).toBe(2);
     await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "todo" } as never);

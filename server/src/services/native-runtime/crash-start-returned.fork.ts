@@ -222,7 +222,8 @@ export async function mayStartAfterStoppedStart(db: Pick<Db, "select">, scope: {
     .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   if (!found) return true;
   const [said] = await db.select({ at: saidAt }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
-  return found.assignee === found.agentId && !await personDecidedSince(db, found.task, found.run, said ? new Date(said.at) : new Date(0));
+  // A closed task is not opened again from here either. When the answer to another message closed it, the end of that turn goes on with the next one.
+  return found.assignee === found.agentId && !["done", "cancelled"].includes(found.task.status) && !await personDecidedSince(db, found.task, found.run, said ? new Date(said.at) : new Date(0));
 }
 
 /** Whether a person set the task aside while that start opened, after `at`. What was said before that does not start by itself. */
