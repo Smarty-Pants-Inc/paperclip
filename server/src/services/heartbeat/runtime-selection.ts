@@ -36,6 +36,7 @@ import {
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -582,7 +583,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   });
   let nativeExecution: NativeExecutionInput | null = null;
   // Delivered continuation messages per built task prompt, reported by the builder.
-  const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
@@ -1287,7 +1288,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
               wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
             const built = buildNativeExecutionInput({
-              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
@@ -1672,6 +1673,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
                 : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
+              // Fork: what each form did with the messages it did not carry whole (opening-history-receipt.ts).
+              [OPENING_HISTORY_KEY]: lockedProfile.nativeExecutionInput
+                ? lockedProfile[OPENING_HISTORY_KEY] ?? null
+                : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.history ?? null,
               nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
                 : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
