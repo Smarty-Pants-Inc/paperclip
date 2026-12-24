@@ -405,18 +405,23 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       return started();
     };
     // The pass leaves a message alone for 30 s after each look.
-    const serverPass = async () => {
+    const serverPass = async (onlyThisRequest = false) => {
       await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(and(
         eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
       const errors: unknown[] = [];
-      await heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: error => { errors.push(error); } });
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId, ...(onlyThisRequest ? { requestId: wake!.id } : {}), onError: error => { errors.push(error); } });
       expect(errors).toEqual([]);
       return started();
+    };
+    const writtenBeforeStop = async () => {
+      const before = new Date(pressedAt.getTime() - 500);
+      await db.update(issueComments).set({ createdAt: before }).where(and(eq(issueComments.companyId, companyId), eq(issueComments.id, commentId)));
+      await db.update(agentWakeupRequests).set({ requestedAt: before }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id)));
     };
     const setStatus = (status: string) => issueService(db).update(issueId, { status, actorUserId: userId });
     const settleLease = () => db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
-    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt, callback, serverPass, setStatus, settleLease };
+    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt, callback, serverPass, setStatus, settleLease, writtenBeforeStop };
   }
 
   it.each(["active", "pending_cleanup"] as const)("a message saved after the Stop waits while the stopped run's environment is %s, then starts once", async lease => {
@@ -467,7 +472,8 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     expect(await t.serverPass()).toBe(1);
   });
 
-  it("leaves the saved message as it was when a person's block wins", async () => {
+  // The refused message has no wait of its own on it. The live worker asks for one request, and a restart for all of them.
+  it.each([["one request", true], ["all requests", false]] as const)("leaves the saved message as it was when a person's block wins, and starts it once after the lift: a pass over %s", async (_scope, one) => {
     const { db } = h;
     const t = await messageAfterEmptyStop(undefined, false, true);
     const before = await t.receipt();
@@ -482,6 +488,17 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     });
     expect(await resumed).toBe(0);
     expect(await t.receipt()).toEqual(before);
+    expect(await t.serverPass(one)).toBe(0);
+    await t.setStatus("in_progress");
+    expect(await t.serverPass(one)).toBe(1);
+    expect(await t.serverPass(one)).toBe(1);
+  });
+
+  it("a message written before the Stop stays saved in the server's own pass", async () => {
+    const t = await messageAfterEmptyStop();
+    await t.writtenBeforeStop();
+    for (let pass = 0; pass < 2; pass++) expect(await t.serverPass()).toBe(0);
+    expect((await t.receipt()).status).toBe("deferred_issue_execution");
   });
 
   it.each<Stop & { name: string }>([

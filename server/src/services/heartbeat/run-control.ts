@@ -1644,20 +1644,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        or(exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        or(and(sql`${agentWakeupRequests.payload}->'executionWait' is not null`, exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         executionBlockerPredicate(),
-      ))),
+      )))),
         // Fork: an empty startup Stop leaves no hold. A message kept back after it (the task was blocked, or the environment was
-        // not settled) has only this pass. The loop below checks the exact record.
-        and(inArray(issues.status, ["todo", "in_progress", "in_review"]), exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        // not settled) has only this pass, also without a wait on it: a refusal under the task's lock writes none. The loop below
+        // checks the exact record.
+        and(inArray(issues.status, ["todo", "in_progress", "in_review"]), sql`(${agentWakeupRequests.payload}->'executionWait' is not null
+          or (coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
+            and coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb))`, exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.nativeIssueId, issues.id),
           eq(heartbeatRuns.agentId, agentWakeupRequests.agentId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
           sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user'`,
           sql`${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatched}' = 'false'`))))),
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         notInArray(issues.status, ["done", "cancelled"])))

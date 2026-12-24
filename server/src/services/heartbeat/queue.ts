@@ -3466,7 +3466,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const needsExecutionWaitComments = !scopedProbe
       || scopedProbe.reason === "task_retry"
-      || (scopedProbe.hasExecutionWait && !scopedProbe.hasQueuedCommentInterrupt && scopedProbe.requestedByActorType === "user");
+      // Fork: also a person's message without a wait on it. An empty startup Stop can leave one that no other pass starts.
+      || (!scopedProbe.hasQueuedCommentInterrupt && scopedProbe.requestedByActorType === "user");
     if (needsExecutionWaitComments) {
       await resumeExecutionWaitComments(scope);
     }
