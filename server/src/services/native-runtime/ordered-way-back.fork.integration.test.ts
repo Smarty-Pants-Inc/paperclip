@@ -12,6 +12,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { errorHandler } from "../../middleware/error-handler.js";
+import { activityRoutes } from "../../routes/activity.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { getStorageService } from "../../storage/index.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -225,9 +226,13 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     // The call: an instance admin's only, with the reason in words.
     const app = (isInstanceAdmin: boolean) => { const app = express(); app.use(express.json());
       app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin, memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] } as never; next(); });
-      app.use("/api", issueRoutes(t.db, getStorageService(), {})); app.use(errorHandler); return app; };
+      app.use("/api", issueRoutes(t.db, getStorageService(), {})); app.use("/api", activityRoutes(t.db)); app.use(errorHandler); return app; };
     const call = (admin: boolean, body: object) => request(app(admin)).post(`/api/issues/${t.issueId}/conversation/go-back`).send(body);
     expect((await call(false, { runId: good.id })).status).toBe(403);
+    // Nobody submits the order's entry directly, however it is spelled. Any other entry goes in as before.
+    const entry = (action: string) => request(app(true)).post(`/api/companies/${t.companyId}/activity`).send({ actorType: "user", actorId: t.owner, action, entityType: "issue", entityId: t.issueId });
+    for (const action of ["issue.conversation_way_back_ordered", " Issue.Conversation_Way_Back_Ordered "]) expect((await entry(action)).status, action).toBe(403);
+    expect((await entry("issue.looked_at")).status).toBe(201);
     expect((await call(true, {})).status).toBe(400);
     expect(await call(true, { runId: fell.id })).toMatchObject({ status: 409, body: { ready: false, reason: "not_a_finished_turn", error: "Not ready. The run did not end with a saved, finished turn of its own conversation." } });
     expect(await call(true, { runId: good.id })).toMatchObject({ status: 200, body: { ready: true, runId: good.id, to: good.nativeSessionId } });
