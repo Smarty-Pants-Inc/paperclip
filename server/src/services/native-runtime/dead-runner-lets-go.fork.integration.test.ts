@@ -25,6 +25,8 @@ describeEmbeddedPostgres("a warm conversation whose Runner ended without suspend
     let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>);
     beforeEach(async () => {
       if (!boxSupported) return;
+      // The stand-in joins the servers by itself where the setting is on. Here joinServers does it, in both forms.
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
       t = await refusingSandboxTask(fixture, { ownProcesses: true, ownServices: true });
       t.provider.reopenRecordedFolder = true;
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared);
