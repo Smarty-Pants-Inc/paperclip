@@ -23,13 +23,14 @@ function record(value: unknown): Record<string, unknown> {
 function settledSnapshot(run: Run): { sessionId: string; displayId: string; failed: boolean } | null {
   const snapshot = record(run.runnerProfileJson?.sessionCheckpoint), identity = record(snapshot.identity);
   const displayId = snapshot.providerSessionId ?? snapshot.sessionId;
+  const ended = record(snapshot.terminal).runTerminalState;
   if (identity.companyId !== run.companyId || identity.agentId !== run.agentId || identity.issueId !== run.nativeIssueId
     || identity.runId !== run.id || typeof identity.sessionId !== "string" || identity.sessionId !== run.nativeSessionId
     || typeof displayId !== "string" || !displayId
-    || !["cancelled", "failed"].includes(String(record(snapshot.terminal).runTerminalState)) || snapshot.activeTurnId !== null
+    || (ended !== "cancelled" && ended !== "failed") || snapshot.activeTurnId !== null
     || snapshot.awaitingProviderTurn === true || snapshot.goal != null
     || (Array.isArray(snapshot.pendingRuntimeRequests) && snapshot.pendingRuntimeRequests.length > 0)) return null;
-  return { sessionId: identity.sessionId, displayId, failed: record(snapshot.terminal).runTerminalState === "failed" };
+  return { sessionId: identity.sessionId, displayId, failed: ended === "failed" };
 }
 
 function sessionRetained(run: Run, leases: Lease[]): boolean {
