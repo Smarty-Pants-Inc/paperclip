@@ -175,6 +175,15 @@ async function isSavedGitHubReviewReplacement(
   return undelivered.length > 0;
 }
 
+/** Fork: the system replaced this review, and no person stopped it after the message was written. The record of the cancellation names
+ * the system only. A person's press on the page stands beside it, also one that was held for a turn that never began. */
+async function replacedReviewLetsMessageGo(db: Db, task: typeof issues.$inferSelect, run: Run, writtenAt: Date): Promise<boolean> {
+  if (!isSupersededReviewStop(run)) return false;
+  const pressed = readObject(run.resultJson?.personStopHeld)?.pressedAt;
+  if (typeof pressed === "string" && !(writtenAt.getTime() > Date.parse(pressed))) return false;
+  return savedInputFollowsStops(db, task, run.agentId, writtenAt, run.id);
+}
+
 // A run started another way (a person moving the task back to todo) can carry
 // the GitHub review's identity without a chat:github wake. The review service
 // acts for it through that identity, so verify the same source: the run's
@@ -499,7 +508,7 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
-    const replacedReview = isSupersededReviewStop(run);
+    const replacedReview = await replacedReviewLetsMessageGo(db, task, run, authorizedAt);
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
@@ -656,7 +665,7 @@ export async function admitExplicitNativeContinuation(input: {
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
-    // Fork: except behind a review that the system replaced: nobody stopped that message.
+    // Fork: except behind a review that the system replaced, when no person had stopped it as well.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (authorizedAt > stoppedAt || replacedReview)) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
