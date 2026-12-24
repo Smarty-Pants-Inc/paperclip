@@ -78,6 +78,7 @@ import {
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { personStoppedAfterDirection, readAgentDirection } from "../agent-direction.fork.js";
 import { messageMayFollowSettledHold, ownStopOnMessage } from "../saved-receipt-authority.js";
+import { lastPersonStopPressAt } from "../native-runtime/native-person-stop-delivery.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1435,13 +1436,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (direction?.runId !== run.id || await personStoppedAfterDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, comment: direction.comment })) continue;
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
+        const boundary = await lastPersonStopPressAt(db, run) ?? userStopBoundaryAt(run);
         const [comment] = await db.select().from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"),
           eq(issueComments.authorUserId, requestedByActorId), isNull(issueComments.deletedAt),
           isNull(issueComments.createdByRunId),
-          sql`${issueComments.createdAt} > coalesce(${typeof parseObject(run.resultJson?.personStop).requestedAt === "string"
-            ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
+          sql`${issueComments.createdAt} > ${boundary?.toISOString() ?? null}::timestamptz`,
         ));
         if (!comment?.body.trim()) continue;
       } else if (!stoppedNativeContinuation && !ownStop && !(commentId && requestedByActorId && wake.requestedByActorType === "user"
