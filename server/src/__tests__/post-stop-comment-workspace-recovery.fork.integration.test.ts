@@ -711,6 +711,22 @@ describe("a person's message after a startup Stop starts a run once the task's r
       .where(eq(agentWakeupRequests.id, wakeId));
   }
 
+  for (const chat of [false, true]) for (const between of [true, false]) {
+    it(`${chat ? "in a chat" : "on a task"}, a person presses Stop twice, and the message was written ${between ? "between the presses: it stays saved" : "after the second press: it starts"}`, async () => {
+      const f = await stoppedPiStartup({ chat });
+      const { commentId, wakeId } = await savedWhileRepairing(f);
+      // The Stop route records each press on the run; its mark keeps the first one.
+      const [sent] = await db.select({ at: issueComments.createdAt }).from(issueComments).where(eq(issueComments.id, commentId));
+      const press = (at: number) => ({ pressId: randomUUID(), requestId: null, userId: PERSON, pressedAt: new Date(at).toISOString(), target: "startup", attemptId: null });
+      await db.update(heartbeatRuns).set({ resultJson: { ...f.run.resultJson, personStopPresses: [press(f.pressedAt.getTime()),
+        press(sent!.at.getTime() + (between ? 100 : -100))] } }).where(eq(heartbeatRuns.id, f.runId));
+      await completeSave(f);
+      await passes(f);
+      expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(between ? [] : ["queued"]);
+      if (between) expect(await wakeOf(f, wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    });
+  }
+
   describe("the message may start while the task is open or blocked only by the stopped run's hold", () => {
     it("a message written after the Stop and before the hold's block starts a run once the save is verified", async () => {
       let commentId = "";
