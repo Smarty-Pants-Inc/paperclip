@@ -39,7 +39,7 @@ import { failedRunnerSignIn, type RunnerIngressSignInProgress } from "../../real
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
-import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
+import { readActiveNativeTurn, notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
@@ -13979,6 +13979,27 @@ export async function interruptAttachedPersonTurn(runId: string, expectedTurnId:
   return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
 }
 
+/** Fork: a provider that gives a Stop no answer doesn't end its turn either. The run's executor waits for that end without any limit, and the
+ * task's next message waits behind the executor. The Runner takes one command at a time and waits up to 30 seconds for a provider's answer, and
+ * the Stop's own interrupt can stand before the cancellation's. When the turn is still open after that, its session is settled as a cancelled
+ * one, and closed when that brings no proof: then the executor ends, and with it the run's environment. A turn that ends by itself is left alone. */
+export const unansweredStop = { waitMs: 35_000, answerMs: 65_000, settleMs: 60_000 };
+async function endUnansweredStop(db: Db, runId: string, active: ActiveNativeSession, answered: Promise<unknown>): Promise<void> {
+  const within = async <T>(work: Promise<T> | undefined, ms: number): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([work ?? null, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); timer.unref(); })]); }
+    catch { return null; }
+    finally { clearTimeout(timer); }
+  };
+  await Promise.all([within(new Promise<never>(() => undefined), unansweredStop.waitMs), within(answered, unansweredStop.answerMs)]);
+  const [run] = activeNativeSessions.get(runId) === active ? await db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
+  const turnId = run && await readActiveNativeTurn(db, run.companyId, runId);
+  if (!turnId || activeNativeSessions.get(runId) !== active) return;
+  logger.warn({ runId }, "a stopped turn is still open: its session is closed");
+  if (!await within(active.session.settleCancelledTurn?.({ turnId, reason: "stopped_turn_unanswered" }), unansweredStop.settleMs))
+    await active.session.close({ reason: "stopped_turn_unanswered" });
+}
+
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
 
 export function cancelNativeSession(
@@ -14407,6 +14428,7 @@ async function performNativeCancellation(
               reason,
               signal: cancellationAbort.signal,
             }).cleanup;
+            if (options?.db) void endUnansweredStop(options.db, runId, active, cleanup).catch(error => logger.warn({ err: error, runId }, "could not end the session of a stopped turn"));
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
               cleanup.then(
