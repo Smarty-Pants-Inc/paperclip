@@ -142,19 +142,29 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   // After an update a server takes the message that has neither the conversation's files nor those of the stopped start. What it knows is in the
   // database and in the sandbox. The first run answers: none fails on the way.
   const outcome = async () => (await t.runs()).map(run => run.status);
-  boxIt.each([["was started after the Stop", "at once"], ["was started after the Stop", "when all has ended"], ["ran already when it was pressed", "at once"],
-    ["ran already when it was pressed", "when all has ended"]] as const)("goes on in the same conversation when a server without files takes the message: it %s, the message comes %s", async (since, when) => {
+  boxIt.each([["was started after the Stop", "at once"], ["was started after the Stop", "when all has ended"], ["ran already when it was pressed", "when all has ended"]] as const)("goes on in the same conversation when a server without files takes the message: it %s, the message comes %s", async (since, when) => {
     await slowStart("the same", "is whole");
     const early = since.startsWith("ran") ? await t.otherServer({ sharesWork: true }) : null;
     await as(t.owner).stop();
-    // The first server takes no more work before the message is written: otherwise chance decides which of them takes it.
+    // The first server is through with the stopped run and takes no more work. The message is written on the other one.
     const end = endWork;
     endWork = async () => {};
     await end();
-    if (when === "at once") await as(t.owner).write("Only April, please.");
+    await t.heartbeat.drainActiveRunExecutions();
     const other = early ?? await t.otherServer({ sharesWork: true });
-    if (when !== "at once") { await allEnded(); void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); }
+    if (when !== "at once") await allEnded();
+    void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined);
     expect(await heardOnce("Only April, please.", "the same")).toBe("the other server");
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
+
+  // As usual with two servers: both work on when the Stop is pressed and the message comes. Which of them takes it is chance.
+  boxIt("goes on in the same conversation when two servers work and the message comes at once", async () => {
+    await slowStart("the same", "is whole");
+    await t.otherServer({ sharesWork: true });
+    await as(t.owner).stop();
+    await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", "the same");
     expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
   }, 500_000);
 
