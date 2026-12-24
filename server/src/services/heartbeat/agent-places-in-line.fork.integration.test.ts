@@ -180,14 +180,54 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     expect(await f.statuses(newest, waits)).toEqual(["running", "queued"]);
   }, 60_000);
 
-  it.each([["one server", false], ["several servers share the line", true]])("the runs of critical tasks go before the line, the oldest first and each alone: %s", async (_name, shared) => {
-    const f = await server({ shared, limit: 4, free: 2 }), idle = await f.agent("Idle"), one = await f.agent("One"), two = await f.agent("Two");
+  it.each([["one server", false], ["several servers share the line", true]])("the runs of critical tasks go before the line, the oldest first and each alone, and leave it every second place: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 4, free: 3 }), idle = await f.agent("Idle"), one = await f.agent("One"), two = await f.agent("Two");
     const critical = async (agentId: string, minutes: number) => f.run(agentId, { createdAt: minutesAgo(minutes) }, await f.task(agentId, { priority: "critical" }));
     const waits = await f.run(idle.id, { createdAt: minutesAgo(50) }), beside = await f.run(one.id, { createdAt: minutesAgo(45) });
     const third = await critical(one.id, 5), first = await critical(two.id, 20), second = await critical(one.id, 10);
     const blocked = await f.waiting(two.id, minutesAgo(60)); await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, blocked.run.issueId!));
     await f.drain();
-    expect(await f.statuses(first, second, third, waits, beside, blocked.run)).toEqual(["running", "running", "queued", "queued", "queued", "queued"]);
+    expect(await f.statuses(first, second, third, waits, beside, blocked.run)).toEqual(["running", "running", "queued", "running", "queued", "queued"]);
+  }, 60_000);
+
+  // There is no end to what may go before the line: here one more such run at every free place.
+  it.each([["critical runs of any agent", false, false], ["critical runs of any agent, several servers", true, false], ["critical runs of the agent in front itself", false, false],
+    ["a person who writes all the time", false, true]] as const)("the line moves on beside %s", async (what, shared, person) => {
+    const f = await server({ shared }), crew = await Promise.all(Array.from({ length: 40 }, (_, n) => f.agent(`Agent ${n}`)));
+    // Five runs each, in turns: the first forty places of the line are the forty agents.
+    const line: Array<Awaited<ReturnType<typeof f.run>>> = [];
+    for (let n = 0; n < 200; n++) line.push(await f.run(crew[n % 40]!.id, { createdAt: minutesAgo(1_000 - n) }));
+    let last: string | undefined;
+    const started: string[] = [], ofLine = new Set(line.map(run => run.id));
+    for (let place = 0; place < 80; place++) {
+      const agent = crew[what.includes("in front") ? Math.floor(place / 2) : (place * 7) % 40]!, on = await f.task(agent.id, person ? {} : { priority: "critical" });
+      const [wake] = person ? await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: agent.id, source: "on_demand", status: "queued", requestedByActorType: "user", requestedByActorId: "person" }).returning() : [];
+      await f.run(agent.id, { contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: person ? "issue_commented" : "issue_assigned" }, wakeupRequestId: wake?.id }, on);
+      // The agent whose run has just ended asks for its next one, past the line; then the line is asked.
+      if (last) await f.queue.startNextQueuedRunForAgent(last);
+      await f.drain();
+      const now = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(sql`${heartbeatRuns.status} = 'running' and ${heartbeatRuns.id} <> ${f.running[0]!.id}`);
+      expect(now, `one run at place ${place}`).toHaveLength(1);
+      started.push(now[0]!.id); last = now[0]!.agentId;
+      await f.end(now[0]!.id);
+    }
+    expect(started.filter(id => ofLine.has(id))).toEqual(line.slice(0, 40).map(run => run.id));
+  }, 180_000);
+
+  it("takes every place when nobody waits in the line", async () => {
+    const f = await server({ limit: 5, free: 4 }), one = await f.agent("One"), two = await f.agent("Two");
+    const critical = async (agentId: string, minutes: number) => f.run(agentId, { createdAt: minutesAgo(minutes) }, await f.task(agentId, { priority: "critical" }));
+    const runs = [await critical(one.id, 4), await critical(two.id, 3), await critical(one.id, 2), await critical(two.id, 1)];
+    await f.drain();
+    expect(await f.statuses(...runs)).toEqual(["running", "running", "running", "running"]);
+  }, 60_000);
+
+  it("fills the server when several places get free at once and only a few runs go before the line", async () => {
+    const f = await server({ limit: 7, free: 6 }), ahead = await f.agent("Ahead"), idle = await f.agent("Idle");
+    const critical = await f.run(idle.id, {}, await f.task(idle.id, { priority: "critical" })), waits = await f.run(idle.id, { createdAt: minutesAgo(5) });
+    const runs = []; for (let n = 0; n < 4; n++) runs.push(await f.run(ahead.id, { createdAt: minutesAgo(50 - n) }));
+    await f.drain();
+    expect(await f.statuses(critical, waits, ...runs)).toEqual(Array(6).fill("running"));
   }, 60_000);
 
   it.each([["a comment in the task", "issue_commented", "user", true], ["a Retry", "task_retry", "user", true], ["a message from outside", "External chat message received", "user", false],

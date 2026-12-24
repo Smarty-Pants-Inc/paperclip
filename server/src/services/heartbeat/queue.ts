@@ -812,6 +812,7 @@ type QueuedDispatchRequest = {
   reservedOnly: boolean;
   inLine: boolean; // Fork: the line of waiting runs asked for this pass.
   onlyRunId?: string; // Fork: and for this run alone.
+  exceptRunIds?: ReadonlySet<string>; // Fork: and for one run of the agent that is none of these.
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -4117,17 +4118,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: before the line come the runs of critical tasks, the runs that carry a broken-off one on, and the runs that a person asked
     // for in the task, if they can start: the oldest first and each alone, whatever its agent's place. A comment starts its run also
     // while the task waits for another one.
+    // They get every second place at most while somebody waits in the line: there is no end to what may go before it.
     const early = inLine ? others.filter(run => run.beforeLine) : [], ready = new Set(await thatCanStart(early));
-    for (const run of early) {
-      if (!ready.has(run) && !allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)) continue;
-      if (await serverRunAtCapacity(db)) break;
-      await startNextQueuedRunForAgent(run.agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run.id });
-    }
-    for (const agentId of inLine ? await agentsInLine(others) : agentsOf(others)) {
+    const before = early.filter(run => ready.has(run) || allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
+    const exceptRunIds = new Set(early.map(run => run.id)); // Also those that can't start yet: at the claim they would be cancelled.
+    const line = inLine ? await agentsInLine(others.filter(run => !exceptRunIds.has(run.id))) : [...agentsOf(others)];
+    while (before.length + line.length > 0) {
       if (inLine && await serverRunAtCapacity(db)) break;
-      await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine });
+      const run = lineIsNext && line.length > 0 ? undefined : before.shift(), agentId = run?.agentId ?? line.shift()!;
+      // The place of the line is not for a run that goes before it, and while such runs wait it is one place.
+      const started = await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run?.id,
+        exceptRunIds: !run && before.length > 0 ? exceptRunIds : undefined });
+      if (!inLine || !started.length) continue;
+      lineIsNext = Boolean(run);
+      if (!run && before.length > 0) line.push(agentId);
     }
   }
+
+  /** Fork: the last place that this process gave went before the line. */
+  let lineIsNext = false;
 
   /** Fork: PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE=true, read at every pass. Off: the order and the starts are as they were before it. */
   const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
@@ -4154,11 +4163,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return runs.filter(run => !waiting.has(run));
   }
 
-  /** Fork: under a run limit, whether a run of another agent has waited longer than the place of this one in the line (agentsInLine). */
+  /** Fork: under a run limit, whether a run of another agent has waited longer than one that this agent could start now. */
   async function anotherAgentWaitsLonger(agent: { id: string; companyId: string }, own: QueuedRunCandidate[]) {
     if (!runsWaitInLine() || serverRunLimit() === null || !own.length) return false;
     const ready = await thatCanStart(own);
-    const place = new Date(Math.min(...(ready.length ? ready : own).map(run => run.createdAt.getTime())));
+    // Its youngest one: the agent's own order can put that first, and so keep the place for ever from the runs that wait between.
+    const place = new Date(Math.max(...(ready.length ? ready : own).map(run => run.createdAt.getTime())));
     const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(and(sql`${heartbeatRuns.status} = 'queued'`, eq(companies.status, "active"), ne(heartbeatRuns.agentId, agent.id),
         lt(heartbeatRuns.createdAt, place))).limit(1);
@@ -4352,7 +4362,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
-    { reservedOnly = false, inLine = false, onlyRunId }: { reservedOnly?: boolean; inLine?: boolean; onlyRunId?: string } = {},
+    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds">> = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -4363,6 +4373,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       reservedOnly,
       inLine,
       onlyRunId,
+      exceptRunIds,
     });
   }
 
@@ -4381,6 +4392,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // The line's word for one run is no word for the agent's others.
         inLine: (current.inLine && !current.onlyRunId) || (next.inLine && !next.onlyRunId),
         onlyRunId: undefined,
+        exceptRunIds: undefined,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
       track: (pass) => {
@@ -4393,7 +4405,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -4499,6 +4511,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let queuedRuns = pluginWorkerWaits ? candidates.filter(run => !pluginWorkerWaits.has(run.id)) : candidates;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (onlyRunId) queuedRuns = queuedRuns.filter(run => run.id === onlyRunId); // Fork
+      if (exceptRunIds) queuedRuns = queuedRuns.filter(run => !exceptRunIds.has(run.id)); // Fork
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
@@ -4588,7 +4601,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
-          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly, inLine,
+          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly, inLine, exceptRunIds,
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
@@ -4683,6 +4696,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // controller lease that only the run's own execution renews; waiting
         // for the rest of a slow batch to be claimed let that lease lapse.
         startClaimedRun(claimed, agent);
+        if (exceptRunIds) break; // Fork
       }
       return claimedRuns;
     }
