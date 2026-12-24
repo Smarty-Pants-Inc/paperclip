@@ -131,6 +131,10 @@ export interface CodexAppServerTransport {
    * diagnostic context; transports must not forward it to the provider.
    */
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void>;
+  /** Fork: resolves once a provider start under way can be ended without harm: its Runner hears the word, or the start is over. */
+  startCanBeEnded?(): Promise<void>;
+  /** Fork: after close: the next Runner can open the conversation from what this one left. */
+  leftConversationSettled?(): boolean;
   /** After close: the runner settled and its process exit was observed. */
   runnerExitConfirmed?(): boolean;
   /** Return the confirmed released source, or false when active use was not released. */

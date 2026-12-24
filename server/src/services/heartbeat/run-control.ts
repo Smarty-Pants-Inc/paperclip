@@ -65,6 +65,7 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  nativeExecutionHasStopped,
 } from "../acknowledged-native-stop.js";
 import { rebuildStoppedRunLog, savedStopMessageMayStart, waitForStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
@@ -82,6 +83,8 @@ import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { personStoppedAfterDirection, readAgentDirection } from "../agent-direction.fork.js";
 import { messageMayFollowSettledHold, ownStopOnMessage } from "../saved-receipt-authority.js";
 import { lastPersonStopPressAt } from "../native-runtime/native-person-stop-delivery.js";
+import { personStoppedStart } from "../native-runtime/stopped-start.fork.js";
+import { personStartupStopDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1306,10 +1309,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const stoppedBeforeFirstTurn = startup?.beforeFirstTurn && !coordinator?.resultId;
     // Ordinary admission still enforces task holds, ownership and session
     // cleanup. Neither branch may promote while the old executor owns work.
-    const stoppedNativeExecution = currentRun && isAcknowledgedNativeStop(currentRun) &&
+    // Fork: a Stop that ended the provider's start has no session to be delivered to. It counts once the start has provably ended: its
+    // sandbox or its process was stopped. Until then the message stays held.
+    const stoppedStart = Boolean(currentRun && stoppedBeforeFirstTurn && personStoppedStart(run));
+    const stoppedNativeExecution = currentRun && (stoppedStart || isAcknowledgedNativeStop(currentRun)) &&
       !activeRunExecutions.has(run.id) && !coordinator?.leaseOwner &&
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
-      (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
+      (stoppedStart ? await nativeExecutionHasStopped(db, currentRun)
+        : stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
     if (stoppedNativeExecution) await observeStoppedWorkspaceRecovery(db, { companyId: run.companyId, issueId, runId: run.id });
     // An empty startup Stop leaves no hold for its start. The run's files or the
     // task can still be held. While the task is open and nothing else holds it,
@@ -1486,6 +1493,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       }
       if (ownerLive) break;
+      // Fork: the rule that admission has for the person's next message after their Stop of a start. Without its proof, or for somebody
+      // else's message, the conversation is not opened from what that start left behind.
+      if (stoppedStart && stoppedNativeContinuation && !(commentId && requestedByActorId
+        && await personStartupStopDidNoProviderWork(db, { companyId: run.companyId, runId: run.id, userId: requestedByActorId, commentId })))
+        context = { ...context, forceFreshSession: true };
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],

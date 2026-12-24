@@ -30,6 +30,7 @@ import { savedFallenStart } from "./fallen-start.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { onlyStatusUnsettled } from "./unsettled-status.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
+import { runBeforeStoppedStarts } from "./stopped-start-proof.fork.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -580,8 +581,13 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
   if (!current) return { kind: "missing_evidence", reason: "current_binding" };
-  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true,
-    passFallenStarts: true });
+  // Fork: a start that a person's Stop ended wrote no recovery record: it had no session. A server without files of its own goes on
+  // from the run before it. What that start left in the sandbox is checked where the sandbox is asked (stateBeforeStoppedStart).
+  let { run: source } = await runBeforeStoppedStarts(db, { ...input, beforeCreatedAt: current.createdAt, passFallenStarts: true });
+  const selection = { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true };
+  // Fork: a start that crashed while it opened the conversation has no record of its own. The run before it saved the conversation.
+  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.runnerProfileJson.nativeControllerRecovery == null)
+    source = await writerBeforeFallenOpening(db, input, source, skipped => findNativeSessionRunBefore(db, selection, skipped)) ?? source;
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
     // proof. Read only IDs, and retain the selector's existing 32-row boundary.

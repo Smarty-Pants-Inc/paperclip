@@ -456,6 +456,8 @@ type NativeSessionResumeSelection = {
   /** Fork: look for the last good turn behind starts that fell while the conversation opened, or that never reached a
    * Runner. Only for the journal to go on from. Admission keeps naming the fallen start itself, as its repeat must. */
   passFallenStarts?: boolean;
+  /** Fork: runs that the caller has proved to have left the conversation as they found it. */
+  passOver?: string[];
 };
 
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
@@ -482,7 +484,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
