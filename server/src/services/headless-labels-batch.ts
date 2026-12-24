@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { assertPlacesOpen } from "./new-private-root.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -416,6 +417,7 @@ export async function createBatchIssuesPlan(
           .filter((id): id is string => Boolean(id)),
       ),
     );
+    await assertPlacesOpen(tx, companyId, { projectIds: referencedProjectIds });
     const privateProjectIds = new Set<string>();
     if (referencedProjectIds.length > 0) {
       const projRows = await tx
