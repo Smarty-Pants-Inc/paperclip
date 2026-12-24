@@ -349,6 +349,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
   }
   if (targets.length === 0) return { ...input.config };
 
+  const group = { environmentId: input.context.consumerId, refs: targets };
   const resolvedValues = await Promise.all(
     targets.map(({ path, secretId }) =>
       input.readOnlyInspection
@@ -366,7 +367,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
             issueId: input.context.issueId ?? null,
             heartbeatRunId: input.context.heartbeatRunId ?? null,
             configPath: path,
-          }),
+          }, group),
     ),
   );
 
