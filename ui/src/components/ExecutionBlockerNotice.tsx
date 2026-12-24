@@ -22,6 +22,7 @@ import {
   isObservedPersonStop,
   isObservedRunRefused,
   isStoppedAcceptedConfirmation,
+  isStoppedContinuationWait,
 } from "./execution-blocker-policy";
 
 export { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "./execution-blocker-policy";
@@ -237,7 +238,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false, stoppedByViewer = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -262,6 +263,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   assigneeAgentId?: string | null;
   /** The observed run's sandbox was asked to stop and has not confirmed it. */
   observedSandboxStopPending?: boolean;
+  /** Fork: the record of the stopped run names this viewer as the person who pressed Stop. */
+  stoppedByViewer?: boolean;
   blocker?: ExecutionBlocker | null;
   companyId?: string;
   blockers?: IssueRelationIssueSummary[];
@@ -640,6 +643,17 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       </div>
     </div>
   );
+  // Fork: a late Stop leaves a wait that no card names. Say so calmly; it is not a failure.
+  if (isStoppedContinuationWait(presentation)) {
+    const stoppedCopy = `${stoppedByViewer ? "You stopped this task." : "This task was stopped."} ${retryRunAllowed
+      ? "Send a message or press Retry to continue." : "Send a message to continue."}`;
+    return statusCopy(stoppedCopy, <div role="status" aria-label="Task status" className={cn("flex items-center gap-3 pt-4 text-sm text-muted-foreground", className)}>
+      <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 flex-1">{stoppedCopy}</span>
+      {retryRunAllowed && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic || retryWaiting || observedRunPending} onClick={onRetry}
+        data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}
+    </div>);
+  }
   if ((optimistic && !savedMessageBlocked) || !presentation || presentation.responsibility !== "system" ||
       !["failed", "retry_scheduled"].includes(presentation.state)) return null;
   const finalRetryEnabled = canRetry && presentation.canRetry && !optimistic;
