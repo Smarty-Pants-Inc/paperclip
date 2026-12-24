@@ -26,7 +26,6 @@ import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from 
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
-import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
@@ -157,7 +156,6 @@ import {
   documents,
   executionWorkspaces,
   heartbeatRuns,
-  storedObjectDeletions,
   issueApprovals,
   issueAccessGrants,
   issueComments,
@@ -19677,24 +19675,13 @@ export function issueRoutes(
     );
     if (!existing) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
-    const attachments = await svc.listAttachments(id, existing.companyId);
 
+    // svc.remove queues every issue attachment on the stored-object deletion queue before removing the
+    // links and assets. The worker's kind and keepTraces checks decide which stored objects are deleted.
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;
-    }
-
-    for (const attachment of attachments) {
-      try {
-        await storage.deleteObject(attachment.companyId, attachment.objectKey);
-        await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, attachment));
-      } catch (err) {
-        logger.warn(
-          { err, issueId: id, attachmentId: attachment.id },
-          "failed to delete attachment object during issue delete",
-        );
-      }
     }
 
     const actor = getActorInfo(req);
@@ -24469,15 +24456,8 @@ export function issueRoutes(
       res.status(404).json({ error: "Attachment not found" });
       return;
     }
-
-    try {
-      await storage.deleteObject(removed.companyId, removed.objectKey);
-      await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
-      await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
-        eq(storedObjectDeletions.id, removed.cleanupId)));
-    } catch {
-      logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
-    }
+    // svc.removeAttachment already queued the stored object for deletion; the worker's kind and keepTraces
+    // checks decide whether it is removed, so the route never deletes the object or its queue row.
 
     const actor = getActorInfo(req);
     await logActivity(db, {
