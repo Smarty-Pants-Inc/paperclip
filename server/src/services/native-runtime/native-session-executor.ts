@@ -12343,6 +12343,10 @@ async function stateInSandboxOfLostSave(db: Db, execution: NativeExecutionInput,
   if (!read || read.exitCode !== 0 || read.timedOut) return "unclear";
   try {
     const [runner, providerState] = read.stdout.trim().split("\n").map(line => record(JSON.parse(Buffer.from(line, "base64").toString("utf8"))));
+    // A start that ended before its turn left its own state in that place. It is put aside only when the conversation can be compared with the save
+    // (conversationHoldsSave), and that is gone: every start here would be refused.
+    const { companyId, runId } = execution.binding, left = runner?.runId;
+    if (typeof left === "string" && left !== runId && !await providerWorkedFor(db, { companyId, runId: left })) return { failed: id };
     if (runner?.normalizedSessionId === nativeSessionKey(execution) && providerSessionIdentityIsPresent(remoteResumeProviderSessionIdentity({ execution, providerState: providerState! }))) return "opens";
   } catch { /* Nothing that can be read as a state. */ }
   return { failed: id };
