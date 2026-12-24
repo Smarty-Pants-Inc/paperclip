@@ -2021,6 +2021,7 @@
     "server/src/services/native-runtime/external-review-wait.test.ts": 7186,
     "server/src/services/native-runtime/failed-action-chat-feedback.test.ts": 8573,
     "server/src/services/native-runtime/failed-before-provider-turn.test.ts": 3280,
+    "server/src/services/native-runtime/failed-turn-files-late.fork.integration.test.ts": 620000,
     "server/src/services/native-runtime/first-turn-queued-input.test.ts": 8012,
     "server/src/services/native-runtime/fork-final-answer-after-explicit-comment.integration.test.ts": 12672,
     "server/src/services/native-runtime/fresh-session-retry-context.test.ts": 8916,
