@@ -220,5 +220,6 @@
   "server/src/services/native-runtime/sandbox-settings.fork.integration.test.ts",
   "server/src/services/native-runtime/refused-text-without-its-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-two-broken-turns.fork.integration.test.ts",
-  "server/src/services/native-runtime/held-start-keeps-conversation.fork.integration.test.ts"
+  "server/src/services/native-runtime/held-start-keeps-conversation.fork.integration.test.ts",
+  "server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts"
 ]
