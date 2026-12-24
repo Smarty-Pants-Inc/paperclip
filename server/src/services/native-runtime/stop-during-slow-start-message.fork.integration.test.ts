@@ -114,8 +114,11 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000 }).toBe("succeeded").catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
     const [owner] = await t.db.select({ pid: nativeRunFinalizations.controllerPid }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, (await t.runs()).at(-1)!.id));
     console.log(`heard after ${seconds.toFixed(1)} s, ${new Set((await t.turns()).map(turn => turn.thread)).size === 1 ? "the same" : "a new"} conversation, by ${taker(owner?.pid)}`);
+    // The run's end and the end of the stopped start's hold are two steps, and a second server can take the last one.
+    const open = async () => (await t.holds()).filter(hold => ["active", "escalated"].includes(hold.status)).length;
+    await expect.poll(open, { timeout: 60_000, interval: 250 }).toBe(0).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
     expect({ seconds: seconds < within, times: await t.heard(words), conversations: new Set((await t.turns()).map(turn => turn.thread)).size, turns: (await t.turns()).length,
-      open: (await t.holds()).filter(hold => ["active", "escalated"].includes(hold.status)).length }, await report())
+      open: await open() }, await report())
       .toEqual({ seconds: true, times: 1, conversations: conversation === "the same" ? 1 : 2, turns: 2, open: 0 });
     return taker(owner?.pid);
   }
