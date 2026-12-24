@@ -5,7 +5,8 @@
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
 # ordinary fix-line rules and on future-line: a labelled PR may land on the Paperclip Review check while
 # `review` has not failed, unless it changes credential, secret or access-boundary code, by path or by a
-# title that names it (those always need `review` to pass first). A pending or missing review otherwise holds the PR.
+# title that names it, or the full run or its count (those always need `review` to pass first). A pending or missing
+# review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 #
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
@@ -38,6 +39,13 @@ queue_rules:
         and:
           - '-files ~= ^\.github/workflows/fork-migration-snapshots\.yml$'
           - '-files ~= ^scripts/ci/fork-test-layout\.mjs$'
+      # A change to the full run or to its count is judged by that same run, and a check that was only made weaker shows in
+      # no log. So on every rule it needs a second reader beside Paperclip Review, also on the early path below.
+      - &second_reader_for_the_count
+        or:
+          - '-files ~= ^(\.github/(workflows/(fix-line-ci|count-start|count-sign)\.yml$|actions/)|scripts/ci/)'
+          # From January 5 the second review bot reads in place of `review`: only this line changes then.
+          - check-success = review
       - label = revert
       - head ~= ^revert[-/]
       - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
@@ -63,6 +71,7 @@ queue_rules:
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
       - *check_edits_by_hand
+      - *second_reader_for_the_count
       - label = switchover-fix
       - label = solo
       - check-success = @github-actions/image-build
@@ -112,6 +121,7 @@ queue_rules:
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
       - *check_edits_by_hand
+      - *second_reader_for_the_count
       - label = switchover-fix
       - &review_first
         or:
@@ -166,6 +176,7 @@ queue_rules:
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
       - *check_edits_by_hand
+      - *second_reader_for_the_count
       - label = switchover-fix
       - not: *review_first
       - check-success = @github-actions/image-build
@@ -216,6 +227,7 @@ queue_rules:
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
       - *check_edits_by_hand
+      - *second_reader_for_the_count
       # As the fix-line rules write it: review, plus Paperclip Review when labelled v2-review; a labelled PR may
       # land on Paperclip Review while `review` has not failed.
       - or:
