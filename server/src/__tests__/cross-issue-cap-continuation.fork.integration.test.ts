@@ -38,6 +38,8 @@ const REJECTED = "issue.cross_issue_influence_cap_rejected";
 const CODE = "cross_issue_cap_reached";
 const REFUSAL = "cross_issue_influence_cap_exceeded";
 const TOOL_LIMIT = "pi_tool_call_limit_reached";
+// The start check withdrew the continuation. For a person's Stop the run also names the person.
+const STOOD_DOWN = "pi_tool_call_limit_start_refused";
 type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
 const EXHAUSTED = "cross_issue_cap_continuation_exhausted";
 const HINT = "The previous run reached the limit on writes to other tasks. Paperclip continued this task in a new run; "
@@ -555,7 +557,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       const [stopped] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, source.runId)));
       expect(stopped).toMatchObject({ status: "running", resultJson: { personStop: { userId }, personStopPresses: [{ target: "finalization" }] } });
     });
-    expect.soft(await w.promote(finished.retries[0]!)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
+    expect.soft(await w.promote(finished.retries[0]!)).toMatchObject({ outcome: "gate_suppressed", errorCode: STOOD_DOWN });
     const after = await w.outcome(t, source.runId);
     expect.soft(after.retries).toMatchObject([{ status: "cancelled", startedAt: null }]);
     expect.soft(after.issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
@@ -657,7 +659,9 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       const source = await readRun(w, run.runId);
       expect(source.status).toBe("succeeded");
       expect(source.resultJson).not.toHaveProperty("personStop");
-      await expectNoContinuation(w, t, run);
+      // A Stop that found the run over takes the waiting continuation back at once: the ordinary state of a stopped run.
+      if (moment === "as the run ends") expect(ended.retries).toMatchObject([{ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } }]);
+      await expectNoContinuation(w, t, run, moment === "as the run ends" ? "resolved" : undefined);
     }, 120_000);
 
   it.each(eachServer)("a Stop after an earlier turn does not cancel what a later turn plans at the limit on %s (%s)", async (limit, count) => {
@@ -732,23 +736,22 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(shouldResetTaskSessionForWake((await next())[0]!.contextSnapshot as Record<string, unknown>)).toBe(false);
   }, 120_000);
 
-  it.each(serverCounts)("a Stop on a run that has already ended changes nothing: only the waiting continuation can be stopped (%s)", async count => {
-    processes(count);
-    const w = await world(), t = await w.task(), run = await atLimit(w, t, "tool calls");
-    await run.turn("turn.completed");
-    const [planned] = (await w.end(t, run)).retries;
-    expect(planned).toMatchObject({ status: "scheduled_retry" });
-    // The page's Stop button names a run that is queued or running. The waiting continuation is neither yet.
-    expect(await asPerson(`/issues/${t.issueId}/active-run`)).toMatchObject({ status: 200, body: null });
-    expect(await asPerson(`/issues/${t.issueId}/live-runs`)).toMatchObject({ status: 200, body: [] });
-    const before = (await readRun(w, run.runId)).resultJson;
-    expect((await pressStop(run.runId)).status).toBe(200);
-    expect((await readRun(w, run.runId)).resultJson).toEqual(before);
-    expect(await continuations(w, t, run)).toMatchObject([{ id: planned!.id, status: "queued" }]);
-    expect(await asPerson(`/issues/${t.issueId}/live-runs`)).toMatchObject({ body: [{ id: planned!.id }] });
-    expect((await pressStop(planned!.id)).status).toBe(200);
-    expect(await readRun(w, planned!.id)).toMatchObject({ status: "cancelled", startedAt: null });
-  }, 120_000);
+  it.each(eachServer.flatMap(([limit, count]) => ["is scheduled", "waits in line"].map(stage => [stage, limit, count] as const)))(
+    "a Stop on a run that has already ended is for its continuation that %s, at the limit on %s (%s)", async (stage, limit, count) => {
+      processes(count);
+      const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+      await run.turn("turn.completed");
+      const [planned] = (await w.end(t, run)).retries;
+      expect(planned).toMatchObject({ status: "scheduled_retry" });
+      if (stage === "waits in line") expect(await w.promote(planned!)).toMatchObject({ outcome: "promoted" });
+      const before = (await readRun(w, run.runId)).resultJson;
+      expect((await pressStop(run.runId)).status).toBe(200);
+      expect((await readRun(w, run.runId)).resultJson, "a finished run's result stays as it was").toEqual(before);
+      if (stage === "waits in line") expect(await createPostgresRunDispatchAdapter(w.db).cancelStaleQueuedRun({ companyId: w.companyId,
+        runId: planned!.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: STOOD_DOWN });
+      expect(await readRun(w, planned!.id)).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+      await expectNoContinuation(w, t, run, stage === "is scheduled" ? "resolved" : undefined);
+    }, 120_000);
 
   // A provider other than Pi has no Stop of one turn: Stop cancels the whole run. After the accepted result there is nothing to cancel.
   it.each(serverCounts.flatMap(count => ["without a request id", "with a request id"].map(id => [id, count] as const)))(
@@ -828,9 +831,11 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       const stopped = target === "the failed first attempt" ? first.id : run.runId, ended = (await readRun(w, stopped)).status;
       await w.db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, stopped));
       expect((await pressAsRunEnds(w, stopped, ended)).status).toBe(200);
-      expect(await w.promote(second)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
-      expect(await readRun(w, second.id)).toMatchObject({ status: "cancelled", startedAt: null });
-      await expectStopped(w, t);
+      // The Stop takes the direct successor of a finished run back at once. The second try is not the source's: its start check ends it.
+      const direct = target === "the failed first attempt";
+      expect(await w.promote(second)).toMatchObject(direct ? { outcome: "not_promoted" } : { outcome: "gate_suppressed", errorCode: STOOD_DOWN });
+      expect(await readRun(w, second.id)).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+      await expectStopped(w, t, direct ? "resolved" : undefined);
       const message = await asPerson(`/issues/${t.issueId}/comments`, "POST", { body: "Please finish the remaining notes." });
       expect(message.status).toBe(201);
       await expect.poll(async () => (await w.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId),
@@ -891,6 +896,8 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       expect(await readRun(w, run.runId)).toMatchObject({ status: "failed" });
       if (kind === "at the tool-call limit") {
         expect(ended!.retries).toMatchObject([{ scheduledRetryReason: TOOL_LIMIT }]);
+        // The finalizer took it back as the run ended. The page promises no further attempt.
+        expect((await w.outcome(t, run.runId)).retries).toMatchObject([{ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } }]);
         await expectNoContinuation(w, t, run);
         return;
       }
@@ -926,7 +933,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const cap = retries[0]!;
     // Nobody pressed in the first case. In the other two a person did, and the press found its turn over.
     if (kind !== "empty pending") {
-      expect(await w.promote(cap)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
+      expect(await w.promote(cap)).toMatchObject({ outcome: "gate_suppressed", errorCode: STOOD_DOWN });
       await expectStopped(w, t);
       return;
     }
@@ -945,9 +952,9 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const source = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.runId));
     const press = { personStop: { requestedAt: new Date().toISOString(), userId, pending: [randomUUID()] } };
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(press)}::jsonb` }).where(source);
-    if (stage === "promotion") expect(await w.promote(cap)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
+    if (stage === "promotion") expect(await w.promote(cap)).toMatchObject({ outcome: "gate_suppressed", errorCode: STOOD_DOWN });
     else expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: cap.id,
-      expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: "operator_interrupted" });
+      expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: STOOD_DOWN });
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} #- '{personStop,pending}'` }).where(source);
     expect(await w.promote(cap)).toMatchObject({ outcome: "not_promoted" });
     await expectStopped(w, t);

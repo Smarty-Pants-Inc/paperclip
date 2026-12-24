@@ -8,7 +8,7 @@ import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-n
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
 import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
-import { acknowledgedCapSourceStop, refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
+import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "../../../services/native-runtime/native-tool-call-limit.js"; // Fork: see its use.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -1411,8 +1411,6 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
-  // Fork: a late source Stop can cancel an opening before it has a turn to interrupt.
-  if (run.nativeIssueId === issue.id && await acknowledgedCapSourceStop(tx, run)) return false;
   // Fork: a continuation withdrawn for waiting input before its turn is no incident. The input's own run goes on (cap-start.fork.ts).
   if (run.errorCode === CAP_START_REFUSED && issue.status === "in_progress" && run.resultJson?.firstTurnDispatchCommitted !== true) return false;
   // Fork: the same Stop, only so early that there was nothing to deliver it to.

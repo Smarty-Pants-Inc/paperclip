@@ -8425,7 +8425,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
           // A miss stays recorded as one, with the turn it came after. Once a run has such a record, its later outcomes join it.
-          if (settlement === "missed") await recordPersonStopPress(tx, existing, { ...press, target: "no_op", afterTurnId });
+          if (settlement === "missed" && released) await recordPersonStopPress(tx, existing, { ...press, target: "no_op", afterTurnId });
           else if (confirmed && released?.resultJson?.personStopPresses)
             await recordPersonStopPress(tx, existing, { ...press, target: settlement === "confirmed" ? "turn" : "finalization" });
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
@@ -8448,12 +8448,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
         if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
+        if (admitted.kind === "no_op") await stopContinuationOfEnded(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
       afterTurnId = (await readLatestNativeTurn(db, existing.companyId, runId))?.turnId ?? null;
-      // No claim: the run's Stop is already confirmed, or the run ended after this request read it as running. That press is a miss.
-      if (!(await claim()).length) await db.transaction(tx => recordPersonStopPress(tx, existing, { ...press, target: "no_op", afterTurnId }, true));
+      // No claim: the run's Stop is already confirmed, or the run ended after this request read it as running.
+      if (!(await claim()).length) await stopContinuationOfEnded(await heartbeat.getRun(runId));
       try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
@@ -8554,6 +8555,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (retry) await logStopActivity(retry);
       return retry;
     }
+    /** Fork: the run ended while this Stop was on its way. It counts as one on the finished run: for the continuation behind a limit only. */
+    async function stopContinuationOfEnded(ended: typeof heartbeatRuns.$inferSelect | null | undefined) {
+      if (!ended || ["running", "queued"].includes(ended.status)) return;
+      const taken = await stopContinuationOf(db, ended, { pressedAt, userId: req.actor.userId ?? null });
+      if (taken && !await withdrawRetry(ended) && taken === "written") await logStopActivity(ended);
+    }
     async function cancelStoppedRun() { if (!existing) return;
     // Re-read under the same ownership locks if setup/runtime selection changed
     // while Stop was interrupting or waiting. Never cancel first, then try a
@@ -8573,8 +8580,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // this Stop is on it. The person pressed while it ran: record the miss, so that a planned continuation does not go on.
     if (run && existing.status === "running" && run.runtimeMode === "native" && run.resultJson?.cancelledByActorType !== "user") {
       const ended = run;
-      await db.transaction(async tx => recordPersonStopPress(tx, ended, { pressId: randomUUID(), userId: req.actor.userId ?? null, pressedAt,
-        requestId: requestId ?? null, target: "no_op", attemptId: null, afterTurnId: (await readLatestNativeTurn(tx, ended.companyId, runId))?.turnId ?? null }));
+      const live = await db.transaction(async tx => recordPersonStopPress(tx, ended, { pressId: randomUUID(), userId: req.actor.userId ?? null, pressedAt,
+        requestId: requestId ?? null, target: "no_op", attemptId: null, afterTurnId: (await readLatestNativeTurn(tx, ended.companyId, runId))?.turnId ?? null }, true));
+      if (!live) await stopContinuationOfEnded(await heartbeat.getRun(runId));
     }
     if (run?.status === "cancelled" && existing.status === "scheduled_retry") {
       run = await confirmNeverStartedStop(db, run);

@@ -80,36 +80,38 @@ function holdsStop(press: Press, attempts: Attempt[]) {
   return attempts.find(attempt => attempt.attemptId === press.attemptId)?.state !== "no_turn";
 }
 
-/** Fork: whether a person's Stop on this run also stops what the server planned behind it at a per-run limit. A Stop
+/** Fork: the person whose Stop on this run also ends what the server continues behind a per-run limit, or null. A Stop
  * that holds does. So does a press that found its turn already over, as long as no later turn began: the turn's result
  * stands and the press stays recorded as a miss, but the person stopped the run while it ran. A mark kept only for
  * returned input is not a press. */
-export async function capSourceTurnStopped(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId">, result: Run["resultJson"]) {
+export async function personStopOnLimitedRun(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId">, result: Run["resultJson"]): Promise<{ userId: string | null } | null> {
+  if (result?.cancelledByActorType === "user") return { userId: typeof result.cancelledByUserId === "string" ? result.cancelledByUserId : null };
   const { mark, attempts, ...records } = readRecords(result, run.id);
   const claims = mark?.pending !== undefined, presses = claims && !Array.isArray(result?.personStopPresses) ? [] : records.presses;
-  if (claims ? personStopOutcome(result) !== null
-    : !presses.length ? result?.personStopHeld || mark?.requestedAt
-    : presses.some(press => press.target === "startup" || holdsStop(press, attempts))) return true;
-  if (!presses.length) return false;
+  const holding = presses.find(press => press.target === "startup" || holdsStop(press, attempts));
+  if (claims ? personStopOutcome(result) !== null : holding || !presses.length && (result?.personStopHeld || mark?.requestedAt))
+    return { userId: holding?.userId ?? mark?.userId ?? null };
+  if (!presses.length) return null;
   const latest = await readLatestNativeTurn(db, run.companyId, run.id);
-  return presses.some(press => {
+  const missed = presses.find(press => {
     const after = press.afterTurnId ?? attempts.find(attempt => attempt.attemptId === press.attemptId)?.turnId;
     return !after || !latest || after === latest.turnId;
   });
+  return missed ? { userId: missed.userId } : null;
 }
 
 /** Adds a press to the run's record without touching its mark. The one-process route records a miss here, and every later
- * outcome of that run beside it; so does a press that was sent while the run ran and found it ended. */
-export async function recordPersonStopPress(tx: Pick<Db, "select" | "update">, run: { id: string; companyId: string }, press: Press, onlyIfEnded = false) {
+ * outcome of that run beside it. False when only a live run was meant and this one is over: its result stays as it was. */
+export async function recordPersonStopPress(tx: Pick<Db, "select" | "update">, run: { id: string; companyId: string }, press: Press, onlyWhileLive = false) {
   const [current] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(scope(run.companyId, run.id)).for("no key update");
-  if (!current || onlyIfEnded && ["queued", "running"].includes(current.status)) return;
+  if (!current || onlyWhileLive && !["queued", "running"].includes(current.status)) return false;
   // An unsettled or kept mark is not a press of its own; a confirmed one from before the list is.
   const presses = Array.isArray(object(current.resultJson).personStopPresses) || personStopOutcome(current.resultJson) === "confirmed"
     ? readRecords(current.resultJson, run.id).presses : [];
-  if (presses.some(saved => saved.pressId === press.pressId)) return;
-  await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+  if (!presses.some(saved => saved.pressId === press.pressId)) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
     || ${JSON.stringify({ personStopPresses: [...presses, press] })}::jsonb` }).where(scope(run.companyId, run.id));
+  return true;
 }
 
 /** The run mark names only the first person. Read all effective presses on the locked run,
@@ -189,10 +191,6 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     if (!run || run.status !== "running") {
       const stoppedRetry = run && !input.requestId ? await recordRetirementRetryStop(tx, task, run, input) : null;
       if (stoppedRetry) return { kind: "retirement_retry_stopped", run: stoppedRetry };
-      // The route read this run as running, and it ended before this lock: the press is a miss, not nothing.
-      if (run && existing.status === "running") await recordPersonStopPress(tx, run, { pressId: randomUUID(), userId: input.userId,
-        pressedAt: input.pressedAt, requestId: input.requestId, target: "no_op", attemptId: null,
-        afterTurnId: (await readLatestNativeTurn(tx, run.companyId, run.id))?.turnId ?? null }, true);
       return { kind: "no_op" };
     }
     const records = readRecords(run.resultJson, run.id), presses = records.presses;

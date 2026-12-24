@@ -17,7 +17,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "../../../services/native-runtime/native-tool-call-limit.js";
-import { beforeCapTurn, CAP_SOURCE_STOP, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
+import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
@@ -1212,10 +1212,7 @@ export function createPostgresRunDispatchAdapter(
         if (result === "cleanup" && await deferRetryForCleanupInTx(tx, run, run.issueId!, now, capCleanup(run))) {
           return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
         }
-        // Fork: a late Stop on the source cancels the cap, not the task.
-        if (result === "source_stopped") {
-          gate = { allowed: false, issueId: factsResult.facts.issueId, ...CAP_SOURCE_STOP, details: {} };
-        } else if (result === "restored" || result === "handed_over" || (gate.allowed && result === "superseded")) {
+        if (result === "restored" || result === "handed_over" || result === "stopped" || (gate.allowed && result === "superseded")) {
           gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
             reason: CAP_START_MESSAGE, details: {} };
         }
@@ -1823,16 +1820,13 @@ export function createPostgresRunDispatchAdapter(
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
         const result = await capStart(tx, run, decision.stale && decision.errorCode !== "issue_execution_lock_changed" ? "refusal" : "check", publications);
-        if (result === "source_stopped") {
-          return cancelStaleRunInTx(tx, run, issueId, { stale: true, ...CAP_SOURCE_STOP, details: {} }, "queued", input.now);
-        }
         if (result === "cleanup") { // Fork: as at promotion.
           const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, capCleanup(run));
           if (deferred) return deferred;
         }
-        if (result === "restored" || result === "handed_over" || (!decision.stale && result === "superseded")) {
+        if (result === "restored" || result === "handed_over" || result === "stopped" || (!decision.stale && result === "superseded")) {
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
-            errorCode: result === "restored" || result === "handed_over" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
+            errorCode: result === "superseded" ? "issue_execution_lock_changed" : CAP_START_REFUSED }, "queued", input.now);
         }
       }
       if (!decision.stale || !issueId) {

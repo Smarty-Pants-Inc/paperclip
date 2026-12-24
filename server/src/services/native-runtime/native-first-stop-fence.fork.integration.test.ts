@@ -195,12 +195,12 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
         const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
         if (scenario.startsWith("cap source Stop")) {
           expect(current).toMatchObject({ status: "in_progress", unblockDescriptor: null });
-          expect(run!.resultJson?.startupCancellation).toMatchObject({ errorCode: "operator_interrupted" });
+          expect(run!.resultJson?.startupCancellation).toMatchObject({ errorCode: "pi_tool_call_limit_start_refused" });
           await heartbeatService(db).cancelRun(runId, "Recovered durable native run cancellation", {
             nativeStopRecovery: { exitedBeforeDispatch: false },
           });
           const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-          expect(ended).toMatchObject({ status: "cancelled", errorCode: "operator_interrupted" });
+          expect(ended).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
           expect.soft(ended!.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "acknowledged", dispatched: false });
           expect.soft(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
           expect(await db.select().from(issues).where(eq(issues.id, issueId)))
