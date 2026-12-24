@@ -46,6 +46,7 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
     { way: "Done", saved: true, but: "another person writes" }, { way: "Done", saved: false, but: "another person writes" },
     { way: "Done", saved: false, but: "a tool lives on" }, { way: "Done", saved: false, but: "its files never load" }, { way: "Done", saved: false, but: "its files load for long" },
     ...(["Done", "Cancelled"] as const).map(way => ({ way, saved: true, but: "it is still being saved" as const })), { way: "Done", saved: true, but: "the server ends while it is saved" }, { way: "Done", saved: false, but: "no turn before it" },
+    { way: "Done", saved: true, but: "no turn before it" }, { way: "a message that interrupts", saved: true, but: "no turn before it" },
   ];
   boxIt.each(["one server process", "several"].flatMap(processes => cases.map(how => ({ but: "nothing else", ...how, processes }))))(
     "is followed by the next message: ended by $way, saved: $saved, $but, $processes", async how => {
@@ -139,7 +140,7 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
     expect(heard, seen).toHaveLength(earlier + 2);
     expect(last.text).toContain("Check April too.");
     expect(last.files).toEqual(["march.txt"]);
-    const sameConversation = how.but === "nothing else" || how.but === "its files load for long" || how.but === "it is still being saved" || how.but === "the server ends while it is saved", withoutIt = sameConversation && !saved;
+    const sameConversation = how.but === "nothing else" || how.but === "no turn before it" && how.saved || how.but === "its files load for long" || how.but === "it is still being saved" || how.but === "the server ends while it is saved", withoutIt = sameConversation && !saved;
     expect.soft(opens.at(-1), seen).toEqual(sameConversation ? { event: "resume", thread: opens[0]!.thread } : { event: "start", thread: expect.not.stringMatching(opens[0]!.thread) });
     expect.soft(last.before, "the turns that the agent knows").toBe(!sameConversation ? 0 : saved ? earlier + 1 : earlier);
     // Nobody is told of a loss that isn't one, and nobody is left without a word about one.

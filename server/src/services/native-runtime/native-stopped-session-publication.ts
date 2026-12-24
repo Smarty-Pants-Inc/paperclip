@@ -7,6 +7,7 @@ import { taskSessionLinkReplaceable, type NativeTaskSessionPublicationContext } 
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { sharedAudienceSessionParams } from "../managed-ai-session-personal-use.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
+import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
 export type StoppedSessionOutcome = "published" | "stop_unproven" | "turn_unsettled" | "turn_not_started"
   | "session_not_retained" | "journal_unsettled" | "unsupported_task" | "superseded" | "session_row_missing";
@@ -81,11 +82,16 @@ export async function publishStoppedNativeSession(db: Db, runId: string,
     if (issue.executionRunId && issue.executionRunId !== runId) return "superseded";
     const leases = await tx.select().from(environmentLeases).where(and(
       eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
-    if (!sessionRetained(run, leases)) return "session_not_retained";
+    const retained = sessionRetained(run, leases);
+    // Fork: the first turn of a task was ended, and it is saved. The task has no conversation yet that names it, so nobody would ask for
+    // that save. A task that has one keeps it as it is: the next start finds the ended turn from there (last-saved-turn.fork.ts).
+    if (!retained && (leases.length !== 1 || !await stoppedTurnEndedAndSaved(tx, { companyId, issueId, sessionId: session.sessionId, runId, providerLeaseId: leases[0]!.providerLeaseId })))
+      return "session_not_retained";
     const [row] = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
       eq(agentTaskSessions.agentId, run.agentId), eq(agentTaskSessions.adapterType, context.adapterType),
       eq(agentTaskSessions.taskKey, context.taskKey))).for("update").limit(1);
     if (!row) return "session_row_missing";
+    if (!retained && record(row.sessionParamsJson).sessionId != null) return "session_not_retained";
     if (!row.goalSourceId?.endsWith(`:${runId}`) || !await taskSessionLinkReplaceable(tx, row.lastRunId, {
       companyId, agentId: run.agentId, issueId, runId, startedAt: run.startedAt })) return "superseded";
     await tx.update(agentTaskSessions).set({
