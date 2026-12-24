@@ -497,6 +497,7 @@ import {
 } from "./native-runtime/native-runner-ownership.js";
 import { NativeStartupCleanupPendingError, requestNativeStartupCleanup, verifyNativeStartupCleanup, readNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { settleUnstartedNativeSessionResume } from "./native-runtime/native-failed-run-owner-release.js";
+import { leaveUnsavedConversation } from "./native-runtime/unsaved-last-turn.fork.js";
 import {
   emitAgentTaskRun,
   emitAgentTaskRunById,
@@ -2679,6 +2680,13 @@ export function heartbeatService(
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));
+      if ("superseded" in preparedConversation && preparedConversation.superseded) {
+        // As at checkout: the dispatch check cancels the run and hands its saved message back.
+        const staleness = await runDispatch.cancelStaleQueuedRun({ runId: run.id, companyId: run.companyId, expectedStatus: "running" });
+        if (staleness.outcome !== "cancelled") throw conflict("The chat changed before its saved message could start.");
+        applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+        return;
+      }
       run = { ...run, contextSnapshot: preparedConversation.context };
       if (preparedConversation.reset) {
         const contextSnapshot = { ...preparedConversation.context, conversationReset: true };
@@ -2878,7 +2886,8 @@ export function heartbeatService(
       const automaticCrash = automaticCrashResume(context);
       const saved = savedDecision(run);
       const dependency = saved?.kind === "dependency" ? saved : null;
-      const savedCheckout = saved && (dependency || (!dependencyResponse && saved.kind === "answer") ||
+      // Fork: a recorded release requires checkout against its original decision.
+      const savedCheckout = saved && (dependency || saved.kind === "recorded" || (!dependencyResponse && saved.kind === "answer") ||
         (saved.kind === "comment" && issueContext && shouldAutoCheckoutIssueForWake({ contextSnapshot: context,
           issueStatus: issueContext.status, issueAssigneeAgentId: issueContext.assigneeAgentId,
           issueExecutionState: issueContext.executionState, isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
@@ -3766,6 +3775,7 @@ export function heartbeatService(
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
       }));
+      await leaveUnsavedConversation(db, run, context);
       const prepareSession = async () => {
         const prepared = await prepareSessionOnce();
         // Fork: only here a changed setting shows that a new conversation begins. It begins on the agent's own model: prepare the same wake again.
@@ -3885,7 +3895,8 @@ export function heartbeatService(
       // Fork: re-prepare only after acquisition proved the bounded handoff
       // or a stopped opening has neither its box nor its writer's copy.
       const acquired = preparedWorkspace.activeEnvironmentLease?.lease;
-      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
+      if (await leaveUnsavedConversation(db, run, context)) preparedSession = await prepareSession();
+      else if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
         const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
           // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.

@@ -1,3 +1,4 @@
+import { settleAnsweredCrashStarts } from "./native-runtime/crash-start-returned.fork.js";
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -89,6 +90,9 @@ import {
   savedWorkspaceForRunCondition, systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "./execution-control-deadline.js";
+import { hasNativeProviderOrRunnerEvidence, isUnacknowledgedPersonRunOnlyStop } from "./native-runtime/pre-provider-person-stop.js";
+import { readPendingNativeRunStop } from "./native-runtime/native-cancellation-request.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -1214,6 +1218,7 @@ export async function settleUnrecoverableExecutions(
   });
   await settleCommittedResultNativeTerminalHolds(db, now);
   await handOffAgedNativeTerminalHolds(db, now);
+  await settleAnsweredCrashStarts(db, now); // Fork
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await unresolvedExecutionDispositions(db, 25, now);
@@ -1356,6 +1361,27 @@ export async function settleUnrecoverableExecutions(
           }
           if (fresh.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
             freshLimitReached = true;
+          }
+          // Ours (fork). A person's run-only Stop that was never acknowledged and left no
+          // provider or Runner evidence has nothing to reconcile: the control deadline,
+          // not the release path, ended the run. Leave the task in progress with no hold or card.
+          if (fresh.kind === "person_owned" && fresh.reason === "stopped_on_request"
+              && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
+              && run.errorCode === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
+              && isUnacknowledgedPersonRunOnlyStop(run)
+              && await readPendingNativeRunStop(tx as unknown as Db, run)
+              && !await hasNativeProviderOrRunnerEvidence(tx as unknown as Db, run)) {
+            const note = "The run stopped on a person's request before any provider work; there is nothing to reconcile.";
+            await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",
+              resolvedAt: now, updatedAt: now, nextAction: note, resolutionNote: note,
+              wakePolicy: null, monitorPolicy: null })
+              .where(eq(issueRecoveryActions.id, action.id));
+            await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system",
+              actorId: "execution-recovery", action: "issue.execution_recovery_settled", entityType: "issue",
+              entityId: task.id, runId: run.id,
+              details: { recoveryActionId: action.id, outcome: "false_positive", reason: "person_stop_before_provider_work" } });
+            await notifyExecutionRunWork(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
+            return;
           }
         }
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
