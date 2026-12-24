@@ -1,3 +1,4 @@
+import { isOwnComputerAgent } from "../../modules/external-agents/own-computer.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
@@ -261,7 +262,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // (ManagedSandboxUnavailableError) — never local. Mirrors the forced
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
-  const managedSandboxOnly = resolvedInstanceSettings.experimental.enableManagedSandboxOnly === true;
+  // An agent on a person's own computer runs no agent code here: this server holds only the
+  // connection, without a workspace, a shell or a model. There is nothing to place in a sandbox.
+  const connectionOnly = isOwnComputerAgent(agent) && !isExecutionForcedToKubernetes(resolvedInstanceSettings.general);
+  const managedSandboxOnly = resolvedInstanceSettings.experimental.enableManagedSandboxOnly === true && !connectionOnly;
   const managedSandboxEnvironment = managedSandboxOnly && !providerApiPlacement
     ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
     : null;
@@ -279,7 +283,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   }
   const lowTrustIssueEnvironmentId = trustPreset.kind === "low_trust_review"
     ? parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null : null;
-  const environmentSelectionSnapshot: HeartbeatEnvironmentSelectionSnapshot | null = providerApiPlacement || persistedNativeExecutionInput ? null : {
+  const environmentSelectionSnapshot: HeartbeatEnvironmentSelectionSnapshot | null = providerApiPlacement || connectionOnly || persistedNativeExecutionInput ? null : {
     localEnvironmentId: localEnvironment.id,
     executionMode: resolvedInstanceSettings.general.executionMode ?? "any",
     managedSandboxOnly,

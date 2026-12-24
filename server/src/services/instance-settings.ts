@@ -271,6 +271,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAwsConnector: true,
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
+      // Left out while it is off.
+      ...(parsed.data.enableOwnComputer ? { enableOwnComputer: true } : {}),
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       // GitHub review bots graduated from Experimental; ignore historical off values.
@@ -708,7 +710,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (currentView.enableMuse !== nextView.enableMuse || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
+        if (currentView.enableMuse !== nextView.enableMuse || currentView.enableOwnComputer !== nextView.enableOwnComputer || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
         if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {

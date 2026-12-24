@@ -38,7 +38,8 @@ export function startMuseMaintenance(
           startupMarked = true;
         }
         let failed = false;
-        let verificationEnabled: boolean | undefined;
+        // Each kind of connection has its own switch.
+        const verificationEnabled = new Map<string, boolean>();
         let after: string | undefined;
         if (global) {
           while (!signal.aborted) {
@@ -100,8 +101,8 @@ export function startMuseMaintenance(
             for (const { binding: b, agent } of rows) {
               if (signal.aborted) throw new Error("Muse verification recovery stopped");
               if (!canConfigureAgentConnection(agent)) continue;
-              verificationEnabled ??= await museIdentity(db).enabled();
-              if (!verificationEnabled) break;
+              if (!verificationEnabled.has(b.kind)) verificationEnabled.set(b.kind, await museIdentity(db).enabled(undefined, b.kind));
+              if (!verificationEnabled.get(b.kind)) continue;
               if (!settlementAllowed) { requested.add(hint); continue; }
               try {
                 const credential = await inspectMuseConnectionCredential(db, b);
@@ -113,13 +114,13 @@ export function startMuseMaintenance(
                 if (!(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) {
                   failed = true;
                   requested.add(hint);
+                  logger.warn({ err: error, bindingId: b.id }, "Connection check could not be sent; will retry.");
                 }
               }
             }
-            if (rows.length < 100 || verificationEnabled === false) break;
+            if (rows.length < 100) break;
             after = rows.at(-1)!.binding.id;
           }
-          if (verificationEnabled === false) break;
         }
         if (settlementAllowed) {
           for (const hint of global ? ["*"] : hints) {

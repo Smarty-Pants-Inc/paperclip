@@ -3795,6 +3795,13 @@
       "when": 1797585081007,
       "tag": "0546_github_review_release_tables_drop",
       "breakpoints": true
+    },
+    {
+      "idx": 547,
+      "version": "7",
+      "when": 1798029209506,
+      "tag": "0547_cloudy_micromacro",
+      "breakpoints": true
     }
   ]
 }

@@ -137,6 +137,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { countRepeatedRefusal, isMuseWireProvider, isOwnComputerAgent, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/own-computer.js";
 import {
   afterTransactionCommit,
   agents,
@@ -1345,6 +1346,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         run.id,
         `Cancelled because the agent is not invokable: ${invokability.reason}`,
       );
+      return null;
+    }
+    // Under the agent start lock, like the mention check above: nothing was launched yet.
+    const ownComputerRefusal = isOwnComputerAgent(agent) ? await refuseOwnComputerStart(db, run) : null;
+    if (ownComputerRefusal) {
+      const now = new Date(), errorCode = `own_computer.${ownComputerRefusal}`;
+      const reason = "Only work that the owner of this computer started can run on it.";
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: now, error: reason, errorCode });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: now, error: errorCode });
+        await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn", message: reason, payload: { code: errorCode } });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
       return null;
     }
     if (!run.startedAt && !await canStartNewExternalBotWork(agent)) return null;
@@ -3595,7 +3609,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         museRequest.companyId !== agent.companyId || museRequest.issueId !== issueId ||
         museRequest.requestId !== payload?.museRequestId || source !== "assignment" ||
         opts.requestedByActorType !== "agent" || opts.requestedByActorId !== agentId ||
-        agent.adapterType !== "paperclip_runner" || parseObject(agent.adapterConfig).provider !== "muse" ||
+        agent.adapterType !== "paperclip_runner" || !isMuseWireProvider(parseObject(agent.adapterConfig).provider) ||
         parseObject(agent.adapterConfig).museBindingId !== museRequest.bindingId ||
         !Number.isSafeInteger(museRequest.bindingGeneration) || museRequest.bindingGeneration < 1 ||
         payload?.museBindingId !== museRequest.bindingId || payload?.museBindingGeneration !== museRequest.bindingGeneration ||
@@ -4016,6 +4030,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return queuedResponsibleUserId;
     };
+
+    // This agent's work is done by one person's own computer: only that person's work may be queued
+    // for it. The offer itself is checked again, for the paths that do not come through here.
+    if (isOwnComputerAgent(agent)) {
+      const [task] = issueId && isUuidLike(issueId)
+        ? await db.select({ id: issues.id, parentId: issues.parentId, responsibleUserId: issues.responsibleUserId }).from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
+      const refusal = await refuseOwnComputerWake(db, { agent, issueId: task?.id ?? null,
+        responsibleUserId: await resolveQueuedResponsibleUserId((task ?? null) as IssueAttributionSnapshot | null),
+        identityCause: readNonEmptyString(enrichedContextSnapshot.executionIdentityCause),
+        actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null });
+      if (refusal) {
+        const refusedAs = `own_computer.${refusal}`;
+        if (!executionWaitRequestId && await countRepeatedRefusal(db, { companyId: agent.companyId, agentId, issueId: task?.id ?? null,
+          reason: refusedAs, refusedReason: reason, actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null,
+          interactionId: readNonEmptyString(payload?.interactionId) })) { opts.onSkip?.(refusedAs); return null; }
+        await writeSkippedRequest(refusedAs, { payload: { ...(payload ?? {}), ...(issueId ? { issueId } : {}), refusedReason: reason } });
+        return null;
+      }
+    }
 
     const budgetBlock = await budgets.getInvocationBlock(
       agent.companyId,
@@ -5585,12 +5619,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // until it reads the comment. A finish racing the event tick must
             // leave unread input available for the next assignment.
             const followUpProvider = parseObject(agent.adapterConfig).provider;
-            const museFollowUp = followUpProvider === "muse";
+            const museFollowUp = isMuseWireProvider(followUpProvider);
             const bindingId = readNonEmptyString(parseObject(agent.adapterConfig)[museFollowUp ? "museBindingId" : followUpProvider === "grok_bot" ? "externalBindingId" : "dotBindingId"]);
             const followUpPayloadKey = museFollowUp ? "museAssignmentFollowUp" : "dotAssignmentFollowUp";
             let followUp: false | { assignmentId: string; consumed: boolean } = false;
             let pendingFollowUps: typeof agentWakeupRequests.$inferSelect[] = [];
-            if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse"].includes(String(followUpProvider))
+            if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse", "own_computer"].includes(String(followUpProvider))
                 && bindingId && activeExecutionRun.agentId === agentId && issue.assigneeAgentId === agentId
                 && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false
                 && enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !opts.manualUserWake

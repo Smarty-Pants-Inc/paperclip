@@ -4,6 +4,7 @@ import type { MuseStopBoundary } from "@paperclipai/shared";
 import { companies } from "./companies.js";
 import { agents } from "./agents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
+import { agentApiKeys } from "./agent_api_keys.js";
 import { mcpOauthGrants } from "./public_mcp.js";
 const time = (name: string) => timestamp(name, { withTimezone: true });
 
@@ -11,6 +12,9 @@ export const museAgentBindings = pgTable("muse_agent_bindings", {
   id: uuid("id").primaryKey().defaultRandom(), companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }), operatorId: text("operator_id").notNull(),
   grantId: uuid("grant_id").references(() => mcpOauthGrants.id, { onDelete: "set null" }),
+  /** Both kinds speak the same worker protocol. A person's own computer signs in with one fixed agent key. */
+  kind: text("kind").$type<"muse" | "own_computer">().notNull().default("muse"),
+  apiKeyId: uuid("api_key_id").references(() => agentApiKeys.id, { onDelete: "set null" }),
   generation: integer("generation").notNull().default(1), revision: integer("revision").notNull().default(1),
   status: text("status").$type<"pairing" | "connected" | "ready" | "revoked">().notNull().default("pairing"),
   ticketHash: text("ticket_hash"), ticketExpiresAt: time("ticket_expires_at"), pairedAt: time("paired_at"),

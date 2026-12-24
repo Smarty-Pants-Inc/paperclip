@@ -396,6 +396,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { isOwnComputerAgent } from "../modules/external-agents/own-computer.js";
 import {
   CHAT_PROVIDERS,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
@@ -3543,7 +3544,7 @@ export function heartbeatService(
           probeElisionRuntime = resolveHeartbeatNativeRuntimeMode({
             persisted: run,
             enabled: resolvedInstanceSettings.experimental.enableNativeRunner === true,
-            museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+            museEnabled: (isOwnComputerAgent(agent) ? resolvedInstanceSettings.experimental.enableOwnComputer : resolvedInstanceSettings.experimental.enableMuse) === true,
             grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
             dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
             runtimeConfig: agent.runtimeConfig,
@@ -3925,7 +3926,7 @@ export function heartbeatService(
           persisted: run,
           enabled:
             resolvedInstanceSettings.experimental.enableNativeRunner === true,
-          museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+          museEnabled: (isOwnComputerAgent(agent) ? resolvedInstanceSettings.experimental.enableOwnComputer : resolvedInstanceSettings.experimental.enableMuse) === true,
           grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
           dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
           runtimeConfig: agent.runtimeConfig,

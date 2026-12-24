@@ -61,6 +61,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableOpenAiDot: z.boolean().default(false),
   enableGrokBot: z.boolean().default(false),
   enableMuse: z.boolean().default(false),
+  enableOwnComputer: z.boolean().default(false),
   enableChatConnectors: z.boolean().default(false),
   // Deprecated compatibility key. GitHub review bots graduated from
   // Experimental and are always enabled; older stored rows, managed configs

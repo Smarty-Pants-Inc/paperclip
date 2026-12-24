@@ -20,6 +20,8 @@ import {
   type FinanceEvent,
   type QuotaWindow,
   type ProviderQuotaResult,
+  isMuseWireProvider,
+  OWN_COMPUTER_PROVIDER,
 } from "@paperclipai/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
 import { budgetsApi } from "../api/budgets";
@@ -213,7 +215,7 @@ export function Costs({
     queryFn: () => agentsApi.get(scopedAgentId!, selectedCompanyId!),
     enabled: Boolean(selectedCompanyId && scopedAgentId),
   });
-  const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && scopedAgent.adapterConfig.provider === "muse";
+  const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && isMuseWireProvider(scopedAgent.adapterConfig.provider);
   const [mainTab, setMainTab] = useState<CostsMainTab>(() =>
     resolveCostsMainTab({
       tab: searchParams.get("tab"),
@@ -654,7 +656,9 @@ export function Costs({
       )}
       {museUsageUnavailable && (
         <p role="status" className="text-sm text-muted-foreground">
-          {scopedAgent.name}'s Muse activity has no reported usage or cost. Totals below show recorded organization charges only. Paperclip cannot enforce a Muse spend ceiling.
+          {scopedAgent.adapterConfig.provider === OWN_COMPUTER_PROVIDER
+            ? `${scopedAgent.name} works on its owner's computer, which reports no usage or cost. Totals below show recorded organization charges only. Paperclip cannot enforce a spend ceiling there.`
+            : `${scopedAgent.name}'s Muse activity has no reported usage or cost. Totals below show recorded organization charges only. Paperclip cannot enforce a Muse spend ceiling.`}
         </p>
       )}
       {showSummaryChrome ? (

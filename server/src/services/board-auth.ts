@@ -11,6 +11,7 @@ import {
   companies,
   companyMemberships,
   instanceUserRoles,
+  museAgentBindings,
 } from "@paperclipai/db";
 import {
   AGENT_ROLES,
@@ -20,7 +21,9 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
+import { createHeadlessAgentInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
+import { connectOwnComputerInTransaction, personsOwnAgentId } from "./own-computer-connection.js";
+import { museRunnerBroker } from "./muse-runner-broker.js";
 import { authorizationService } from "./authorization.js";
 import { logger } from "../middleware/logger.js";
 
@@ -74,7 +77,7 @@ function challengeStatusForRow(row: typeof cliAuthChallenges.$inferSelect): CliA
   if (row.expiresAt.getTime() <= Date.now()) return "expired";
   if (
     row.approvedAt &&
-    (row.challengeKind === "agent_key" ? Boolean(row.approvedAgentId) : Boolean(row.boardApiKeyId))
+    (row.challengeKind !== "board" ? Boolean(row.approvedAgentId) : Boolean(row.boardApiKeyId))
   ) {
     return "approved";
   }
@@ -330,25 +333,26 @@ export function boardAuthService(db: Db) {
     clientName?: string | null;
     requestedAccess: "board" | "instance_admin_required";
     requestedCompanyId?: string | null;
-    challengeKind?: "board" | "agent_key";
+    challengeKind?: "board" | "agent_key" | "own_computer";
     agentName?: string | null;
     agentRole?: string | null;
   }) {
-    const challengeKind = input.challengeKind === "agent_key" ? "agent_key" : "board";
+    const challengeKind = input.challengeKind ?? "board";
+    const forAgent = challengeKind !== "board";
     const requestedAgentName = input.agentName?.trim() || null;
-    if (challengeKind === "agent_key" && !requestedAgentName) {
-      throw badRequest("agentName is required when challengeKind is 'agent_key'");
+    if (forAgent && !requestedAgentName) {
+      throw badRequest(`agentName is required when challengeKind is '${challengeKind}'`);
     }
     const requestedAgentRole =
-      challengeKind === "agent_key" ? input.agentRole?.trim() || "general" : null;
+      forAgent ? input.agentRole?.trim() || "general" : null;
 
     const challengeSecret = createCliAuthSecret();
     const pendingBoardToken =
-      challengeKind === "agent_key" ? createAgentApiToken() : createBoardApiToken();
+      forAgent ? createAgentApiToken() : createBoardApiToken();
     const expiresAt = cliAuthChallengeExpiresAt();
     const labelBase = input.clientName?.trim() || "paperclipai cli";
     const pendingKeyName =
-      challengeKind === "agent_key"
+      forAgent
         ? `${labelBase} (@${requestedAgentName})`
         : input.requestedAccess === "instance_admin_required"
           ? `${labelBase} (instance admin)`
@@ -394,6 +398,17 @@ export function boardAuthService(db: Db) {
     return challenge;
   }
 
+  /** The key's number, and whether the agent is the approving person's own. Never the key. */
+  async function describeApprovedAgentKey(challenge: typeof cliAuthChallenges.$inferSelect) {
+    const [key] = await db.select({ id: agentApiKeys.id }).from(agentApiKeys).where(and(
+      eq(agentApiKeys.keyHash, challenge.pendingKeyHash), eq(agentApiKeys.agentId, challenge.approvedAgentId!)));
+    const [binding] = key ? await db.select({ id: museAgentBindings.id }).from(museAgentBindings).where(and(
+      eq(museAgentBindings.apiKeyId, key.id), isNull(museAgentBindings.revokedAt))) : [];
+    const ownAgentId = challenge.requestedCompanyId && challenge.approvedByUserId
+      ? await personsOwnAgentId(db, challenge.requestedCompanyId, challenge.approvedByUserId) : null;
+    return { agentApiKeyId: key?.id ?? null, bindingId: binding?.id ?? null, isPersonsOwnAgent: ownAgentId !== null && ownAgentId === challenge.approvedAgentId };
+  }
+
   async function describeCliAuthChallenge(id: string, token: string, options: { viewerUserId?: string } = {}) {
     const challenge = await getCliAuthChallengeBySecret(id, token);
     if (!challenge) return null;
@@ -413,15 +428,16 @@ export function boardAuthService(db: Db) {
       command: challenge.command,
       clientName: challenge.clientName ?? null,
       requestedAccess: challenge.requestedAccess as "board" | "instance_admin_required",
-      challengeKind: (challenge.challengeKind ?? "board") as "board" | "agent_key",
+      challengeKind: (challenge.challengeKind ?? "board") as "board" | "agent_key" | "own_computer",
       requestedAgentName: challenge.requestedAgentName ?? null,
       requestedAgentRole: challenge.requestedAgentRole ?? null,
       requestedCompanyId: challenge.requestedCompanyId ?? null,
       requestedCompanyName: company?.name ?? null,
-      ...(challenge.challengeKind === "agent_key" && status === "approved"
+      ...(challenge.challengeKind !== "board" && status === "approved"
         ? {
             agentId: challenge.approvedAgentId ?? null,
             companyId: challenge.requestedCompanyId ?? null,
+            ...await describeApprovedAgentKey(challenge),
           }
         : {}),
       approvedAt: challenge.approvedAt?.toISOString() ?? null,
@@ -433,6 +449,8 @@ export function boardAuthService(db: Db) {
 
   async function approveCliAuthChallenge(id: string, token: string, userId: string) {
     const publications: ActivityPublication[] = [];
+    let replacedRuns: string[] = [];
+    let connectedAgentId: string | null = null;
     const result = await db.transaction(async (tx) => {
       await tx.execute(
         sql`select ${cliAuthChallenges.id} from ${cliAuthChallenges} where ${cliAuthChallenges.id} = ${id} for update`,
@@ -469,10 +487,10 @@ export function boardAuthService(db: Db) {
         throw forbidden("Instance admin required");
       }
 
-      if (challenge.challengeKind === "agent_key") {
+      if (challenge.challengeKind !== "board") {
         const requestedName = challenge.requestedAgentName?.trim();
         if (!requestedName) {
-          throw badRequest("Agent name is missing on agent_key challenge");
+          throw badRequest("Agent name is missing on this challenge");
         }
 
         let targetCompanyId = challenge.requestedCompanyId;
@@ -535,6 +553,22 @@ export function boardAuthService(db: Db) {
             createDecision.explanation ?? "Missing permission: agents:create",
             { code: "forbidden", reason: createDecision.reason },
           );
+        }
+
+        if (challenge.challengeKind === "own_computer") {
+          const connected = await connectOwnComputerInTransaction(tx, publications, { companyId: targetCompanyId, userId,
+            name: requestedName, role: normalizeAgentRole(challenge.requestedAgentRole),
+            keyName: challenge.pendingKeyName, keyHash: challenge.pendingKeyHash });
+          replacedRuns = connected.replacedRuns;
+          connectedAgentId = connected.agent.id;
+          const [approved] = await tx.update(cliAuthChallenges).set({ approvedByUserId: userId, approvedAgentId: connected.agent.id,
+            requestedCompanyId: targetCompanyId, approvedAt: new Date(), updatedAt: new Date() })
+            .where(eq(cliAuthChallenges.id, challenge.id)).returning();
+          await logActivity(tx as unknown as Db, { companyId: targetCompanyId, actorType: "user", actorId: userId,
+            action: "agent_api_key.created", entityType: "agent", entityId: connected.agent.id,
+            details: { agentId: connected.agent.id, agentName: connected.agent.name, agentApiKeyId: connected.key.id,
+              name: connected.key.name, challengeId: challenge.id } }, publications);
+          return { status: "approved" as const, challenge: approved ?? challenge, created: true };
         }
 
         const existingCompanyAgents = await tx
@@ -677,6 +711,10 @@ export function boardAuthService(db: Db) {
     for (const publication of publications) {
       try { publishActivity(publication); }
       catch (err) { logger.warn({ err }, "Failed to publish committed CLI approval activity"); }
+    }
+    if (connectedAgentId) {
+      scheduleAgentLifecycle(db, connectedAgentId);
+      await museRunnerBroker(db).endReplacedRuns(replacedRuns);
     }
     return result;
   }

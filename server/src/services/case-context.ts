@@ -1,3 +1,4 @@
+import { isMuseWireProvider } from "@paperclipai/shared";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { agents, caseDocuments, caseHandoffs, caseIssueLinks, cases, documents, heartbeatRuns, issueComments, issueWorkProducts, issues, museAgentBindings, type Db } from "@paperclipai/db";
@@ -57,7 +58,7 @@ export async function getCaseExecutionContext(db: Db, input: {
   };
   const [agent] = await db.select({ config: agents.adapterConfig }).from(agents)
     .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).limit(1);
-  if (agent?.config?.provider === "muse") {
+  if (agent?.config && isMuseWireProvider(agent.config.provider)) {
     const bindingId = agent.config.museBindingId;
     if (typeof bindingId !== "string") throw forbidden("Case context requires the current external authorizer");
     const [binding] = await db.select({ generation: museAgentBindings.generation }).from(museAgentBindings).where(and(

@@ -109,7 +109,7 @@ function createBroker(db: Db) {
     return { binding, assignment: a, issue };
   }
 
-  const nativeBroker = createNativeExternalBroker<McpPrincipal>(db, "openai_dot", { enabled: (database, provider) => externalBotEnabled(db, provider ?? "openai_dot", database), authorize: authorizeAssignment });
+  const nativeBroker = createNativeExternalBroker<McpPrincipal>(db, "openai_dot", { enabled: (database, provider) => externalBotEnabled(db, provider === "grok_bot" ? provider : "openai_dot", database), authorize: authorizeAssignment });
 
   return {
     enabled,

@@ -109,7 +109,7 @@ export function CodexLocalConfigFields({
       : { configurable: false, defaultMode: "provider-managed", options: [], description: "Unknown provider configuration is preserved." };
   const isMuse = runnerProvider === "muse";
   const isCursorCloud = runnerProvider === "cursor_cloud";
-  const isExternal = isMuse || runnerProvider === "openai_dot" || runnerProvider === "grok_bot";
+  const isExternal = isMuse || runnerProvider === "own_computer" || runnerProvider === "openai_dot" || runnerProvider === "grok_bot";
   const configuredRunnerPermissionMode =
     runnerManaged && runnerPermissionCapability.configurable
       ? isCreate
