@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
@@ -71,6 +71,13 @@ async function providerWorkOrResult(db: Pick<Db, "select">, run: { id: string; c
   return Boolean(result);
 }
 
+/** Written by the executor whose provider start a person's Stop ended; read by `personStartupStopDidNoProviderWork`. */
+export async function recordStartEndedByStop(db: Pick<Db, "update">, binding: { companyId: string; runId: string }): Promise<void> {
+  // A key of its own: the run's settlement writes `startupCancellation` anew.
+  await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"providerStartEndedByStop":true}'::jsonb` })
+    .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId)));
+}
+
 export type StoppedFollower = { issueId: string; inheritedFromRunId: string };
 
 /**
@@ -115,7 +122,8 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * checkpoint names it without a turn, and no Runner work command of it is known: its journal holds none, or it
  * has no journal and no executor ever claimed it. A remote Runner's controller writes each command to the journal
  * before it sends it; a local Runner keeps no journal, and the executor starts or attaches a Runner only after its
- * claim. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
+ * claim. Or the executor itself recorded that this Stop ended the provider's start before there was a session (`providerStartEndedByStop`):
+ * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
 export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">, input: {
   companyId: string; runId: string; userId: string; commentId: string;
@@ -134,6 +142,7 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
         eq(issueComments.id, input.commentId), isNull(issueComments.deletedAt))).limit(1);
     if (comment?.authorType !== "user" || comment.authorUserId !== input.userId) return false;
     if (!checkpointWithoutTurn(object(run.runnerProfileJson), run.id) || await providerWorkOrResult(db, run)) return false;
+    if (result.providerStartEndedByStop === true) return true;
     // The loader refuses an incomplete journal.
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
     if (journal) return journal.workCommandIds.length === 0;

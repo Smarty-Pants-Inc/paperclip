@@ -9,6 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
+import { freshAfterUnfinishedRun, freshAskedFor } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -3849,8 +3850,55 @@ export function heartbeatService(
             preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
         if (reset) {
           delete context.preTurnRetrySession;
-          context.forceFreshSession = true;
+          Object.assign(context, freshAfterUnfinishedRun(context)); // Nobody asked for it: the turn is only not saved.
           if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
+          preparedSession = await prepareSession();
+        }
+      }
+      // Fork: the sandbox is destroyed and no save of its conversation opens (environment-runtime.ts). The task says so.
+      if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && !context.requireSameSession) {
+        delete context.preTurnRetrySession;
+        freshAskedFor(context);
+        context.savedConversationLostRunId = run.id;
+        preparedSession = await prepareSession();
+      }
+      // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
+      // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
+      const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+      if (acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
+          && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId)) {
+        const { crashedTurn, goOnFromCrashedTurn } = await import("./native-runtime/last-saved-turn.fork.js");
+        const session = { companyId: agent.companyId, agentId: agent.id, issueId, sessionId: cutSessionId, runId: run.id };
+        const { signal } = executionControl.controller;
+        const back = await crashedTurn(db, { ...session, context, lease: acquired, environment: selectedEnvironmentForConfig, target: preparedWorkspace.executionTarget, signal,
+          inspect: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) }).catch(err => {
+          signal.throwIfAborted();
+          logger.warn({ err, runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
+          return null;
+        });
+        if (back) {
+          delete context.preTurnRetrySession;
+          delete context.forceFreshSession;
+          const { unsavedOwnerHandoffRunId } = context;
+          delete context.unsavedOwnerHandoffRunId;
+          if (back !== "given_up") preparedSession = await prepareSession();
+          if (back === "given_up" || context.forceFreshSession || preparedSession.resetTaskSession || back !== "again" && !await goOnFromCrashedTurn(db, session, back)) {
+            Object.assign(context, { forceFreshSession: true, unsavedOwnerHandoffRunId });
+            preparedSession = await prepareSession();
+          }
+        }
+      }
+      // Fork: the run before was a start that a person's Stop ended. The conversation goes on only from a sandbox that shows it whole.
+      const openedSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+      if (acquired && issueId && openedSessionId && !run.nativeSessionId && !context.requireSameSession && !context.forceFreshSession) {
+        const { sandboxKeptConversation } = await import("./native-runtime/stopped-start-sandbox.fork.js");
+        if (await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,
+          createdAt: run.createdAt, target: preparedWorkspace.executionTarget }).catch(err => {
+          logger.warn({ err, runId: run.id }, "could not tell whether the sandbox kept the conversation behind a stopped start");
+          return null;
+        }) === false) {
+          delete context.preTurnRetrySession;
+          freshAskedFor(context);
           preparedSession = await prepareSession();
         }
       }
@@ -4573,6 +4621,7 @@ export function heartbeatService(
             activeEnvironmentLease,
             isDotRun,
             projectRepositoryPaths,
+            inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime),
             onCheckpoint: async (metrics) => {
               await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                 message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });
