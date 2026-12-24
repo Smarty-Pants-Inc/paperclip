@@ -12,6 +12,7 @@ import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
+import { startNeverClaimed } from "./native-runtime/never-claimed-start.fork.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
@@ -100,14 +101,17 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // A follow-up stopped before its first turn has the same proof in its own journal.
   const stoppedFollower = failedBeforeTurn === null
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  if (input.retiredAttachmentOnly) {
+  // Fork: a start that its controller never claimed had no Runner, so it needs no stop of its box. Everything below still refuses:
+  // a row of a set-up command, finished or not, a process, an event, an operation of another run that is still under way, a repository that is not in the save.
+  const neverClaimed = input.retiredAttachmentOnly === true && await startNeverClaimed(tx, { companyId: workspace.companyId, runId });
+  if (input.retiredAttachmentOnly && !neverClaimed) {
     const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
     const proof = await preTurnFailure(tx, { companyId: workspace.companyId, runId });
     const location = authority.location;
     if (!proof || !("retiredLeases" in proof) || !proof.retiredLeases.some(lease =>
       lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
   }
-  const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
+  const beforeProviderTurn = (input.retiredAttachmentOnly && !neverClaimed) || failedBeforeTurn !== null || stoppedFollower
     || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
@@ -165,7 +169,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     // Fork: the first save of a folder whose save was missing only reads it, whether it was finished or not.
     ...(baseline.snapshotId === null ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot' and ${workspaceOperations.metadata}->>'boundary' = 'initial')`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
-  if (beforeProviderTurn) {
+  // Fork: another run's save or set-up can still be writing. That this start had no Runner says nothing about it.
+  if (beforeProviderTurn || neverClaimed) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
       eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
       eq(workspaceOperations.status, "running"), sql`${workspaceOperations.heartbeatRunId} is distinct from ${runId}`)).limit(1);
