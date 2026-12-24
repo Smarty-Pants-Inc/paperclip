@@ -155,9 +155,17 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   boxIt.each(["the server of the first turn", "the other server"] as const)("goes on in the same conversation when %s takes the message", async who => {
     await slowStart("another", "is whole");
     expect((await as(t.owner).stop()).status).toBe(200);
-    // The other server takes no more of the shared work, and is through with the start that it ran: at the end of a run a server starts the next one
-    // itself. Both before the message is written, or on a busy machine it can still take it.
-    if (who === "the server of the first turn") { await second!.endSharing(); await working; }
+    // The other server is gone before the message is written: as long as it lives, on a busy machine it can still take it, although it shares no more
+    // work. It ends only when it is through with the start that it ran and nothing is left to do for that one.
+    if (who === "the server of the first turn") {
+      await second!.endSharing();
+      await working;
+      await allEnded();
+      await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, slow))).map(end => end.leaseOwner), { timeout: 60_000 }).toEqual([null]);
+      const gone = new Promise(done => second!.child.once("exit", done));
+      second!.child.kill("SIGKILL");
+      await gone;
+    }
     if (who === "the other server") {
       const end = endWork;
       endWork = async () => {};
