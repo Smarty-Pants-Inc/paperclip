@@ -28,6 +28,7 @@ import { retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./na
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
 import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped } from "./ended-turn-unsaved.fork.js";
+import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -222,7 +223,8 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   if (!cut || cut.driver !== "pi_rpc") return null;
   const tries = await triesBehind(db, { companyId, agentId, issueId, turnRunId: cut.id });
   const stopped = { companyId, issueId, runId: cut.id, providerLeaseId: lease.providerLeaseId };
-  const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }), ended = !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
+  const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }) || await onlyItsFilesCameLate(db, { ...stopped, sessionId });
+  const ended = !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
   // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again, and so is one after
   // a turn that somebody ended and that is in no save.
   const no = kept && (tries.length || ended) ? "given_up" as const : null;

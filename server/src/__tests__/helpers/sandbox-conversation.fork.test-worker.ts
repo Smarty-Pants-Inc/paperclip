@@ -160,9 +160,11 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
     },
     async pass() {
       const { deliverReconciledExecutions, settleUnrecoverableExecutions } = await import("../../services/execution-recovery-resolution.js");
+      const { reconcileRetainedWorkspaces } = await import("../../services/workspace-recovery.js"), { environmentRuntimeService } = await import("../../services/environment-runtime.js");
       const failed: string[] = [];
       for (const [name, step] of Object.entries({
         reap: () => heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 }), boxes: () => heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }),
+        files: async () => Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments) ?? []),
         settle: () => settleUnrecoverableExecutions(db, new Date()), deliver: () => deliverReconciledExecutions(db, heartbeat.wakeup),
         retries: () => heartbeat.promoteDueScheduledRetries(), queue: () => heartbeat.resumeQueuedRuns() })) {
         await Promise.race([Promise.resolve().then(step as () => Promise<unknown>), new Promise((_, no) => setTimeout(() => no(new Error("30 s")), 30_000))]).catch((error: Error) => { failed.push(`${name}: ${error.message.slice(0, 120)}`); });
