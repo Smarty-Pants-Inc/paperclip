@@ -1,4 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { RETIRED_ATTACH_DEFERRED } from "./workspace-recovery-fallback-discovery.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -1153,9 +1154,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (recovery && EXACT_RECOVERY_STATES.includes(recovery.state))
       waits.push(pending("saved_work_recovery_running",
         new Date(Math.max(recheck.getTime(), recovery.nextAttemptAt ?? 0))));
-    if (!isOwnedReconciliationHold(hold, run) && isRestoreHold(hold) && blocksExecution(hold) && recovery?.state !== "complete")
-      waits.push(pending("workspace_recovery_owns_restore", recheck));
     const retainedCheck = object(hold.evidence.retainedSourceFallbackCheck);
+    if (!isOwnedReconciliationHold(hold, run) && isRestoreHold(hold) && blocksExecution(hold) && recovery?.state !== "complete") {
+      // Fork: the recovery of the files has ended and left them to this very decision, because no Runner ever got this start's attach. There
+      // is nothing to wait for as long as that proof stands.
+      if (recovery?.state === "exhausted" && retainedCheck.reason === RETIRED_ATTACH_DEFERRED
+        && await preTurnRetrySession(tx, { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, true)) waitSkipped = true;
+      else waits.push(pending("workspace_recovery_owns_restore", recheck));
+    }
     if (recovery?.state === "exhausted" && typeof retainedCheck.nextCheckAt === "number" && retainedCheck.nextCheckAt > now.getTime())
       waits.push(pending("retained_source_fallback_pending", new Date(retainedCheck.nextCheckAt)));
   }
