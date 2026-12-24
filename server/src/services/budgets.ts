@@ -1014,25 +1014,17 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   }
 
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
-    context?: AdmissionContext & { serializeReservations?: boolean }) {
+    context?: AdmissionContext) {
     const { scopes, records, policies } = await readAdmissionScopes(db, companyId, agentId, context);
     const enforcedPolicies = policies.filter(
       (policy) => policy.isActive && policy.hardStopEnabled && policy.amount > 0,
     );
+    const enforcedObservations = enforcedPolicies.length > 0
+      ? await computeObservedSpends(db, enforcedPolicies, now, 128, { excludeRunId: context?.runId ?? null })
+      : [];
     const reservationIndexes = enforcedPolicies
       .map((policy, i) => (policy.metric === "billed_cents" ? i : -1))
       .filter((i) => i >= 0);
-    let observedAt = now;
-    if (context?.serializeReservations && reservationIndexes.length) {
-      // Participating admissions hold shared scope fences already. Take one
-      // transaction lock, never upgrade a scope or lock a policy. The next
-      // statement needs READ COMMITTED to see the previous waiter's hold.
-      await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_reservation:${companyId}`}, 0))`);
-      observedAt = new Date();
-    }
-    const enforcedObservations = enforcedPolicies.length > 0
-      ? await computeObservedSpends(db, enforcedPolicies, observedAt, 128, { excludeRunId: context?.runId ?? null })
-      : [];
     const admission = (block: Awaited<ReturnType<typeof reconcileScope>>) => ({ block,
       policies: reservationIndexes.map(i => enforcedPolicies[i]), observations: reservationIndexes.map(i => enforcedObservations[i]) });
     for (const [index, { scopeType, scopeId }] of scopes.entries()) {

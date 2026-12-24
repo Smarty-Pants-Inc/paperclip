@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { agents, authUsers, budgetEvaluationWork, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb,
   principalPermissionGrants, promptInjectionInvocations, toolCallEvents, toolConnections, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
@@ -252,6 +254,33 @@ async function oneInLine(tx: Transaction) {
       where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`);
     expect(row!.waiting).toBe(1);
   }, { timeout: 8_000 });
+}
+
+/** Takes the turn at the company's budget, as a check in another process does. */
+async function takeTurn(tx: Transaction, companyId: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_reservation:${companyId}`}, 0))`);
+}
+
+/** The result of work that a fault would hold up. Then this fails, and the test can still release its locks. */
+async function inTime<T>(work: Promise<T>): Promise<T> {
+  let ended = false;
+  const end = () => { ended = true; };
+  work.then(end, end);
+  await vi.waitFor(() => expect(ended, "ended in time").toBe(true), { timeout: 8_000 });
+  return work;
+}
+
+/** Counts the checks that have come to the line at the budget from now on. Each one joins it as soon as
+ * PostgreSQL has answered its look for a budget that stops work. */
+function budgetLine() {
+  let looks = 0;
+  const onQuery = (message: unknown) => {
+    const { query, state } = message as { query: { strings?: unknown[] }; state: string };
+    if (state === "resolved" && String(query.strings?.[0]).startsWith('select "id" from "budget_policies"')) looks++;
+  };
+  subscribe("paperclip.postgres.query.v1", onQuery);
+  onTestFinished(() => { unsubscribe("paperclip.postgres.query.v1", onQuery); });
+  return (count: number) => vi.waitFor(() => expect(looks).toBe(count), { timeout: 8_000 });
 }
 
 async function waitForReservationQueue(tx: Transaction, companyId: string, count: number) {
@@ -554,10 +583,135 @@ describe("prompt injection checks through a model gateway", () => {
     expect(input.untrustedToolResult).toContain("***REDACTED***");
   });
 
+  it.each(["before the check", "while the check begins"] as const)(
+    "leaves the company's row free while a check waits for its turn at a budget set %s", async (when) => {
+      const { companyId, read } = await reader();
+      if (when === "before the check") await setBudget(companyId);
+      let waiting: Promise<string> | undefined;
+      try {
+        await db.transaction(async turn => {
+          await takeTurn(turn, companyId);
+          if (when === "before the check") waiting = read(FALSE_ALARM);
+          else await db.transaction(async setter => {
+            // The check has seen no budget and waits for the row that a budget change locks.
+            await setter.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+            waiting = read(FALSE_ALARM);
+            await oneInLine(setter);
+            await setBudget(companyId);
+          });
+          await waitForReservationQueue(turn, companyId, 1);
+          await db.transaction(async change => {
+            await change.execute(sql`set local lock_timeout = '2s'`);
+            expect(await change.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update")).toHaveLength(1);
+          });
+        });
+        expect(await waiting).toBe("read");
+      } finally { await Promise.allSettled([waiting]); }
+      expect(await holds(companyId)).toMatchObject([{ state: "released" }]);
+    }, 30_000);
+
+  it("answers another company while more checks wait for their turn than the pool has connections", async () => {
+    const source = await reader();
+    const { companyId, read } = source;
+    const readResource = await resourceReader(source);
+    await setBudget(companyId, "allow", 100);
+    const other = await company("chat");
+    const caller = new AbortController();
+    let stopped: Promise<string>[] = [];
+    let reads: Promise<string>[] = [];
+    const inLine = budgetLine();
+    try {
+      await db.transaction(async turn => {
+        await takeTurn(turn, companyId);
+        // One read that will stop is first in line, and one is behind it. Neither may keep the turn.
+        stopped = [readResource(caller.signal)];
+        await waitForReservationQueue(turn, companyId, 1);
+        stopped.push(readResource(caller.signal));
+        // The pool has ten connections.
+        reads = Array.from({ length: 12 }, () => read("An ordinary sentence."));
+        await inLine(14);
+        expect((await inTime(request(other.app).get(other.url).then(answer => answer))).status).toBe(200);
+        await waitForReservationQueue(turn, companyId, 1);
+        caller.abort();
+      });
+      expect(await Promise.all(stopped)).toEqual(["AbortError", "AbortError"]);
+      expect(await Promise.all(reads)).toEqual(Array(12).fill("read"));
+      expect(await traces(companyId)).toEqual({ requests: 12, invocations: 12, holds: Array(12).fill("released"), charges: Array(12).fill(0) });
+    } finally { await Promise.allSettled([...stopped, ...reads]); }
+  }, 60_000);
+
+  it("gives no turn to a read that has stopped in line", async () => {
+    const source = await reader();
+    const { companyId } = source;
+    const read = await resourceReader(source);
+    await setBudget(companyId, "allow", 100);
+    const inLine = budgetLine();
+    const caller = new AbortController();
+    const otherProcess = Promise.withResolvers<void>();
+    let first: Promise<string> | undefined;
+    let stopped: Promise<string> | undefined;
+    let otherTurn: Promise<void> | undefined;
+    try {
+      await db.transaction(async turn => {
+        await takeTurn(turn, companyId);
+        first = source.read(FALSE_ALARM);
+        await waitForReservationQueue(turn, companyId, 1);
+        otherTurn = db.transaction(async next => { await takeTurn(next, companyId); await otherProcess.promise; });
+        await waitForReservationQueue(turn, companyId, 2);
+        stopped = read(caller.signal);
+        await inLine(2);
+        caller.abort();
+      });
+      expect(await first).toBe("read");
+      // Another process has the turn now. The stopped read ends without waiting for it.
+      expect(await inTime(stopped!)).toBe("AbortError");
+    } finally { otherProcess.resolve(); await Promise.allSettled([first, stopped, otherTurn]); }
+    expect(await traces(companyId)).toEqual({ requests: 1, invocations: 1, holds: ["released"], charges: [0] });
+  }, 30_000);
+
+  it("lets the patterns decide after five seconds in line, but never ends an admission that has started", async () => {
+    const { companyId, read } = await reader();
+    await setBudget(companyId, "allow", 100);
+    const inLine = budgetLine();
+    let reads: Promise<string>[] = [];
+    try {
+      await db.transaction(async turn => {
+        await takeTurn(turn, companyId);
+        // The first one's admission has started: it waits in the database for all this time.
+        reads = [read(FALSE_ALARM)];
+        await waitForReservationQueue(turn, companyId, 1);
+        reads.push(read(FALSE_ALARM));
+        await inLine(2);
+        await delay(2_500); // test-budget:allow-sleep: the third one joins later, so only the second one reaches its five seconds
+        reads.push(read(FALSE_ALARM));
+        await inLine(3);
+        expect(await inTime(reads[1]!)).toBe("withheld");
+        // The third one still waits for the first.
+        await delay(100);
+        await waitForReservationQueue(turn, companyId, 1);
+      });
+      expect(await Promise.all(reads)).toEqual(["read", "withheld", "read"]);
+      expect(await traces(companyId)).toEqual({ requests: 2, invocations: 2, holds: ["released", "released"], charges: [0, 0] });
+      const decided = await db.select({ metadata: toolCallEvents.metadata }).from(toolCallEvents).where(eq(toolCallEvents.companyId, companyId));
+      expect(decided.filter(row => (row.metadata?.promptInjection as { fallbackReason?: string } | undefined)?.fallbackReason === "timeout")).toHaveLength(1);
+      // It didn't count as a silent gateway.
+      expect(await read(FALSE_ALARM)).toBe("read");
+    } finally { await Promise.allSettled(reads); }
+  }, 60_000);
+
+  it("takes no turn without a budget that stops work", async () => {
+    const { companyId, read } = await reader();
+    await db.transaction(async turn => {
+      await takeTurn(turn, companyId);
+      expect(await inTime(read(FALSE_ALARM))).toBe("read");
+    });
+  }, 30_000);
+
   it("honors Retry-After for five of six reads waiting at budget admission", async () => {
     const { companyId, read } = await reader();
     await setBudget(companyId, "block", 10);
     const followers = Promise.withResolvers<void>();
+    const inLine = budgetLine();
     let arrivals = 0;
     beforeReadReply = async () => { if (++arrivals > 1) await followers.promise; };
     const reads: Promise<string>[] = [];
@@ -571,10 +725,10 @@ describe("prompt injection checks through a model gateway", () => {
         }, async () => {
           // Only the first request is in flight. Queue the rest behind this company's
           // reservation lock, then let the first 429 finish before giving them a turn.
-          const lock = `budget_reservation:${companyId}`;
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`);
+          await takeTurn(tx, companyId);
           followers.resolve();
-          await waitForReservationQueue(tx, companyId, 5);
+          await waitForReservationQueue(tx, companyId, 1);
+          await inLine(6);
         });
       });
     } finally {
@@ -620,7 +774,7 @@ describe("prompt injection checks through a model gateway", () => {
       const first = await db.transaction(tx => withPendingResponse(() => read(), async () => {
         // The first read's request is in flight. The second gets in line for the budget, and its caller
         // stops there. Its turn comes after the first read has ended, when this transaction does.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_reservation:${companyId}`}, 0))`);
+        await takeTurn(tx, companyId);
         stopped = read(caller.signal);
         await oneInLine(tx);
         caller.abort();
@@ -644,26 +798,32 @@ describe("prompt injection checks through a model gateway", () => {
     const caller = new AbortController();
     let stopped: Promise<string> | undefined;
     let live: Promise<string> | undefined;
+    let holdsAtNextTurn: Promise<number> | undefined;
     price = 0.01;
     try {
       await db.transaction(async tx => {
-        // Hold up the insert, not the reads. Queue the live call behind the stopped
-        // read's reservation lock so it sees the very next admission decision.
+        // Hold up the insert, not the reads. Whoever has the very next turn, here as
+        // another process would, must not see a hold of the stopped read.
         await tx.execute(sql`lock table prompt_injection_invocations in share mode`);
         stopped = read(caller.signal);
         await oneInLine(tx);
         caller.abort();
         live = source.read(FALSE_ALARM);
+        holdsAtNextTurn = db.transaction(async next => {
+          await takeTurn(next, companyId);
+          return (await next.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId))).length;
+        });
         await waitForReservationQueue(tx, companyId, 1);
       });
       expect(await stopped).toBe("AbortError");
+      expect(await holdsAtNextTurn).toBe(0);
       expect({ live: await live, ...await traces(companyId) }).toEqual({
         live: "read", requests: 1, invocations: 1, holds: ["settled"], charges: [1],
       });
       // Only the live call's reservation and charge queued budget work.
       expect(await db.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, companyId))).toHaveLength(2);
     } finally {
-      await Promise.allSettled([stopped, live]);
+      await Promise.allSettled([stopped, live, holdsAtNextTurn]);
       price = null;
     }
   }, 30_000);

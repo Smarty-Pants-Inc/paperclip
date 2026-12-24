@@ -112,10 +112,16 @@ verdict categories, bounded errors, token usage, provider request ID, and a link
 to the cost event. It stores no scanned content. Each check reserves the largest
 reservation specified by the applicable hard-stop spending policies. With such a
 policy, checks in the same company take turns reading exposure and committing
-their reservations. This includes settings tests. There is no extra lock without
-such a policy. All admission locks end before the model request, so requests
-that fit can run together. Reservations are estimates, not provider price caps;
-other kinds of paid work can still start from the same balance.
+their reservations. This includes settings tests. A check takes its turn before
+it locks any row, so waiting checks never keep others from the company's row.
+They wait in the server's memory, and only the first of each server process
+waits on a database connection. A check that is still in that line after five
+seconds leaves it, and built-in detection decides with the reason `timeout`,
+without an invocation, a reservation or a charge. This does not count as a
+silent connection. There is no line and no extra lock without such a policy.
+All admission locks end before the model request, so requests that fit can run
+together. Reservations are estimates, not provider price caps; other kinds of
+paid work can still start from the same balance.
 
 Settlement records the charge and updates the hold together without the company
 writer lock. Charges use `usageKind: prompt_injection`, biller `openrouter` or

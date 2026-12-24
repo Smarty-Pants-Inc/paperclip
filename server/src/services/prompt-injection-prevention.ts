@@ -1,7 +1,7 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
-import { agents, budgetReservations, companies, companyPromptInjectionPrevention,
+import { and, asc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { agents, budgetPolicies, budgetReservations, companies, companyPromptInjectionPrevention,
   connectionGrantMembers, connectionGrants, promptInjectionInvocations, companySecrets, heartbeatRuns,
   runIdentityContexts, issues, projects, costEvents, toolConnections, type Db } from "@paperclipai/db";
 import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionCatalogSlug, aiConnectionMetadataSchema,
@@ -14,7 +14,7 @@ import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js"
 import { clearPromptInjectionPause, promptInjectionPause, promptInjectionRetryPending, recordPromptInjectionOutcome } from "./prompt-injection-pause.js";
 import { withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
-import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
+import { budgetPoliciesForRun, budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
 import { createCostEventInTransaction } from "./costs.js";
 import { applyCostCorrectionInTransaction } from "./accounting-corrections.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
@@ -40,6 +40,25 @@ export interface PromptInjectionContext {
   toolInvocationId?: string | null;
   toolName: string;
   toolType: string;
+}
+const BUDGET_LINE_LIMIT_MS = 5_000;
+/** The end of the line at each company's budget. A line in memory lets one
+ * check per company and process wait on a pooled connection, not all of them. */
+const budgetLines = new Map<string, Promise<void>>();
+/** Runs `admit` when all earlier checks of the company have left the line. A
+ * check that is still waiting at the limit gets `late`, and its place is then
+ * skipped. An admission that has started always runs to its end. */
+function inBudgetLine<T>(companyId: string, admit: () => Promise<T>, late: T): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let waiting = true;
+    const limit = setTimeout(() => { waiting = false; resolve(late); }, BUDGET_LINE_LIMIT_MS);
+    const place = (budgetLines.get(companyId) ?? Promise.resolve()).then(async () => {
+      clearTimeout(limit);
+      if (waiting) await admit().then(resolve, reject);
+      if (budgetLines.get(companyId) === place) budgetLines.delete(companyId);
+    });
+    budgetLines.set(companyId, place);
+  });
 }
 class PromptInjectionUnavailable extends Error {
   constructor(readonly reason: PromptInjectionFallbackReason) { super(reason); }
@@ -323,7 +342,11 @@ export function promptInjectionPreventionService(db: Db, options: {
     // The shared admission fences and run lock protect the live authority
     // checks below. A snapshot taken before the run lock would go stale on
     // every streamed run-event append, losing an otherwise valid tool result.
-    const admission = await withOperationAccountingTransaction(db, context.companyId, async (tx, publications) => {
+    const admit = (hasTurn: boolean) => withOperationAccountingTransaction(db, context.companyId, async (tx, publications) => {
+      // Take the turn before any row lock. A check that waited for it with the
+      // company row locked would keep out everyone who must change that row.
+      // Later statements need READ COMMITTED to see the previous check's hold.
+      if (hasTurn) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_reservation:${context.companyId}`}, 0))`);
       const [company] = await tx.select({ status: companies.status }).from(companies)
         .where(eq(companies.id, context.companyId)).for("share");
       if (!company || company.status !== "active") return { reason: "budget_blocked" as const };
@@ -354,8 +377,10 @@ export function promptInjectionPreventionService(db: Db, options: {
         return { reason: "connection_unavailable" as const };
       const budgets = budgetServiceInTransaction(tx, publications);
       const { block, policies, observations } = await budgets.evaluateAdmission(context.companyId, current.agentId, {
-        projectId: current.projectId, serializeReservations: true,
+        projectId: current.projectId,
       });
+      // A budget set since the look below. Never wait for a turn from here.
+      if (policies.length && !hasTurn) return { needsTurn: true as const };
       // Another read may have received Retry-After while this one waited for its turn.
       if (context.source === "gateway" && promptInjectionRetryPending(pauseKey))
         return { reason: "provider_rate_limited" as const };
@@ -380,6 +405,17 @@ export function promptInjectionPreventionService(db: Db, options: {
       signal?.throwIfAborted();
       return { invocation };
     }, { isolationLevel: "read committed" });
+    const [limit] = await db.select({ id: budgetPolicies.id }).from(budgetPolicies).where(and(
+      eq(budgetPolicies.companyId, context.companyId), budgetPoliciesForRun(context.companyId, selected.agentId, selected.projectId),
+      eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true), gt(budgetPolicies.amount, 0),
+      eq(budgetPolicies.metric, "billed_cents"),
+    )).limit(1);
+    const inTurn = () => inBudgetLine<Awaited<ReturnType<typeof admit>>>(context.companyId, async () => {
+      signal?.throwIfAborted();
+      return admit(true);
+    }, { reason: "timeout" });
+    let admission = limit ? await inTurn() : await admit(false);
+    if (admission.needsTurn) admission = await inTurn();
     if (admission.reason) return { status: "unavailable", reason: admission.reason };
     const invocation = admission.invocation!;
     let outcome: PromptInjectionProviderOutcome;
