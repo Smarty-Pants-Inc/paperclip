@@ -255,7 +255,6 @@ import {
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
-import { nativeRunHasStopRequest } from "../services/native-runtime/native-tool-receipt-limit.js";
 import { admitPersonStop, answerPersonStop, recordPersonStopPress } from "../services/native-runtime/native-person-stop-delivery.js";
 import { renderOrgChartSvg, renderOrgChartPng, type OrgNode, type OrgChartStyle, ORG_CHART_STYLES } from "./org-chart-svg.js";
 import {
@@ -8548,9 +8547,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         cancelledByUserId: req.actor.userId ?? null,
       },
     });
-    // The provider had already finished, so there was nothing to cancel, and nothing about this Stop is on the run. The person
-    // pressed while the run ran: record the miss, so that what the server planned behind the run does not go on.
-    if (run && existing.status === "running" && run.runtimeMode === "native" && ["running", "succeeded"].includes(run.status) && !nativeRunHasStopRequest(run.resultJson)) {
+    // Unless a person's Stop cancelled the run, it ended or finished its work by itself, whatever its status, and nothing about
+    // this Stop is on it. The person pressed while it ran: record the miss, so that a planned continuation does not go on.
+    if (run && existing.status === "running" && run.runtimeMode === "native" && run.resultJson?.cancelledByActorType !== "user") {
       const ended = run;
       await db.transaction(async tx => recordPersonStopPress(tx, ended, { pressId: randomUUID(), userId: req.actor.userId ?? null, pressedAt,
         requestId: requestId ?? null, target: "no_op", attemptId: null, afterTurnId: (await readLatestNativeTurn(tx, ended.companyId, runId))?.turnId ?? null }));

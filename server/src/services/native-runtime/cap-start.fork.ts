@@ -13,7 +13,7 @@ import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { capSourceTurnStopped } from "./native-person-stop-delivery.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "./native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, CAP_START_RETRY_KEY, isRunLimitContinuationCode } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const CAP_SOURCE_STOP = { errorCode: "operator_interrupted", reason: "The previous run was stopped by a person." } as const;
@@ -27,8 +27,6 @@ async function stoppedByPerson(tx: Db, run: Pick<Run, "id" | "companyId">, resul
     readRunCancellation(result)?.initiator.type === "user");
 }
 
-/** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
-export const CAP_START_RETRY_KEY = "capStartRetryOfRunId";
 type CapRun = Pick<Run, "scheduledRetryReason" | "retryOfRunId" | "contextSnapshot" | "resultJson">;
 
 /** The run whose per-run limit (tool calls, or writes to other tasks) this attempt continues, until its first turn is

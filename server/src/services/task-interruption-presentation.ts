@@ -128,6 +128,8 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   runtimeMode?: string;
   startedAt?: Date | null;
   scheduledRetryReason?: string | null;
+  /** The second try of a run-limit continuation whose start failed; it has a retry reason of its own. */
+  secondLimitTry?: boolean;
   createdAt?: Date | null;
   finishedAt?: Date | null;
   processPid?: number | null;
@@ -560,7 +562,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return base;
   }
   // Fork: a cap cancelled by its source's Stop has no scheduled turn left.
-  if (run.status === "cancelled" && run.errorCode === "operator_interrupted" && isRunLimitContinuationCode(run.scheduledRetryReason)
+  if (run.status === "cancelled" && run.errorCode === "operator_interrupted" && (isRunLimitContinuationCode(run.scheduledRetryReason) || run.secondLimitTry)
       && run.agentId === issue.assigneeAgentId && issue.status === "in_progress" && !wait && !retryWait && !action)
     return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true };
   // A queued-message Interrupt stops this run to deliver that exact message.

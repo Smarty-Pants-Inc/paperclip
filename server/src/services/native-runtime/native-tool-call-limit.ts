@@ -55,6 +55,17 @@ export function isRunLimitContinuationCode(code: unknown): code is string {
   return typeof code === "string" && RUN_LIMIT_CONTINUATION_CODES.includes(code);
 }
 
+/** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
+export const CAP_START_RETRY_KEY = "capStartRetryOfRunId";
+
+/** Whether an attempt is a run-limit continuation, or the second try of one, which has a retry reason of its own. The key
+ * names the direct predecessor, so a copy of this context in a later run says nothing. */
+export function continuesRunLimit(run: { scheduledRetryReason?: string | null; retryOfRunId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null }) {
+  return isRunLimitContinuationCode(run.scheduledRetryReason)
+    || Boolean(run.retryOfRunId) && run.contextSnapshot?.[CAP_START_RETRY_KEY] === run.retryOfRunId;
+}
+
 /** A status decision that continues a capped run, or gives the board its plain reason after the last one. */
 export function isRunLimitDecisionCode(code: unknown): code is string {
   return typeof code === "string" && RUN_LIMIT_DECISION_CODES.includes(code);
