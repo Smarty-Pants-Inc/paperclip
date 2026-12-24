@@ -78,7 +78,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision, noBlockedDecisionSql, personStopPressedAt } from "../saved-receipt-authority.js";
+import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision, noBlockedDecisionSql, personStopPressedAt, stoppersWordsAmong } from "../saved-receipt-authority.js";
 import { keepsStartRefusal, liftForSavedStopMessage, rebuildStoppedRunLog, savedStopMessageMayStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -205,6 +205,7 @@ import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
+  CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
@@ -3944,14 +3945,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
     // Fork: a message whose wait names no hold has no admission that compares it with a Stop during the end of the run. One from before that
     // Stop is not sent by itself, and doesn't keep back what the person wrote after it.
-    const pressedAt = source ? personStopPressedAt(source) : null;
-    const beforePress = (receipt: (typeof saved)[number]) => pressedAt !== null && !(receipt.requestedAt.getTime() > pressedAt)
-      && !receipt.idempotencyKey?.startsWith("chat-inbound:") && receipt.payload?.queuedCommentInterrupt == null
-      && typeof parseObject(receipt.payload?.executionWait).recoveryActionId !== "string";
-    const wake = owed.find(receipt => !beforePress(receipt));
+    const pressedAt = source ? personStopPressedAt(source) : null; // Anybody's. What holds a message back is its own author's, below.
+    // What was said before the Stop counts, not when its request was saved: the newest message that is still owed.
+    const saidAt = new Map(pressedAt === null || !undelivered.size ? [] : (await db.select({ id: issueComments.id, at: issueComments.createdAt }).from(issueComments)
+      .where(and(eq(issueComments.companyId, hinted.companyId), inArray(issueComments.id, [...undelivered])))).map(comment => [comment.id, comment.at.getTime()]));
+    const askedAt = (receipt: (typeof saved)[number]) => {
+      const times = queuedCommentIdsFromWakePayload(receipt.payload).flatMap(id => saidAt.get(id) ?? []);
+      return times.length ? Math.max(...times) : receipt.requestedAt.getTime();
+    };
+    const beforePress = (receipt: (typeof saved)[number]) => {
+      const own = source ? personStopPressedAt(source, receipt.requestedByActorId) : null;
+      return own !== null && !(askedAt(receipt) > own)
+        && !receipt.idempotencyKey?.startsWith("chat-inbound:") && receipt.payload?.queuedCommentInterrupt == null
+        && typeof parseObject(receipt.payload?.executionWait).recoveryActionId !== "string";
+    };
+    let wake: (typeof saved)[number] | undefined;
+    // A receipt with words of several people stays as a whole when those of the one who pressed Stop stand in it.
+    for (const receipt of owed) if (!beforePress(receipt) && !(pressedAt !== null && await stoppersWordsAmong(db, { id: source!.id, companyId: hinted.companyId },
+      issueId, receipt.requestedByActorId, queuedCommentIdsFromWakePayload(receipt.payload)))) { wake = receipt; break; }
     if (!wake) return owed[0] ? { wake: owed[0], predatesStop: true } : null;
     if (wake.idempotencyKey?.startsWith("chat-inbound:")) return null;
-    const stoppedAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
+    // Fork: the author's own press counts, and somebody else's Stop doesn't hold it back.
+    const stop = source && recordedUserStop(source), own = source ? personStopPressedAt(source, wake.requestedByActorId) : null;
+    const stoppedAt = stop && (own !== null && Number.isFinite(own) ? new Date(own)
+      : stop.initiator.id && stop.initiator.id !== wake.requestedByActorId ? null : userStopBoundaryAt(source));
     if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false };
     // A Retry can be newer than the source Stop. This is only a hint;
     // admission verifies the same evidence again under the task lock.
@@ -6414,6 +6431,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
             queuedCommentRequestId: savedResultAnswerId ? undefined : opts.queuedCommentRequestId,
             resumingSavedResultAnswer: Boolean(savedResultAnswerId),
+            newConversation: opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true,
             taskRetryRequestId: opts.taskRetryRequestId,
             ...(durableRequest?.resumeDeferred && !failedChatRetry ? { durableChatRequest: durableRequest } : {}),
             interactionPayload: payload,
@@ -6463,6 +6481,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
+          const ownContext = { ...enrichedContextSnapshot };
           if (continuationToDeliver) {
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
@@ -7764,7 +7783,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
-          if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
+          if (freshRecovery.kind === "blocked") {
+            // Fork: this one waits for the server's own start after a crash. It is not that start, and does not say so when its turn comes.
+            if (continuationToDeliver && freshRecovery.wait?.reason === CRASH_START_WAIT) {
+              for (const key of Object.keys(enrichedContextSnapshot)) delete enrichedContextSnapshot[key];
+              Object.assign(enrichedContextSnapshot, ownContext);
+            }
+            return deferBlockedExecution(continuationHold());
+          }
           const { explicitContinuation } = freshRecovery;
           if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
           let differentCommenter = false;
@@ -7949,6 +7975,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           const runContext = savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
             : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot;
+          // Fork: messages stay saved until a turn takes them, so none is lost when this start falls too.
+          const leavesWaitingMessages = Boolean(keptCrash && reconciledSourceRunId) && opts.requestedByActorType !== "user";
+          if (leavesWaitingMessages) Object.assign(runContext, { leavesWaitingMessages });
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -7974,6 +8003,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             heldInputAuthorId,
             oneAuthorInput: keepsInputToOnePerson(agent),
             interruptedFollowupCommentId,
+            leavesWaitingMessages,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,

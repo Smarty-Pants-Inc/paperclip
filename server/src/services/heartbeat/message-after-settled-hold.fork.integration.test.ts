@@ -31,8 +31,9 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
 
   type Shape = { hold: "restored" | "blocked" | "board" | "person_blocked" | "restored_then_person_blocked"; continued?: Record<string, unknown>; wait?: "nameless" | "none"; stopped?: boolean;
     /** Minutes ago that a person pressed Stop while the run was ending. The run then failed, and no cancellation is on record. */
-    pressed?: number; /** And pressed it again. The run's mark keeps the first press. */ pressedAgain?: number; later?: boolean; newer?: boolean; task?: "done" | "moved" };
-  async function saved({ hold, continued, wait = "none", stopped, pressed, pressedAgain, later, newer, task }: Shape) {
+    pressed?: number; /** And pressed it again. The run's mark keeps the first press. */ pressedAgain?: number; later?: boolean; newer?: boolean; task?: "done" | "moved";
+    /** The message was written just before the press, and its request was saved just after it. */ savedAfterPress?: boolean };
+  async function saved({ hold, continued, wait = "none", stopped, pressed, pressedAgain, later, newer, task, savedAfterPress }: Shape) {
     const issueId = randomUUID(), runId = randomUUID(), at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: task === "done" ? "done" : "in_progress", assigneeAgentId: task === "moved" ? otherAgentId : agentId, responsibleUserId: person });
     const run = { companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", invocationSource: "automation", triggerDetail: "system",
@@ -54,16 +55,16 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
       ...(hold === "board" ? { ownerType: "board", status: "active" } : { ownerType: "system", status: "resolved", outcome: hold === "blocked" ? hold : "restored", resolvedAt: at(15) }),
       evidence: { runId, ...continued, ...(hold === "blocked" ? { automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked",
         actionOutcome: "unknown", recordedAt: at(15).toISOString() } } : {}) } } as never);
-    const write = async (body: string, minutes: number) => {
+    const write = async (body: string, minutes: number, requested = minutes) => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body, createdAt: at(minutes), updatedAt: at(minutes) }).returning();
       const id = randomUUID();
       await db.insert(agentWakeupRequests).values({ id, companyId, agentId, source: "automation", triggerDetail: "system", status: "deferred_issue_execution",
-        reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person, requestedAt: at(minutes), createdAt: at(minutes), updatedAt: at(10),
+        reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person, requestedAt: at(requested), createdAt: at(requested), updatedAt: at(10),
         payload: { issueId, mutation: "comment", commentId: comment!.id, ...(wait === "nameless" ? { executionWait: { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." } } : {}),
           _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id], wakeCommentId: comment!.id } } } as never);
       return { id, commentId: comment!.id };
     };
-    const first = await write("Look at April too.", 25), second = later ? await write("And at May.", 21) : null;
+    const first = await (savedAfterPress ? write("Look at April too.", pressed! + 0.001, pressed! - 0.001) : write("Look at April too.", 25)), second = later ? await write("And at May.", 21) : null;
     const heartbeat = heartbeatService(db);
     const starts = async () => (await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ? 'wakeReason'`)));
@@ -109,6 +110,7 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     ["a person's Stop that came after it", { hold: "restored", stopped: true }],
     ["a person's Stop during the end of the run, which then failed", { hold: "restored", pressed: 22 }],
     ["a second Stop that came after it, when the first came before", { hold: "restored", pressed: 27, pressedAgain: 22 }],
+    ["a Stop pressed between the message and the saving of its request", { hold: "restored", pressed: 22, savedAfterPress: true }],
     ["the end of its task", { hold: "restored", task: "done" }],
   ] as [string, Shape][])("stays as it is after %s", async (_what, shape) => {
     for (const wait of ["none", "nameless"] as const) {
