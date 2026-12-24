@@ -52,7 +52,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, conversationLeftByRetry, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -3846,14 +3846,18 @@ export function heartbeatService(
       const acquired = preparedWorkspace.activeEnvironmentLease?.lease;
       if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
-        const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
-          // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
-          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId,
-            preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
+        const assignedRoot = preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null;
+        // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
+        const failedStart = pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId;
+        // A last turn that was never saved comes first: the person has to be told that it is missing.
+        const unsaved = await replacedUnsavedWriter(db, acquired, agent.id, pin);
+        const left = unsaved ? null : await conversationLeftByRetry(db, run, acquired, pin, failedStart, assignedRoot);
+        const reset = unsaved ? "missing" : left ?? await retiredOpeningReset(db, run, acquired, pin, failedStart, assignedRoot);
         if (reset) {
           delete context.preTurnRetrySession;
           context.forceFreshSession = true;
           if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
+          if (left === "given_up") context.refusedBackupSourceRunId = context.previousRunId;
           preparedSession = await prepareSession();
         }
       }

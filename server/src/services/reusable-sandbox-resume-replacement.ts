@@ -5,11 +5,12 @@ import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, he
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { nativeTurnEnded } from "./execution-blocker.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { nativeHarnessBackupKeyOpens, nativeHarnessBackupProvenUnusable, verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -36,6 +37,53 @@ export const REUSABLE_SANDBOX_RESUME_REPLACED_REASON = "resume_failed";
 
 
 export type ReusableSandboxReplacementPlan = "retire" | "keep";
+
+/** A Retry, as the sandbox acquisition sees it. Absent for every other run. */
+export interface RetrySandboxPolicy {
+  /** The stopped run that this Retry continues. */
+  sourceRunId: string | null;
+  /** A person's Retry that starts a new conversation anyway, or that is tied to the old one only because the last run
+   * failed before its first turn. The old conversation's backup never refuses it: the backup only decides whether the
+   * old sandbox may be destroyed. */
+  mayGiveUpConversation: boolean;
+  /** It is tied to the old conversation. Then it gives it up only when that one is proven to be unusable. */
+  tied: boolean;
+  /** The task's saved conversation and the run that wrote it last. The new lease names both when the conversation was
+   * left behind, so that a next Retry, which can be tied to it again after a failed start, does not look for it there. */
+  saved: { sessionId: string; writerRunId: string } | null;
+}
+
+/** `readable`: its backup is whole, holds the last turn of the sandbox's writer, and its key record opens.
+ * `given_up`: this Retry goes on without it. `key_closed`: the backup is whole, but its key record does not open. */
+export type OldConversation = "readable" | "given_up" | "key_closed";
+
+/**
+ * What a Retry does about the conversation on a sandbox that has to be replaced. A Retry that starts a new one anyway
+ * needs a proof only to destroy the sandbox. A Retry that is tied to the old one gives it up only when the check was
+ * answered with no: without an answer this throws, the run is refused, and the next Retry asks again.
+ */
+export async function oldConversationForRetry(input: { db: Db; lease: EnvironmentLease; companyId: string; tied: boolean }): Promise<OldConversation> {
+  const { db, lease, companyId, tied } = input;
+  try {
+    if (await reusableSandboxBackupState(db, lease, readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId) !== "current") return "given_up";
+    const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!)!;
+    return await nativeHarnessBackupKeyOpens({ db, companyId, scopeDigest: stamp.sessionScopeSha256, manifestSha256: stamp.manifestSha256 })
+      ? "readable" : tied ? "key_closed" : "given_up";
+  } catch (error) {
+    if ((error instanceof Error && error.name === "AbortError") || (tied && !nativeHarnessBackupProvenUnusable(error))) throw error;
+    return "given_up";
+  }
+}
+
+/** The stopped run was refused on this sandbox because the clean-up of a saved export kept failing there. */
+export async function refusedForExportCleanup(db: Db, input: { companyId: string; runId: string | null; providerLeaseId: string }): Promise<boolean> {
+  if (!input.runId) return false;
+  const [run] = await db.select({ error: heartbeatRuns.error }).from(heartbeatRuns).innerJoin(environmentLeases, and(
+    eq(environmentLeases.companyId, heartbeatRuns.companyId), eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
+    eq(environmentLeases.providerLeaseId, input.providerLeaseId))).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "failed"))).limit(1);
+  return Boolean(run?.error?.includes("remote_workspace_export_cleanup_pending"));
+}
 
 
 /**
@@ -148,7 +196,9 @@ export async function reusableSandboxLeaseIsIdle(input: {
  * - the task workspace is clean and its saved version is a committed snapshot,
  *   so a new sandbox restores exactly the same files;
  * - a native runner session has a verified, lease-bound harness backup, or the
- *   provider proved it cannot start the sandbox, which is then kept, not retired.
+ *   provider proved it cannot start the sandbox, which is then kept, not retired,
+ *   or a person's Retry starts a new conversation anyway. That waives only this
+ *   check, and a sandbox whose backup is not proven readable is kept too.
  * Anything else (unsaved work, a live owner, a legacy workspace with no saved
  * version, an access refusal) keeps the strict preserve-and-retry behavior.
  *
@@ -168,6 +218,8 @@ export async function reusableSandboxReplacementPlan(input: {
   providerConfirmedAbsent?: boolean;
   /** The predecessor whose warm owner could not be retired on this sandbox (its replace-before-reuse marker). */
   unretiredOwnerRunId?: string | null;
+  /** Set for a Retry that may give up the conversation: `oldConversationForRetry`, read once for the whole acquisition. */
+  oldConversation?: () => Promise<OldConversation>;
 }): Promise<ReusableSandboxReplacementPlan | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
@@ -201,7 +253,13 @@ export async function reusableSandboxReplacementPlan(input: {
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
-  const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
+  const conversation = await input.oldConversation?.();
+  if (conversation === "readable") return "retire";
+  const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId).catch(error => {
+    // Already answered above. Only a save that is still due can make this Retry wait.
+    if (conversation !== "given_up" || (error instanceof Error && error.name === "AbortError")) throw error;
+    return input.unretiredOwnerRunId ? "unsaved_owner" as const : "unavailable" as const;
+  });
   if (backup === "unsaved_owner") {
     // Fork: a spent export is not a warm close still paying. The result
     // exists but this box could not return it. Never send the next turn
@@ -212,9 +270,16 @@ export async function reusableSandboxReplacementPlan(input: {
     const deadline = warmSaveDeadline(lease);
     const destroyed = hasRemoteTerminationReceipt(lease) &&
       (lease.metadata?.remoteExecutionTermination as { state?: unknown }).state === "destroyed";
+    // A person's Retry that starts a new conversation waits for that save too. After it, the writer's turn must have
+    // ended, but its result need not be committed: the files are safe, and the disk stays.
     return deadline && (input.providerConfirmedAbsent || destroyed || deadline.getTime() <= Date.now()) &&
-      input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
+      input.unretiredOwnerRunId && await (conversation === "given_up" ? nativeTurnEnded : committedNativeOwner)(
+        db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   }
+  // The files are safe and the run starts a new conversation. A sandbox that may hold the only copy of the old one is
+  // kept, never destroyed. A writer that could not be retired there must have ended its turn first.
+  if (conversation === "given_up") return !input.unretiredOwnerRunId || (backup === "unavailable" && input.providerCannotStart === true)
+    || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   if (backup === "unavailable") {
     if (input.providerCannotStart === true) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
@@ -225,7 +290,7 @@ export async function reusableSandboxReplacementPlan(input: {
     return null;
   }
 
-  return "retire";
+  return conversation === "key_closed" ? "keep" : "retire";
 }
 
 async function spentExport(db: Db, lease: EnvironmentLease, owner: string) {

@@ -254,6 +254,15 @@ export class RemoteWorkspaceWriterActiveError extends HttpError {
   }
 }
 
+async function retryRuleAnswer(tx: Transaction, input: { companyId: string; issueId: string; agentId: string; runId: string }, sourceRunId: string) {
+  const { savedRemoteWorkspaceForRetry } = await import("./fresh-workspace-continuation.js");
+  return savedRemoteWorkspaceForRetry(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
+    runId: input.runId, sourceRunId });
+}
+
+const retryWorkspaceChanged = (workspaceId: string) => conflict("The task's saved workspace changed while this Retry was starting. "
+  + "Nothing was changed or left behind. Press Retry again.", { code: "remote_workspace_retry_changed", workspaceId });
+
 export async function reserveRemoteWorkspace(input: {
   db: Db; companyId: string; issueId: string; runId: string; agentId: string; environmentId: string;
   projectId: string | null; projectWorkspaceId: string | null; existingWorkspaceId: string | null;
@@ -261,6 +270,8 @@ export async function reserveRemoteWorkspace(input: {
   mode?: string;
   fresh?: { attemptId: string; previousWorkspaceId: string | null; expectedBindingRevision: number };
   recoverySourceRunIds?: string[];
+  /** What `savedRemoteWorkspaceForRetry` told this Retry before the reservation. It is asked again under the locks held here. */
+  retryRule?: { answer: "stay" | "leave"; sourceRunId: string };
   /** Leave issues.executionWorkspaceId untouched for detached review runs. */
   bindIssueWorkspace?: boolean;
 }) {
@@ -286,6 +297,9 @@ export async function reserveRemoteWorkspace(input: {
     // A deliberate change of workspace clears or replaces the binding before reservation.
     if (input.fresh && bindIssueWorkspace && issue.executionWorkspaceId && issue.executionWorkspaceId !== selected) {
       const previous = await currentWorkspace(tx, input.companyId, issue.executionWorkspaceId);
+      // The task's own save can finish after this Retry was told to start afresh. Then nothing is left behind: it is refused.
+      const rule = input.retryRule ? await retryRuleAnswer(tx, input, input.retryRule.sourceRunId) : null;
+      if (rule && rule.answer !== "leave") throw retryWorkspaceChanged(previous.id);
       const prior = readRemoteWorkspaceAuthority(previous.metadata);
       const recipe = prior && !prior.snapshotId ? initialRecipe(previous) : null;
       if (recipe?.sealedAt && !recipe.publication && recipe.issueId === issue.id) {
@@ -360,6 +374,10 @@ export async function reserveRemoteWorkspace(input: {
       const hold = await readRemoteWorkspaceWriterHold(tx as unknown as Db, { companyId: input.companyId, authority, runId: input.runId });
       if (hold.kind === "held") throw new RemoteWorkspaceWriterActiveError(existing.id, hold.writer);
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
+      if (input.retryRule?.answer === "stay") {
+        const rule = await retryRuleAnswer(tx, input, input.retryRule.sourceRunId);
+        if (rule?.answer !== "stay" || rule.workspace.id !== existing.id) throw retryWorkspaceChanged(existing.id);
+      }
       if (authority.writerRunId === input.runId) return existing;
       const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: authority.epoch + 1, writerRunId: input.runId };
       // A failed checkout can leave the originals as the final save. Transfer

@@ -19,6 +19,8 @@ import { remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace, type ContinuationReadiness } from "../fresh-workspace-continuation.js";
+import { readTaskRetryIntent } from "../task-retry.js";
+import type { RetrySandboxPolicy } from "../reusable-sandbox-resume-replacement.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
 import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
@@ -61,7 +63,7 @@ import { isDeepStrictEqual } from "node:util";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { type ExecutionWorkspace } from "@paperclipai/shared";
-import { environmentLeases, environments as environmentsTable, executionWorkspaces as executionWorkspacesTable, heartbeatRuns, issues,
+import { agentTaskSessions, agentWakeupRequests, environmentLeases, environments as environmentsTable, executionWorkspaces as executionWorkspacesTable, heartbeatRuns, issues,
   projectWorkspaces } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
 import { createHostDuplexObservabilityRecorder } from "../duplex-observability-recorder.js";
@@ -132,6 +134,39 @@ type WorkspaceMetadataInput = Parameters<typeof buildEffectiveRunWorkspaceConfig
 const RETAINED_SANDBOX_GONE = new RegExp(`^${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: stage=environment_(?:acquire|resume) field=(?:lease|lease_status|lease_expired|provider_lease_id)$`);
 
 export class RetryWorkspaceRefused extends Error {}
+
+/**
+ * A person's Retry that starts a new conversation anyway is never refused because of the old one's backup. Nor is one
+ * that is tied to the old conversation after a failed start, once that backup is proven to be unusable: each refusal is
+ * a failed start again, so it would never end. An automatic Retry can be refused. Undefined: this run is no Retry.
+ */
+async function retrySandboxPolicy(db: Db, run: typeof heartbeatRuns.$inferSelect,
+  context: Record<string, unknown>): Promise<RetrySandboxPolicy | undefined> {
+  const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
+  const requestId = text(context.taskRetryRequestId), previousRunId = text(context.previousRunId);
+  const wakeId = requestId ?? run.wakeupRequestId;
+  const [wake] = wakeId ? await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+    eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.id, wakeId))) : [];
+  // The run page's Retry has no task receipt. A run that names one is decided by that receipt alone.
+  const runPage = !requestId && wake?.reason === "retry_failed_run" && wake.source === "on_demand"
+    && run.retryOfRunId !== null && run.retryOfRunId === previousRunId;
+  if (!requestId && !runPage) return undefined;
+  const intent = readTaskRetryIntent(wake?.payload);
+  const person = wake?.requestedByActorType === "user" && (runPage || (wake.runId === run.id && wake.reason === "task_retry"
+    && intent?.generationId === wake.id && !intent.canonicalIntentId && intent.actorId === wake.requestedByActorId
+    && !intent.initiatedBy && !wake.idempotencyKey?.startsWith("task-retry:budget-resume:")));
+  const pin = parseObject(context.preTurnRetrySession);
+  const tied = context.forceFreshSession !== true && context.requireSameSession !== true && pin.personRetry === true
+    && pin.receivingRunId === run.id && !pin.refused && text(pin.sessionId) !== null && text(pin.lastRunId) !== null;
+  const issueId = text(context.issueId);
+  const [saved] = tied ? [{ sessionId: text(pin.sessionId), writerRunId: text(pin.lastRunId) }] : !issueId ? [] : await db
+    .select({ sessionId: sql<string | null>`${agentTaskSessions.sessionParamsJson}->>'sessionId'`, writerRunId: agentTaskSessions.lastRunId })
+    .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
+      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId))).limit(1);
+  return { sourceRunId: previousRunId, tied,
+    saved: saved?.sessionId && saved.writerRunId ? { sessionId: saved.sessionId, writerRunId: saved.writerRunId } : null,
+    mayGiveUpConversation: person && (context.forceFreshSession === true || tied) && !run.nativeSessionId };
+}
 
 /** Prepares the workspace and environment; dispatch and terminal lease release stay with the caller. */
 export interface HeartbeatWorkspacePreparationInput {
@@ -1676,6 +1711,11 @@ async function prepareHeartbeatWorkspaceLocked(
             expectedBindingRevision: remoteFreshBinding!.revision },
           recoverySourceRunIds: [remoteFresh.sourceRunId],
         } : {}),
+        // Only a Retry that was asked before preparation is asked again under the reservation's locks.
+        ...(input.task.freshWorkspace?.mode === "reuse_issue_workspace" && input.task.freshWorkspace.savedRemoteWorkspace
+          ? { retryRule: { answer: "stay" as const, sourceRunId: input.task.freshWorkspace.sourceRunId } }
+          : remoteFresh?.mode === "fresh_isolated_workspace" && context.taskRetryRequestId === remoteFresh.retryIntentId
+            ? { retryRule: { answer: "leave" as const, sourceRunId: remoteFresh.sourceRunId } } : {}),
       }).catch(error => {
         if (!(error instanceof RemoteWorkspaceWriterActiveError)
           || remoteWorkspaceHoldRefusesStart({ kind: "held", writer: error.writer })) throw error;
@@ -2052,9 +2092,11 @@ async function prepareHeartbeatWorkspaceLocked(
       if (workspaceAcquisition && workspaceAcquisition.lease.executionWorkspaceId !== persistedExecutionWorkspace?.id)
         throw new Error("Workspace Launcher lease changed before task admission");
       input.signal?.throwIfAborted();
+      const retry = remoteAuthority ? await retrySandboxPolicy(db, run, context) : undefined;
       const acquisitionRequest = {
         ...environmentAcquisitionInput(persistedExecutionWorkspace, executionWorkspace.projectId, executionWorkspace.additionalWorkspaces),
         deferActivityLog: true,
+        ...(retry ? { retry } : {}),
         ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
           leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
           providerLeaseId: sandboxRecovery.providerLeaseId,
