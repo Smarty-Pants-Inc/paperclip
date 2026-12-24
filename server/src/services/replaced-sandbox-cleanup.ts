@@ -146,6 +146,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
  * verified save of its own session from this sandbox, made after its last turn here and before its session opened the
  * next one. Every lease of the sandbox still has its save's stamp. Without such a save the answer is yes.
  *
+ * The receipt of one conversation can be stored twice, when another server took its run over. That replaces nothing.
+ *
  * A run can have 10,000 events. Its last turn is read from the end by the index on (run, seq). Receipts are looked for
  * only in runs that name another conversation than the run of the session before or after them, or none.
  */
@@ -158,9 +160,11 @@ export async function earlierConversationUnsaved(db: Db, lease: Parameters<typeo
           ${heartbeatRuns.startedAt} as started_at from ${environmentLeases}
         join ${heartbeatRuns} on ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId} and ${heartbeatRuns.companyId} = ${environmentLeases.companyId}
         where ${here} and ${heartbeatRuns.nativeSessionId} is not null) run window runs as (partition by session order by started_at, run_id)),
-    opened as (select held.run_id, held.session, receipt.seq, receipt.created_at from held cross join lateral (
-      select event.seq, event.created_at from ${heartbeatRunEvents} event where event.run_id = held.run_id
+    receipts as (select held.run_id, held.session, receipt.*, lag(receipt.talk) over (partition by held.session order by receipt.created_at, receipt.seq) as earlier
+      from held cross join lateral (select event.seq, event.created_at, coalesce(event.payload#>>'{prpEvent,payload,driverSessionId}',
+        event.payload#>>'{prpEvent,payload,providerSessionId}') as talk from ${heartbeatRunEvents} event where event.run_id = held.run_id
         and event.event_type = 'session.started' and event.source_event_id is not null order by event.seq limit 100) receipt where held.changes),
+    opened as (select * from receipts where talk is null or talk is distinct from earlier),
     ended as (select held.session, turn.created_at, (select min(opened.created_at) from opened
         where opened.session = held.session and opened.created_at > turn.created_at) as replaced
       from held cross join lateral (select 9223372036854775807 as before union all select seq from opened where opened.run_id = held.run_id) part
