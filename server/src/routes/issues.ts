@@ -24490,7 +24490,7 @@ export function issueRoutes(
       });
 
       // Fork: before the file is there, so that no turn reads it as the person's own (message-credential.ts).
-      if (parsedMeta.data.issueCommentId) await beforeChatChange(db, req.actor, issue);
+      if (parsedMeta.data.issueCommentId || issue.conversationUserId) await beforeChatChange(db, req.actor, issue);
       let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
       try {
         attachment = await svc.createAttachment({
@@ -24682,8 +24682,8 @@ export function issueRoutes(
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 
-    // Fork: a file taken from a message changes it too (message-credential.ts).
-    if (attachment.issueCommentId) await beforeChatChange(db, req.actor, issue);
+    // Fork: a file taken from a message, or from the chat, changes what a turn reads there too (message-credential.ts).
+    if (attachment.issueCommentId || issue.conversationUserId) await beforeChatChange(db, req.actor, issue);
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
     const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });

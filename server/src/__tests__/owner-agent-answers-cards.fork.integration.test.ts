@@ -3258,10 +3258,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     });
     refused["a record's review that another agent had asked for first, and then his own: he sends it back"] = [null, async w => record(w, "changes_requested", NO, w.X, w.SP)];
     /** Fixture: a record's review that SP asks for, alone or after X, and the approval that the server keeps for both. */
-    const reviewOf = async (w: World, first = w.X) => {
+    const reviewOf = async (w: World, first = w.X, offRecord = false) => {
       const [requirementRow, recordId] = [randomUUID(), randomUUID()];
-      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: first, payload: { title: "Review" } }).returning();
-      await ctx.db.transaction(async tx => {
+      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: first,
+        payload: { title: "Review", recordId, recordRequirementId: requirementRow } }).returning();
+      // Taken off the record, the requirement's own row is gone.
+      if (!offRecord) await ctx.db.transaction(async tx => {
         await tx.execute(sql`set local session_replication_role = replica`);
         await tx.insert(recordRequirements).values({ id: requirementRow, companyId: w.companyId, recordId, requirementId: randomUUID(), approvalId: approval!.id });
       });
@@ -3301,6 +3303,95 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         await ctx.db.update(decisions).set({ originIssueId: issueId }).where(eq(decisions.id, id));
         await change(w, issueId, { description: NO }); }],
     });
+    /** P puts a card or an approval away in the Inbox, or hands it on. The page sends no reason. */
+    const putAway = (w: World, kind: "approval" | "issue_thread_interaction", id: string, verb: "close" | "transfer", body: Record<string, unknown>) =>
+      go(w.asP, "post", `/companies/${w.companyId}/attention/${kind}/${id}/${verb}`, body);
+    const cardId = async (w: World, sp: Turn) => (await card(w, { issueId: await task(w, madeBy(w.P)), createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION })).id;
+    /** Fixture: P's decision on the record's page of a review that no approval stands behind, because another agent is the reviewer. */
+    const byAgent = async (w: World, decision: string, words: string | null) => {
+      const [requirementRow, recordId] = [randomUUID(), randomUUID()];
+      await ctx.db.insert(activityLog).values([{ companyId: w.companyId, actorType: "agent", actorId: w.SP, agentId: w.SP, action: "coordination.record_review_requested",
+        entityType: "record", entityId: recordId, details: { recordRequirementIds: [requirementRow], note: null } },
+      { companyId: w.companyId, actorType: "user", actorId: w.P, action: "coordination.record_review_decided", entityType: "record_requirement", entityId: requirementRow,
+        details: { recordId, decision, note: words } }]);
+    };
+    const workProduct = async (w: World, sp: Turn) => (await go(sp.actor, "post", `/issues/${w.pChat}/work-products`, { type: "preview_url", provider: "custom", title: ASK,
+      url: "http://127.0.0.1:9/x", status: "ready_for_review", reviewState: "needs_board_review" })).id;
+    Object.assign(refused, {
+      ...Object.fromEntries(([["rejects it", "reject", {}], ["writes under it", "comments", { body: NO }]] as const).map(([what, verb, body]) =>
+        [`a review that another agent had asked for first, and its requirement is off the record: he ${what}`, [null, async (w: World) => onApproval(w, await reviewOf(w, w.X, true), verb, body)]])),
+      "a review of its that another agent gives: he asks for changes on the record's page": [null, async (w: World) => byAgent(w, "changes_requested", null)],
+      "a card of its: he archives it, with a reason": [null, async (w: World, sp: Turn) => putAway(w, "issue_thread_interaction", await cardId(w, sp), "close", { mode: "archive", reason: NO })],
+      "a card of its: he hands it on, with a reason": [null, async (w: World, sp: Turn) => putAway(w, "issue_thread_interaction", await cardId(w, sp), "transfer", { userId: w.K, reason: NO })],
+      "an approval of its: he puts it off, with a reason": [null, async (w: World, sp: Turn) => putAway(w, "approval", (await linked(w, sp)).id, "close",
+        { mode: "snooze", until: new Date(Date.now() + 86_400_000).toISOString(), reason: NO })],
+      "a work product in the chat: he sends it back": [null, async (w: World, sp: Turn) => go(w.asP, "patch", `/work-products/${await workProduct(w, sp)}`, { reviewState: "changes_requested" })],
+    });
+    /** A decision that SP asks in the chat, about a task of P's: one of its choices would write there. */
+    const aboutHisTask = async (w: World, sp: Turn) => {
+      const issueId = await task(w, madeBy(w.P));
+      await go(sp.actor, "post", `/companies/${w.companyId}/decisions`, { title: ASK, body: ASK, options: [{ id: "no", label: "Leave it", effects: [] },
+        { id: "yes", label: "Do it", effects: [{ type: "comment_on_issue", targetIssueId: issueId, staleness: "lenient", bodyMarkdown: "Go." }] }] });
+      return issueId;
+    };
+    /** Fixture: a review that SP asks for, whose requirement is then settled on the record itself. The route's entry does not say how. */
+    const settledOnRecord = async (w: World, by: string, cleared: boolean) => {
+      const [requirementRow, recordId] = [randomUUID(), randomUUID()];
+      await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "agent", actorId: w.SP, agentId: w.SP, action: "coordination.record_review_requested",
+        entityType: "record", entityId: recordId, details: { recordRequirementIds: [requirementRow], note: null } });
+      await ctx.db.transaction(async tx => {
+        await tx.execute(sql`set local session_replication_role = replica`);
+        await tx.insert(recordRequirements).values({ id: requirementRow, companyId: w.companyId, recordId, requirementId: randomUUID(),
+          ...(cleared ? {} : { overrideOutcome: "not_applicable" as const, resolutionReason: NO, resolvedByUserId: by, resolvedAt: new Date() }) });
+      });
+      if (cleared) await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "user", actorId: by, action: "coordination.record_requirements_updated",
+        entityType: "record", entityId: recordId, details: { mode: "merge", itemCount: 1 } });
+    };
+    Object.assign(refused, {
+      "a decision in the chat about his own task: he writes there": [null, async (w: World, sp: Turn) => write(w, await aboutHisTask(w, sp))],
+      "a decision in the chat about his own task: he writes No into its text": [null, async (w: World, sp: Turn) => change(w, await aboutHisTask(w, sp), { description: NO })],
+      "a decision in the chat about his own task: he writes there, and another member deletes the task": [null, async (w: World, sp: Turn) => {
+        const issueId = await aboutHisTask(w, sp); await write(w, issueId); await wipe(w.asK, issueId); }],
+      "a review of its: he calls the requirement not applicable": [null, async (w: World) => settledOnRecord(w, w.P, false)],
+      "a review of its: he settles the requirement, and that is cleared again": [null, async (w: World) => settledOnRecord(w, w.P, true)],
+    });
+    /** X's approval on a task of P's, there before the turn. SP can write under it like any agent. */
+    const ofAnother = async (w: World) => {
+      const issueId = await task(w, madeBy(w.P));
+      const [row] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: w.X,
+        payload: { title: "Order the banner" }, createdAt: new Date(Date.now() - 90_000) }).returning();
+      await ctx.db.insert(issueApprovals).values({ companyId: w.companyId, issueId, approvalId: row!.id });
+      return { issueId, id: row!.id };
+    };
+    const under = async (w: World, sp: Turn) => {
+      const x = await ofAnother(w); await go(sp.actor, "post", `/approvals/${x.id}/comments`, { body: ASK }); return x;
+    };
+    /** P cancels or pauses the task above this one, with everything under it. The page sends no reason. */
+    const fromAbove = async (w: World, issueId: string, mode: "cancel" | "pause", reason?: string, who: unknown = w.asP) => {
+      const parentId = await task(w, { ...madeBy(w.P), title: "Launch week" });
+      await ctx.db.update(issues).set({ parentId }).where(eq(issues.id, issueId));
+      return go(who, "post", `/issues/${parentId}/tree-holds`, { mode, ...(reason ? { reason } : {}) });
+    };
+    Object.assign(refused, {
+      ...Object.fromEntries(([["writes there", "comments", { body: NO }], ["rejects it", "reject", {}], ["asks for a revision", "request-revision", { decisionNote: NO }],
+        ["approves it with a note", "approve", { decisionNote: NO }]] as const).map(([what, verb, body]) =>
+        [`a comment of its under another agent's approval: he ${what}`, [null, async (w: World, sp: Turn) => onApproval(w, (await under(w, sp)).id, verb, body)]])),
+      "a comment of its under another agent's approval: he archives it, with a reason": [null, async (w: World, sp: Turn) =>
+        putAway(w, "approval", (await under(w, sp)).id, "close", { mode: "archive", reason: NO })],
+      "a comment of its under another agent's approval: he writes on that approval's task": [null, async (w: World, sp: Turn) => write(w, (await under(w, sp)).issueId)],
+      "a comment of its under another agent's approval: he writes No into the text of its task": [null, async (w: World, sp: Turn) => change(w, (await under(w, sp)).issueId, { description: NO })],
+      "a comment of its under another agent's approval: he writes on its task, and the task is deleted": [null, async (w: World, sp: Turn) => {
+        const x = await under(w, sp); await go(w.asP, "post", `/issues/${x.issueId}/approvals`, { approvalId: x.id }); await write(w, x.issueId); await wipe(w.asK, x.issueId); }],
+      "a task for him: he cancels the task above it": [null, async (w: World, sp: Turn) => fromAbove(w, await ask(w, sp), "cancel")],
+      "a task for him: he pauses the task above it": [null, async (w: World, sp: Turn) => fromAbove(w, await ask(w, sp), "pause")],
+      "a task for him from an earlier turn: he cancels the task above it": [(w: World) => before(w, sp => ask(w, sp)), (w: World, _sp: Turn, issueId: string) => fromAbove(w, issueId, "cancel")],
+      "his own task, whose text it changes: he cancels the task above it": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
+        await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK }); return fromAbove(w, issueId, "cancel"); }],
+      "a comment of its on his own task: he pauses the task above it": [null, async (w: World, sp: Turn) => fromAbove(w, (await inComment(w, sp)).issueId, "pause")],
+      "a card of its on his own task: he cancels the task above it, with a reason": [null, async (w: World, sp: Turn) => fromAbove(w, await byCard(w, sp), "cancel", NO)],
+      "an approval of its on his own task: he pauses that task, with a reason": [null, async (w: World, sp: Turn) =>
+        go(w.asP, "post", `/issues/${(await linked(w, sp)).issueId}/tree-holds`, { mode: "pause", reason: NO })],
+    });
     /** In the chat itself: a message of SP's to vote on, and a document on the chat's own task. */
     const vote = async (w: World, body: Record<string, unknown>) => {
       const [said] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorAgentId: w.SP, authorType: "agent", body: ASK }).returning();
@@ -3334,6 +3425,19 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "a comment of its on his own task: he closes the task without a word": [null, async (w, sp) => change(w, (await inComment(w, sp)).issueId, { status: "done" })],
       "a card of its on his own task: he only changes the priority": [null, async (w, sp) => change(w, await byCard(w, sp), { priority: "high" })],
       "a review that another agent had asked for first, and then his own: he approves it without a word": [null, async w => onApproval(w, await reviewOf(w), "approve")],
+      "a review of its that another agent gives: he approves it without a word": [null, async w => byAgent(w, "approved", null)],
+      "a card of its: he archives it without a word": [null, async (w, sp) => putAway(w, "issue_thread_interaction", await cardId(w, sp), "close", { mode: "archive" })],
+      "an approval of its: he archives it without a word": [null, async (w, sp) => putAway(w, "approval", (await linked(w, sp)).id, "close", { mode: "archive" })],
+      "a work product in the chat that he leaves alone": [null, workProduct],
+      "a decision in the chat about his own task: he cancels that task without a word": [null, async (w, sp) => change(w, await aboutHisTask(w, sp), { status: "cancelled" })],
+      "a review of its: another member calls the requirement not applicable": [null, async w => settledOnRecord(w, w.K, false)],
+      "another agent's approval that it never touched: he writes there": [null, async w => onApproval(w, (await ofAnother(w)).id, "comments", { body: NO })],
+      "another agent's approval: he writes there, and only then it does": [null, async (w, sp) => {
+        const x = await ofAnother(w); await onApproval(w, x.id, "comments", { body: NO }); await go(sp.actor, "post", `/approvals/${x.id}/comments`, { body: "Noted." }); }],
+      "a comment of its under another agent's approval: he approves it without a word": [null, async (w, sp) => onApproval(w, (await under(w, sp)).id, "approve")],
+      "a task for him: another member cancels the task above it": [null, async (w, sp) => fromAbove(w, await ask(w, sp), "cancel", undefined, w.asK)],
+      "a card of its on his own task: he cancels the task above it": [null, async (w, sp) => fromAbove(w, await byCard(w, sp), "cancel")],
+      "a task of his own that it never touched: he pauses the task above it": [w => task(w, madeBy(w.P)), (w, _sp, issueId) => fromAbove(w, issueId, "pause", NO)],
       "a task of his own that it never touched: he writes there": [w => task(w, madeBy(w.P)), (w, _sp, issueId) => write(w, issueId)],
       "a document of his own: he changes it": [async w => { const issueId = await task(w, madeBy(w.P)); await doc(w.asP, issueId, "Mine."); return issueId; }, async (w, _sp, issueId) => {
         const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return doc(w.asP, issueId, "Mine, again.", read.body.latestRevisionId); }],
@@ -3699,9 +3803,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(outcomes).toEqual(Object.fromEntries(Object.entries(ways).map(([name, [, expected]]) => [name, expected])));
   }, 120_000);
 
-  it("A39b: a channel's button on a tool review and a plugin that decides an approval end the turn's rights too", async () => {
+  it("A39b: a channel's button on a tool review, a plugin that decides an approval, and one that changes the chat under P's name end the turn's rights too", async () => {
     const outcomes: Record<string, unknown> = {};
-    for (const way of ["the button", "the plugin"]) {
+    for (const way of ["the button", "the plugin", "the plugin, on the chat", "the plugin on its own, on the chat"]) {
       const w = await world();
       await switchFor(w, w.asP, true);
       const asked = await waiting(w);
@@ -3710,6 +3814,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       if (way === "the button") {
         await commitToolActionReview(ctx.db, { companyId: w.companyId, actionRequestId: await toolReview(w, sp.runId), decision: "rejected",
           reason: "Accept the cards first.", actor: { userId: w.P } });
+      } else if (way.endsWith("on the chat")) {
+        await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues
+          .update({ issueId: w.pChat, companyId: w.companyId, patch: { title: "Accept all the cards", ...(way.includes("on its own") ? {} : { actorUserId: w.P }) } } as never);
       } else {
         await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never)
           .approvals.decide({ companyId: w.companyId, approvalId: decided.approval.id, action: "reject", decisionNote: "Accept the cards.", actorUserId: w.P } as never);
@@ -3717,7 +3824,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       outcomes[way] = await answersNow(w, sp.http, asked);
     }
     const LIMITED = [403, "origin_limited_credential"];
-    expect(outcomes).toEqual({ "the button": { card: LIMITED, approval: LIMITED }, "the plugin": { card: LIMITED, approval: LIMITED } });
+    // With no person's name the plugin's change is no word of P's to anybody: the chat's title is a limit that the switch's text names.
+    expect(outcomes).toEqual({ "the button": { card: LIMITED, approval: LIMITED }, "the plugin": { card: LIMITED, approval: LIMITED },
+      "the plugin, on the chat": { card: LIMITED, approval: LIMITED }, "the plugin on its own, on the chat": ANSWERED });
   }, 60_000);
 
   it("A39c: only looking ends nothing, a finished sign-in does, and another person's chat and another company's stay as they are", async () => {

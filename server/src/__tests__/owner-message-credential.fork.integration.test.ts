@@ -357,6 +357,9 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       ok(request(board).patch(chatPath(w, `/queued-comments/${id}`)).send({ body, ...await queueOf(w, board) }));
     const addFile = (w: World, board: express.Express, id: string) => ok(request(board).post(`/api/companies/${w.companyId}/issues/${w.chat}/attachments`)
       .field("issueCommentId", id).attach("file", Buffer.from(WORDS), { filename: "answer.txt", contentType: "text/plain" }));
+    /** A file of the chat itself, which hangs on no message. */
+    const addToChat = (w: World, board: express.Express) => ok(request(board).post(`/api/companies/${w.companyId}/issues/${w.chat}/attachments`)
+      .attach("file", Buffer.from(WORDS), { filename: "answer.txt", contentType: "text/plain" }));
     const discard = async (w: World, board: express.Express, id: string) =>
       ok(request(board).delete(chatPath(w, `/queued-comments/${id}`)).send(await queueOf(w, board)));
     const notHis = { ...LIMITED, inbox: 403 };
@@ -370,6 +373,10 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       "support adds a file to the first": [(w, _own, support, first) => addFile(w, support, first), [notHis, notHis]],
       "support takes P's file from the first": [async (w, own, support, first) => {
         const file = await addFile(w, own, first); await ok(request(support).delete(`/api/attachments/${file.id}`)); }, [notHis, notHis]],
+      "P adds a file to the chat itself": [(w, own) => addToChat(w, own), [WROTE_AGAIN, answered]],
+      "support adds a file to the chat itself": [(w, _own, support) => addToChat(w, support), [notHis, notHis]],
+      "support takes P's file from the chat itself": [async (w, own, support) => {
+        const file = await addToChat(w, own); await ok(request(support).delete(`/api/attachments/${file.id}`)); }, [notHis, notHis]],
       "support discards the second": [(w, _own, support, _first, second) => discard(w, support, second), [notHis]],
       "support deletes the second as a comment": [(w, _own, support, _first, second) =>
         ok(request(support).delete(chatPath(w, `/comments/${second}`))), [notHis]],
@@ -405,7 +412,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       await anew.end();
     }
     expect(outcomes).toEqual(Object.fromEntries(Object.entries(steps).map(([name, [, expected]]) => [name, expected])));
-  }, 240_000);
+  }, 300_000);
 
   it("a running turn whose newer 'stop' is taken back answers again only when the person took it back", async () => {
     const outcomes: Record<string, unknown> = {};
