@@ -497,6 +497,7 @@ import {
 } from "./native-runtime/native-runner-ownership.js";
 import { NativeStartupCleanupPendingError, requestNativeStartupCleanup, verifyNativeStartupCleanup, readNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { settleUnstartedNativeSessionResume } from "./native-runtime/native-failed-run-owner-release.js";
+import { leaveUnsavedConversation } from "./native-runtime/unsaved-last-turn.fork.js";
 import {
   emitAgentTaskRun,
   emitAgentTaskRunById,
@@ -3767,6 +3768,7 @@ export function heartbeatService(
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
       }));
+      await leaveUnsavedConversation(db, run, context);
       const prepareSession = async () => {
         const prepared = await prepareSessionOnce();
         // Fork: only here a changed setting shows that a new conversation begins. It begins on the agent's own model: prepare the same wake again.
@@ -3886,7 +3888,8 @@ export function heartbeatService(
       // Fork: re-prepare only after acquisition proved the bounded handoff
       // or a stopped opening has neither its box nor its writer's copy.
       const acquired = preparedWorkspace.activeEnvironmentLease?.lease;
-      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
+      if (await leaveUnsavedConversation(db, run, context)) preparedSession = await prepareSession();
+      else if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
         const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
           // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
