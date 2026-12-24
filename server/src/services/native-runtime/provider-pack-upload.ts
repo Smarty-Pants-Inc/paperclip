@@ -29,6 +29,8 @@ export async function uploadVerifiedProviderPack(input: {
   trace?: NativeRunTrace;
   /** Fork: how long the delete of the old pack may take in this sandbox, and how long the unpacking of the new one. */
   replacementLimitMs?: number;
+  /** Fork: how long the look for tar and zstd between the two may take. */
+  probeLimitMs?: number;
   verifyDirectory: (root: string) => void | Promise<void>;
   stageDirectory: (root: string) => Promise<void>;
   /** True when `targetPath` already holds a verified core pack for `expectedDigest` and can be supplemented in place. */
@@ -107,7 +109,7 @@ export async function uploadVerifiedProviderPack(input: {
     if (archive && input.runner.syncIn && await stageProviderPackArchive({
       archive, runner: input.runner, targetPath: input.targetPath,
       reuseRoots: input.reuseRoots, trace: input.trace,
-      provider: input.provider, manifest: input.manifest, replacementLimitMs: input.replacementLimitMs,
+      provider: input.provider, manifest: input.manifest, replacementLimitMs: input.replacementLimitMs, probeLimitMs: input.probeLimitMs,
     })) return;
     if (source.archiveOnly) throw Error("runner_remote_provider_archive_transport_unavailable");
     if (archive && input.runner.syncIn) await verifyDirectory();

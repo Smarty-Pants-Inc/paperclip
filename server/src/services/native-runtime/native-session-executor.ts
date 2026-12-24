@@ -240,7 +240,7 @@ import {
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
-import { isKeptSandbox, packCheckLimitMs, packReplacementLimitMs, savedConversationReadLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
+import { besideNewPackLimitMs, isKeptSandbox, packCheckLimitMs, packReplacementLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -21791,6 +21791,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         reuseRoots: preinstalledProviderPackRoots,
         trace: input.trace,
         replacementLimitMs: packReplacementLimitMs(remoteTarget), // Fork
+        probeLimitMs: besideNewPackLimitMs(isKeptSandbox(remoteTarget)), // Fork
         verifyDirectory: async (sourceRoot) => { await verifyRemoteProviderPackManifest(sourceRoot); },
         stageDirectory: (sourceRoot) => stageRemoteRunnerDirectory({
           target: remoteTarget,
@@ -22256,6 +22257,8 @@ export async function readRemoteRunnerState(input: {
   stateDirectory: string;
   recoveryDeadline?: number;
   stall?: RemoteRunnerPluginStall;
+  /** Fork: how long the read may take. */
+  limitMs?: number;
 }): Promise<Record<string, unknown>> {
   const statePath = posix.join(input.stateDirectory, "runner-state.json");
   const escapedPath = statePath.replaceAll("'", "'\\''");
@@ -22263,7 +22266,7 @@ export async function readRemoteRunnerState(input: {
     command: "sh",
     args: ["-c", `test -f '${escapedPath}' && base64 < '${escapedPath}'`],
     bypassSession: true,
-    timeoutMs: 10_000,
+    timeoutMs: input.limitMs ?? 10_000,
   };
   const result = input.recoveryDeadline === undefined
     ? await input.runner.execute(request)
@@ -22449,6 +22452,8 @@ export async function archiveRemoteRunnerAuthorityState(input: {
   archiveKey: string;
   priorIdentity?: DurableRecoveryIdentity;
   current?: { db: Db; execution: NativeExecutionInput };
+  /** Fork: how long the move may take. */
+  limitMs?: number;
 }): Promise<Record<string, unknown>> {
   if (!/^[0-9a-f]{24}$/.test(input.archiveKey)) {
     throw new Error("runner_remote_authority_archive_invalid");
@@ -22477,7 +22482,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       archivedStatePath,
     ],
     bypassSession: true,
-    timeoutMs: 10_000,
+    timeoutMs: input.limitMs ?? 10_000,
   });
   if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
     const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
@@ -25609,7 +25614,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // A lease created for this run holds no runtime bundle until its first
   // launch stages one, so that launch skips the on-box presence probe.
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
-  // Fork: this preparation put a new pack into a kept sandbox, so its disk is busy.
+  // Fork: this start put a new pack into a kept sandbox, so its disk is busy. It ends with the launch of the Runner.
   let newPackInKeptSandbox = false;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
@@ -25974,7 +25979,7 @@ async function createRunnerdBackendWithinSessionClaim(
           : `base64 < '${escapedRunnerState}'`),
       ],
       bypassSession: true,
-      timeoutMs: savedConversationReadLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
+      timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
     });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {
@@ -27636,6 +27641,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
+            limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
@@ -27692,7 +27698,7 @@ async function createRunnerdBackendWithinSessionClaim(
           onSpawn: input.onSpawn,
           onLog: input.onLog,
           trace: input.trace,
-          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; resolveRemoteRunnerProcessSpawned?.(); },
+          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; newPackInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
         })
       : undefined;
   const runnerExecution: NativeExecutionInput = remoteTarget
@@ -28398,6 +28404,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     readRemoteRunnerState({
                       runner: remoteCommandRunner,
                       stateDirectory: remoteStateDirectory,
+                      limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
                     })
                 : undefined,
             prepareExternalRunnerState,
