@@ -235,6 +235,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
+  return storage.snapshot;
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
