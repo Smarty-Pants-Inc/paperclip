@@ -435,15 +435,9 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           )).limit(1);
         if (newer) {
           const existing = await stageResponse(db, source);
-          // The newer request owns the comment and this one is settled already.
-          // Without a write here the sweep would take it up again for ever.
-          if (revisitedBy) {
-            await lease.commit(tx => parkRevisit(tx, existing, revisitedBy!));
-            return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
-          }
           // Before the sweep, a retry can still own the visible pause even if
-          // its POST receipt was lost. Recover it without publishing again.
-          const visible = requestPaused ? await findResponseComment(source, await repositoryApi()) : null;
+          // its POST receipt was lost. A settled request no longer owns it.
+          const visible = !revisitedBy && requestPaused ? await findResponseComment(source, await repositoryApi()) : null;
           if (visible && isRequestPause(source, visible)) {
             const receipt = { id: String(visible.id), url: visible.html_url };
             await assertCurrent();
@@ -456,7 +450,9 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
             return receipt;
           }
           await lease.commit(async tx => {
-            await tx.update(chatActions).set({
+            // A settled request needs no new notice, but its eyes receipt may still be there.
+            if (revisitedBy) await parkRevisit(tx, existing, revisitedBy);
+            else await tx.update(chatActions).set({
               status: "processed",
               result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
               updatedAt: new Date(),
@@ -474,8 +470,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
         const existing = await stageResponse(db, source);
         await lease.commit(async tx => {
-          if (revisitedBy) { await parkRevisit(tx, existing, revisitedBy); return; }
-          await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
+          if (revisitedBy) await parkRevisit(tx, existing, revisitedBy);
+          else await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
             result: closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
           }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
           await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
