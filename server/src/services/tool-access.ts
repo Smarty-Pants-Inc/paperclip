@@ -30,7 +30,7 @@ import {
   loadVisibleCompanyConnectionRows,
   type ToolConnectionPermissionsView,
 } from "./tool-access/connections/permissions-view.js";
-import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
+import { healthFailureHttpStatus, isCallerAuthorizationFailure, isOAuthEndpointRejection, sanitizeHttpFailure, unreachableServerRemediation } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
@@ -77,7 +77,7 @@ import { createToolProfileResolver } from "./tool-access/profiles/resolution.js"
 import { toProfile, toProfileEntry, toProfileBinding } from "./tool-access/profiles/projection.js";
 import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
 export { lockToolConnectionRuntimeInputs } from "./tool-access/assignment-locks.js";
-import type { ActorInfo } from "./tool-access/types.js";
+import type { ActorInfo, ToolAccessMutationDb } from "./tool-access/types.js";
 import { normalizeKey, connectionUid } from "./tool-access/identifiers.js";
 import { createOAuthEndpointPolicy } from "./tool-access/oauth/endpoint-policy.js";
 import { createOAuthDiscovery } from "./tool-access/oauth/discovery.js";
@@ -98,6 +98,7 @@ import { loadGitHubTokenRepositories, mapWithConcurrency } from "./tool-access/g
 export { loadGitHubGrantMetadata, loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
 
 import { stableHash } from "./tool-catalog-hash.js";
+import { retainMcpConnectionFailure } from "./mcp-connection-failure.js";
 
 import { NATIVE_PROVIDER_SLUGS, nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import { connectorToolPolicy } from "./connectors/tool-policy.js";
@@ -127,7 +128,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, companySecrets, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { AppDefinition, ConnectionGrantKind, CreateToolApplication, CreateToolConnection, ConnectToolApp, ConnectToolAppResult, CreateToolStdioCommandTemplate, FinishToolApp, FinishToolAppResult, CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, DeploymentExposure, DeploymentMode, ImportMcpJson, McpConnectionCredentialRef, McpJsonImportPreview, ToolApplication, ToolCatalogEntry, ToolCatalogRefreshResult, ToolConnection, ToolConnectionInstall, ToolConnectionHealthCheckResult, ToolConnectionAuthKind, ToolConnectionCredentialPolicy, ToolConnectionCredentialSource, ToolConnectionTransport, ToolAppMetadataPreflightResult, ToolExampleInstallResult, ToolExampleSmokeCheck, ToolExampleSmokeResult, ToolExampleSummary, ToolProfileBinding, ToolProfileEntry, ToolPolicyDecision, ToolStdioCommandTemplate, UpdateToolApplication, UpdateToolConnection, VercelConnectCredentialReference } from "@paperclipai/shared";
 import { connectionSourceSlug, isGoogleWorkspaceUnifiedSlug, isPluginAppSlug, parsePluginAppSlug, getAppDefinitionForUrl, getAvailableConnectionMethods, getConnectableAppDefinition, recommendedDefaultsForApp, type ConnectionMethodDef } from "@paperclipai/shared";
 import {
@@ -156,6 +157,8 @@ import {
 } from "./remote-url-credentials.js";
 import { secretService } from "./secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
+import { findSecretConsumers } from "./connection-secret-consumers.js";
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -2844,6 +2847,46 @@ export function toolAccessService(
       retainedMethodKey === method?.key &&
       (!remoteMcpConnector || (baseConfig.url === retainedConfig.url && genericAuthKind === retainedConnection.authKind)),
     );
+    // The same app, address, kind of sign-in and owner, with a new value for each stored key: only the key changes. It becomes the next
+    // version of the stored one. A dedicated agent's key is set up anew below, because a new setup may choose another agent. So is a
+    // connection with a secret address: a new address is not tried by asking at the stored one. And so is an app that is paused, or
+    // that somebody is still setting up: that setup may yet take back what it has stored.
+    const inUse = requestedResumeConnection?.status === "active" && requestedResumeConnection.enabled;
+    const storedKeyPaths = (requestedResumeConnection?.credentialRefs ?? []).map(credentialRefConfigPath);
+    const suppliedKeyPaths = Object.keys(credentialValues).filter((path) => credentialValues[path]!.trim());
+    if (
+      input.canKeepSavedAccess && requestedResumeConnection && inUse && !galleryEntry && !remoteUrlCredential?.secretUrl &&
+      requestedResumeConnection.credentialSource === "paperclip_vault" &&
+      requestedResumeConnection.authKind === "api_key" && genericAuthKind === "api_key" &&
+      requestedGrantKind !== "agent" && previousGrantKind === requestedGrantKind &&
+      baseConfig.url === retainedConfig.url &&
+      requestedResumeConnection.credentialRefs.every((ref) => ref.placement === "header") &&
+      storedKeyPaths.length > 0 && storedKeyPaths.length === suppliedKeyPaths.length &&
+      storedKeyPaths.every((path) => suppliedKeyPaths.includes(path))
+    ) {
+      const connection = requestedResumeConnection;
+      // Access taken away before this setup began is given back by it. Access taken away while the app is asked is the newer decision.
+      const accessBefore = await accessOf(db, connection);
+      const keepsSavedAccess = Boolean(await savedAccessProfile(connection));
+      await assertAppAcceptsCredentials(connection, credentialValues, actor);
+      const updated = await replaceStoredCredentials(connection, companyId, { credentialValues }, actor, {
+        agentInstructions: input.agentInstructions, setup: { accessBefore },
+      });
+      forgetMcpHttpSessions(updated.id);
+      emitConnectionUpdated(updated, connection, "gallery");
+      await checkConnectionHealth(updated.id, actor);
+      const refresh = await refreshCatalog(updated.id, actor, {
+        enableAllByDefault: true,
+        // Access that was removed while the app was asked is not made anew.
+        skipDefaultProfileSync: keepsSavedAccess && !await savedAccessProfile(connection),
+      });
+      const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, connection.applicationId));
+      return {
+        connectionId: updated.id, application: toApplication(application), connection: refresh.connection, catalog: refresh.catalog,
+        actions: groupedActions(refresh.catalog), suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] },
+        ...(keepsSavedAccess ? { keepsSavedAccess: true } : {}),
+      };
+    }
     // A dedicated agent's API key lives on its grant, not on the connection.
     const [retainedAgentGrant] = canRetainCredentialMaterial && createsAgentGrantAtConnect && retainedConnection && dedicatedAgentId
       ? await db
@@ -3804,6 +3847,10 @@ export function toolAccessService(
     }
   }
 
+  const savedAccessProfile = async (connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) =>
+    (await db.select().from(toolProfiles)
+      .where(and(eq(toolProfiles.companyId, connection.companyId), eq(toolProfiles.profileKey, `app:${connection.id}`))).limit(1))[0];
+
   async function finishGalleryAppConnection(
     companyId: string,
     connectionId: string,
@@ -3815,6 +3862,19 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
+    const savedAccess = async (saved: typeof toolProfiles.$inferSelect, current: typeof toolConnections.$inferSelect) => {
+      const details = await profileDetails(saved.id, companyId);
+      const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
+      return { connection: toConnection(current), profile: toProfile(saved), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+    };
+    // Fork: the setup has only changed the key of an app in use. What is saved about the app stays, also what was saved meanwhile.
+    if (input.keepSavedAccess) {
+      const saved = await savedAccessProfile(connection);
+      if (saved) return savedAccess(saved, connection);
+      throw conflict("The new key is in use. This app's saved permissions were removed meanwhile, so none were set. Choose them on its Permissions page.", {
+        code: "connection_access_removed", connectionId: connection.id,
+      });
+    }
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
       && connection.transport === "mcp_remote"
@@ -3844,9 +3904,7 @@ export function toolAccessService(
           await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
           return row;
         });
-        const details = await profileDetails(profile.id, companyId);
-        const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
-        return { connection: toConnection(updated), profile: toProfile(profile), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+        return savedAccess(profile, updated!);
       }
     }
     const enabledIds = [
@@ -4274,6 +4332,57 @@ export function toolAccessService(
   }
 
   /**
+   * Ask an app with new values for its stored credentials before they are stored. Nothing is locked while it answers, however long that
+   * takes, and nothing is written: agents go on with the stored values, and the connection's health stays theirs.
+   */
+  async function assertAppAcceptsCredentials(
+    connection: typeof toolConnections.$inferSelect,
+    credentialValues: Record<string, string>,
+    actor?: ActorInfo,
+  ): Promise<void> {
+    await assertCredentialDestination(db, connection);
+    const headers: Record<string, string> = { ...projectedConnectionHeaders(connection) };
+    for (const ref of connection.credentialRefs) {
+      const value = credentialValues[credentialRefConfigPath(ref)]?.trim();
+      if (ref.placement === "header" && ref.key && value) headers[ref.key] = `${ref.prefix ?? ""}${value}`;
+    }
+    try {
+      await catalogDiscovery.remoteTools(connection, headers, actor, undefined, [], { live: true, trial: true });
+    } catch (error) {
+      if (isCallerAuthorizationFailure(error, actor)) throw error;
+      const answered = error instanceof HttpError ? asRecord(error.details).status : undefined;
+      if (answered === 401 || answered === 403) {
+        throw retainMcpConnectionFailure(error, unprocessable("The app didn't accept the new key, so nothing was changed. The old key stays in use.", {
+          code: "connection_key_not_accepted", connectionId: connection.id,
+        }));
+      }
+      const failure = sanitizeHttpFailure(error);
+      throw retainMcpConnectionFailure(error, new HttpError(healthFailureHttpStatus(failure), failure.message, {
+        code: failure.code, ...unreachableServerRemediation(error, actor),
+      }));
+    }
+  }
+
+  /** Which people may use a connection, and with which stored credentials. */
+  const accessOf = async (client: ToolAccessMutationDb, connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) => {
+    const ofConnection = and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id));
+    const grants = await client.select({
+      id: connectionGrants.id, kind: connectionGrants.kind, status: connectionGrants.status, isDefault: connectionGrants.isDefault,
+      subjectUserId: connectionGrants.subjectUserId, credentialSecretRefs: connectionGrants.credentialSecretRefs,
+    }).from(connectionGrants).where(ofConnection).orderBy(connectionGrants.id);
+    const people = await client.select({ grantId: connectionGrantMembers.grantId, type: connectionGrantMembers.subjectType, id: connectionGrantMembers.subjectId })
+      .from(connectionGrantMembers).innerJoin(connectionGrants, eq(connectionGrantMembers.grantId, connectionGrants.id)).where(ofConnection)
+      .orderBy(connectionGrantMembers.grantId, connectionGrantMembers.subjectType, connectionGrantMembers.subjectId);
+    return stableHash({ grants, people });
+  };
+
+  /** What a new credential was entered, and tried, for. The address is compared where the connection is locked. */
+  const signInOf = (connection: typeof toolConnections.$inferSelect | null | undefined) => connection && stableHash({
+    archived: connection.status === "archived", authKind: connection.authKind, credentialPolicy: connection.credentialPolicy,
+    credentialSource: connection.credentialSource, credentialRefs: connection.credentialRefs, credentialSecretRefs: connection.credentialSecretRefs,
+  });
+
+  /**
    * Replace the credential(s) on an existing connection and re-run the health
    * check — the "Replace key" / reconnect flow (M7, PAP-10859). Rotates the
    * secret in place when a ref already exists so the connection keeps its
@@ -4288,6 +4397,58 @@ export function toolAccessService(
   ): Promise<ToolConnectionHealthCheckResult> {
     await actor?.managementContext?.reauthorize();
     const connection = await getConnectionRow(connectionId, companyId);
+    const updated = await replaceStoredCredentials(connection, companyId, input, actor);
+    const health = await checkConnectionHealth(updated.id, actor);
+    const refresh = await refreshCatalog(updated.id, actor, {
+      enableAllByDefault: true,
+    });
+    return { ...health, connection: refresh.connection };
+  }
+
+  /**
+   * Which of these stored keys anything but this app uses. They stay locked, so that nothing takes one up meanwhile; whoever is just
+   * doing so holds a share of the row, and is waited for. An app has room for one key in each place: while another installation of
+   * it uses the same one, it can be neither changed for one of them nor given a second one.
+   */
+  async function secretsUsedElsewhere(tx: ToolAccessMutationDb, connection: typeof toolConnections.$inferSelect, refs: { secretId: string }[]) {
+    const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
+    if (!secretIds.length) return new Set<string>();
+    const stored = await tx.select({ definitionId: companySecrets.userSecretDefinitionId }).from(companySecrets)
+      .where(and(eq(companySecrets.companyId, connection.companyId), inArray(companySecrets.id, secretIds)))
+      .orderBy(companySecrets.id).for("update");
+    // A personal key is taken up by its definition.
+    const definitionIds = stored.flatMap((row) => row.definitionId ?? []);
+    if (definitionIds.length) await tx.select({ id: userSecretDefinitions.id }).from(userSecretDefinitions)
+      .where(inArray(userSecretDefinitions.id, definitionIds)).orderBy(userSecretDefinitions.id).for("update");
+    const others = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
+      eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, false), ne(connectionGrants.status, "revoked"),
+    ));
+    if (others.some((grant) => grant.refs.some((ref) => secretIds.includes(ref.secretId)))) {
+      throw conflict("Another installation of this app uses the same key, so nothing was changed. Remove that installation, or add it as an app of its own, and try again.", {
+        code: "connection_key_shared_by_installation", connectionId: connection.id,
+      });
+    }
+    return findSecretConsumers(tx as unknown as Db, {
+      companyId: connection.companyId, connectionId: connection.id, secretIds, removingConnection: true, liveOnly: true,
+    });
+  }
+
+  /**
+   * Store new values for a connection's credentials, each as the next version of the one it replaces. Refuses, and stores nothing, when
+   * the connection's address, owner or kind of sign-in is no longer the one passed in.
+   */
+  async function replaceStoredCredentials(
+    connection: typeof toolConnections.$inferSelect,
+    companyId: string,
+    input: { credentialValues: Record<string, string> },
+    actor?: ActorInfo,
+    alongside: {
+      agentInstructions?: typeof toolConnections.$inferSelect["agentInstructions"];
+      /** Setting an app up again records a personal change, and gives access back that had been revoked before it began. */
+      setup?: { accessBefore: string };
+    } = {},
+  ): Promise<typeof toolConnections.$inferSelect> {
     await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
@@ -4370,14 +4531,27 @@ export function toolAccessService(
       ...(connection.credentialRefs ?? []),
     ];
 
-    const updated = await db.transaction(async (tx) => {
+    // The lock under which every change to the company's keys is made comes first, as it does everywhere else.
+    const updated = await withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
       await tx.select({ id: connectionGrants.id }).from(connectionGrants)
         .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connection.id)))
         .orderBy(connectionGrants.id).for("update");
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
         .for("update");
-      await lockConnectionAddress(tx, connection);
+      const locked = await lockConnectionAddress(tx, connection);
+      const [lockedGrant] = personalIdentity?.grant
+        ? await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(eq(connectionGrants.id, personalIdentity.grant.id))
+        : [];
+      if (signInOf(locked) !== signInOf(connection)
+        || (alongside.setup && await accessOf(tx, connection) !== alongside.setup.accessBefore)
+        || (personalIdentity?.grant && stableHash(lockedGrant?.refs ?? null) !== stableHash(personalIdentity.grant.credentialSecretRefs))) {
+        throw conflict("Someone else changed this app's sign-in just now, so nothing was saved. Look at it again and retry.", {
+          code: "connection_sign_in_changed", connectionId: connection.id, retryable: true,
+        });
+      }
+      // A stored key that something else uses too, or a second field of this app, is not this field's to change: it gets one of its own.
+      const notOurs = alongside.setup ? await secretsUsedElsewhere(tx, connection, credentialSecretRefs) : new Set<string>();
       for (const field of providedFields) {
         const value = input.credentialValues[field.configPath]!.trim();
         if (field.placement === "url" && !remoteUrlCredentialMatchesPublicUrl(String(connection.config.url ?? ""), value)) {
@@ -4385,9 +4559,11 @@ export function toolAccessService(
             code: "mcp_remote_url_credential_mismatch",
           });
         }
-        const existing = credentialSecretRefs.find(
+        const stored = credentialSecretRefs.find(
           (ref) => ref.configPath === field.configPath,
         );
+        const existing = stored && notOurs.has(stored.secretId) ? undefined : stored;
+        if (existing && alongside.setup) notOurs.add(existing.secretId);
         const { secret } = await writeConnectionCredential(tx, {
           companyId, connectionName: connection.name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentity?.subjectUserId,
@@ -4442,6 +4618,12 @@ export function toolAccessService(
             createdByUserId: personalIdentity.subjectUserId,
           });
         }
+        if (alongside.setup) await tx.insert(toolAccessAuditEvents).values({
+          companyId, connectionId: connection.id, actorType: "user", actorId: personalIdentity.subjectUserId, outcome: "success",
+          action: personalIdentity.grant ? "connection_grant.updated" : "connection_grant.created",
+          reasonCode: personalIdentity.grant ? "personal_identity_reconnected" : "personal_identity_created",
+          details: { kind: "user", credentialSecretRefCount: credentialSecretRefs.length },
+        });
       }
       if (agentGrant) {
         const authorizer = await reauthorizeAgentGrant(tx, agentGrant, { authorizingUserId: connectionActorUserId(actor) });
@@ -4459,20 +4641,18 @@ export function toolAccessService(
           credentialSecretRefs: grantIdentity
             ? connection.credentialSecretRefs
             : credentialSecretRefs,
+          ...(alongside.agentInstructions !== undefined ? { agentInstructions: alongside.agentInstructions } : {}),
           lastError: null,
           updatedAt,
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
+      if (alongside.setup && !grantIdentity) await ensureDefaultOrganizationGrant(nextConnection!, tx);
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
-    });
-    const health = await checkConnectionHealth(updated.id, actor);
-    const refresh = await refreshCatalog(updated.id, actor, {
-      enableAllByDefault: true,
-    });
-    return { ...health, connection: refresh.connection };
+    }));
+    return updated;
   }
 
   async function preflightGalleryAppMetadata(
