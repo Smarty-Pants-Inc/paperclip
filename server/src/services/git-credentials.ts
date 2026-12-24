@@ -12,7 +12,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { HttpError } from "../errors.js";
 import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
@@ -407,7 +406,7 @@ export async function resolveManagedGitHubIdentitySelection(
     excludeGrantId?: string;
     explicitGrantId?: string;
     repository?: string;
-    /** Only Apps whose saved list names `repository`, never a person's grant: a login that can be narrowed to it. */
+    /** Return every App in `serving` instead: those whose saved list names `repository`, never a person's grant. */
     servingAppsOnly?: boolean;
   },
   // Separate from run context: only the gateway supplies this after matching an operator binding.
@@ -418,8 +417,8 @@ export async function resolveManagedGitHubIdentitySelection(
   grant?: typeof connectionGrants.$inferSelect;
   connection?: typeof toolConnections.$inferSelect;
   error?: string;
-  /** GitHub did not answer for an installation whose saved list names the repository, so it may still serve it. */
-  temporary?: true;
+  /** With `servingAppsOnly`: this run's own Apps first, then the shared ones, oldest first. */
+  serving?: { grant: typeof connectionGrants.$inferSelect; connection: typeof toolConnections.$inferSelect }[];
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
@@ -472,7 +471,8 @@ export async function resolveManagedGitHubIdentitySelection(
     context.explicitGrantId ? eq(connectionGrants.id, context.explicitGrantId) : undefined,
     or(eq(connectionGrants.kind, "agent"), eq(connectionGrants.kind, "user"), eq(connectionGrants.kind, "organization")),
   ));
-  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId));
+  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId)
+    && (!context.servingAppsOnly || grant.status === "active"));
   const disabledDedicated = installedGrants.some(grant => grant.kind === "agent" && grant.subjectAgentId === context.agentId && !connectionsById.has(grant.connectionId));
   const ownDedicated = context.agentId
     ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
@@ -487,7 +487,7 @@ export async function resolveManagedGitHubIdentitySelection(
   // Connections are already restricted above to the owner-selected install
   // targets. Within that consent boundary the server-resolved responsible user
   // is authoritative; standing delegation is only an ownerless-run fallback.
-  const personal = context.responsibleUserId && !context.servingAppsOnly
+  const personal = context.responsibleUserId
     ? grants.filter((grant) => grant.kind === "user" && grant.subjectUserId === context.responsibleUserId)
     : [];
   const delegated = context.allowStandingDelegation !== false && !context.responsibleUserId && context.agentId
@@ -514,6 +514,13 @@ export async function resolveManagedGitHubIdentitySelection(
   const shared = appSharedGrants.filter(grant => (!context.responsibleUserId || members.length > 0) &&
     (!audience.some(member => member.grantId === grant.id) || audience.some(member =>
       member.grantId === grant.id && member.subjectType === "user" && member.subjectId === context.responsibleUserId)));
+  // The caller tries each App in turn, so that neither their order nor one App's fault decides alone.
+  if (context.servingAppsOnly) {
+    const oldestFirst = shared.map(grant => ({ grant, connection: connectionsById.get(grant.connectionId)! })).sort((a, b) =>
+      a.connection.createdAt.getTime() - b.connection.createdAt.getTime() || a.connection.id.localeCompare(b.connection.id));
+    return { configured: true, serving: [
+      ...dedicated.map(grant => ({ grant, connection: connectionsById.get(grant.connectionId)! })), ...oldestFirst] };
+  }
   if (gatewayIssueReadConnectionId) {
     const eligible = shared.filter(grant => grant.status === "active");
     if (eligible.length === 1) {
@@ -548,7 +555,6 @@ export async function resolveManagedGitHubIdentitySelection(
     && new Set(candidates.map(grant => grant.connectionId)).size === candidates.length) {
     const repository = context.repository?.trim().toLowerCase();
     let matching = candidates;
-    let unanswered = false;
     if (repository) {
       const owner = repository.split("/")[0];
       const matches = await Promise.all(candidates.map(async grant => {
@@ -556,10 +562,7 @@ export async function resolveManagedGitHubIdentitySelection(
         const config = connection.config.methodConfig as Record<string, unknown> | undefined;
         const listed = typeof config?.repositories === "string"
           && config.repositories.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === repository);
-        const installation = await resolveGitHubAppInstallation(db, connection, grant).catch((error: unknown) => {
-          if (listed && error instanceof HttpError && (error.details as { retryable?: boolean } | undefined)?.retryable) unanswered = true;
-          return null;
-        });
+        const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
         return { grant, listed, eligible: installation?.account?.login?.toLowerCase() === owner
           && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
       }));
@@ -568,8 +571,7 @@ export async function resolveManagedGitHubIdentitySelection(
       matching = eligible.filter(match => !hasSavedMatch || match.listed).map(match => match.grant);
     }
     if (repository && matching.length === 0 && dedicated.length === 0) return { configured: true, identitySource,
-      error: `No managed GitHub identity is available for this run for repository ${repository}`,
-      ...(unanswered ? { temporary: true as const } : {}) };
+      error: `No managed GitHub identity is available for this run for repository ${repository}` };
     candidates = matching.length === 0 ? dedicated : matching.filter(grant => grant.id !== context.excludeGrantId).sort((a, b) => {
       const left = connectionsById.get(a.connectionId)!;
       const right = connectionsById.get(b.connectionId)!;

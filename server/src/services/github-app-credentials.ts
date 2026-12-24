@@ -207,6 +207,11 @@ export async function resolveGitHubAppCredential(
   return credential;
 }
 
+/** True when settings or GitHub said no, so that asking again gives the same answer. Anything else can pass: no answer
+ * from GitHub, or from the store that holds the App's key. */
+export const isLastingGitHubAppRefusal = (error: unknown) => error instanceof HttpError && error.status < 500
+  && !(error.details as { retryable?: boolean } | undefined)?.retryable;
+
 /** Ends one installation token (`DELETE /installation/token`, 204). A 401 means GitHub no longer accepts it. Any other
  * failure is logged, never with the token, and does not fail the caller: the token expires within an hour by itself. */
 export async function revokeGitHubAppToken(connectionId: string, token: string) {

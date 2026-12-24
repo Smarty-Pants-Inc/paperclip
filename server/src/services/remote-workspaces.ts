@@ -11,10 +11,11 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
+import { sandboxWasUsed } from "./unused-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -611,6 +612,51 @@ function isLocalDiskFullError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Before a low-trust run gets its sandbox: whether it needs one in which nothing has run, because it has a repository to
+ * clone. The clone's login may only go there (see sandboxWasUsed). Such a run gets a new sandbox with the saved work, and
+ * the saved session continues there. It keeps the last one while that holds the only copy of something: unsaved files, or
+ * a warm session, which saves the agent's last turn only when it closes. The clone then gets no login.
+ */
+export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace: Workspace | null; source: RemoteWorkspaceSource; runId: string }) {
+  const { workspace, source, runId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata), repositories = source.repositories ?? [];
+  const saved = workspace && authority?.snapshotId;
+  if (authority?.dirty || (saved ? repositories.every(repository => isSavedWorkspaceRepository(workspace, authority, repository))
+    : source.kind !== "git" && !repositories.length)) return false;
+  if (!workspace || !authority?.location) return true;
+  const { environmentId, providerLeaseId } = authority.location, { warmSessionBackupOwed } = await import("./environment-runtime.js");
+  const kept = async () => (await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, workspace.companyId),
+    eq(environmentLeases.environmentId, environmentId), eq(environmentLeases.providerLeaseId, providerLeaseId)))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt)).limit(1))[0];
+  const { readNativeHarnessBackupStamp } = await import("./native-runtime/native-harness-backup-stamp.js");
+  const { providerWorkAfterBackup } = await import("./native-runtime/native-retired-backup-source.js");
+  const owed = async (lease: Awaited<ReturnType<typeof kept>>) => {
+    if (!lease) return false;
+    // As before a destroy: the last run in the sandbox can have ended before it did anything, and an earlier run's turn is still there.
+    if (await warmSessionBackupOwed(db, lease, { earlierRuns: true })) return true;
+    // A save from the middle of a run lacks its last turn. The restore in a new sandbox refuses such a save by the same rule.
+    const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, providerLeaseId);
+    return stamp !== null && providerWorkAfterBackup(db, { companyId: lease.companyId, normalizedSessionId: stamp.normalizedSessionId,
+      currentRunId: runId, completedAt: stamp.completedAt });
+  };
+  let lease = await kept();
+  if (await owed(lease)) {
+    const { closeWarmNativeSessionsForEnvironment } = await import("./native-runtime/native-session-executor.js");
+    await closeWarmNativeSessionsForEnvironment({ environmentId, providerLeaseId, db, forceStopUnsettled: false,
+      reason: "the task's next run clones a repository in a new sandbox" }).catch(() => undefined);
+    lease = await kept();
+    if (await owed(lease)) {
+      logger.warn({ runId, leaseId: lease?.id }, "kept a sandbox whose warm session is not saved; a clone there gets no login");
+      return false;
+    }
+  }
+  return true;
+}
+
+async function assertUnusedSandbox({ db, lease, runId }: { db: Db; lease: EnvironmentLease; runId: string }) {
+  if (await sandboxWasUsed(db, lease, runId)) throw unprocessable("This clone needs a sandbox in which nothing has run yet.", { retryable: true });
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
@@ -639,6 +685,8 @@ export async function prepareRemoteWorkspace(input: {
     try { checkout = pinnedInitialSource(recovering, source, commands, input.workspace.projectWorkspaceId); }
     catch (error) { return refuseInitialRecovery(input, recovering, initial.epoch, { path: null }, error); }
   }
+  // Read before this run publishes its workspace: a repository added during recovery is cloned after that.
+  const unusedSandbox = recovering !== null && await assertUnusedSandbox(input).then(() => true, () => false);
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
   if (initial.location && !sameAllocation && initial.dirty) {
@@ -747,7 +795,7 @@ export async function prepareRemoteWorkspace(input: {
           preparationIdentity,
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
-          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) })) === true;
+          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, () => assertUnusedSandbox(input)) })) === true;
       } catch (error) {
         if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: "." }, error);
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
@@ -768,7 +816,7 @@ export async function prepareRemoteWorkspace(input: {
   const additions: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
-      const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
+      const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, () => assertUnusedSandbox(input));
       // Fork: recovery prepares pinned repositories one at a time; a fresh workspace keeps the four-way ceiling.
       await prepareRepositoriesBounded(sourceRepositories, recovering ? 1 : REMOTE_REPOSITORY_PREPARE_CONCURRENCY, async repository => {
         await input.assertOwned?.();
@@ -971,11 +1019,14 @@ export async function prepareRemoteWorkspace(input: {
     if (initialSetup) {
       if (recovering && additions.length) {
         const acquired: typeof additions = [];
+        // Only Git has run here so far, unless the project has a provision command.
+        const resolveGitAuth = unusedSandbox && (resumeSetup || !input.provisionCommand?.trim())
+          ? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, async () => undefined) : undefined;
         for (const repository of additions) {
           try {
             // Publish the complete checkout set and any setup output together.
             const { pinnedCommit } = await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace,
-              lease: prepared.lease, target, repository, deferSave: true });
+              lease: prepared.lease, target, repository, deferSave: true, resolveGitAuth });
             acquired.push({ ...repository, pinnedCommit });
           } catch (error) {
             if (error instanceof Error && error.name === "AbortError") throw error;
@@ -1555,9 +1606,12 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
 }
 
 /** Bind credentials to the current run's identity, including shared workspace users. A low-trust run's
- * sandbox gets a login for the one clone instead, or none. */
+ * sandbox gets a login for the one clone instead, or none. It needs a caller that can tell that nothing has run in
+ * the sandbox yet. */
 export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, runId: string,
-  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider): Promise<GitRemoteAuthProvider> {
+  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider,
+  assertUnusedSandbox: () => Promise<void> = async () => { throw unprocessable("A sandbox in use gets no GitHub login for a clone."); },
+): Promise<GitRemoteAuthProvider> {
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
     nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, status: heartbeatRuns.status,
     contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
@@ -1567,7 +1621,7 @@ export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, ru
     || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(issueId)) throw new Error("remote_workspace_git_run_unavailable");
   const signIn = create(db, companyId, { issueId, heartbeatRunId: runId, agentId: run.agentId,
     responsibleUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId });
-  return async remoteUrl => await resolveLowTrustSandboxCloneAuth(db, { companyId, runId, agentId: run.agentId, remoteUrl })
+  return async remoteUrl => await resolveLowTrustSandboxCloneAuth(db, { companyId, runId, agentId: run.agentId, remoteUrl }, assertUnusedSandbox)
     ?? signIn(remoteUrl);
 }
 

@@ -36,6 +36,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
+import { sandboxWasUsed } from "./unused-sandbox.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -526,6 +527,8 @@ export interface EnvironmentDriverAcquireInput {
   purpose?: "run" | "login";
   /** Set when the caller already arbitrated the newest predecessor stop (#22515). */
   predecessorStopArbitration?: PredecessorStopArbitration;
+  /** The run clones with a login, so it takes no sandbox in which something has run. */
+  unusedSandboxOnly?: boolean;
   loginCommandKey?: import("@paperclipai/plugin-sdk").PluginLoginCommandKey;
   companyId: string;
   environment: Environment;
@@ -2114,7 +2117,8 @@ function createSandboxEnvironmentDriver(
         if (candidates.length === 0) return [];
         const checked = await measureRunPhase("environment.acquire.guards", () => Promise.all(
           candidates.map(async (lease) => {
-            const [exportPending, shutdownProtected, neverLaunched] = await Promise.all([
+            const [used, exportPending, shutdownProtected, neverLaunched] = await Promise.all([
+              input.unusedSandboxOnly ? sandboxWasUsed(db, lease, input.heartbeatRunId!) : false,
               measureRunPhase("environment.acquire.guard_export_pending", () => nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId)),
               measureRunPhase("environment.acquire.guard_legacy_shutdown", () => legacyShutdownWorkspaceResourceProtected(db, lease)),
               input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
@@ -2123,7 +2127,7 @@ function createSandboxEnvironmentDriver(
                   }))
                 : false,
             ]);
-            return exportPending || shutdownProtected || neverLaunched ? null : lease;
+            return used || exportPending || shutdownProtected || neverLaunched ? null : lease;
           }),
         ));
         return checked.filter((lease): lease is EnvironmentLease => lease !== null);
@@ -5183,6 +5187,7 @@ export function environmentRuntimeService(
        */
       assertCompanyBinding?: boolean;
       predecessorStopArbitration?: PredecessorStopArbitration;
+      unusedSandboxOnly?: boolean;
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -5206,6 +5211,7 @@ export function environmentRuntimeService(
         runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
         replacementWorkspaceCreation: input.replacementWorkspaceCreation,
         ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
+        ...(input.unusedSandboxOnly ? { unusedSandboxOnly: true } : {}),
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,

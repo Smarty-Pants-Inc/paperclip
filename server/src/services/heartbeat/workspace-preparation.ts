@@ -4,7 +4,7 @@ import { currentControllerBootId } from "../controller-process-identity.js";
 import { collectRepositoryNotices } from "../task-repository-preparation.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
-import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
+import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, lowTrustCloneNeedsUnusedSandbox, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
 import {
   assertProjectStorageEnvironment,
   evaluateProjectStorageEnvironment,
@@ -2035,8 +2035,12 @@ async function prepareHeartbeatWorkspaceLocked(
         : null;
       const retainedSandbox = (sameRunResume ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson)) : null)
         ?? ownUnsavedSandbox;
+      const cloneScope = async () => trustPreset.kind === "low_trust_review" && !remoteRecovery && remoteSourceState.value
+        && await lowTrustCloneNeedsUnusedSandbox(db, { workspace: persistedExecutionWorkspace, source: remoteSourceState.value.source, runId: run.id })
+        ? { unusedSandboxOnly: true } : {};
+      const ordinaryScope = retainedSandbox ? {} : await cloneScope();
       const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
-        if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
+        if (!retainedSandbox) return envOrchestrator.acquireForRun({ ...input, ...ordinaryScope });
         try {
           // Fork: a box this run took and never used before it waited for its session's owner is still a new one.
           const stillNew = await ownBoxStillNew(db, { companyId: run.companyId, runId: run.id, leaseId: retainedSandbox.leaseId });
@@ -2046,7 +2050,7 @@ async function prepareHeartbeatWorkspaceLocked(
           // acquisition. A live lease with another scope keeps the failure.
           if (!(error instanceof Error) || !RETAINED_SANDBOX_GONE.test(error.message)) throw error;
           logger.warn({ runId: run.id, detail: error.message }, "retained sandbox unavailable for same-run resume; acquiring");
-          return envOrchestrator.acquireForRun(input);
+          return envOrchestrator.acquireForRun({ ...input, ...await cloneScope() });
         }
       };
       if (workspaceAcquisition && workspaceAcquisition.lease.executionWorkspaceId !== persistedExecutionWorkspace?.id)

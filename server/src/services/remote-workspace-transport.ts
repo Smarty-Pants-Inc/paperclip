@@ -24,6 +24,7 @@ import {
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
+import { HttpError } from "../errors.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
   | (Extract<AdapterExecutionTarget, { transport: "ssh" }> & { runner: CommandManagedRuntimeRunner });
@@ -188,6 +189,8 @@ export function pendingRepositoryCause(error: unknown): Error | undefined {
   if (findPluginWorkerUnavailableError(error)) {
     return new PluginWorkerUnavailableError({ pluginId: "environment", workerStatus: null, message: "Plugin worker unavailable" });
   }
+  // Paperclip's own refusal of the clone's login. Its text is fixed, and its code says that a retry is refused too.
+  if (error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === "low_trust_clone_login_refused") return error;
   const status = findTransientEnvironmentRpcUnavailableError(error)?.httpStatus;
   if (status != null) {
     return new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
