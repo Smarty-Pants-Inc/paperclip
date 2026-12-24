@@ -74,9 +74,13 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id;
+let report;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
-  if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+  if (frame.method === "item/tool/call") {
+    frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+    report = frame;
+  }
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
@@ -85,6 +89,15 @@ createInterface({ input: child.stdout }).on("line", line => {
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  if (!method && report && id === report.id + "-again") line = line.replace(JSON.stringify(id), JSON.stringify(report.id));
+  // The answer to the model's report. A model that is told to mend its folder does so and reports again in the same turn.
+  if (!method && id === report?.id && line.includes("the save would refuse it as it is now")) {
+    log({ event: "refused", thread, text: line });
+    renameSync("not\\\\portable.txt", "portable.txt");
+    const again = { ...report, id: id + "-again", params: { ...report.params, callId: report.params.callId + "-again" } };
+    process.stdout.write(JSON.stringify(again).replaceAll("codex-thread-1", thread) + "\\n");
+    return;
+  }
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -111,6 +124,11 @@ createInterface({ input: process.stdin }).on("line", line => {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
       appendFileSync("month.txt", "March");
+    }
+    if (existsSync(shared + "/unportable")) {
+      renameSync(shared + "/unportable", shared + "/unportable-written");
+      if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
+      appendFileSync("not\\\\portable.txt", "March");
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
@@ -472,7 +490,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "refused"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -481,10 +499,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** The next turn leaves a file whose name no save can carry, until it is told so. */
+    writeUnportableNameOnNextTurn: () => writeFile(join(shared, "unportable"), ""),
+    /** What the model was told when its report was handed back. */
+    refusals: async () => (await model()).filter(e => e.event === "refused"),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
-    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
     histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {

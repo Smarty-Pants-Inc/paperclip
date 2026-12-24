@@ -4038,7 +4038,9 @@ export class SessionAuthorityEpoch {
 
   constructor(runId: string, authority: PaperclipRunnerToolAuthority, private readonly toolTrace?: NativeToolTrace,
     private readonly onAccountingEvent?: (event: PrpEvent) => Promise<void>, previous?: SessionAuthorityEpoch,
-    readonly trace?: NativeRunTrace) {
+    readonly trace?: NativeRunTrace,
+    /** Fork: this run's own way into its sandbox. A Runner that is kept for a later run was launched through an earlier run's lease. */
+    readonly sandbox?: Pick<Parameters<typeof finishWorkspaceSaveCheck>[0], "remoteTarget" | "runner">) {
     this.runId = runId;
     this.#authority = authority;
     if (previous) {
@@ -17991,6 +17993,7 @@ async function executePaperclipNativeSessionAttempt(
         producerUsage?.capture,
         sessionToolAuthorityEpochs.get(sessionScopeId),
         trace,
+        { remoteTarget, runner: activeRemoteCommandRunner },
       );
       // Fork (J70/G30): the warm attach carries this run's own rebuilt tool catalog, as the
       // ordinary runnerd backend does (createRunnerdBackend's "tool_authority" step).
@@ -24691,6 +24694,7 @@ async function createRunnerdBackendWithinSessionClaim(
     input.onAccountingEvent,
     sessionToolAuthorityEpochs.get(sessionScopeId),
     input.trace,
+    { remoteTarget, runner: remoteCommandRunner },
   );
   const measureAttachOperation = <T>(
     name: string,
@@ -28080,7 +28084,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (!current) throw new Error("native_session_tool_authority_unavailable");
       await current.definitions(); // Reject a revoked run authority before reading task state.
-      await finishWorkspaceSaveCheck({ db: input.db, binding: input.execution.binding, runId: current.runId, pluginTask, remoteTarget, runner: remoteCommandRunner, result, session: activeNativeSessions.get(current.runId) });
+      await finishWorkspaceSaveCheck({ db: input.db, binding: input.execution.binding, runId: current.runId, pluginTask, remoteTarget: current.sandbox?.remoteTarget, runner: current.sandbox?.runner, result, session: activeNativeSessions.get(current.runId) });
       return nativeCompletionFeedback(input.db, current.runId, result);
     },
     dynamicToolHandler: executeCurrentToolAuthority,
