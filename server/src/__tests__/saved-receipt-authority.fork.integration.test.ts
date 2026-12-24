@@ -143,7 +143,8 @@ describe("authority for a saved recovery request", () => {
       expect(turn, `no turn read "${body}"`).toBeDefined();
       return turn!.runId;
     };
-    return { api, path, agentId, actorId, issueId, companyId, card, saved, hold, open, pass, receipts, runs, restore, stop, resolveBlocked, blocker,
+    const speakAs = (id: string) => { speaker = id; };
+    return { api, path, speakAs, agentId, actorId, issueId, companyId, card, saved, hold, open, pass, receipts, runs, restore, stop, resolveBlocked, blocker,
       delivery, readBy, work, say };
   }
 
@@ -325,8 +326,9 @@ describe("authority for a saved recovery request", () => {
     }
   });
 
-  async function retryAfterStop(holdOnStoppedRun = false) {
+  async function retryAfterStop(holdOnStoppedRun = false, prepare?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<unknown>) {
     const f = await fixture("comment first");
+    await prepare?.(f);
     await f.restore(true);
     await f.pass();
     const [first] = await f.runs();
@@ -388,6 +390,43 @@ describe("authority for a saved recovery request", () => {
     }
     expect(f.readBy()).toEqual([retried.id]);
     await readOnce(f, retried.id);
+  });
+
+  it.each([false, true])("two people's saved answers in one run each follow their own Retry (blocked between the clicks: %s)", async blocked => {
+    const colleague = randomUUID(), at = new Date(), COLLEAGUE_ANSWER = "Walnut ledger";
+    const { db } = ctx;
+    const f = await retryAfterStop(false, async f => {
+      await db.insert(authUsers).values({ id: colleague, name: "Second operator", email: `${colleague}@example.test`, createdAt: at, updatedAt: at });
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: colleague, principalType: "user", status: "active", membershipRole: "owner" });
+      const agent = { agentId: f.agentId, runId: String(f.hold.evidence.runId) };
+      const card = await issueThreadInteractionService(db).create({ id: f.issueId, companyId: f.companyId }, {
+        kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId: agent.runId, addresseeUserId: colleague,
+        payload: { version: 1, questions: [{ id: "second", prompt: "Which other report?", selectionMode: "single", required: true,
+          options: [{ id: "walnut", label: COLLEAGUE_ANSWER }, { id: "none", label: "None" }] }] },
+      }, agent);
+      f.speakAs(colleague);
+      await f.api.post(`${f.path}/interactions/${card.id}/respond`).send({ answers: [{ questionId: "second", optionIds: ["walnut"] }] }).expect(200);
+      f.speakAs(f.actorId);
+    });
+    const deliveries = async () => Object.fromEntries((await db.select().from(issueQuestionResponseDeliveries)
+      .where(eq(issueQuestionResponseDeliveries.issueId, f.issueId))).map(row => [row.answeringUserId === colleague ? "colleague" : "author", row.status]));
+    const [first, waiting] = await f.runs();
+    // The waiting run is an automatic retry, as after a failure before the program started. A second click joins it.
+    await db.update(heartbeatRuns).set({ retryOfRunId: first.id }).where(eq(heartbeatRuns.id, waiting.id));
+    if (blocked) await f.api.patch(f.path).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
+    f.speakAs(colleague);
+    await f.api.post(`${f.path}/retry`).send({ observedRunId: waiting.id, idempotencyKey: randomUUID() }).expect(202);
+    f.speakAs(f.actorId);
+    expect(await deliveries()).toEqual({ author: "reserved", colleague: "reserved" });
+    await f.work();
+    const readByColleagueAnswer = () => told.filter(turn => turn.prompt.includes(COLLEAGUE_ANSWER)).map(turn => turn.runId);
+    expect(readByColleagueAnswer()).toEqual([waiting.id]);
+    // The block is newer than the author's click, not than the colleague's.
+    expect(f.readBy()).toEqual(blocked ? [] : [waiting.id]);
+    expect(await deliveries()).toEqual({ author: blocked ? "held" : "delivered", colleague: "delivered" });
+    const next = await f.say("Please go on.");
+    expect(f.readBy()).toEqual([blocked ? next : waiting.id]);
+    expect(readByColleagueAnswer()).toEqual([waiting.id]);
   });
 
   it("an explicit Retry after Stop releases the exact saved answer once", async () => {
