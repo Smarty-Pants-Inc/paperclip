@@ -10926,7 +10926,7 @@ async function restorePerTurnRunnerdController(input: {
     if (recovered.kind === "suspended_model_follower" || recovered.kind === "recoverable") {
       await refreshFinishedPerTurnRunnerdProjection(input, root, reference, recovered.checkpoint.runId, !identity, referenceBytes);
     } else {
-      if (recovered.kind === "waiting_for_owner") throw new NativeControllerRecoveryWaitingError(recovered.deadline);
+      if (recovered.kind === "waiting_for_owner") throw new NativeControllerRecoveryWaitingError(recovered.deadline, undefined, recovered.sourceRunId);
       if (recovered.kind !== "unsupported" && recovered.kind !== "no_prior_execution") {
         throw new Error(`native_controller_recovery_${recovered.kind}:${"reason" in recovered ? recovered.reason : "prior_reference"}`);
       }
@@ -11304,7 +11304,7 @@ async function restoreNativeControllerProjections(
   }
   if (recovered.kind === "no_prior_execution") return false;
   if (recovered.kind === "waiting_for_owner") {
-    throw new NativeControllerRecoveryWaitingError(recovered.deadline);
+    throw new NativeControllerRecoveryWaitingError(recovered.deadline, undefined, recovered.sourceRunId);
   }
   if (recovered.kind === "unsupported" &&
       recovered.reason === "metadata_format" &&
@@ -15056,7 +15056,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     executionFailure = error;
     if (error instanceof NativeControllerRecoveryWaitingError && !(error instanceof NativeRetiredRunnerStopPendingError)) {
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
-        leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
+        leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner, waitingOnRunId: error.sourceRunId });
     }
     if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && startup.executionContext?.signal.reason instanceof Error &&
         startup.executionContext.signal.reason.message === "native_session_cancelled") {

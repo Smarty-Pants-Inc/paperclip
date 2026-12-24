@@ -302,7 +302,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
   if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous, previousProfile)) return deny("execution_mismatch");
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > new Date()) {
-    throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
+    throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt, undefined, identity.runId);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
   const liveOwner = previous.session?.lifecyclePolicy?.mode === "warm"

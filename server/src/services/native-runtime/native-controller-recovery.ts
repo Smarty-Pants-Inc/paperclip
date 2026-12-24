@@ -87,7 +87,7 @@ export type NativeControllerRecoveryOutcome =
       /** Fork: the last writer's own saved session, and its record when that proves the session's settings. */
       snapshot: PersistedNativeSession; metadata: NativeControllerRecovery | null }
   | { kind: "recoverable"; snapshot: PersistedNativeSession; metadata: NativeControllerRecovery; checkpoint: DurablePrpCheckpoint }
-  | { kind: "waiting_for_owner"; deadline: Date }
+  | { kind: "waiting_for_owner"; deadline: Date; sourceRunId?: string }
   | { kind: "missing_evidence" | "unsupported" | "dependency_unavailable"; reason: string; cause?: unknown }
   | { kind: "no_prior_execution" };
 
@@ -114,8 +114,11 @@ const WARM_OWNER_WEDGED_WINDOW_MS = 60 * 60_000;
 /** The run stopped waiting on a warm owner that did not hand its session over; it ends before any provider turn. */
 export class NativeWarmOwnerHandoverTimeoutError extends Error {
   readonly code = NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
-  constructor(readonly owner: NativeRetainedOwnerWait, readonly waitedSeconds: number) {
-    super(`${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the controller holding this session did not hand it over in ${waitedSeconds} s`);
+  /** `owner` is null for a retained-owner wait, which waits on the source run's lease and names no warm owner. */
+  constructor(readonly owner: NativeRetainedOwnerWait | null, readonly waitedSeconds: number) {
+    super(owner
+      ? `${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the controller holding this session did not hand it over in ${waitedSeconds} s`
+      : `${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the earlier run holding this session did not release it in ${waitedSeconds} s`);
     this.name = "NativeWarmOwnerHandoverTimeoutError";
   }
 }
@@ -136,7 +139,8 @@ export function readWarmOwnerHandoverHint(hint: string): WarmOwnerHandover | nul
 }
 
 export class NativeControllerRecoveryWaitingError extends Error {
-  constructor(readonly retryAt: Date, readonly owner?: NativeRetainedOwnerWait) {
+  /** `sourceRunId`: the run whose lease a retained-owner wait waits on, when known. */
+  constructor(readonly retryAt: Date, readonly owner?: NativeRetainedOwnerWait, readonly sourceRunId?: string) {
     super(NATIVE_RETAINED_OWNER_WAIT);
     this.name = "NativeControllerRecoveryWaitingError";
   }
@@ -149,6 +153,8 @@ export class NativeControllerRecoveryWaitingError extends Error {
 export async function deferNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; runId: string;
   leaseOwner?: string; retryAt: Date; waitingForOwner?: NativeRetainedOwnerWait;
+  /** The source run a retained-owner wait waits on, when known. */
+  waitingOnRunId?: string;
 }): Promise<void> {
   let since = Date.now();
   const timedOut = await db.transaction(async (tx): Promise<NativeWarmOwnerHandoverTimeoutError | null> => {
@@ -211,6 +217,11 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     const waitingSince = input.waitingForOwner && priorWait.runId === input.waitingForOwner.runId
       && priorWait.controllerBootId === input.waitingForOwner.controllerBootId && typeof priorWait.since === "string"
       ? priorWait.since : new Date(clock.now).toISOString();
+    // When this run began waiting on any owner, a named warm owner or a retained one (the source run's lease): kept
+    // across re-checks the same way, so a refused wait is bounded from its own start (endRefusedOwnerWaitAtBound).
+    const priorWaitingSince = record(resumeClaim?.evidence).waitingSince;
+    const ownerWaitSince = input.waitingForOwner ? waitingSince
+      : typeof priorWaitingSince === "string" ? priorWaitingSince : new Date(clock.now).toISOString();
     const waitedMs = new Date(clock.now).getTime() - Date.parse(waitingSince);
     since = Date.now() - waitedMs;
     if (input.waitingForOwner && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
@@ -226,9 +237,10 @@ export async function deferNativeControllerRecovery(db: Db, input: {
       failureDetail: { originalFailureCode: NATIVE_RETAINED_OWNER_WAIT,
         message: "Waiting for the retained native controller owner to release its lease.",
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
-        providerSessionEstablished: false, providerEventsExist: false,
+        providerSessionEstablished: false, providerEventsExist: false, waitingSince: ownerWaitSince,
         ...(input.waitingForOwner ? { waitingForOwner: { runId: input.waitingForOwner.runId,
-          controllerBootId: input.waitingForOwner.controllerBootId, since: waitingSince } } : {}) },
+          controllerBootId: input.waitingForOwner.controllerBootId, since: waitingSince } }
+          : input.waitingOnRunId ? { waitingOnRunId: input.waitingOnRunId } : {}) },
       updatedAt: new Date(),
     }).where(eq(nativeRunFinalizations.runId, input.runId));
     return null;
@@ -254,15 +266,30 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const { run, coordinator, now } = input;
-  const wait = record(record(coordinator.failureDetail).waitingForOwner);
-  const since = typeof wait.since === "string" ? Date.parse(wait.since) : Number.NaN;
+  const detail = record(coordinator.failureDetail);
+  const wait = record(detail.waitingForOwner);
+  const owner = typeof wait.runId === "string" && typeof wait.controllerBootId === "string"
+    ? { runId: wait.runId, controllerBootId: wait.controllerBootId } : null;
   if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
-    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
-    || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
+    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT) return null;
   // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
   // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
   // run from the Stop and release the task's saved wakes.
   if (hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) return null;
+  // The wait's own start: the named owner's, or the one recorded for any owner wait.
+  const recordedSince = typeof wait.since === "string" ? wait.since
+    : typeof detail.waitingSince === "string" ? detail.waitingSince : null;
+  // A wait written before starts were recorded is measured from its run's start. A waiter did no provider work, so its
+  // run started at most its preparation time before the wait began: the bound is reached that much earlier, never
+  // later. With no run start either, this first refused re-check records the start, and the bound runs from there.
+  if (!recordedSince && !run.startedAt) {
+    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+      || jsonb_build_object('waitingSince', ${now.toISOString()}::text)` }).where(eq(nativeRunFinalizations.runId, run.id));
+    return null;
+  }
+  const waitingSince = recordedSince ?? run.startedAt!.toISOString();
+  const since = Date.parse(waitingSince);
+  if (!Number.isFinite(since)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
   // Only a waiter that holds no session of its own ends here: no provider work, no turn the provider accepted or
@@ -276,8 +303,8 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
     inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.completed"]))).limit(1);
   if (authority || result || turn || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
   const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
-    runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
-    waitingSince: wait.since as string, waitedMs, now });
+    runId: run.id, waitingForOwner: owner, waitingOnRunId: typeof detail.waitingOnRunId === "string" ? detail.waitingOnRunId : null,
+    run, waitingSince, waitedMs, now });
   const [ended] = await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: now, errorCode: timeout.code,
     error: timeout.message, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
@@ -308,7 +335,9 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
  * Written under the caller's row locks; the caller throws the returned error.
  */
 async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
-  companyId: string; agentId: string; issueId: string; runId: string; waitingForOwner: NativeRetainedOwnerWait;
+  companyId: string; agentId: string; issueId: string; runId: string;
+  /** Null for a retained-owner wait, which names no warm owner; `waitingOnRunId` then names its source run, when known. */
+  waitingForOwner: NativeRetainedOwnerWait | null; waitingOnRunId?: string | null;
   run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string;
 }): Promise<NativeWarmOwnerHandoverTimeoutError> {
   const { run, waitingSince, waitedMs } = input;
@@ -317,14 +346,18 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
   // any provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a
   // person (Stop on its run); it is never abandoned here, which could lose the turns it holds unsaved.
   const timeout = new NativeWarmOwnerHandoverTimeoutError(input.waitingForOwner, Math.floor(waitedMs / 1000));
-  const owner = { runId: input.waitingForOwner.runId, controllerBootId: input.waitingForOwner.controllerBootId };
+  const owner = input.waitingForOwner
+    ? { runId: input.waitingForOwner.runId, controllerBootId: input.waitingForOwner.controllerBootId }
+    : { runId: input.waitingOnRunId ?? null, controllerBootId: null };
   await tx.update(nativeRunFinalizations).set({
     phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null,
     recoveryState: null, failureCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
     failureDetail: { originalFailureCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, message: timeout.message,
       recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
       providerSessionEstablished: false, providerEventsExist: false,
-      waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds },
+      ...(input.waitingForOwner ? { waitingForOwner: { ...owner, since: waitingSince } }
+        : { waitingSince, ...(owner.runId ? { waitingOnRunId: owner.runId } : {}) }),
+      waitedSeconds: timeout.waitedSeconds },
     updatedAt: new Date(),
   }).where(eq(nativeRunFinalizations.runId, input.runId));
   await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
@@ -333,8 +366,8 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
   await endSaidWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "save_not_finished");
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
-    message: `native continuation stopped waiting: the controller holding this session did not hand it over in ${
-      timeout.waitedSeconds} s; the task keeps its session`,
+    message: `native continuation stopped waiting: the ${input.waitingForOwner ? "controller holding this session did not hand it over"
+      : "earlier run holding this session did not release it"} in ${timeout.waitedSeconds} s; the task keeps its session`,
     payload: { code: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, retryReasonCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
       ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId, waitedSeconds: timeout.waitedSeconds } });
   // Repeated timeouts on one task within the hour name the owner once, for whoever watches for a wedged controller.
@@ -542,7 +575,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
-    throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
+    throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt, undefined, input.runId);
   }
   if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult)) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
@@ -587,7 +620,7 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     .where(and(eq(nativeRunFinalizations.runId, source.id), eq(nativeRunFinalizations.companyId, input.companyId),
       eq(nativeRunFinalizations.issueId, input.issueId)));
   if (owner?.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt.getTime() > Date.now()) {
-    return { kind: "waiting_for_owner", deadline: owner.leaseExpiresAt };
+    return { kind: "waiting_for_owner", deadline: owner.leaseExpiresAt, sourceRunId: source.id };
   }
   if (source.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(source.status)
     || source.createdAt > current.createdAt) return { kind: "missing_evidence", reason: "newer_progress_barrier" };
@@ -659,7 +692,7 @@ export async function importNativeControllerRecovery(db: Db, input: {
     const liveOwner = owner.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt > new Date(clock.now));
     if (input.offline ? liveOwner : owner.leaseOwner || task.executionRunId) {
       return owner.leaseExpiresAt && owner.leaseExpiresAt > new Date(clock.now)
-        ? { kind: "waiting_for_owner" as const, deadline: owner.leaseExpiresAt }
+        ? { kind: "waiting_for_owner" as const, deadline: owner.leaseExpiresAt, sourceRunId: input.runId }
         : { kind: "missing_evidence" as const, reason: "normal_ownership_recovery_required" };
     }
     if (!input.offline && (!(owner.phase === "committed" && owner.resultId) || owner.recoveryState)) {

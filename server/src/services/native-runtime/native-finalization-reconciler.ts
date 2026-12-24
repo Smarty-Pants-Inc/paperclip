@@ -46,6 +46,7 @@ import {
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { providerTraceStore } from "../provider-trace-store.js";
 import { QUEUED_RUN_NOT_DISPATCHED } from "../queued-run-dispatch-liveness.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -200,6 +201,7 @@ export async function claimNativeSessionResumptions(input: {
     const leaseOwner = `${input.runnerInstanceId}:resume:${randomUUID()}`;
     let terminalRunToEmit: typeof heartbeatRuns.$inferSelect | null = null;
     let endedRunningRun = false;
+    let endedAtBound = false;
     let claimFailed = false;
     let claimedAttempt = 0;
     let leaseLiveByDatabaseClock = false;
@@ -212,6 +214,7 @@ export async function claimNativeSessionResumptions(input: {
     const claimed = await input.db.transaction(async (tx) => {
       waiterRefused = false;
       endedRunningRun = false;
+      endedAtBound = false;
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
       // weaker first lock would make that an upgrade, which deadlocks with a reader that holds the
@@ -253,6 +256,7 @@ export async function claimNativeSessionResumptions(input: {
         // The task's saved wakes (a message that came while it waited) are no longer held by this run.
         await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
         endedRunningRun = true;
+        endedAtBound = true;
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
@@ -576,6 +580,7 @@ export async function claimNativeSessionResumptions(input: {
       input.onError?.(error);
       terminalRunToEmit = null;
       endedRunningRun = false;
+      endedAtBound = false;
       logger.warn({ err: error, companyId: candidate.companyId, runId: candidate.runId },
         "failed to claim native session recovery candidate");
       return false;
@@ -588,6 +593,12 @@ export async function claimNativeSessionResumptions(input: {
     }
     // The run left running in the committed transaction: wake its waiters now.
     if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
+    // A raw provider trace capture an earlier attempt opened stays open while a same-run resume is scheduled (the
+    // heartbeat teardown), so the end at the bound is its terminal boundary: settle its record. Finalizing never
+    // deletes the trace; a failure here leaves it as it was.
+    if (endedAtBound) await providerTraceStore(input.db).finalize(candidate.runId, candidate.companyId).catch((error: unknown) => {
+      logger.warn({ err: error, runId: candidate.runId }, "provider trace finalization failed after a refused owner wait ended");
+    });
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
     else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && !ownerWaitDeferred && (claimFailed || input.deferIneligible !== false || waiterRefused)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
