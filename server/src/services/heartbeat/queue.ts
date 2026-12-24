@@ -2583,13 +2583,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
         ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
         .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-      if (!previous?.startedAt) return;
-      const newer = previous.finishedAt ? gt(issueComments.createdAt, previous.finishedAt) : sql`false`;
+      // No run of the task has started, so none can have answered anything. Run history can also
+      // have been removed with an agent: then only a message whose own notification was cut counts.
+      const newer = !previous ? sql`count(w.id) > 0`
+        : previous.finishedAt ? gt(issueComments.createdAt, previous.finishedAt) : sql`false`;
       const rows = await tx.select({ id: issueComments.id }).from(issueComments)
         .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
         .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           // Even a cancelled start cannot rule out a later turn answering from history.
-          gt(issueComments.createdAt, previous.startedAt),
+          previous?.startedAt ? gt(issueComments.createdAt, previous.startedAt) : undefined,
           // At enqueue the limit is on the wake. At claim the skipped wake keeps its
           // old reason and other messages joined to it keep their coalesced status.
           // Only a proven cut can carry a message from before the previous turn ended.

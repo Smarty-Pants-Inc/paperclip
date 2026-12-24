@@ -38,6 +38,7 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     "due after Stop", "due after run history expired",
     "due daily cap following failed reply", "due daily cap following cancelled reply", "due daily cap following handoff",
     "due with queued limit", "due with promoted limit", "due with queued limit together",
+    "due daily cap before any run", "due with queued limit before any run",
     "due after queued limit and later answer", "due after queued limit and assignment",
   ])("%s", async mode => {
     const { companyId, temporary, runtimeRoot } = fixture.current;
@@ -50,7 +51,7 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     let agentId = randomUUID();
     const assignment = mode === "due after assignment read";
     const stopped = mode === "due after Stop";
-    const expired = mode === "due after run history expired";
+    const unstarted = mode.endsWith("before any run"), expired = mode === "due after run history expired" || unstarted;
     const held = "Send a second build notice.";
     let heldId: string | undefined;
     const kept = mode.includes("kept"), noNotes = mode.includes("without notes");
@@ -265,7 +266,7 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         await limit();
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy));
       }
-      if (capped) await limit(handoff ? 0 : 1);
+      if (capped) await limit(handoff || unstarted ? 0 : 1);
       for (const body of queuedLimit || promotedLimit ? [] : questions) {
         const comment = await issueService(db).addComment(issueId, body, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
         if (previous) expect(comment.createdAt.getTime()).toBeGreaterThan(previous.finishedAt!.getTime());
@@ -280,7 +281,8 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         const skipped = (await wakes()).find(w => w.status === "skipped" && w.payload?.commentId === saved[0]);
         const priorRuns = await runs();
         const cut = priorRuns.find(r => r.id === skipped?.runId);
-        const end = priorRuns[0]!.finishedAt!.getTime();
+        // The other task's run, not one of this task.
+        const end = unstarted ? 0 : priorRuns[0]!.finishedAt!.getTime();
         if (promotedLimit) expect(sentAt!.getTime()).toBeLessThanOrEqual(end);
         else expect(sentAt!.getTime()).toBeGreaterThan(end);
         expect(skipped?.reason).toBe(queuedLimit ? "issue_commented" : "issue_execution_promoted");
@@ -386,7 +388,7 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         expect(run.responsibleUserId).toBe(person);
         expect.soft(turn.requirements.slice(1)).toEqual(questions);
         expect.soft(received).toEqual(new Set(saved));
-        expect.soft(turns).toHaveLength(2);
+        expect.soft(turns).toHaveLength(unstarted ? 1 : 2);
         for (const body of questions) expect(turn.text.split(body)).toHaveLength(2);
         if (kept) expect(JSON.parse(envelope.events).wake.pendingCommentIds).toEqual(saved);
         else expect(envelope.completionContract.criteria.slice(1)).toMatchObject(saved.map(id => ({ source: { id, location: "task.prompt" } })));
