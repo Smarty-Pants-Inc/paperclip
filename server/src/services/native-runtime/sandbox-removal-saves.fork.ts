@@ -8,6 +8,7 @@ import { environmentLeases, nativeHarnessBackups, type Db } from "@paperclipai/d
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { errorWord } from "./native-harness-backup-store-check.fork.js";
 import { fail } from "./native-harness-object.js";
 
 /** Failure reason of a lease whose sandbox stays because of this. The cleanup tries again, and asks again. */
@@ -21,15 +22,15 @@ type Sandbox = Pick<EnvironmentLease, "id" | "companyId" | "heartbeatRunId" | "p
  * The current saves of every conversation that ran in this sandbox, under whichever lease, that nobody has opened yet. First the
  * few leases of the sandbox, once, then the saves: the other way round each save of the company is held against each lease.
  */
-export const unopenedSavesOfSandboxQuery = (lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">) => sql`
+export const unopenedSavesOfSandboxQuery = (lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">, alsoOpened = false) => sql`
     with held as materialized (select heartbeat_run_id, metadata->'nativeHarnessBackup'->>'sessionScopeSha256' as scope from ${environmentLeases}
       where company_id = ${lease.companyId} and provider_lease_id = ${lease.providerLeaseId} and provider is not distinct from ${lease.provider})
     select id as "backupId", scope_digest as "scopeDigest", manifest_sha256 as "manifestSha256" from ${nativeHarnessBackups}
-    where company_id = ${lease.companyId} and status = 'current' and reference ? 'storeCheck' and not reference ? 'fullRead'
+    where company_id = ${lease.companyId} and status = 'current' and reference ? 'storeCheck' and (${alsoOpened}::boolean or not reference ? 'fullRead')
       and (run_id in (select heartbeat_run_id from held) or scope_digest in (select scope from held))`;
 
-export async function unopenedSavesOfSandbox(db: Db, lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">) {
-  return lease.providerLeaseId ? db.execute<{ backupId: string; scopeDigest: string; manifestSha256: string }>(unopenedSavesOfSandboxQuery(lease)) : [];
+export async function unopenedSavesOfSandbox(db: Db, lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">, alsoOpened = false) {
+  return lease.providerLeaseId ? db.execute<{ backupId: string; scopeDigest: string; manifestSha256: string }>(unopenedSavesOfSandboxQuery(lease, alsoOpened)) : [];
 }
 
 /** Whether the lease is still the one that the caller decided about, and nobody else has begun to use its sandbox. */
@@ -52,7 +53,8 @@ export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: 
   let saves: Awaited<ReturnType<typeof unopenedSavesOfSandbox>> = [];
   try {
     for (let round = 0; ; round += 1) {
-      saves = await unopenedSavesOfSandbox(db, lease);
+      // First also those that were opened before: one short question shows that the store still holds that version.
+      saves = await unopenedSavesOfSandbox(db, lease, round === 0);
       if (!saves.length) return round === 0 || await unchanged(db, lease) ? "go" : "changed";
       if (round === ROUNDS) fail("saves_keep_changing");
       const storage = durableNativeHarnessStorage();
@@ -61,9 +63,9 @@ export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: 
         beforeRemoval: true, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
     }
   } catch (error) {
-    const { name, message } = (error ?? {}) as { name?: unknown; message?: unknown };
+    const { message } = (error ?? {}) as { message?: unknown };
     // Only our own words: a store's message can name an address or a key.
-    const reason = typeof message === "string" && /^native_harness_storage_[a-z_]+$/.test(message) ? message : String(name);
+    const reason = typeof message === "string" && /^native_harness_storage_[a-z_]+$/.test(message) ? message : errorWord(error);
     logger.error({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId, runId: lease.heartbeatRunId, companyId: lease.companyId,
       backupIds: saves.map(save => save.backupId), removal, reason },
     "native_harness_storage_save_not_opened: a saved conversation could not be fetched and opened, so its sandbox is kept");

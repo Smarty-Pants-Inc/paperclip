@@ -17,6 +17,7 @@ import { heartbeatService } from "../heartbeat.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { errorWord } from "./native-harness-backup-store-check.fork.js";
 import { unopenedSavesOfSandbox, unopenedSavesOfSandboxQuery } from "./sandbox-removal-saves.fork.js";
 
 describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved conversation", () => {
@@ -170,6 +171,20 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     expect(t.store.sent()).toEqual(["GET", REMOVED]);
   }, 60_000);
 
+  it.each(roads)("asks whether a save that was opened before is still there, when %s", async (_road, remove, options) => {
+    const t = await conversation(options), [key, object] = [...t.store.objects.entries()][0]!;
+    await t.db.update(nativeHarnessBackups).set({ reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({
+      fullRead: { versionId: object.version, byteSize: object.bytes.length, at: new Date().toISOString() } })}::jsonb` }).where(eq(nativeHarnessBackups.issueId, t.issueId));
+    t.store.objects.clear();
+    await remove(t);
+    expect(t.store.sent()).not.toContain(REMOVED);
+    expect(await t.lease()).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed", providerLeaseId: t.sandbox });
+    // It is there again: nothing is fetched.
+    t.store.objects.set(key, object);
+    await t.clean();
+    expect(t.store.sent()).toEqual(["HEAD sum", REMOVED]);
+  }, 60_000);
+
   it.each(roads)("fetches nothing for a save that was fetched when it was made, when %s", async (_road, remove, options) => {
     const t = await conversation({ ...options, storeAnswers: false });
     await remove(t);
@@ -220,6 +235,11 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     };
     await t.runtime.releaseRunLeases(t.runId, "expired");
     expect(t.store.sent()).toEqual(["GET"]);
+  });
+
+  it("writes only the code word of a store's error into the log", () => {
+    const named = (name: unknown) => errorWord(Object.assign(new Error("https://store.invalid/a-key"), { name }));
+    expect(["AccessDenied", "NoSuchKey", "a key: company/save.pchn", "", undefined].map(named)).toEqual(["AccessDenied", "NoSuchKey", "unknown", "unknown", "unknown"]);
   });
 
   it("does not fetch the save when a reusable sandbox only goes to sleep", async () => {

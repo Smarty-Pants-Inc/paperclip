@@ -11,7 +11,7 @@ import { isStorageUnavailableError } from "../../storage/storage-unavailable.js"
 import { registerDeadlineWork } from "../deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { READ_AFTER_MS } from "./native-harness-backup-store-check.fork.js";
+import { errorWord, READ_AFTER_MS } from "./native-harness-backup-store-check.fork.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 
 const HOUR_MS = 3_600_000;
@@ -65,8 +65,8 @@ export async function openOldSaves(db: Db, options: { now?: Date; saves?: number
         manifestSha256: save.manifest_sha256, beforeRemoval: true, signal: options.signal, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS })) result.opened += 1;
     } catch (error) {
       if (options.signal?.aborted) break;
-      const { name, message } = (error ?? {}) as { name?: unknown; message?: unknown };
-      const reason = typeof message === "string" && /^native_harness_storage_[a-z_]+$/.test(message) ? message : String(name);
+      const { message } = (error ?? {}) as { message?: unknown };
+      const reason = typeof message === "string" && /^native_harness_storage_[a-z_]+$/.test(message) ? message : errorWord(error);
       if (storeDidNotAnswer(error)) {
         result.storeAnswered = false;
         logger.warn({ ...about, reason }, "native_harness_storage_reading_paused: the store did not answer, so older saved conversations are opened later");

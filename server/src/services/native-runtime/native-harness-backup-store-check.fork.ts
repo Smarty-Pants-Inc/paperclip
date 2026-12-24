@@ -35,6 +35,12 @@ export async function uploadWithStoreSum(upload: (storeSum: boolean) => Promise<
 /** S3 writes the sum of an upload in parts with their count behind it. A sum of another kind says nothing about this one. */
 const kindOf = (sum: string) => { const found = /^[A-Za-z0-9+/]{43}=(-\d+)?$/.exec(sum); return found ? found[1] ?? "whole" : null; };
 
+/** The code word of an error for the log. A store writes that word itself, so anything that does not look like one stays out. */
+export const errorWord = (error: unknown) => {
+  const name = (error as { name?: unknown } | null | undefined)?.name;
+  return typeof name === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(name) ? name : "unknown";
+};
+
 /** Since this server started. The log line of a fetched save carries both, so a store that never answers shows up as one that saves nothing. */
 const saves = { settled: 0, fetched: 0 };
 
@@ -43,8 +49,8 @@ export async function storeCheckOf(storage: StorageService, ref: NativeHarnessOb
   const backup = { companyId: ref.companyId, backupId: ref.id, byteSize: ref.byteSize }, { stored } = uploaded;
   const unproved = (reason: string, error?: unknown) => {
     saves.fetched++;
-    const { name, $metadata } = (error ?? {}) as { name?: unknown; $metadata?: { httpStatusCode?: unknown } };
-    logger.warn({ ...backup, reason, ...(error ? { errorName: String(name), status: $metadata?.httpStatusCode } : {}), savesFetched: saves.fetched, savesSettled: saves.settled },
+    const { $metadata } = (error ?? {}) as { $metadata?: { httpStatusCode?: unknown } };
+    logger.warn({ ...backup, reason, ...(error ? { errorName: errorWord(error), status: $metadata?.httpStatusCode } : {}), savesFetched: saves.fetched, savesSettled: saves.settled },
       "native_harness_storage_save_fetched: the store did not prove a saved conversation with its own sum, so it is fetched and compared");
     return null;
   };
