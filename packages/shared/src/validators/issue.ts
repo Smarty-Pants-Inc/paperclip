@@ -735,8 +735,12 @@ export const taskRetrySchema = z.object({
   observedRunId: z.string().guid().nullable(),
   retryAction: z.literal("move_forward").optional(),
   modelCorrection: taskRetryModelCorrectionSchema.optional(),
+  /** Fork: go on without the saved files that the observed run didn't find. Without it a Retry only looks for them again. */
+  withoutSavedFiles: z.literal(true).optional(),
 }).strict().refine(input => !input.modelCorrection || (input.observedRunId !== null && !input.retryAction),
-  "A model correction must name a failed run and cannot move the task forward.");
+  "A model correction must name a failed run and cannot move the task forward.")
+  .refine(input => !input.withoutSavedFiles || (input.observedRunId !== null && !input.retryAction),
+    "Going on without the saved files must name the run that didn't find them.");
 
 export const recoverWorkspaceSchema = z.object({
   actionId: z.string().guid(),

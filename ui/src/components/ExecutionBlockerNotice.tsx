@@ -10,6 +10,7 @@ import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
 import { TaskProjectAccessNotice } from "./TaskProjectAccessNotice";
 import { InlineBanner } from "./InlineBanner";
+import { SavedFilesMissingNotice } from "./SavedFilesMissingNotice.fork";
 import { ProviderFailureNotice, providerFailureTitle, providerRefusalSentence, WRITE_AGAIN } from "./ProviderFailureNotice";
 import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
 import { PreviousServerStopConfirmation } from "./WorkspaceExportRecovery";
@@ -238,7 +239,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, canChangeEnvironment = false, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, onGoOnWithoutSavedFiles, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, canChangeEnvironment = false, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -268,6 +269,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   blockers?: IssueRelationIssueSummary[];
   canRetry: boolean;
   onRetry: () => void;
+  /** Fork: Retry that gives the missing saved files up. */
+  onGoOnWithoutSavedFiles?: () => void;
   /** Drawn but not enabled: the page waits for the thread to say whether this run's Retry is still current. */
   retryWaiting?: boolean;
   onNewSession?: () => Promise<void>;
@@ -336,6 +339,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const heldRefusal = presentation?.retryRefusal?.message;
   if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
     className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{heldRefusal}</p>);
+  // Fork: the server says that the task's saved files are missing, and what each way on costs.
+  if (presentation?.savedFilesMissing && presentation.state === "failed" && !personStopped) return <SavedFilesMissingNotice missing={presentation.savedFilesMissing}
+    canRetry={canRetry && presentation.canRetry} disabled={retryWaiting || observedRunPending} pending={Boolean(optimistic)} takingLonger={Boolean(takingLonger)}
+    onRetry={onRetry} onGoOnWithout={onGoOnWithoutSavedFiles} compact={compact} className={className} />;
   // Fork: a task that waits for a computer goes on by itself: a quiet line, and Retry only tries at once. When Paperclip
   // stopped trying, the person decides.
   const setupWait = presentation?.setupWait;
