@@ -11,7 +11,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -105,7 +105,14 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return fallen;
   }
 
-  /** The server's own repeat falls too, and its files are saved. From here the person has to act. */
+  /** Work that no message asked for. When the server's own repeat falls too, nothing comes back to be answered, and the person has to act. */
+  const work = async () => {
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: t.owner,
+      payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } });
+  };
+
+  /** The server's own repeat falls too, and its files are saved. */
   async function secondFall(cutOff: boolean, live: () => string | undefined) {
     // A Runner that starts anew has 60 seconds to open the saved conversation. This start uses them up, and then it falls.
     const second = await fall(async () => { await expect.poll(async () => (await pass()).length, { timeout: 120_000 }).toBe(3); }, cutOff, live);
@@ -138,12 +145,12 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   }
 
   /** The last start answered in the first turn's conversation and box, once. */
-  async function expectSameConversation(first: Awaited<ReturnType<typeof savedConversation>>, resumes: number) {
+  async function expectSameConversation(first: Awaited<ReturnType<typeof savedConversation>>, resumes: number, words = 1) {
     const last = (await t.runs()).at(-1)!, [opened] = await t.opens();
     expect(last, last.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
     expect(await t.opens()).toEqual([opened, ...Array.from({ length: resumes }, () => ({ event: "resume", thread: opened!.thread }))]);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
-    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.heard(WORDS)).toBe(words);
     // Nothing is left to ask: the card of the failed start went with the answer.
     expect(await issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId)).toBeNull();
   }
@@ -178,7 +185,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const first = await sleepingConversation();
     let live: string | undefined, archive: string | undefined;
     t.provider.beforeArchive = async (path, archived) => { live = path; archive = archived; };
-    await fall(() => t.say(WORDS), cutOff && next !== "Retry", () => live);
+    await fall(next === "Retry" ? work : () => t.say(WORDS), cutOff && next === "the server's own repeat", () => live);
     const good = archive!, saved = await readFile(good);
     if (next === "Retry") {
       await secondFall(cutOff, () => live);
@@ -186,7 +193,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     } else await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
     const starts = next === "Retry" ? 3 : 2;
     expect(await t.runs()).toHaveLength(starts + 1);
-    await expectSameConversation(first, starts);
+    await expectSameConversation(first, starts, next === "Retry" ? 0 : 1);
     expect(t.boxes.size).toBe(1);
     expect(await readFile(good)).toEqual(saved);
     if (next === "Retry" && !cutOff) await onlyItsOwnCard(first.id);
@@ -196,7 +203,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const first = await sleepingConversation();
     let live: string | undefined;
     t.provider.beforeArchive = async path => { live = path; };
-    await fall(() => t.say(WORDS), false, () => live);
+    await fall(work, false, () => live);
     await secondFall(false, () => live);
     const card = () => issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId), before = await card();
     expect(before).toMatchObject({ cause: "native_provider_process_crashed" });
@@ -231,7 +238,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   async function refusedRetry(first: Awaited<ReturnType<typeof savedConversation>>) {
     let live: string | undefined;
     t.provider.beforeArchive = async path => { live = path; };
-    await fall(() => t.say(WORDS), false, () => live);
+    await fall(work, false, () => live);
     await secondFall(true, () => live);
     const marker = join(dirname(live!), "runner-process.identity");
     await rename(marker, `${marker}.unseen`);
@@ -244,7 +251,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const first = await sleepingConversation();
     await refusedRetry(first);
     await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(5);
-    await expectSameConversation(first, 3);
+    await expectSameConversation(first, 3, 0);
     expect(t.boxes.size).toBe(1);
   }, 400_000);
 
