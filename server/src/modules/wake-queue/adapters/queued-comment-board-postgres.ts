@@ -32,6 +32,7 @@ import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdenti
 import {
   buildQueuedCommentQueueSnapshot,
   decideQueuedCommentQueueSteering,
+  queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
@@ -382,12 +383,20 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
   return several && !several.name ? "The agent is answering a batch of messages." : null;
 }
 
-/** In a chat, the time before which a later message is held from this run rather than steered in: the run's
- * creation. A message saved after the run was created is steered into its first turn (the hold until the run's first
- * reply is removed); the opening's own messages were saved before it. */
-async function chatSteeringBoundary(_executor: IssueQueueDb, _issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
+/** In a chat, the time before which a message is held from this run rather than steered in: that of the newest message the
+ * run was started to answer. What a person wrote after it follows it, also when the run did not exist yet: between two
+ * replies the one before is still being closed, and a second message sent in that moment is older than the run. What is
+ * older than the opening is the backlog of an earlier run and keeps its own, and so does the opening itself when a waiting
+ * request still names it: the run has it already. A run that names no message of its own (a system start) keeps its
+ * creation as the line. */
+async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
-  return activeRun.createdAt.getTime();
+  const created = activeRun.createdAt.getTime(), opening = queuedCommentIdsFromRunContext(activeRun.contextSnapshot);
+  if (!opening.length) return created;
+  const [newest] = await executor.select({ at: sql<string | null>`max(${issueComments.createdAt})` }).from(issueComments).where(and(
+    eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user"),
+    inArray(issueComments.id, opening)));
+  return newest?.at ? Math.min(created, new Date(newest.at).getTime() + 1) : created;
 }
 
 // Same binding as steerableCopy's last check. Read just the attachment registry once for
