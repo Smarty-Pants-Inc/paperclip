@@ -26,11 +26,10 @@ export async function startNeverClaimed(db: Pick<Db, "select">, input: { company
   return Boolean(row);
 }
 
-/** Fork: whether each start after this one would be refused in the same way. The saved conversation is gone (unread-saved-conversation.fork.ts), or no
- * new sandbox may open it: so it is refused before a Runner is claimed when only a start that fell before its turn could save. Or the sandbox no longer
- * has the state of its last Runner (runner-state-gone.fork.ts). */
-export function conversationRefusedForGood(start: { detail: Record<string, unknown> | null; error: string | null }): boolean {
-  return start.detail?.savedConversationUnread === "lost" || start.detail?.runnerStateInSandbox === "gone" || /(?:^|: )runner_harness_state_mismatch: backup_without_reusable_lease$/.test(start.error ?? "");
+/** Fork: whether each start after this one would be refused in the same way. The saved conversation is gone (unread-saved-conversation.fork.ts), or the
+ * sandbox no longer has the state of its last Runner (runner-state-gone.fork.ts). A save that no new sandbox may open is refused after the claim. */
+export function conversationRefusedForGood(start: { detail: Record<string, unknown> | null }): boolean {
+  return start.detail?.savedConversationUnread === "lost" || start.detail?.runnerStateInSandbox === "gone";
 }
 
 /** Fork: the server gave this start's folder up, because something else may have written into it. The next start gets a new folder with the
