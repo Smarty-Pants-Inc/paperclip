@@ -23912,6 +23912,7 @@ export function createRemoteRunnerProcessLauncher(input: {
                 ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
               ],
               // Not in the workspace: a command does not start where its folder is away.
+              // No env and no stdin either: with one of them the add-on first writes a file into the sandbox.
               cwd: "/",
               bypassSession: true,
             },

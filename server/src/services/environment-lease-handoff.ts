@@ -114,9 +114,9 @@ export function retiredReusableLeasePredecessors(current: Lease, history: Lease[
 
 /**
  * Fork: the box of a warm Runner whose own lease was handed on, run by run, to the one that is active now. Null unless every row
- * says that this Runner still does its conversation's work there: the only active lease of the box, the complete record of the
- * handovers down to the Runner's own lease, one task all the way, and a run at work, not stopped, of the same agent, in the same
- * conversation and on the same Runner as the run that started it.
+ * says that this Runner still does its conversation's work there: the only active lease of the box, held by a run at work that is not
+ * stopped; the complete record of the handovers; and, from that lease down to the Runner's own, runs that all name the same agent,
+ * task, conversation and Runner. A run in between that names another one, or none, is a gap.
  */
 export async function handedOnRunnerBox(db: Pick<Db, "select">,
   lease: { id: string; companyId: string; providerLeaseId: string | null }): Promise<string | null> {
@@ -126,13 +126,15 @@ export async function handedOnRunnerBox(db: Pick<Db, "select">,
       runner: heartbeatRuns.runnerInstanceId } }).from(environmentLeases)
     .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
-  const [now, ...others] = rows.filter(row => row.lease.status === "active"), first = rows.find(row => row.lease.id === lease.id);
-  if (!now?.run || others.length || !now.holder || !first?.holder || now === first
-    || rows.some(row => row.lease.issueId !== first.lease.issueId)
-    || !retiredReusableLeasePredecessors(now.lease, rows.filter(row => row !== now).map(row => row.lease))?.some(({ id }) => id === lease.id)
-    || now.run.status !== "running"
+  const [now, ...others] = rows.filter(row => row.lease.status === "active");
+  if (!now?.run || others.length || now.run.status !== "running"
     || Object.entries(now.run.resultJson ?? {}).some(([key, value]) => value != null && /stop|cancel/i.test(key))
-    || (["agent", "task", "conversation", "runner"] as const).some(key => !now.holder![key] || now.holder![key] !== first.holder![key])) return null;
+    || rows.some(row => row.lease.issueId !== now.lease.issueId)) return null;
+  const before = retiredReusableLeasePredecessors(now.lease, rows.filter(row => row !== now).map(row => row.lease)) ?? [];
+  const own = before.findIndex(({ id }) => id === lease.id);
+  const links = [now, ...before.slice(0, own + 1).map(({ id }) => rows.find(row => row.lease.id === id)!)];
+  if (own < 0 || links.some(({ holder }) => holder?.task !== now.lease.issueId
+    || (["agent", "task", "conversation", "runner"] as const).some(key => !holder?.[key] || holder[key] !== now.holder![key]))) return null;
   return now.lease.providerLeaseId;
 }
 
