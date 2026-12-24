@@ -5,11 +5,11 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import express from "express";
 import request from "supertest";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, documents, executionWorkspaces, heartbeatRuns,
   issueApprovals, issueRelations, issueRequirementLinks, issueThreadInteractions, issueTreeHolds, issues, projects, recordDatabases,
-  recordRequirements, records, requirements, workspaceOperations,
+  recordRequirements, records, requirements, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -22,6 +22,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+import { shareWork } from "./helpers/shared-work.fork.js";
 
 describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
   const h = createAttentionServiceHarness();
@@ -35,7 +36,17 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } },
   };
 
-  async function seed() {
+  let endShared = async () => {};
+  afterEach(async () => {
+    await endShared();
+    endShared = async () => {};
+    vi.unstubAllEnvs();
+  });
+
+  /** `shared`: this server shares its work with others through the database. */
+  async function seed(shared = process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") {
+    await endShared();
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(shared));
     seedCount += 1;
     const prefix = `C${seedCount}`;
     const { companyId, workerId, reviewerId } = await h.seedCompany(prefix);
@@ -51,6 +62,10 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     const issueB = await h.insertIssue({ companyId, identifier: `${prefix}-2`, title: "Prerequisite", status: "todo",
       assigneeAgentId: reviewerId });
     const heartbeat = heartbeatService(h.db);
+    if (shared) {
+      const { user, pass, host, port, database } = h.db.$client.options;
+      endShared = await shareWork(h.db as unknown as Db, `postgres://${user}:${String(pass)}@${host[0]}:${port[0]}/${database}`, heartbeat);
+    }
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -114,8 +129,7 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     await f.heartbeat.reconcileResolvedDependencyWakes({ companyId: f.companyId });
     expect(await f.stalledWakes()).toHaveLength(1);
 
-    await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.workerId);
-    await f.heartbeat.drainActiveRunExecutions();
+    await turnsOver(f);
     const runs = await f.runs();
     expect(runs.some((run) => (run.contextSnapshot as Record<string, any>)?.blockerStall?.cancelledBlocker
       && run.status === "succeeded")).toBe(true);
@@ -271,7 +285,13 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
   async function sweep(f: Awaited<ReturnType<typeof seed>>) {
     await f.heartbeat.reconcileResolvedDependencyWakes({ companyId: f.companyId });
     await f.heartbeat.reconcileResolvedDependencyWakes({ companyId: f.companyId, issueId: f.issueA });
+    await turnsOver(f);
+  }
+  /** Everything that waits for the agent has had its turn. */
+  async function turnsOver(f: Awaited<ReturnType<typeof seed>>) {
     await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.workerId);
+    await f.heartbeat.drainActiveRunExecutions();
+    await expect.poll(async () => (await f.runs()).filter(run => ["queued", "running"].includes(run.status)).length, { timeout: 30_000 }).toBe(0);
     await f.heartbeat.drainActiveRunExecutions();
   }
   async function later(f: Awaited<ReturnType<typeof seed>>, minutes: number) {
@@ -325,6 +345,62 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
   }, 60_000);
 
+  /** The agent has no hand free: what it is told waits until it does. */
+  async function busy(f: Awaited<ReturnType<typeof seed>>) {
+    const id = randomUUID();
+    await h.db.insert(heartbeatRuns).values({ id, companyId: f.companyId, agentId: f.workerId, issueId: f.issueA, status: "running", runtimeMode: "legacy",
+      invocationSource: "assignment", contextSnapshot: { issueId: f.issueA }, startedAt: new Date() });
+    return () => h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+  }
+  /** "Cancelled" is sent again, or the cancelled task is given to the other agent. */
+  async function meddle(f: Awaited<ReturnType<typeof seed>>, steps: readonly ("again" | "other agent")[]) {
+    for (const step of steps) {
+      const { assigneeAgentId } = (await issueService(h.db).getById(f.issueB))!;
+      await f.patch(f.issueB, step === "again" ? { status: "cancelled" } : { assigneeAgentId: assigneeAgentId === f.workerId ? f.reviewerId : f.workerId });
+    }
+  }
+
+  it.each([false, true].flatMap(shared => (["after", "before"] as const).flatMap(when => ([["again", "other agent"], ["other agent", "again"],
+    ["again", "other agent", "again", "other agent"]] as const).map(steps => ({ shared, when, steps, names: steps.join(", ") })))))(
+    "tells one cancellation once, however it goes on $when the turn: $names; work shared with other servers: $shared", async ({ shared, when, steps }) => {
+    const f = await seed(shared);
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    const free = when === "before" ? await busy(f) : null;
+    await f.patch(f.issueB, { status: "cancelled" });
+    if (when === "after") await sweep(f);
+    await meddle(f, steps);
+    await free?.();
+    await sweep(f);
+    await meddle(f, steps);
+    await later(f, 30);
+    await sweep(f);
+    expect(told(await f.runs()).map(run => run.status)).toEqual(["succeeded"]);
+    expect((await f.blockerCards()).map(item => item.subject.id)).toContain(f.issueB);
+
+    // Opened and cancelled again, it is a new one.
+    await f.patch(f.issueB, { status: "todo" });
+    await f.patch(f.issueB, { status: "cancelled" });
+    await sweep(f);
+    await meddle(f, steps);
+    await sweep(f);
+    expect(told(await f.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+  }, 60_000);
+
+  it.each([false, true])("counts the failed turns of one cancellation together, however it goes on between them; work shared with other servers: %s", async shared => {
+    const f = await seed(shared);
+    await h.db.update(agents).set({ adapterConfig: { ...processAgent.adapterConfig, args: ["-e", "process.exit(1)"] } }).where(eq(agents.id, f.workerId));
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    await f.patch(f.issueB, { status: "cancelled" });
+    const failed = async () => { await sweep(f); await meddle(f, ["again", "other agent"]); await sweep(f); return told(await f.runs()).length; };
+    expect(await failed()).toBe(1);
+    await later(f, 30);
+    expect(await failed()).toBe(2);
+    await later(f, 60);
+    expect(await failed()).toBe(3);
+    await later(f, 6 * 60);
+    expect(await failed()).toBe(3);
+  }, 60_000);
+
   it("spaces failed turns out and stops after three", async () => {
     const f = await seed();
     await h.db.update(agents).set({ adapterConfig: { ...processAgent.adapterConfig, args: ["-e", "process.exit(1)"] } })
@@ -360,7 +436,7 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     const activity = await h.db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueA), eq(activityLog.action, "issue.blocker_cancelled_wake")));
     expect(activity).toHaveLength(1);
     expect(JSON.stringify(activity[0]!.details)).not.toContain(`C${seedCount}-2`);
-    await f.heartbeat.drainActiveRunExecutions();
+    await turnsOver(f);
   });
 
   it("reaches the waiters of every cancelled blocker, a few at a time, and leaves cancellations of days ago alone", async () => {
