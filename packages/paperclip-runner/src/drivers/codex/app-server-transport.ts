@@ -99,6 +99,12 @@ export interface CodexAppServerTransport {
    * transcript and have what it lacks written again.
    */
   redeliversAcknowledgedEvents?(): boolean;
+  /**
+   * Fork: a transport that may still have a Runner keep an event asks how far the run's transcript is: `oldestUnkept` names the
+   * Runner event of the oldest canonical event that is queued or in the hands of its consumer, who asks for the next one when it
+   * has kept the last. Call the returned function when the consumer moves on.
+   */
+  followTranscript?(oldestUnkept: () => number | undefined): () => void;
   /** One-shot requests authenticated by an adopted live provider, never a saved checkpoint alone. */
   takeRestoredRuntimeRequests?(): CodexRpcServerRequest[];
   /**
