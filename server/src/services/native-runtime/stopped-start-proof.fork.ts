@@ -19,9 +19,10 @@ export async function startEndedByStop(db: Db, start: Start): Promise<typeof hea
 }
 
 /** Fork: the same Stop came even earlier: at most a Runner was asked for. None is on record as running or heard from, and none was sent a
- * command: each stands in the journal before it is sent. A Runner writes its state before all else, so an empty place in the sandbox says it too. */
-export async function startStoppedBeforeRunner(db: Db, start: Start): Promise<typeof heartbeatRuns.$inferSelect | null> {
-  const run = await stoppedWithoutWork(db, start);
+ * command: each stands in the journal before it is sent. A Runner writes its state before all else, so an empty place in the sandbox says it too.
+ * `mayBeHeld` is for a caller that opens nothing itself: the server that ran the start may not have let go of it yet. */
+export async function startStoppedBeforeRunner(db: Db, start: Start, mayBeHeld = false): Promise<typeof heartbeatRuns.$inferSelect | null> {
+  const run = await stoppedWithoutWork(db, start, mayBeHeld);
   if (!run || run.processPid || run.processGroupId) return null;
   const [heard] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, start.companyId),
     eq(heartbeatRunEvents.runId, start.runId), executionStartedEventPredicate(), ne(heartbeatRunEvents.eventType, PROCESS_START_REQUESTED))).limit(1);
@@ -32,7 +33,7 @@ export async function startStoppedBeforeRunner(db: Db, start: Start): Promise<ty
 
 type Start = { companyId: string; agentId: string; issueId: string; normalizedSessionId: string; runId: string };
 
-async function stoppedWithoutWork(db: Db, { companyId, agentId, issueId, normalizedSessionId, runId }: Start) {
+async function stoppedWithoutWork(db: Db, { companyId, agentId, issueId, normalizedSessionId, runId }: Start, mayBeHeld = false) {
   const [found] = await db.select({ run: heartbeatRuns, phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
@@ -40,7 +41,7 @@ async function stoppedWithoutWork(db: Db, { companyId, agentId, issueId, normali
       eq(heartbeatRuns.id, runId))).limit(1);
   if (!found || !personStoppedStart(found.run)
     || found.run.runtimeMode !== "native" || found.run.driverKind !== "pi_rpc" || found.run.nativeSessionId !== normalizedSessionId
-    || found.phase !== "terminal_failure" || found.resultId || found.leaseOwner) return null;
+    || found.phase !== "terminal_failure" || found.resultId || found.leaseOwner && !mayBeHeld) return null;
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(

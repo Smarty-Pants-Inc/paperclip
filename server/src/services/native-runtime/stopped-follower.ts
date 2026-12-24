@@ -151,13 +151,14 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
     if (coordinator?.attempt === 0 && coordinator.bootId == null) return true;
     // Fork: the start was claimed, and the Stop came before any Runner of it was heard from. One that was asked for may still come up, so its
-    // sandbox has to be on record as stopped. The next start looks into it before it opens anything there.
+    // sandbox has to be on record as stopped. The next start looks into it before it opens anything there. It also waits for the server that ran
+    // this one to let go of it, so a run that is still held is no reason against it here, just as it is none above when there is a journal.
     const [start] = await db.select({ agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     if (!start?.sessionId) return false;
     const { startStoppedBeforeRunner } = await import("./stopped-start-proof.fork.js");
     const stopped = await startStoppedBeforeRunner(db as Db, { companyId: run.companyId, agentId: start.agentId, issueId: run.nativeIssueId,
-      normalizedSessionId: start.sessionId, runId: run.id });
+      normalizedSessionId: start.sessionId, runId: run.id }, true);
     return stopped !== null && await nativeExecutionHasStopped(db as Db, stopped);
   } catch {
     return false;

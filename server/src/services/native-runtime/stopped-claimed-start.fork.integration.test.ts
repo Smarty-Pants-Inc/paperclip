@@ -6,6 +6,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { personStartupStopDidNoProviderWork } from "./stopped-follower.js";
+import { startStoppedBeforeRunner } from "./stopped-start-proof.fork.js";
 
 // Fork: a person's Stop reached a start that its server had claimed, before any Runner of it was heard from. Their next message goes on in the same
 // conversation once the start's sandbox is on record as stopped. Until then a Runner that was asked for may still come up in it.
@@ -40,7 +41,7 @@ describe.skipIf(!support.supported)("a person's Stop of a start that was claimed
       ...(sandbox === "stopped" ? { status: "released", releasedAt: at, cleanupStatus: "success",
         metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } } : { status: "active" }) });
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body: "Only April, please." }).returning();
-    return { companyId, runId, userId: person, commentId: comment!.id };
+    return { companyId, runId, userId: person, commentId: comment!.id, issueId, sessionId };
   }
 
   it("keeps the conversation when its sandbox is on record as stopped", async () => {
@@ -57,10 +58,15 @@ describe.skipIf(!support.supported)("a person's Stop of a start that was claimed
     expect(await personStartupStopDidNoProviderWork(db, await stoppedStart(how))).toBe(false);
   });
 
-  it("proves nothing for another person, nor while a server still holds the run", async () => {
-    const stopped = await stoppedStart({ sandbox: "stopped" });
-    expect(await personStartupStopDidNoProviderWork(db, { ...stopped, userId: randomUUID() })).toBe(false);
+  it("proves nothing for another person", async () => {
+    expect(await personStartupStopDidNoProviderWork(db, { ...await stoppedStart({ sandbox: "stopped" }), userId: randomUUID() })).toBe(false);
+  });
+
+  // The next start waits for that server before it looks into the sandbox. Here, where it is only admitted, nothing is opened.
+  it("keeps the conversation while the server that ran it hasn't let go of it, and the next start's own question waits for that", async () => {
+    const { sessionId, issueId, ...stopped } = await stoppedStart({ sandbox: "stopped" });
     await db.update(nativeRunFinalizations).set({ leaseOwner: "a server", leaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(nativeRunFinalizations.runId, stopped.runId));
-    expect(await personStartupStopDidNoProviderWork(db, stopped)).toBe(false);
+    expect(await personStartupStopDidNoProviderWork(db, stopped)).toBe(true);
+    expect(await startStoppedBeforeRunner(db, { companyId, agentId, issueId, normalizedSessionId: sessionId, runId: stopped.runId })).toBeNull();
   });
 });
