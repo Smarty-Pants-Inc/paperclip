@@ -52,6 +52,7 @@ import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { outOfSightTooLong, saveHoldsLastTurn } from "./saved-history-out-of-sight.fork.js";
+import { giveUpConversation } from "./unsaved-last-turn.fork.js";
 import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -27604,7 +27605,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     return;
                   }
                   const goneForGood = beside === "older" && !warm && await outOfSightTooLong(input.db, { companyId, issueId: runCtx.execution.binding.issueId, runId });
-                  if ((beside === "parted" && !suspendedIdle || goneForGood) && await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)) {
+                  if (goneForGood ? await giveUpConversation(input.db, runCtx.execution.binding)
+                    : beside === "parted" && !suspendedIdle && await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)) {
                     await runCtx.onLog?.("stderr", goneForGood ? "[paperclip-runner] The sandbox shows an older version of the conversation for good, and the last turn is in no save; the next run begins a new one.\n"
                       : "[paperclip-runner] The turn was answered on an older version of the conversation; its save was kept, and the next run begins a new one.\n");
                     if (!warm) return;

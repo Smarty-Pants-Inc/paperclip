@@ -134,6 +134,16 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return (await t.drain()).at(-1)!;
   }
 
+  async function pressStop(runId?: string) {
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
+      next();
+    });
+    app.use("/api", agentRoutes(t.db), errorHandler);
+    expect((await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({})).status).toBe(200);
+  }
+
   /** The last start answered in the first turn's conversation and box, once. */
   async function expectSameConversation(first: Awaited<ReturnType<typeof savedConversation>>, resumes: number, words = 1) {
     const last = (await t.runs()).at(-1)!, [opened] = await t.opens();
@@ -209,13 +219,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const turn = async () => (await t.db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.runId, (await t.runs()).at(-1)!.id), eq(heartbeatRunEvents.eventType, "turn.started"))))[0]?.runId;
     await expect.poll(async () => await turn() ?? fallen.id, { timeout: 60_000 }).not.toBe(fallen.id);
-    const app = express();
-    app.use(express.json(), (req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
-      next();
-    });
-    app.use("/api", agentRoutes(t.db), errorHandler);
-    expect((await request(app).post(`/api/heartbeat-runs/${await turn()}/cancel`).send({})).status).toBe(200);
+    await pressStop(await turn());
     expect(await pressed).toMatchObject({ status: "succeeded", resultJson: { personStop: { userId: t.owner } } });
     expect((await card())?.id, "the first card still stands").toBe(before!.id);
     await t.say("Go on then.");
@@ -501,34 +505,87 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     }
   }, 400_000);
 
-  boxIt("a sandbox that shows an older version for good, and the last turn is in no save: after ten minutes the session closes, and the next message is answered in a new conversation", async () => {
-    const { one } = await twoTurnsAsleep(), [good] = await savedRuns(), NEXT = "Check May as well.";
-    let live: string | undefined;
+  /** The third turn is answered, or stopped by the person, and its only copy doesn't get through. From then on the sandbox shows the older version. */
+  async function lastTurnInNoSave(stopped = false) {
+    const { one } = await twoTurnsAsleep(), [good] = await savedRuns();
+    let live: string | undefined, copies = 0;
     t.provider.beforeArchive = async path => { live = path; };
-    let copies = 0;
     t.provider.refuse = async transfer => {
       if (transfer.direction !== "out" || !transfer.from.includes("/.paperclip-checkpoint-") || !await t.heard(WORDS)) return false;
-      // The first copy of the turn doesn't get through. From then on the sandbox shows the older version.
       await writeFile(join(dirname(live!), "pi-sessions", "model", "session.jsonl"), one);
       return ++copies === 1;
     };
+    if (stopped) await t.holdNextAnswer();
     await t.say(WORDS);
-    const third = (await t.drain()).at(-1)!;
+    const ended = t.drain();
+    if (stopped) {
+      const begun = async () => (await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, (await t.runs()).at(-1)!.id), eq(heartbeatRunEvents.eventType, "turn.started")))).length;
+      await expect.poll(async () => await t.heard(WORDS) && await begun(), { timeout: 60_000 }).toBeGreaterThan(0);
+      await pressStop((await t.runs()).at(-1)!.id);
+    }
+    const third = (await ended).at(-1)!;
     expect(third.status, third.error ?? "third turn").toBe("succeeded");
     await expect.poll(() => copies, { timeout: 30_000 }).toBeGreaterThan(0);
+    /** The sandbox has shown the older version since then. */
+    const since = async (minutes: number) => {
+      const rows = await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{savedHistoryOutOfSightSince}', to_jsonb(clock_timestamp() - make_interval(mins => ${minutes}::int)))` })
+        .where(and(eq(heartbeatRuns.id, third.id), sql`${heartbeatRuns.runnerProfileJson} ? 'savedHistoryOutOfSightSince'`)).returning();
+      expect(rows, "counted from the first time").toHaveLength(1);
+    };
+    return { good, third, since };
+  }
+
+  boxIt.each(["was answered", "was stopped by the person", "left no accepted result", "belongs to a run that has an older save of its own"])("a sandbox that shows an older version for good, and the last turn is in no save: after ten minutes the session closes, and the next message is answered in a new conversation: that turn %s", async how => {
+    const { good, third, since } = await lastTurnInNoSave(how.includes("stopped")), NEXT = "Check May as well.";
+    // No way was found to bring about these two on demand, so the row is written by hand.
+    if (how.includes("no accepted")) await t.db.update(nativeRunResults).set({ schemaStatus: "rejected" }).where(eq(nativeRunResults.runId, third.id));
+    if (how.includes("of its own")) await t.db.update(nativeHarnessBackups).set({ runId: third.id }).where(eq(nativeHarnessBackups.runId, good!));
+    const save = how.includes("of its own") ? third.id : good;
     for (let asked = 0; asked < 2; asked++) expect(await idleClose(), "it can be there again in a moment").toMatchObject({ closed: 0, failed: 1 });
-    expect(await savedRuns()).toEqual([good]);
-    const [row] = await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{savedHistoryOutOfSightSince}', to_jsonb(clock_timestamp() - interval '11 minutes'))` })
-      .where(and(eq(heartbeatRuns.id, third.id), sql`${heartbeatRuns.runnerProfileJson} ? 'savedHistoryOutOfSightSince'`)).returning();
-    expect(row, "counted from the first time").toBeDefined();
+    expect(await savedRuns()).toEqual([save]);
+    await since(11);
     expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
-    expect(await savedRuns()).toEqual([good]);
+    expect(await savedRuns()).toEqual([save]);
     await t.say(NEXT);
     await expect.poll(async () => { await pass(); return t.heard(NEXT); }, { timeout: 120_000 }).toBe(1);
     const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
     expect(last.thread).not.toBe(opened!.thread);
     expect(last.text, "its words are not lost").toContain(WORDS);
     expect(JSON.stringify(await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))).toContain(UNSAVED_LAST_TURN_REASON);
+  }, 400_000);
+
+  /** All of the server's periodic work, with what is due within the next minutes: its own repeats, and the sandboxes that it still has to release. */
+  async function periodicWork() {
+    await pass(20);
+    await t.db.execute(sql`update environment_leases set metadata = jsonb_set(metadata, '{releaseDeferral,retryAt}', to_jsonb('2000-01-01T00:00:00.000Z'::text)) where metadata ? 'releaseDeferral'`);
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0 });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+    await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 20 * 60_000));
+    return t.drain();
+  }
+
+  boxIt.each([["in minutes 1, 5 and 11", ["Check May as well.", "And June.", "And July."]], ["in minute 1, and nothing after it", ["Check May as well."]]] as const)(
+    "what a person writes while a sandbox shows an older version for good is answered in one new conversation, without another word: %s", async (_when, messages) => {
+    const { since } = await lastTurnInNoSave(), [early, ...later] = messages, late = later.pop();
+    await idleClose();
+    await since(1);
+    await t.say(early);
+    // Its start can't have the conversation yet. The server's own repeat waits.
+    await expect.poll(async () => { await periodicWork(); return (await t.runs()).slice(3).map(run => [run.status, run.errorCode]); }, { timeout: 150_000 })
+      .toEqual([["failed", "native_predecessor_retirement_unproven"], ["queued", null]]);
+    for (const words of later) { await t.say(words); await periodicWork(); }
+    await since(11);
+    if (late) await t.say(late);
+    expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
+    await expect.poll(async () => { await periodicWork(); return Promise.all(messages.map(words => t.heard(words))); }, { timeout: 120_000 }).toEqual(messages.map(() => 1));
+    const [opened, ...after] = await t.opens(), last = (await t.turns()).at(-1)!;
+    expect(after.filter(open => open.event === "start"), "one new conversation").toEqual([{ event: "start", thread: last.thread }]);
+    expect(last.thread).not.toBe(opened!.thread);
+    expect(last.text, "the words of the turn that is in no save").toContain(WORDS);
+    expect(JSON.stringify(await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))).toContain(UNSAVED_LAST_TURN_REASON);
+    expect(await issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId)).toBeNull();
+    expect((await t.runs()).filter(run => !["succeeded", "failed"].includes(run.status))).toEqual([]);
   }, 400_000);
 
   boxIt.each(["is still kept ready", "sleeps", "is gone"])("a turn answered on an older version of the conversation leaves the save as it was, and its words are not lost: the sandbox %s", async then => {
