@@ -39,7 +39,7 @@ describeEmbeddedPostgres("a cancelled turn with a save still due", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  boxIt.each(["once", "every time"] as const)("keeps the sandbox until the last save when the archive command fails %s", async failure => {
+  boxIt.each(["no turn", "one refusal", "all attempts refused"] as const)("releases the sandbox as soon as the save ends: %s", async scenario => {
     const t = await refusingSandboxTask(fixture);
     const { companyId, db, heartbeat, pluginWorkerManager } = t;
     const errors: unknown[] = [];
@@ -67,6 +67,36 @@ describeEmbeddedPostgres("a cancelled turn with a save still due", () => {
       await db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"idleTimeoutMs":60000}'::jsonb` }).where(eq(agents.id, t.agentId));
       const [first] = await t.wake();
       expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+      if (scenario === "no turn") {
+        // Stop the next start while it unpacks a new provider package, before it can change any files.
+        await t.upgradePack();
+        let release!: () => void, preparing = false;
+        const unpack = new Promise<void>(resolve => { release = resolve; });
+        t.provider.needs = async command => {
+          if (command.includes("tar --zstd --ignore-zeros")) { preparing = true; await unpack; }
+          return 0;
+        };
+        await t.say("Check April.");
+        const draining = t.drain();
+        try {
+          await expect.poll(() => preparing, { timeout: 90_000 }).toBe(true);
+          const pending = (await t.runs()).at(-1)!;
+          const pressed = stop(t, pending.id);
+          await expect.poll(async () => (await t.runs()).at(-1)?.resultJson?.startupCancellation, { timeout: 30_000 }).toBeTruthy();
+          release();
+          await pressed;
+          await draining;
+          expect((await t.runs()).at(-1)?.status).toBe("cancelled");
+          expect((await t.turns()).length).toBe(1);
+          const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, pending.id));
+          expect(coordinator?.resultId).toBeFalsy();
+          await heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId });
+          const leases = await db.select({ status: environmentLeases.status }).from(environmentLeases)
+            .where(eq(environmentLeases.heartbeatRunId, pending.id));
+          expect(leases).toEqual([{ status: "released" }]);
+        } finally { release(); await draining; }
+        return;
+      }
       await t.answersStop();
       await t.endlessTurns(true);
       await t.writeMonthOnNextTurn();
@@ -96,7 +126,7 @@ describeEmbeddedPostgres("a cancelled turn with a save still due", () => {
       };
       t.provider.needs = async command => {
         if (command.includes("/archive.cjs") && command.includes("/workspace-snapshots/")) {
-          const refuse = ++attempts === 1 || failure === "every time";
+          const refuse = ++attempts === 1 || scenario === "all attempts refused";
           calls.push(asleep ? "archive asleep" : refuse ? "archive refused" : "archive awake");
           if (refuse || asleep) {
             throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Archive command unavailable" });
@@ -132,14 +162,14 @@ describeEmbeddedPostgres("a cancelled turn with a save still due", () => {
       };
       expect(calls, await report()).toEqual(["archive refused"]);
       expect((await lease()).status).toBe("active");
-      if (failure === "once") {
+      if (scenario === "one refusal") {
         await t.say("Now check May.");
         expect((await t.drain()).some(r => r.errorCode === "workspace_busy"), await report()).toBe(true);
         expect(await t.heard("Now check May.")).toBe(0);
       }
       await sweep();
       await retry();
-      if (failure === "every time") {
+      if (scenario === "all attempts refused") {
         expect((await lease()).status, await report()).toBe("active");
         await sweep();
         await retry();
@@ -155,11 +185,12 @@ describeEmbeddedPostgres("a cancelled turn with a save still due", () => {
       expect(await saved(), await report()).toBeTruthy();
       expect(calls).toContain("archive awake");
       expect(calls).not.toContain("stop");
+      await sweep();
+      expect((await lease()).status, await report()).toBe("released");
       const ready = () => true;
       const passes = [heartbeat.registerNativeResultCommitWork(work, ready), heartbeat.registerNativeEnvironmentSettlementWork(work, ready),
         heartbeat.registerDeferredReceiptWork(work, ready), heartbeat.registerRunDispatchWork(work, ready), heartbeat.registerResidualRecoveryWork(work, ready)];
       await Promise.all(passes.map(pass => pass.ready));
-      await expect.poll(async () => (await lease()).status, { timeout: 60_000 }).toBe("released");
       await expect.poll(async () => t.heard("Now check May."), { timeout: 75_000 }).toBe(1)
         .catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
       await t.drain();
