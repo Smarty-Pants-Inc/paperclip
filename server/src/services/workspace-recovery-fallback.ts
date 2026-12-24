@@ -87,6 +87,7 @@ export function retainedSourceFallbackNote(input: { runId: string; snapshotId: s
     + "What was done after that is missing. Check which work needs redoing. Completed external actions remain recorded and must not be repeated.";
   return `Paperclip could not verify the unsaved file changes of run ${input.runId}, so they were not applied. `
     + `This task continues from ${from}. ${files} Check which work from that run needs redoing. `
+    + "Before repeating an external action, first check whether it took effect. "
     + "Its completed external actions remain recorded and must not be repeated.";
 }
 

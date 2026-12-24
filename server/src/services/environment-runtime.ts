@@ -17,7 +17,8 @@ import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { markThatCounts } from "./native-runtime/refused-save-box.fork.js";
 import {
   REUSABLE_SANDBOX_IDLE_RESUME_BUDGET_MS,
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -2614,7 +2615,7 @@ function createSandboxEnvironmentDriver(
           // A run that could not retire its predecessor's Runner on this
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
-          const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          const unretiredOwner = await markThatCounts(db, reusableLease);
           const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
             providerConfirmedAbsent,
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
