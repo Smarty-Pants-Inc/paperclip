@@ -7029,6 +7029,7 @@ function runnerEnvironment(
   ticket: string,
   normalizedSessionId: string,
   explicitSource?: NodeJS.ProcessEnv,
+  joinStreamedText = false,
 ): NodeJS.ProcessEnv {
   const platformSource = explicitSource ?? process.env;
   const environment: NodeJS.ProcessEnv = {
@@ -7085,7 +7086,7 @@ function runnerEnvironment(
       environment.PAPERCLIP_CONFIGURED_ENV_KEYS = JSON.stringify(kept);
     }
   }
-  const interval = process.env[intervalKey]?.trim();
+  const interval = joinStreamedText ? process.env[intervalKey]?.trim() : undefined;
   if (interval && /^\d+$/.test(interval)) environment[intervalKey] = interval;
   return environment;
 }
@@ -7127,6 +7128,8 @@ export function spawnRunner(options: {
     executableSha256: string;
   };
   environment?: NodeJS.ProcessEnv;
+  /** Hands the server's PAPERCLIP_RUN_EVENT_COALESCE_MS to the Runner. Left out: the Runner sends each piece of text at once. */
+  joinStreamedText?: boolean;
   processLauncher?: (spec: RunnerProcessLaunchSpec) => RunnerProcessHandle;
   isRunnerConnected?: () => boolean;
   refreshBootstrapTicket?: () => Promise<string>;
@@ -7262,7 +7265,7 @@ export function spawnRunner(options: {
   }
 
   const command = options.runnerBinaryPath ?? runnerBinary;
-  const environment = runnerEnvironment(options.ticket, options.identity.normalizedSessionId, options.environment);
+  const environment = runnerEnvironment(options.ticket, options.identity.normalizedSessionId, options.environment, options.joinStreamedText);
   const withRestart = (handle: RunnerProcessHandle): RunnerProcessHandle => handle.restart === null ? handle : ({
     ...handle,
     // Remote owners publish this identity after dispatch; keep it live through the wrapper.
