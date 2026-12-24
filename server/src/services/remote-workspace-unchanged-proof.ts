@@ -161,7 +161,9 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE || stoppedBeforeRunner ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
-      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
+      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []),
+    // Fork: the first save of a folder whose save was missing only reads it, whether it was finished or not.
+    ...(baseline.snapshotId === null ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot' and ${workspaceOperations.metadata}->>'boundary' = 'initial')`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
   if (beforeProviderTurn) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
