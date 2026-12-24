@@ -3475,12 +3475,18 @@ function createSandboxEnvironmentDriver(
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       };
+      const lastRun = await resumeLeaseLastRun(db, input.lease);
       const resumed = await pluginWorkerManager.call(pluginId, "environmentResumeLease", {
         driverKey: providerKey, companyId: input.lease.companyId, environmentId: input.environment.id,
         issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
         leaseMetadata: input.lease.metadata ?? undefined,
         leaseStatus: input.lease.status,
-        lastRun: await resumeLeaseLastRun(db, input.lease),
+        lastRun,
+        // A reattach resumes the active lease of the run that still holds it.
+        // Name that run, as acquisition does: a provider renews the box only for
+        // a named run, so without it a long turn's box stops one TTL later.
+        // A lifecycle-only resume (no running holder) stays unchanged.
+        ...(input.lease.status === "active" && lastRun?.status === "running" ? { runId: lastRun.id } : {}),
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
