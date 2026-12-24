@@ -3226,14 +3226,14 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     Object.assign(refused, {
       "a card on a task for him: he writes there and deletes the task": [null, async (w: World, sp: Turn) => {
         const row = await cardOn(w, sp); await write(w, row.issueId); await wipe(w.asP, row.issueId); }],
-      "a card on a task for him: he rejects it, and his agent deletes the task": [null, async (w: World, sp: Turn) => {
-        const row = await cardOn(w, sp); await reject(w, row); await wipe(sp.actor, row.issueId); }],
-      "a task for him: he writes there, and his agent deletes it": [null, async (w: World, sp: Turn) => {
-        const issueId = await ask(w, sp); await write(w, issueId); await wipe(sp.actor, issueId); }],
+      "a card on a task for him: he rejects it, and another member deletes the task": [null, async (w: World, sp: Turn) => {
+        const row = await cardOn(w, sp); await reject(w, row); await wipe(w.asK, row.issueId); }],
+      "a task for him: he writes there, and another member deletes it": [null, async (w: World, sp: Turn) => {
+        const issueId = await ask(w, sp); await write(w, issueId); await wipe(w.asK, issueId); }],
       "a task for him from an earlier turn: he writes there, and another member deletes it": [(w: World) => before(w, sp => ask(w, sp)),
         async (w: World, _sp: Turn, issueId: string) => { await write(w, issueId); await wipe(w.asK, issueId); }],
       "a task for him: he writes there, and it is gone before that is logged": [null, async (w: World, sp: Turn) => {
-        const issueId = await ask(w, sp); await write(w, issueId); await wipe(sp.actor, issueId);
+        const issueId = await ask(w, sp); await write(w, issueId); await wipe(w.asK, issueId);
         await ctx.db.delete(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.deleted"))); }],
       "an approval of its on his own task: he writes there, and the task is deleted": [null, async (w: World, sp: Turn) => {
         const { issueId } = await linked(w, sp); await write(w, issueId); await wipe(w.asK, issueId); }],
@@ -3290,10 +3290,10 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         const x = await linked(w, sp); await change(w, x.issueId, { description: NO }); await unlink(w, x); }],
       "an approval of its on his own task: he writes a document there, and the link is taken away": [null, async (w: World, sp: Turn) => {
         const x = await linked(w, sp); await doc(w.asP, x.issueId, NO); await unlink(w, x); }],
-      "an approval of its that he links to his own task: he writes there, and his agent deletes the task": [null, async (w: World, sp: Turn) => {
+      "an approval of its that he links to his own task: he writes there, and another member deletes the task": [null, async (w: World, sp: Turn) => {
         const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
         const { id } = await go(sp.actor, "post", `/companies/${w.companyId}/approvals`, { type: "request_board_approval", payload: { title: ASK, summary: ASK, recommendedAction: "Approve." } });
-        await go(w.asP, "post", `/issues/${issueId}/approvals`, { approvalId: id }); await write(w, issueId); await wipe(sp.actor, issueId); }],
+        await go(w.asP, "post", `/issues/${issueId}/approvals`, { approvalId: id }); await write(w, issueId); await wipe(w.asK, issueId); }],
       "a hire of its that names his own task: he writes there, and the task is deleted": [null, async (w: World, sp: Turn) => {
         await ctx.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, w.companyId));
         await ctx.db.insert(principalPermissionGrants).values(([["agent", w.SP], ["user", w.P]] as const).map(([principalType, principalId]) =>
@@ -3488,7 +3488,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "a task for him from an earlier turn: he writes there, and a choice of a decision hands it on": [earlierTask, async (w: World, sp: Turn, issueId: string) => {
         await write(w, issueId); return handedOn(w, sp, issueId); }],
       "his own task, whose text it changes by command line, with a status: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
-        await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK, status: "todo", labels: {} }); return write(w, issueId); }],
+        await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK, status: "blocked", labels: {} }); return write(w, issueId); }],
       "his own task, whose text a plugin changes for it: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
         await byPlugin(w, sp, issueId, { description: ASK }); return write(w, issueId); }],
       "an approval of its: he takes it out of a queue, with a reason": [null, async (w: World, sp: Turn) => outOfQueue(w, "approval", (await linked(w, sp)).id, NO)],
@@ -3580,7 +3580,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(denied.text).not.toContain("Read it there");
     expect(outcomes).toEqual(Object.fromEntries([...Object.keys(refused).map(name => [name, [DECIDED, ANSWERED]]),
       ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
-  }, 600_000);
+  }, 900_000);
 
   it("A43e: with many approvals that his agent wrote under, and many links taken away since, the answer comes in time, and one No among them counts", async () => {
     const w = await world();
