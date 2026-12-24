@@ -4,6 +4,7 @@ import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useMessageBoxSettings } from "@/hooks/useMessageBoxSettings";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
@@ -493,6 +494,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const [assigneeChrome, setAssigneeChrome] = useState(false);
   const [executionWorkspaceMode, setExecutionWorkspaceMode] = useState<string>("shared_workspace");
   const [selectedExecutionWorkspaceId, setSelectedExecutionWorkspaceId] = useState("");
+  const { planModeHidden } = useMessageBoxSettings();
   const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
   const [isPrivate, setIsPrivate] = useState(false);
   const [sandboxSize, setSandboxSize] = useState<string>();
@@ -1351,7 +1353,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   function handleKeyDown(e: React.KeyboardEvent) {
     if (isWorkModePeriodShortcut(e)) {
       e.preventDefault();
-      setWorkMode((current) => nextWorkMode(current));
+      setWorkMode((current) => nextWorkMode(current, planModeHidden));
       return;
     }
   }
@@ -1561,7 +1563,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           if (event.defaultPrevented) return;
           if (isWorkModeEscapeShortcut(event)) {
             event.preventDefault();
-            setWorkMode((current) => nextWorkMode(current));
+            setWorkMode((current) => nextWorkMode(current, planModeHidden));
           } else if (submittingRecoveredCreate) event.preventDefault();
         }}
         onPointerDownOutside={(event) => {
