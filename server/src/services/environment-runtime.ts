@@ -2512,7 +2512,7 @@ function createSandboxEnvironmentDriver(
         const replacedLease = reusableLease ?? awaitingLease ?? outgrownLease;
 
         let providerLease: PluginEnvironmentLease | null = null;
-        let replacingUnretiredOwner = false;
+        let replacingUnretiredOwner = false, leavesUnsavedAnswer = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
@@ -2553,7 +2553,8 @@ function createSandboxEnvironmentDriver(
           // rule as a failed resume; otherwise resume it as before.
           let unretiredOwner: { predecessorRunId: string | null } | null = readReplaceBeforeReuseMarker(reusableLease.metadata);
           // Fork: the same without a word from its Runner: that session can be long gone when the next message comes.
-          const stuckRunId = unretiredOwner || input.adapterType !== "paperclip_runner" ? null : await answerNeverGivenOut(db, reusableLease);
+          const unsavedRunId = input.adapterType === "paperclip_runner" ? await answerNeverGivenOut(db, reusableLease) : null;
+          const stuckRunId = unretiredOwner ? null : unsavedRunId;
           if (stuckRunId) unretiredOwner = { predecessorRunId: stuckRunId };
           const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
             providerConfirmedAbsent,
@@ -2565,6 +2566,7 @@ function createSandboxEnvironmentDriver(
           const unretiredOwnerPlan = await planForOwner();
           if (stuckRunId && !unretiredOwnerPlan) unretiredOwner = null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
+          leavesUnsavedAnswer = replacingUnretiredOwner && unsavedRunId !== null;
           const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
           let confirmedAbsent = false;
@@ -2919,6 +2921,8 @@ function createSandboxEnvironmentDriver(
                   outcome: "replacement",
                   reason: replacementReason ?? "resume_failed",
                   ...(replacingUnretiredOwner ? { cause: NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } : {}),
+                  // Fork: the task says so (heartbeat.ts).
+                  ...(leavesUnsavedAnswer ? { lastAnswerUnsaved: true } : {}),
                 }
               : {
                   outcome: "created",

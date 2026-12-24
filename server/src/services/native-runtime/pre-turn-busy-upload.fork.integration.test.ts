@@ -704,6 +704,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.heard(extra)).toBe(1);
     expect(await t.answerCount()).toBe(3);
+    // The person reads once that the turn before is not in the new conversation.
+    const notices = await t.db.select({ body: issueComments.body }).from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+      and ${issueComments.metadata}->>'sourceRunId' = ${last.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
+    expect(notices.map(n => n.body)).toEqual([expect.stringContaining("last turn couldn't be saved")]);
     // It costs nothing more and keeps its disk, with the only copy of that turn.
     for (let i = 0; i < 3; i++) {
       await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb, '{reusableSandboxKeptAfterReplacement,recordedAt}',

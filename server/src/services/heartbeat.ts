@@ -3855,6 +3855,8 @@ export function heartbeatService(
           preparedSession = await prepareSession();
         }
       }
+      // Fork: this start left a sandbox that never gave out its last answered turn. When the conversation begins anew, the task says why.
+      if (parseObject(acquired?.metadata?.sandboxLeaseAcquisition).lastAnswerUnsaved === true && !run.nativeSessionId) context.unsavedOwnerHandoffRunId = run.id;
       // Fork: the sandbox is destroyed and no save of its conversation opens (environment-runtime.ts). The task says so.
       if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && !context.requireSameSession) {
         delete context.preTurnRetrySession;
