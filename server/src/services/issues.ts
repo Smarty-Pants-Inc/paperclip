@@ -14726,7 +14726,8 @@ export function issueService(db: Db) {
         // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place. A run that
         // waits in the queue reads it before it starts, also when the person said Blocked, or what the task waits for, once more.
         const newBlockAt = personBlockedAt ? updated.blockedTransitionAt : null;
-        const saidAgain = !actorAgentId && receiptExisting.status === "blocked" && (issueData.status === "blocked" || Boolean(issueData.unblockDescriptor));
+        const saidAgain = !actorAgentId && receiptExisting.status === "blocked" && (issueData.status === "blocked" || Boolean(issueData.unblockDescriptor)
+          || Boolean(blockedByIssueIds?.length)); // The page sends only the tasks to wait for.
         if (actorUserId && updated.status === "blocked" && (newBlockAt || saidAgain)) {
           const { publication } = await persistActivity(tx as unknown as Db, { companyId: updated.companyId, actorType: "user",
             actorId: actorUserId, action: PERSON_BLOCKED_ACTION, entityType: "issue", entityId: updated.id,

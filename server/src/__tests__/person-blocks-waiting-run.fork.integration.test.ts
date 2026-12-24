@@ -277,13 +277,30 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     expect(await startedOf(t, id)).toHaveLength(1);
   }, 90_000);
 
-  it("the same finished task starts it when the person names that task again", async () => {
+  // The page sends only the list; another client can say Blocked with it.
+  it.each([["with Blocked", { status: "blocked" }], ["only the task, as the page does", {}]])("the same finished task starts it when the person names that task again, %s", async (_how, said) => {
     const { t, id } = await play(dependency, (t, id) => block(t, id));
     await look(id);
     const [awaited] = await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, id));
-    await patch(t.person, id, { status: "blocked", blockedByIssueIds: [awaited!.issueId] });
+    await patch(t.person, id, { ...said, blockedByIssueIds: [awaited!.issueId] });
     await expect.poll(async () => (await runsOf(id)).length, { timeout: 15_000 }).toBeGreaterThan(1);
     await ended((await runsOf(id))[1]!.id);
+    expect(await startedOf(t, id)).toHaveLength(1);
+  }, 90_000);
+
+  it("waits for a task that isn't done yet when the person only names it afterwards, and starts at its end", async () => {
+    let next = "";
+    const { t, id, waiting } = await play(dependency, async (t, id) => {
+      await block(t, id);
+      next = (await t.task({ title: "Not done yet", assigneeAgentId: null })).id;
+      await patch(t.person, id, { blockedByIssueIds: [next] });
+    });
+    expect([waiting.status, (await now(id)).status]).toEqual(["cancelled", "blocked"]);
+    await look(id);
+    expect(t.started().filter(run => run === waiting.id), "nothing started before").toEqual([]);
+    await patch(t.person, next, { status: "done" });
+    await expect.poll(async () => (await runsOf(id)).length, { timeout: 15_000 }).toBeGreaterThan(1);
+    await ended((await runsOf(id)).at(-1)!.id);
     expect(await startedOf(t, id)).toHaveLength(1);
   }, 90_000);
 });
