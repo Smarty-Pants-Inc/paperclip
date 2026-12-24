@@ -9,6 +9,8 @@ import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-recei
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { NATIVE_NO_REPLAY_HOLD_CAUSE } from "../workspace-recovery-fallback-discovery.js";
 
 type PendingRecoveryNoticeShape = `${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
 
@@ -97,6 +99,29 @@ function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
       recoveredWorkspaceFinalizationNotice(runId),
       recoveredExportNotice(runId), completedExportRetryNotice(runId)),
   );
+}
+
+/**
+ * Fork: a person's message that comes between two tries of the file recovery writes a second hold for the same ended run: its files
+ * are kept, and nothing is run again. Once the files are recovered and the run's own result is committed, nothing is left to
+ * decide about that run. The hold would keep the message waiting for good, and ask the person to send one.
+ */
+function noReplayHoldOfRecoveredRun(runId: string) {
+  return and(eq(issueRecoveryActions.cause, NATIVE_NO_REPLAY_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'`,
+    sql`${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'`,
+    sql`${issueRecoveryActions.evidence}->'filesNotPutBack' = 'true'::jsonb`, completedWorkspaceRecoveryCondition(runId));
+}
+
+/** The caller holds the committed coordinator, the task and the run. */
+async function settleNoReplayHolds(tx: Db, scope: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+  const now = new Date();
+  const settled = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
+    nextAction: "Saved work recovered.", resolutionNote: "The run's files were recovered and its result is committed.",
+    wakePolicy: null, monitorPolicy: null, evidence: sql`${issueRecoveryActions.evidence} - 'automaticRecovery'`,
+  }).where(and(eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
+    noReplayHoldOfRecoveredRun(scope.runId))).returning({ id: issueRecoveryActions.id });
+  return settled.length > 0;
 }
 
 function matchingNoticePredicateForJoin(runId: typeof nativeRunFinalizations.runId) {
@@ -230,7 +255,7 @@ export async function resolveCommittedNativeRecoveryNotices(db: Db,
   scope: { companyId: string; issueId: string; runId: string }, onlyWhenSettled = false) {
   const [pending] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
-    matchingNotice(scope.runId))).limit(1);
+    or(matchingNotice(scope.runId), noReplayHoldOfRecoveredRun(scope.runId)))).limit(1);
   if (!pending) return;
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
@@ -264,6 +289,7 @@ export async function resolveCommittedNativeRecoveryNotices(db: Db,
       eq(heartbeatRuns.nativeIssueId, scope.issueId), eq(heartbeatRuns.runtimeMode, "native"),
       nativeRunnerOwnershipNotHeldCondition())).for("update");
     if (!run) return;
+    const settled = await settleNoReplayHolds(tx, scope);
     const actions = await tx.select({
       id: issueRecoveryActions.id,
       cause: issueRecoveryActions.cause,
@@ -277,6 +303,8 @@ export async function resolveCommittedNativeRecoveryNotices(db: Db,
     }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
       matchingNotice(scope.runId))).for("update");
+    // What waited behind a settled hold goes on now, not at the queue's next regular look.
+    if (settled || actions.length) await notifyDeferredWakesForIssue(tx, scope);
     if ((onlyWhenSettled || actions.some(action => action.exportSettled)) && !(await pendingNativeRecoveryNotices(tx, scope)).length) return;
     for (const action of actions) await issueRecoveryActionService(tx).resolveActiveForIssue({
       companyId: scope.companyId, sourceIssueId: scope.issueId, actionId: action.id,

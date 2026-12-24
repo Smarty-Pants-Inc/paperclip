@@ -9,8 +9,16 @@ export async function waitForWarmAttachmentReadiness(input: {
   waitForConnection: (deadline: number) => Promise<void>;
   snapshot: (deadline: number) => Promise<Record<string, unknown>>;
   onBlocked?: (blockers: unknown) => void;
+  /**
+   * Fork: when an event of the Runner was last taken in (Date.now()), or null. An answer lies behind all that the Runner still keeps,
+   * so the time counts from there, for at most `replayMs` more: only a Runner of which nothing comes is given up after `graceMs`.
+   */
+  progressAt?: () => number | null;
+  replayMs?: number;
 }): Promise<void> {
-  const deadline = Date.now() + input.graceMs;
+  const from = Date.now();
+  // Fork: progressAt.
+  const deadline = () => Math.max(from, Math.min(input.progressAt?.() ?? 0, from + (input.replayMs ?? 0))) + input.graceMs;
   let consecutiveReadyProbes = 0;
   let lastBlockers: unknown = null;
   let probes = 0;
@@ -20,9 +28,9 @@ export async function waitForWarmAttachmentReadiness(input: {
   // interval is proportional to the deadline, so a short local deadline never
   // inherits a one-second delay after a transient readiness regression.
   const blockedDelayMs = Math.max(25, Math.ceil(input.graceMs / 160));
-  while (Date.now() < deadline) {
-    await input.waitForConnection(deadline);
-    const snapshot = await input.snapshot(deadline);
+  while (Date.now() < deadline()) {
+    await input.waitForConnection(deadline());
+    const snapshot = await input.snapshot(deadline());
     probes += 1;
     if (snapshot.warmAttachReady !== true && JSON.stringify(snapshot.warmAttachBlockers) !== JSON.stringify(lastBlockers)) {
       input.onBlocked?.(snapshot.warmAttachBlockers);
@@ -35,7 +43,7 @@ export async function waitForWarmAttachmentReadiness(input: {
       consecutiveReadyProbes = 0;
     }
     const delayMs = snapshot.warmAttachReady === true || probes < 8 ? 25 : blockedDelayMs;
-    await new Promise<void>(resolve => setTimeout(resolve, Math.min(delayMs, Math.max(0, deadline - Date.now()))));
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(delayMs, Math.max(0, deadline() - Date.now()))));
   }
   throw new Error(`native_runner_warm_attachment_not_quiescent: ${JSON.stringify(lastBlockers)}`);
 }
