@@ -77,8 +77,9 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
-  /** Only on request, and only if the store reports them. The sum is as S3 writes it: base64, and `-<parts>` behind the sum of the parts' sums. */
+  /** The version that the answer is about, when the store reports one. */
   versionId?: string;
+  /** Only on request (`storeSum`), and only if the store reports it. As S3 writes it: base64, and `-<parts>` behind the sum of the parts' sums. */
   storeSha256?: string;
 }
 

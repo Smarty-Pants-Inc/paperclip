@@ -475,7 +475,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
-          ...(input.storeSum && output.VersionId ? { versionId: output.VersionId } : {}),
+          ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
           ...(input.storeSum && output.ChecksumSHA256 ? { storeSha256: output.ChecksumSHA256 } : {}),
         };
       } catch (err) {

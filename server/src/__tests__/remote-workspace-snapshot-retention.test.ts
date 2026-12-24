@@ -253,7 +253,8 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     expect(orphanedRow).toMatchObject({ status: "committed", deleteAfter: null });
 
     const [unpinnedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, unpinnedSupersededId));
-    expect(unpinnedRow).toMatchObject({ status: "committed", deleteAfter: null });
+    // Neither row has an object in the store, so neither may say that its save is there.
+    expect(unpinnedRow).toMatchObject({ status: "superseded", deleteAfter: null, lastError: "snapshot_object_missing" });
 
     const [pinnedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, pinnedSupersededId));
     expect(pinnedRow?.status).toBe("superseded");
@@ -273,7 +274,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     expect(await service.tick()).toEqual({ checked: 3, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: true });
     expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });
     const [released] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, pinnedSupersededId));
-    expect(released).toMatchObject({ status: "committed", deleteAfter: null });
+    expect(released).toMatchObject({ status: "superseded", deleteAfter: null, lastError: "snapshot_object_missing" });
   });
 
   it("uses execution_workspace_snapshots_cleanup_idx under force_generic_plan with 20,000+ historical snapshots", async () => {
