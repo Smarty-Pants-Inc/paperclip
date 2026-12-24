@@ -1032,7 +1032,14 @@ export async function buildExecutionContinuation(input: {
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
         input.runId ? eq(agentWakeupRequests.runId, input.runId) : undefined,
       )) : [];
-    const authorization = continuationAuthorizations.find(value => taskRetryId
+    const authorization = continuationAuthorizations.find(value => object(value.automaticRetry).unreadStart === true
+          // Fork: the next try of a start that could not read the saved conversation. That start's own request was proven here for it, and admission
+          // took its record over (admitExplicitContinuationRetry). Its message must be the same still.
+          ? object(value.automaticRetry).sourceRunId === explicitUserSource && issue.executionRunId === input.runId &&
+            priorRuns.some(run => run.id === value.runId && run.retryOfRunId === explicitUserSource) &&
+            (!value.commentId || rows.some(comment => comment.id === value.commentId && !comment.deletedAt &&
+              value.commentUpdatedAt === comment.updatedAt.toISOString() && value.commentBodyHash === createHash("sha256").update(comment.body).digest("hex")))
+          : taskRetryId
           ? value.taskRetryRequestId === taskRetryId && taskRetryWake?.requestedByActorId === value.actorId && (
               // The Retry receipt stays bound to the run it admitted. A bounded
               // automatic retry of that run carries its own admission receipt.
