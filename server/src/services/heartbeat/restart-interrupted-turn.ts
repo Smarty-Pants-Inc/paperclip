@@ -173,7 +173,8 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   const latest = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
   if (!latest) return null;
   const [source] = await db.select({ error: heartbeatRuns.error, context: heartbeatRuns.contextSnapshot,
-    reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload,
+    reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, person: heartbeatRuns.responsibleUserId,
+    asked: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType} = 'user' and ${agentWakeupRequests.requestedByActorId} = ${userId}, false)`,
     inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
     work: sql<boolean>`coalesce(heartbeat_runs.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
       or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
@@ -187,8 +188,7 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
           or e.event_type in ('provider.event', 'provider.rpc_result')))`,
   }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, latest),
-      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, userId)))
+      eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, latest)))
     .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.assigneeAgentId, agentId)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latest), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "failed"),
@@ -196,8 +196,17 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
       sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)`,
       sql`(${issues.conversationAgentId} is null or (${issues.conversationAgentId} = ${agentId} and ${issues.conversationUserId} = ${userId}
         and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text))`));
-  if (!source || !isReattachmentLoss(source.error)) return null;
+  if (!source) return null;
   const context = source.context ?? {};
+  // Fork: a start that is proven to have ended before its turn, the server's own next one included. The new message starts at
+  // once, and the server then has no start left to make: nobody else would bring this person's messages of the ended one.
+  if (!isReattachmentLoss(source.error)) {
+    const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js");
+    if (source.person !== userId || !await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })) return null;
+    const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
+    return ids.length ? { ids, heldRunId: null } : null;
+  }
+  if (!source.asked) return null;
   const reason = typeof context.wakeReason === "string" ? context.wakeReason : source.reason;
   if (!isUserCommentContinuationReason(reason) || reason === "issue_assigned") return null;
   const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
