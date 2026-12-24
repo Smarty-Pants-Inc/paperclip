@@ -1,6 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import { parseObject } from "../../adapters/utils.js";
 
@@ -13,6 +13,7 @@ export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
+  hasParkedInput?: boolean;
 };
 
 export interface ClaimedRunPrefetchEntry {
@@ -89,6 +90,11 @@ export async function readIssueConversationIdentity(
     .select({
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
+      // A failed start can park input on an ordinary task too. This is only a hint:
+      // prepareConversationTurn checks the actual messages and author under the task lock.
+      hasParkedInput: sql<boolean>`exists (select 1 from ${agentWakeupRequests} w
+        where w.company_id = ${companyId} and w.payload->>'issueId' = ${issueId}
+          and w.status = 'deferred_issue_execution' and w.run_id is null and w.payload->'preDispatchInputOnly' = 'true'::jsonb)`,
     })
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))

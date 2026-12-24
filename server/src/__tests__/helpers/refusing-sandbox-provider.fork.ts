@@ -76,15 +76,31 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
 let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (frame.method === "item/tool/call" && existsSync(shared + "/wait-for-input")) {
+    // The test releases the answer when the running turn's steering pass has finished.
+    const ready = () => {
+      if (existsSync(shared + "/wait-for-input")) return;
+      watcher.close();
+      reply(frame);
+    };
+    const watcher = require("node:fs").watch(shared, ready);
+    ready();
+  } else reply(frame);
+});
+function reply(frame) {
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
-});
+}
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  if (method === "turn/steer") {
+    appendFileSync(shared + "/steered.jsonl", JSON.stringify(params.input) + "\\n");
+    return process.stdout.write(JSON.stringify({ id, result: { turnId: params.expectedTurnId } }) + "\\n");
+  }
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -267,6 +283,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
+    refuseAcquire?: boolean;
     reopenRecordedFolder?: boolean;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -347,6 +364,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
     if (method === "environmentAcquireLease") {
+      if (provider.refuseAcquire) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "No replacement box available" });
       const providerLeaseId = randomUUID();
       boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
@@ -483,6 +501,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    waitForInput: () => writeFile(join(shared, "wait-for-input"), ""),
+    releaseAnswer: () => rm(join(shared, "wait-for-input"), { force: true }),
+    steeredText: () => existsSync(join(shared, "steered.jsonl")) ? readFile(join(shared, "steered.jsonl"), "utf8") : "",
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
