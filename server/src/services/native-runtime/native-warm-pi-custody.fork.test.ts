@@ -278,7 +278,7 @@ function makeIdlePiSandbox(identity: { runnerInstanceId: string; normalizedSessi
       const script = input.args?.[1] ?? "";
       if (script.includes("base64 <") && script.includes("runner-state.json")) {
         idleReads.push(currentRunId());
-        return { exitCode: 0, stdout: `${b64(runnerState())}\n${b64(providerState)}\n`, stderr: "", timedOut: false };
+        return { exitCode: 0, stdout: `${b64(runnerState())}\n${b64(providerState)}\n#-\n`, stderr: "", timedOut: false };
       }
       return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
     }),
