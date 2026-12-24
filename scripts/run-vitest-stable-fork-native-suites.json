@@ -37,6 +37,7 @@
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
   "server/src/__tests__/stop-during-warm-attach-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-turn-end-backup.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-session-finished-runs.fork.integration.test.ts",
   "server/src/services/native-runtime/native-recorded-close.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-lost-owner.fork.integration.test.ts",
