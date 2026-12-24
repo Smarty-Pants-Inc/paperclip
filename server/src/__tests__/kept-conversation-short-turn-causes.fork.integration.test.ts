@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { agents, heartbeatRunEvents, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { settingsChangeFixture, support, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -165,6 +165,29 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await expectShort(t, second);
     expect(short(second)!.wake).toEqual({ reason: "issue_recovery_action_restored",
       instruction: "Do not narrate the recovery in your next comment — at most one short sentence; lead with the work." });
+  }, 120_000);
+
+  // The saved conversation can be older than a turn that was cut: what only that turn said may be gone, and it may have acted.
+  // pre-turn-retired-attachment.fork.integration.test.ts has the restart that says so ("a lost transport").
+  it("a task given back after its last turn was cut gets the whole task", async () => {
+    const { t, first } = await started();
+    await stillOpen(t);
+    t.gate.duringTurn = async () => { throw new Error("The connection was lost"); };
+    const cut = await t.message("Now the red ones.");
+    delete t.gate.duringTurn;
+    expect(cut!.row).toMatchObject({ status: "failed", nativeSessionId: first.row.nativeSessionId });
+    // The server's own attempts to go on with that run are used up: only the class of its end is set here.
+    await t.db.update(nativeRunFinalizations).set({ phase: "terminal_failure", recoveryState: "blocked", leaseOwner: null })
+      .where(eq(nativeRunFinalizations.runId, cut!.row.id));
+    // A person gives the task back: the hold of the cut run is over, and the page sends this wake (routes/issues.ts).
+    await t.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    await stillOpen(t);
+    const second = await wake(t, "issue_recovery_action_restored", { source: "issue.recovery_action_resolution" });
+    expectSameConversation(first, second);
+    expect(short(second)).toBeNull();
+    // Its new messages are counted from the last run that ended well, not from the cut one.
+    expect(await reasons(t, second)).toEqual(["delta_of_another_run"]);
+    expect(second.turn!.message).toContain("Now the red ones.");
   }, 120_000);
 
   it("a stalled dependency names itself and the choices", async () => {

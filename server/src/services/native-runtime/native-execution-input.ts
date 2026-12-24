@@ -333,8 +333,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   }
   // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
   // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
+  // Fork: after a turn that was cut, the saved conversation can be older than that turn, and the turn can have acted. The
+  // full framing tells the conversation everything again and says so (resumeAcceptedTurn above).
+  if (input.resumeAcceptedTurn) input.onLongWake?.("last_turn_cut");
   const continuationPrompt = input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan"
-    ? buildNativeContinuationPrompt({
+    ? input.resumeAcceptedTurn ? null : buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
         previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true, issue: input.issue, statusChanges: input.previousTurn.statusChanges, onLong: input.onLongWake,
