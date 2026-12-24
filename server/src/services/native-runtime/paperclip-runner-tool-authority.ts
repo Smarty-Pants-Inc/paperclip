@@ -131,7 +131,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
-import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -171,7 +171,8 @@ import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
-import { captureRunIdentityWithRetry } from "../run-identity.js";
+import { captureRunIdentityWithRetry, isRunIdentityReconcilingError, requestRunIdentityFields } from "../run-identity.js";
+import { asAgentCall } from "../takeover-preparation.fork.js";
 import { projectedReceiptKey } from "../tool-access/connections/content-cleaning.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
@@ -736,6 +737,16 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
+    // Fork: while it is open whose run it is, a read gets that as its answer, and a write is a call whose outcome the restart has cut off.
+    return asAgentCall(() => this.#recover(call)).catch(async error => {
+      if (!isRunIdentityReconcilingError(error)) throw error;
+      const reads = RECOVERABLE_READ_OPERATIONS.has(call.tool) || call.tool === "call_api" && await this.#isScriptToolCallReadOnly(call.tool, call.arguments).catch(() => false);
+      return reads ? { isError: true, result: { success: false,
+        contentItems: [{ type: "inputText", text: (error as Error).message }] } } : null;
+    });
+  }
+
+  async #recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     await this.#assertToolScope(call.tool);
     // Recoverable reads go through execute() and the same context check before delivery.
     if (call.tool !== "get_task_context") await this.#recordPersonScopedRead(call.tool);
@@ -998,7 +1009,7 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
-    return this.#execute(call);
+    return asAgentCall(() => this.#execute(call));
   }
 
   async #execute(
@@ -2556,7 +2567,11 @@ export class PaperclipRunnerToolAuthority {
           this.#savedAnswers.dropFile(known.artifact.artifactId);
         }
         storageAttempted = true;
-        const saved = await storage.putFile({ companyId: this.binding.companyId, namespace, originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
+        const upload = (signal: AbortSignal) => storage.putFile({ companyId: this.binding.companyId, namespace, originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal, ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
+        // Fork: the agent waits for a completed tool's answer, so its upload ends sooner, and with the run.
+        const saved = source === "runner.assigned_tool"
+          ? await whileRunContinues(this.db, this.binding, signal => upload(AbortSignal.any([this.#scriptAbortController.signal, signal, AbortSignal.timeout(RUNNER_COMPLETED_RESULT_UPLOAD_MS)])))
+          : await upload(AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS));
         const asset = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const [held] = await tx.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations).where(and(
@@ -3272,12 +3287,18 @@ export class PaperclipRunnerToolAuthority {
   }
 
   #boundContext(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean; includeResultJson?: boolean } = {}) {
-    return measureToolPhase("authorize", () => this.#boundContextUntimed(options));
+    return measureToolPhase("authorize", async () => {
+      for (;;) {
+        const bound = await this.#boundContextUntimed(options);
+        if (bound) return bound;
+      }
+    });
   }
 
   /** The run's responsible user at the last bind; see #boundContextUntimed. */
   #boundResponsibleUserId: string | null | undefined;
 
+  /** Fork: null when the run has begun to work for another person meanwhile: it is read again. */
   async #boundContextUntimed(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean; includeResultJson?: boolean } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
     // Task privacy depends on the run's responsible user, which this read
@@ -3310,7 +3331,8 @@ export class PaperclipRunnerToolAuthority {
     // The same task snapshot, but without anyone's implicit access or grants. No
     // privacy proof (including privacy mode off) means the result stays scoped.
     ...(options.tool === "get_task_context" ? { publicTask: issueReadPrivacySelection({ type: "none" })?.column ?? sql<boolean>`false` } : {}),
-    issueReadable: privacySelection?.column ?? sql<boolean | null>`null` })
+    issueReadable: privacySelection?.column ?? sql<boolean | null>`null`,
+    pendingIdentity: requestRunIdentityFields.pendingIdentityContext })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
       .innerJoin(agents, eq(agents.id, this.binding.agentId))
@@ -3345,7 +3367,12 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    const { company, project, responsibleUser, responsibleUserMembership, issueReadable, ...context } = row;
+    const { company, project, responsibleUser, responsibleUserMembership, issueReadable, pendingIdentity, ...context } = row;
+    if (pendingIdentity) {
+      // Fork: the model can have the words of another person already. The call waits until it is known, and is served for nobody before.
+      const { run } = await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" });
+      if (run.responsibleUserId !== context.run.responsibleUserId) return null;
+    }
     this.#boundResponsibleUserId = context.run.responsibleUserId;
     if (company?.status !== "active") throw forbidden("Company or budget authority unavailable");
     // The budget, review, and privacy checks are independent reads, so they
@@ -4173,6 +4200,8 @@ export class PaperclipRunnerToolAuthority {
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
         details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint,
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
+          // Fork: the history says who chose the task's model, as for an edit of the task.
+          ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
           assigneeAgentId, assigneeUserId, reason, changed, receipt },
       });
       publication = activity.publication;

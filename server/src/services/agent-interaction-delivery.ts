@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -180,12 +180,23 @@ export async function hasAutomaticInteractionDeliveryHold(db: Executor, input: {
   const origin = record(record(input.payload)[ORIGIN_KEY]);
   const actorType = origin.actorType === "agent" ? "agent" : input.actorType;
   if (actorType === "user" || actorType === "agent" || commentIds(input.context).length || commentIds(input.payload).length) return false;
-  const [latest] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+  const [latest] = await db.select({ id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return isInteractionDeliveryDeniedRun(latest);
+  if (!latest || !isInteractionDeliveryDeniedRun(latest)) return false;
+  // Fork: the end of the tasks that this one waited for is new work, not the refused delivery once more. The record of that
+  // same run says so. A run that is refused after it is held as before.
+  const recoveryActionId = string(record(input.payload).recoveryActionId);
+  if (!recoveryActionId) return true;
+  const [goesOn] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.id}::text = ${recoveryActionId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,awaitedTasksDone}' = 'true'`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${latest.id}`,
+  )).limit(1);
+  return !goesOn;
 }
 
 export function withInteractionDeliveryOrigin(payload: unknown, actorType?: string, actorId?: string | null, savedOrigin?: unknown, actorCompanyId?: string) {

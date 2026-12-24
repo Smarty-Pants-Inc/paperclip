@@ -73,7 +73,8 @@ export type AdmitReplacementRunnerLaunchInput = {
 
 export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string;
   /** Fork: the run gave way to waiting input before its turn. That is an intended end, not a failed launch. */
-  withdrawn?: boolean };
+  withdrawn?: boolean;
+  /** Fork: a Stop is on the run's record. */ stopped?: boolean };
 
 export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }
