@@ -102,35 +102,45 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
       // the newest one to the board once, with the assignment activity a person
       // is told by. A task that moved on is not handed a stale hold. The CAS on
       // owner_type keeps a replay from telling twice.
-      if (task) {
-        const [sibling] = await tx.select().from(issueRecoveryActions).where(and(
-          eq(issueRecoveryActions.companyId, source.companyId),
-          eq(issueRecoveryActions.sourceIssueId, source.issueId),
-          eq(issueRecoveryActions.kind, "active_run_watchdog"),
-          inArray(issueRecoveryActions.cause, [...NATIVE_HANDOFF_CAUSES]),
-          sql`${issueRecoveryActions.evidence}->>'runId' = ${next.sourceRunId}`,
-          inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          eq(issueRecoveryActions.ownerType, "system"),
-          ne(issueRecoveryActions.id, source.actionId),
-          sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
-        )).orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
-        if (sibling && run && holdStillCurrent(task, run, sibling)) {
-          const now = new Date();
-          if (sibling.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
-            await handOffProviderCrash(tx as unknown as Db, sibling, "recovery_exhausted", now);
-          } else {
-            const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-              .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
-            if (assigned) {
-              await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
-              await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
-            }
-          }
-        }
-      }
+      // Fork: not while the server goes on from the last save by itself: a person's hold would stop that start, and the message would wait
+      // for good. When that can't be done after all, the hold is handed over then (recordRetainedSourceFallbackDeferral).
+      if (task && !await (await import("./workspace-recovery-fallback.js")).goesOnFromLastSave(tx as unknown as Db, source))
+        await handOffHoldBesideSave(tx as unknown as Db, source, task, run, next.sourceRunId);
     }
     return Boolean(updated);
   }, { companyId: source.companyId });
+}
+
+/** The system's open hold of the same run beside this save of its files. */
+export const holdBesideSave = (source: WorkspaceRecoverySourceIdentity, sourceRunId: string) => and(
+  eq(issueRecoveryActions.companyId, source.companyId),
+  eq(issueRecoveryActions.sourceIssueId, source.issueId),
+  eq(issueRecoveryActions.kind, "active_run_watchdog"),
+  inArray(issueRecoveryActions.cause, [...NATIVE_HANDOFF_CAUSES]),
+  sql`${issueRecoveryActions.evidence}->>'runId' = ${sourceRunId}`,
+  inArray(issueRecoveryActions.status, ["active", "escalated"]),
+  eq(issueRecoveryActions.ownerType, "system"),
+  ne(issueRecoveryActions.id, source.actionId),
+  sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+);
+
+/** The caller holds the task and the run, in that order. Hands the newest hold of the same run beside its ended save to the board, once. */
+export async function handOffHoldBesideSave(tx: Db, source: WorkspaceRecoverySourceIdentity, task: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect | undefined, sourceRunId: string) {
+  const [sibling] = await tx.select().from(issueRecoveryActions).where(holdBesideSave(source, sourceRunId)).orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
+  if (sibling && run && holdStillCurrent(task, run, sibling)) {
+    const now = new Date();
+    if (sibling.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+      await handOffProviderCrash(tx as unknown as Db, sibling, "recovery_exhausted", now);
+    } else {
+      const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+        .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
+      if (assigned) {
+        await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: sourceRunId });
+        await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
+      }
+    }
+  }
 }
 
 /** Bookkeeping only: an action that was exhausted before the board handoff

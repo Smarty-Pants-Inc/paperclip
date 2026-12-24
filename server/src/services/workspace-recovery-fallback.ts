@@ -35,6 +35,7 @@ import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_S
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
+import { handOffHoldBesideSave, holdBesideSave } from "./system-recovery.js";
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
@@ -432,6 +433,13 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
+    // Fork: nothing starts by itself: the failure's own hold is a person's, as before. Or the start from here takes that hold's place as well: left
+    // open, it would keep back the message when this start fails too, and hide that failure.
+    if (!dispatchable) await handOffHoldBesideSave(tx as unknown as Db, input, issue, run, run.id);
+    else await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now, nextAction: userText,
+      resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, wakePolicy: null, monitorPolicy: null,
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: action.id })}::jsonb`,
+    }).where(holdBesideSave(input, run.id));
     if (ownsBlock && dispatchable) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
@@ -463,6 +471,12 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   return outcome.result;
 }
 
+/** Fork: whether the server goes on from the last save by itself after this ended save, now or once a passing reason is over. */
+export async function goesOnFromLastSave(db: Db, input: Source): Promise<boolean> {
+  const source = await inspectFallback(db, input, false);
+  return source.kind === "eligible" || (source.kind === "ineligible" && transientReasons.includes(source.reason));
+}
+
 /** Records why the fallback could not settle this generation yet. A transient
  * reason is checked again after a delay, a bounded number of times; a
  * permanent one waits for new input, Retry or a new recovery generation. */
@@ -483,6 +497,12 @@ export async function recordRetainedSourceFallbackDeferral(db: Db, input: Source
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${system.generationId}`,
     sql`${issueRecoveryActions.evidence}->'retainedSourceFallback' is null`));
+  // Fork: nothing starts by itself any more. The failure's own hold, which was left to the system for that start, is a person's now.
+  if (!transient) await db.transaction(async tx => {
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, system.sourceRunId))).for("update");
+    if (task) await handOffHoldBesideSave(tx as unknown as Db, input, task, run, system.sourceRunId);
+  });
 }
 
 /**
