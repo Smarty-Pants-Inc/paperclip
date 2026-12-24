@@ -10,6 +10,7 @@ import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
+import { startCouldNotReadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
@@ -147,7 +148,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
+    ...(input.retiredAttachmentOnly || await startCouldNotReadSave(tx, run) ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
       and ${workspaceOperations.status} = 'succeeded')`] : []),
     // A writer whose provider refused its session before any turn changed no file after its own first save,
     // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
