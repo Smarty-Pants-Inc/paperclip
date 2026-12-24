@@ -65,6 +65,7 @@ import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall } from "./r
 import { ENVIRONMENT_DRIVER_TRAITS } from "./environment-driver-traits.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
+import { runSandboxTarget } from "./run-sandbox-use.fork.js";
 import {
   resolveEnvironmentExecutionTarget,
   resolveEnvironmentExecutionTransport,
@@ -976,7 +977,7 @@ export function environmentRunOrchestrator(
         workspaceRealization: { mode: "in_place", authoritativeRoot: prepared.remoteRoot,
           pathAliases: [], outboundRestorePaths: [] },
       };
-      return { lease, workspaceRealization, executionTarget,
+      return { lease, workspaceRealization, executionTarget: await runSandboxTarget(db, lease, executionTarget),
         remoteExecution: adapterExecutionTargetToRemoteSpec(executionTarget), persistedExecutionWorkspace };
     }
 
@@ -1226,7 +1227,7 @@ export function environmentRunOrchestrator(
     return {
       lease,
       workspaceRealization,
-      executionTarget,
+      executionTarget: await runSandboxTarget(db, lease, executionTarget),
       remoteExecution: adapterExecutionTargetToRemoteSpec(executionTarget),
       persistedExecutionWorkspace,
     };
