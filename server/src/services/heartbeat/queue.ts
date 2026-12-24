@@ -5,6 +5,7 @@ import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
+import { agentTraceRequest, contextWithAgentTraceSetting } from "../agent-trace-setting.fork.js";
 import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
@@ -895,13 +896,6 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
 ]);
 
 
-function agentTraceRequest(agentId: string) {
-  return {
-    providerTraceRequestedBy: `agent:${agentId}:debug-setting`,
-    providerTraceRequestSource: "agent_debug_setting",
-  };
-}
-
 // Only an automatic successor's first claim consults the agent. Build an expression
 // for the UPDATE, not a decision from the dispatcher's earlier copies of either row.
 // The comment claim supplies its locked context with the live comment ids rebuilt.
@@ -910,22 +904,8 @@ function traceContextAtClaim(run: HeartbeatRun, commentContext?: Record<string, 
       (!run.scheduledRetryReason && !(run.retryOfRunId && run.contextSnapshot?.retryReason))) return commentContext;
 
   const base = commentContext ? sql`${JSON.stringify(commentContext)}::jsonb` : heartbeatRuns.contextSnapshot;
-  const request = agentTraceRequest(run.agentId);
-  return sql`(select case
-    when ${heartbeatRuns.startedAt} is not null then ctx
-    when ctx #>> '{debug,providerTrace}' = 'raw'
-      and ctx->>'providerTraceRequestSource' is distinct from 'agent_debug_setting' then ctx
-    when exists (
-      select 1 from ${agents}
-      where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId}
-        and ${agents.runtimeConfig} #>> '{debug,providerTrace}' = 'raw'
-    ) then coalesce(ctx, '{}'::jsonb) || ${JSON.stringify(request)}::jsonb || jsonb_build_object('debug',
-      (case when jsonb_typeof(ctx->'debug') = 'object' then ctx->'debug' else '{}'::jsonb end)
-        || '{"providerTrace":"raw"}'::jsonb)
-    when ctx->>'providerTraceRequestSource' = 'agent_debug_setting'
-      then (ctx #- '{debug,providerTrace}') - 'providerTraceRequestSource' - 'providerTraceRequestedBy'
-    else ctx end
-    from (values (${base})) as claim(ctx))`;
+  return contextWithAgentTraceSetting(base, run.agentId, { id: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId },
+    sql`${heartbeatRuns.startedAt} is not null`);
 }
 
 export function shouldRequireIssueCommentForWake(

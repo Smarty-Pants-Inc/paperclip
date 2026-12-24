@@ -1,3 +1,4 @@
+import { personTraceRequest } from "./agent-trace-setting.fork.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, documentAnnotationCommentReactions, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isAntigravityAgent, isUuidLike } from "@paperclipai/shared";
@@ -192,6 +193,7 @@ export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select"
     const context: Record<string, unknown> = {
       issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
       source: mine ? "issue.document_annotation_reaction" : "issue.comment", forceFreshSession: false,
+      ...personTraceRequest(input.run.contextSnapshot),
       ...(mine ? { annotationCommentId: mine.annotationCommentId, annotationThreadId: mine.annotationThreadId,
         annotationReaction: mine.annotationReaction, annotationReactionUserId: author } : {}),
     };

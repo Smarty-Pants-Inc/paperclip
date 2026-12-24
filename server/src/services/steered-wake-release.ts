@@ -1,3 +1,4 @@
+import { personTraceRequest } from "./agent-trace-setting.fork.js";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
@@ -102,7 +103,7 @@ export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: st
 
 /** Give the run's opening back as one normal deferred request (the run consumed its own wake). */
 async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentId: string; userId: string;
-  now: Date; extra?: Record<string, unknown> }) {
+  runContext: unknown; now: Date; extra?: Record<string, unknown> }) {
   const { issueId, commentId } = input;
   const [wake] = await tx.insert(agentWakeupRequests).values({
     companyId: input.companyId, agentId: input.agentId, source: "on_demand", triggerDetail: "manual",
@@ -110,7 +111,7 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], ...personTraceRequest(input.runContext),
     } },
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
@@ -231,7 +232,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         if (message) wakeId = await releaseOpening(tx, { companyId: scope.companyId, agentId: run.agentId, runId: run.id, issueId: issueId!,
-          commentId, userId: String(record(hold.opening).userId), now, extra });
+          commentId, userId: String(record(hold.opening).userId), runContext: run.contextSnapshot, now, extra });
       } else if (!wakeId && typeof hold.queueId === "string") {
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }
@@ -406,7 +407,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         held = true;
       } else {
         const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
-          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now });
+          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, runContext: run.contextSnapshot, now });
         released[opening.commentId] = { wakeId, at: now.toISOString() };
         done.push(opening.commentId);
       }

@@ -58,5 +58,6 @@ export async function deferUndeliveredCommentsOfStaleRun(db: Db, run: typeof hea
       and added.details->'resumeIntent' = 'true'::jsonb)`));
   return saveUndeliveredUserComments(db, { companyId: run.companyId, issueId, agentId: run.agentId, commentIds: owed,
     allowedStatuses: ["done"], requestedByActorId: wake?.requestedByActorType === "user" ? wake.requestedByActorId : null,
-    source: wake?.source, triggerDetail: wake?.triggerDetail, explicitResumeCommentIds: explicitResume.map(row => row.id) });
+    source: wake?.source, triggerDetail: wake?.triggerDetail, explicitResumeCommentIds: explicitResume.map(row => row.id),
+    runContext: context });
 }

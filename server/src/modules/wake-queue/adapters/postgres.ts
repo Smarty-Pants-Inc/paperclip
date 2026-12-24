@@ -118,6 +118,7 @@ import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
 import { overruledAgentDirectionWake } from "../../../services/agent-direction.fork.js";
+import { contextWithAgentTraceSetting } from "../../../services/agent-trace-setting.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -929,7 +930,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           retryOfRunId: input.authorizedFailedChatRetry
             ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
             : input.authorizedRunRetryId ?? null,
-          contextSnapshot: input.contextSnapshot,
+          // A saved message can wait with a bare context (one given back by a stopped turn) or an outdated setting.
+          contextSnapshot: contextWithAgentTraceSetting(sql`${JSON.stringify(input.contextSnapshot)}::jsonb`,
+            input.deferredAgent.id, input.deferredAgent),
           ...(quotaQuestion ? { resultJson: sql`(select '{"quotaInputHeld":true}'::jsonb
             from ${agentWakeupRequests} w join ${heartbeatRuns} h on h.id = ${holderId}
             join ${heartbeatRuns} prior on prior.id = h.retry_of_run_id

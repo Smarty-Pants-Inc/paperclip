@@ -1,3 +1,4 @@
+import { personTraceRequest } from "./agent-trace-setting.fork.js";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -380,6 +381,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       // re-admitted, including while its provider receipt is still in flight.
       const payload = withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
         issueId, wakeReason: "issue_commented", wakeCommentId: comment.id, forceFreshSession: false,
+        ...personTraceRequest(current.contextSnapshot),
       } }, [comment.id]);
       const [wake] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
         source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
@@ -394,7 +396,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       for (const author of new Set(ordered.map(comment => comment.authorUserId))) {
         const theirs = ordered.filter(comment => comment.authorUserId === author).map(comment => comment.id);
         const payload = withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
-          issueId, wakeReason: "issue_commented", forceFreshSession: false },
+          issueId, wakeReason: "issue_commented", forceFreshSession: false, ...personTraceRequest(current.contextSnapshot) },
           // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's
           // reason, as for the Pause's own hand-back (native-predispatch-input.ts).
           executionWait: deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
