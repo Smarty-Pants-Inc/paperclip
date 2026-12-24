@@ -419,13 +419,20 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
   const history = coordinator?.recoveryHistory ?? [];
   const claimIndex = history.findLastIndex(entry => entry?.disposition !== "awaiting_evidence");
   const claimWait = sql`${nativeRunFinalizations.recoveryHistory}->${claimIndex}::int->'evidence'->'waitingForOwner'`;
-  const waitsOnlyForOwner = (waiting: SQL) => sql`(coalesce(${waiting}, 'null'::jsonb) = 'null'::jsonb
-    or (${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId}))`;
+  // Fork: a waiting run names the conversation's last run that succeeded. After a turn that failed or was stopped that is an earlier
+  // run than the one that holds the session here. The wait is for the same conversation on the same controller, so it is this owner's.
+  const namesEarlierRunOfConversation = (waiting: SQL) => sql`exists (select 1 from heartbeat_runs named
+    join heartbeat_runs source on source.company_id = named.company_id and source.agent_id = named.agent_id
+      and source.native_issue_id = named.native_issue_id and source.native_session_id = named.native_session_id
+    where named.id::text = ${waiting}->>'runId' and named.company_id = ${owner.companyId} and source.id = ${owner.runId}
+      and coalesce(named.started_at, named.created_at) <= coalesce(source.started_at, source.created_at))`;
+  const namesOwner = (waiting: SQL) => sql`(${waiting}->>'controllerBootId' = ${owner.bootId}
+    and (${waiting}->>'runId' = ${owner.runId} or ${namesEarlierRunOfConversation(waiting)}))`;
+  const waitsOnlyForOwner = (waiting: SQL) => sql`(coalesce(${waiting}, 'null'::jsonb) = 'null'::jsonb or ${namesOwner(waiting)})`;
   const noProcess = and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt));
   const preparing = and(isNull(nativeRunFinalizations.runId), eq(heartbeatRuns.runtimeMode, "legacy"),
     eq(heartbeatRuns.issueId, owner.issueId), eq(heartbeatRuns.executionStage, "preparing"), isNotNull(heartbeatRuns.controllerBootId),
     gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`), noProcess);
-  const namesOwner = (waiting: SQL) => sql`(${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId})`;
   // A same-run retry past its first provider attempt that did no provider work of its own carries this owner's session
   // untouched; unleased and waiting on exactly this owner (its run and boot), it is this owner's successor too.
   const untouchedRetryPastFirstAttempt = and(sql`${nativeRunFinalizations.attempt} > 0`,

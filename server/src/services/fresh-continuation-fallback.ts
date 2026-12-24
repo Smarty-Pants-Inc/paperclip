@@ -21,7 +21,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { finalizationEnded, stoppedExecutionProven } from "./superseded-review-stop.js";
-import { personStopOutcome } from "./person-stop-result.js";
+import { personStopOutcome, personStoppedTurn } from "./person-stop-result.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
@@ -1008,6 +1008,8 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
     || object(run.resultJson).operatorInterrupted === true
+    // Fork: a Stop that ended the turn only, and the run fell after it.
+    || personStoppedTurn(run.resultJson)
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may
     // be a person's Stop saved by an older release; it is never undone.
