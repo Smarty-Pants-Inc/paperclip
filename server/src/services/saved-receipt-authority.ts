@@ -1,10 +1,11 @@
-import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db, agents, statusDecisions } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
@@ -53,6 +54,26 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
   return { wakeId: wake.id, sourceRunId: source.id, kind: wake.payload?.interactionId ? "answer" : "comment", wait,
     originalReason: wake.reason, ...await returnedPersonRetry(tx, task.id, wake),
     status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+}
+
+/**
+ * Fork: a person's message that waited while an ended run's files were recovered. Then that run's own result closed the task.
+ * Nobody has read the message, and nobody took it back. True only while that very decision is what closed the task: somebody
+ * who closed it before or afterwards, or a Stop, has the last word as before. An agent that nobody may wake on demand is not
+ * woken here either: the message stays saved, as in the ordinary admission, and goes on once that is allowed again.
+ */
+export async function closedByAwaitedResult(tx: Db, task: Task, wake: Wake, decision: SavedDecision): Promise<boolean> {
+  if (task.status !== "done" || decision.kind !== "comment" || !decision.sourceRunId || !task.lastStatusDecisionId ||
+      task.assigneeAgentId !== wake.agentId) return false;
+  const [closed] = await tx.select({ id: statusDecisions.id }).from(statusDecisions)
+    .innerJoin(issues, and(eq(issues.companyId, statusDecisions.companyId), eq(issues.id, statusDecisions.issueId),
+      eq(issues.lastStatusDecisionId, statusDecisions.id), lte(issues.completedAt, statusDecisions.appliedAt)))
+    .where(and(eq(statusDecisions.companyId, task.companyId), eq(statusDecisions.issueId, task.id),
+      eq(statusDecisions.id, task.lastStatusDecisionId), eq(statusDecisions.runId, decision.sourceRunId),
+      eq(statusDecisions.toStatus, "done"), ne(statusDecisions.fromStatus, "done")));
+  if (!closed) return false;
+  const [agent] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.companyId, task.companyId), eq(agents.id, wake.agentId)));
+  return !!agent && isHeartbeatWakeOnDemandEnabled(agent) && await savedInputFollowsStops(tx, task, wake.agentId, wake.requestedAt, decision.sourceRunId);
 }
 
 /** A returned wait is only a pointer. Verify the exact unstarted attempt and
