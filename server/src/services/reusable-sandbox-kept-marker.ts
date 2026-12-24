@@ -29,6 +29,10 @@ export function reusableSandboxRetired(lease: Pick<EnvironmentLease, "metadata">
     && (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { disposition?: unknown }).disposition === "retire";
 }
 
+/** Fork: it was given up, and no other sandbox has taken its place. The task's next run tries it once more (tryRetiredSandboxOnceMore). */
+export const reusableSandboxAwaitsRun = (lease: Pick<EnvironmentLease, "metadata">): boolean => reusableSandboxRetired(lease)
+  && (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { replacementLeaseId?: unknown }).replacementLeaseId == null;
+
 export function reusableSandboxRetiredSql() {
   return sql`coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire', false)`;
 }
