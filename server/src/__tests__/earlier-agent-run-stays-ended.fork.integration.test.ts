@@ -246,20 +246,47 @@ describe("a queued run of the agent that had the task before", () => {
   }, 120_000);
 
   // A server without this rule cancelled the message and went on. The person has asked for other things since.
-  it("a message that was left behind before isn't told as a new one after later work", async () => {
+  it.each([["by the hand-over", false], ["by the next agent's wake", true]] as const)("a message that was left behind before, ended %s, isn't told as a new one after later work", async (_by, released) => {
     const f = await fixture();
     await f.write(f.first, "Use the old price list.");
     await f.give({ assigneeAgentId: f.second, assigneeUserId: null });
+    if (released) await db.update(agentWakeupRequests).set({ error: "Execution lock released after issue reassigned to a different agent",
+      finishedAt: new Date(Date.now() + 30) }).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.first)));
     const requestedAt = new Date(Date.now() + 10), startedAt = new Date(Date.now() + 20);
     const about = { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_assigned" };
     const [later] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.second, issueId: f.issueId, status: "succeeded", invocationSource: "assignment",
       startedAt, finishedAt: startedAt, contextSnapshot: about }).returning();
     await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.second, source: "assignment", reason: "issue_assigned", status: "completed", runId: later!.id,
-      requestedByActorType: "user", requestedByActorId: userId, requestedAt, finishedAt: startedAt, payload: { issueId: f.issueId, _paperclipWakeContext: about } });
+      requestedByActorType: "user", requestedByActorId: userId, requestedAt, createdAt: requestedAt, finishedAt: startedAt, payload: { issueId: f.issueId, _paperclipWakeContext: about } });
     await f.write(f.second, "Thank you. Now add May.");
     await f.free();
     await f.free();
-    expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual([[2, "Thank you. Now add May."]]);
+    const heard = [[2, "Thank you. Now add May."]];
+    expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual(heard);
+    // Nor when the task changes hands again, which ends every request of the task anew.
+    for (const next of ["third", "first"] as const) {
+      await f.give({ assigneeAgentId: f[next], assigneeUserId: null });
+      await f.wake(f[next]);
+      await f.free();
+      await f.free();
+    }
+    expect((await f.told()).map(([agent]) => agent)).toEqual(expect.arrayContaining([1, 3]));
+    expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual(heard);
+  }, 120_000);
+
+  it("a message that a start took along and gave back goes along again", async () => {
+    const f = await fixture();
+    await f.write(f.first);
+    await f.give({ assigneeAgentId: f.second, assigneeUserId: null });
+    const taken = await f.wake(f.second);
+    // Its start was given up before the agent heard anything (the run says that it returned its messages).
+    await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: new Date(Date.now() + 10), finishedAt: new Date(Date.now() + 20), resultJson: { savedReceiptReturned: true } }).where(eq(heartbeatRuns.id, taken!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, taken!.wakeupRequestId!));
+    await f.give({ assigneeAgentId: f.third, assigneeUserId: null });
+    await f.wake(f.third);
+    await f.free();
+    await f.free();
+    expect((await f.told()).filter(([agent, ...messages]) => agent === 3 && messages.length > 0)).toEqual([[3, "Please add April."]]);
   }, 120_000);
 
   it("a message of somebody else, a withdrawn one and one that was answered don't go along", async () => {
