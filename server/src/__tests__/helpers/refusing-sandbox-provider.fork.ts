@@ -368,11 +368,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     upSince?: () => Date;
     /** What the provider says about its disk since then. */
     files?: () => "whole" | "loading" | "missing" | undefined;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" | "broken";
+    resume?: () => "expired" | "refused" | "unknown" | "mismatch" | "broken" | "timeout";
     /** Asked before a box is made. True refuses it. */
     create?: () => boolean | Promise<boolean>;
     /** A provider without the stop call: it can only put a box away for its next use, or destroy it. */
     cannotStop?: boolean;
+    /** A provider that can't be asked about a box. */
+    cannotInspect?: boolean;
     /** A wake hands back all it was given with the lease, as one of the providers does. */
     handsBack?: boolean;
     /** A stop is over when this is. */
@@ -488,6 +490,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       // It started the box, and then its look at the folder failed.
       if (unavailable === "broken") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "the folder can't be read" });
+      if (unavailable === "timeout") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: `RPC call "${method}" timed out after 90000ms` });
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
@@ -538,7 +541,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         supportsReusableLeases: true, sandboxCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true,
           independentControlCommands: true, runnerWebSocketIngress: true }, configSchema: { type: "object" } }] } as never });
   const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running",
-    supportedMethods: provider.cannotStop ? supportedMethods.filter(method => method !== "environmentStopLease") : supportedMethods }), call } as unknown as PluginWorkerManager;
+    supportedMethods: supportedMethods.filter(method => !(provider.cannotStop && method === "environmentStopLease"
+      || provider.cannotInspect && method === "environmentInspectLease")) }), call } as unknown as PluginWorkerManager;
 
   await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true,
     createdAt: new Date(), updatedAt: new Date() });

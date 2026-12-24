@@ -2684,9 +2684,10 @@ function createSandboxEnvironmentDriver(
               // Fork: a failed resume cannot waive the outstanding writer's save.
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
-            replacementPlan = await planFor(idleStartWaitSpent);
+            replacementPlan = await planFor(false);
             // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then given up with its disk.
-            if (!replacementPlan && canWait()) {
+            // A wake that timed out can have started it all the same, so it owes a stop like any other that is given up.
+            if (!replacementPlan && (idleStartWaitSpent || canWait())) {
               replacementPlan = await planFor(true);
               noSaveForReplacement = replacementPlan !== null;
               if (noSaveForReplacement) replacementPlan = "retire";
