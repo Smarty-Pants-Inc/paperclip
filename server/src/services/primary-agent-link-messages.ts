@@ -353,10 +353,40 @@ async function messageLimitReached(tx: Db, link: Pick<PrimaryAgentLinkRow, "id" 
   return (used?.hour ?? 0) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR ? "hour" : null;
 }
 
-function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation) {
+class StoppedLinkSend extends PrimaryAgentLinkMessageRefusal {
+  readonly threadId: string | null;
+
+  constructor(link: PrimaryAgentLinkRow, source: typeof issues.$inferSelect) {
+    super(409, CODES.linkStopped, "This link is stopped.");
+    this.threadId = source.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && source.id === link.threadIssueId ? source.id : null;
+  }
+}
+
+// The refused send has rolled back. Lock and recheck the private destination; never
+// create or reopen a thread. A stable comment id covers concurrent retries and new
+// keys in the same run. No message row, person, run attribution or wake.
+async function noteStoppedSend(db: Db, actor: PrimaryAgentLinkMessageActor, linkId: string, threadId: string) {
+  const { companyId, runId } = actor;
+  await db.transaction(async tx => {
+    const [thread] = await tx.select({ id: issues.id }).from(issues)
+      .innerJoin(primaryAgentLinks, and(linkIn(companyId, linkId), eq(primaryAgentLinks.threadIssueId, issues.id),
+        eq(primaryAgentLinks.userId, issues.responsibleUserId)))
+      .where(and(issueIn(companyId, threadId), eq(issues.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND),
+        eq(issues.originId, linkId), eq(issues.visibility, "private"))).for("update", { of: issues });
+    if (!thread) return;
+    const [added] = await tx.insert(issueComments).values({
+      id: uuidFrom(`primary-agent-link-stopped:${companyId}:${runId}`),
+      companyId, issueId: thread.id, authorType: "system", noSync: true,
+      body: "This answer wasn't sent: the link is stopped.",
+    }).onConflictDoNothing({ target: issueComments.id }).returning({ id: issueComments.id });
+    if (added) await tx.update(issues).set({ updatedAt: new Date() }).where(issueIn(companyId, thread.id));
+  });
+}
+
+function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation, source: typeof issues.$inferSelect) {
   const blocks = evaluation.blocks;
   if (blocks.some((block) => PRIMARY_AGENT_LINK_STORED_BLOCKS.includes(block))) {
-    return refuse(409, CODES.linkStopped, "This link is stopped.");
+    return new StoppedLinkSend(evaluation.link, source);
   }
   if (blocks.length === 1 && blocks[0] === "needs_reissue") return refuse(409, CODES.needsReissue, "This link needs an instance admin to re-issue it.");
   return refuse(409, CODES.linkPaused, "This link is paused.");
@@ -653,7 +683,7 @@ async function sendMessage(
   const bodySha256 = sha256Hex(input.body);
   const inReplyTo = input.inReplyToMessageId ?? null;
 
-  const acceptOnce = () => db.transaction(async (rawTx) => {
+  const acceptOnce = (peerAnsweredStopped: boolean) => db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${actor.companyId}`}, 0))`);
     const initial = await liveRun(tx, actor);
@@ -710,8 +740,13 @@ async function sendMessage(
       }
       return { row: prior, threadIssueId: link.threadIssueId!, created: false };
     }
-    if (!evaluation.usable) throw blockedRefusal(evaluation);
-    if (!evaluation.pairConfirmed) return { needsHello: true as const };
+    if (!evaluation.usable) throw blockedRefusal(evaluation, context.source);
+    if (!evaluation.pairConfirmed) {
+      // A cached Stop alone isn't an answer. A restart may have been missed,
+      // or the peer may be unreachable. Check the fresh reply and locked state.
+      if (peerAnsweredStopped && link.peerRefusal === "stopped") throw new StoppedLinkSend(link, context.source);
+      return { needsHello: true as const };
+    }
     const limit = await messageLimitReached(tx, link);
     if (limit === "all") throw refuse(409, CODES.linkLimit, "This link holds as many messages as this server keeps for one link.");
     if (limit === "hour") throw refuse(429, CODES.linkRateLimited, "Too many messages on this link in the last hour.");
@@ -733,18 +768,28 @@ async function sendMessage(
     return { row: row!, threadIssueId: thread.id, created: true };
   });
 
-  const accept = () => retryTransientLockContention(acceptOnce, SEND_ATTEMPTS, { shouldRetry: rolledBackContention })
-    .catch((error: unknown) => {
+  const accept = async (peerAnsweredStopped = false) => {
+    try {
+      return await retryTransientLockContention(() => acceptOnce(peerAnsweredStopped), SEND_ATTEMPTS, { shouldRetry: rolledBackContention });
+    } catch (error) {
+      if (error instanceof StoppedLinkSend && error.threadId) {
+        try {
+          await noteStoppedSend(db, actor, linkId, error.threadId);
+        } catch {
+          logger.warn({ companyId: actor.companyId, runId: actor.runId }, "could not save stopped link notice");
+        }
+      }
       if (!rolledBackContention(error)) throw error;
       logger.warn({ companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId, linkId }, "primary agent link send kept conflicting; nothing saved");
       throw refuse(503, "message_unconfirmed", "The message could not be saved: other writes kept conflicting. Send it again with the same idempotencyKey.");
-    });
+    }
+  };
 
   let accepted = await accept();
   if ("needsHello" in accepted) {
     // The two generations are not confirmed: say hello once, then accept against the confirmed ones or refuse.
-    await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
-    accepted = await accept();
+    const hello = await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
+    accepted = await accept(hello?.status === 409 && hello.json.code === PRIMARY_AGENT_LINK_REFUSAL_CODES.stopped);
     if ("needsHello" in accepted) throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
   }
   let row = accepted.row;
