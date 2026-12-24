@@ -406,7 +406,7 @@ function createConnectionIntentService(db: Db) {
     return binding && aiBindingMatchesService(binding.provider, serviceSlug) ? { agent, binding, adapterConfig: agent.adapterConfig, requiresAdoption: !saved } : null;
   }
 
-  async function usableConnectionForAgent(input: {
+  async function usableConnectionsForAgent(input: {
     companyId: string;
     agentId: string;
     responsibleUserId: string;
@@ -424,19 +424,19 @@ function createConnectionIntentService(db: Db) {
     };
     /** GitHub only: the connection this repository is routed to. */
     repository?: string;
-  }) {
+  }): Promise<ToolConnection[]> {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId, agentRow: input.agentRow }) : null;
     if (managed) {
       try {
         const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
-        return access.getConnection(selected.connection.id, input.companyId);
-      } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null; throw error; }
+        return [await access.getConnection(selected.connection.id, input.companyId)];
+      } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return []; throw error; }
     }
-    if (input.purpose === "ai") return null;
+    if (input.purpose === "ai") return [];
     if (input.purpose === "channel") {
-      if (input.serviceSlug !== "agentmail") return null;
+      if (input.serviceSlug !== "agentmail") return [];
       const inboxes = await assignedAgentmailInboxes(db, input.companyId, input.agentId);
-      return inboxes[0] ? access.getConnection(inboxes[0].connectionId, input.companyId) : null;
+      return inboxes[0] ? [await access.getConnection(inboxes[0].connectionId, input.companyId)] : [];
     }
     let matching = input.discovery?.matching;
     if (!matching) {
@@ -446,7 +446,7 @@ function createConnectionIntentService(db: Db) {
         && connection.status !== "archived" && connection.connectionPurpose !== "ai"
       );
     }
-    if (matching.length === 0) return null;
+    if (matching.length === 0) return [];
     const effective = await access.getConnectionAssignmentsForAgent(input.companyId, input.agentId, matching.map(connection => connection.id));
     const installedIds = new Set(effective.installedConnections.map((connection) => connection.id));
     const permittedIds = new Set(effective.allowedConnectionIds);
@@ -459,7 +459,8 @@ function createConnectionIntentService(db: Db) {
       const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
         agentId: input.agentId, responsibleUserId: input.responsibleUserId, repository: input.repository,
       });
-      return usable(matching.find((connection) => connection.id === selection.grant?.connectionId));
+      const connection = usable(matching.find((connection) => connection.id === selection.grant?.connectionId));
+      return connection ? [connection] : [];
     }
     const installed = matching.filter((connection) => installedIds.has(connection.id) && !connection.firstSignInPending);
     const grantsByConnection = await Promise.all(installed.map(async (connection) => ({
@@ -476,7 +477,8 @@ function createConnectionIntentService(db: Db) {
       .map((grant) => ({ connection, grant })));
     if (dedicated.length > 0) {
       const active = dedicated.filter(({ grant }) => grant.status === "active");
-      return active.length === 1 ? usable(active[0]!.connection) : null;
+      const connection = active.length === 1 ? usable(active[0]!.connection) : null;
+      return connection ? [connection] : [];
     }
 
     const personal = grantsByConnection.flatMap(({ connection, grants }) => grants
@@ -484,14 +486,38 @@ function createConnectionIntentService(db: Db) {
       .map((grant) => ({ connection, grant })));
     if (personal.length > 0) {
       const active = personal.filter(({ grant }) => grant.status === "active");
-      return active.length === 1 ? usable(active[0]!.connection) : null;
+      const connection = active.length === 1 ? usable(active[0]!.connection) : null;
+      return connection ? [connection] : [];
     }
 
     const organization = grantsByConnection.flatMap(({ connection, grants }) => grants
       .filter((grant) => grant.kind === "organization")
       .map((grant) => ({ connection, grant })));
     const activeOrganization = organization.filter(({ grant }) => grant.status === "active");
-    return activeOrganization.length === 1 ? usable(activeOrganization[0]!.connection) : null;
+    if (activeOrganization.length === 0) return [];
+    if (activeOrganization.length === 1) {
+      const connection = usable(activeOrganization[0]!.connection);
+      return connection ? [connection] : [];
+    }
+    // Several active organization grants are ready only when every granted
+    // connection is usable. Dedicated and personal tiers keep their single-grant rule.
+    const organizationConnections = new Map<string, ToolConnection>();
+    for (const { connection } of activeOrganization) {
+      if (!organizationConnections.has(connection.id)) organizationConnections.set(connection.id, connection);
+    }
+    const ordered = [...organizationConnections.values()]
+      .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+    const ready: ToolConnection[] = [];
+    for (const connection of ordered) {
+      const resolved = usable(connection);
+      if (!resolved) return [];
+      ready.push(resolved);
+    }
+    return ready;
+  }
+
+  async function usableConnectionForAgent(input: Parameters<typeof usableConnectionsForAgent>[0]) {
+    return (await usableConnectionsForAgent(input))[0] ?? null;
   }
 
   // An agent's own GitHub grant answers when no repository is named, but its runs
@@ -865,11 +891,12 @@ function createConnectionIntentService(db: Db) {
         `${app.description ?? ""} ${app.searchCapabilities} ${catalog.map(tool => `${tool.toolName} ${tool.description ?? ""}`).join(" ")}`);
       if (!score) continue;
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
-      const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
+      const readyConnections = await usableConnectionsForAgent({ companyId: run.companyId, agentId: agent.id,
         responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
         discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
+      const ready = readyConnections[0] ?? null;
       const usableConnections = service === "github" ? await usableGitHubConnections({ companyId: run.companyId, agentId: agent.id,
-        responsibleUserId: userId, serviceSlug: service, discovery: { matching, grantsByConnection } }, ready, matching) : [];
+        responsibleUserId: userId, serviceSlug: service, discovery: { matching, grantsByConnection } }, ready, matching) : readyConnections;
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
       // Management capability and tool-access summaries cost several
       // authorization reads per method. Only returned results need them, so
