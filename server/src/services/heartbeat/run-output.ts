@@ -717,16 +717,22 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
      * and digest are then null in the run's row, and the next read of the ended run writes the rest (readRecoverableRunLog).
      */
     completeNativeLog: () => completeNativeLog(),
+    /** Fork: save what this attempt has written, before another server may take the run. The log stays open for this attempt: if the
+     * run ends here after all, its failure closes the log as every other one. */
+    async saveBeforeHandBack(store: Pick<RunLogStore, "flush">) {
+      if (handle) await store.flush?.(handle);
+      await flushOutputProgress({ force: true });
+    },
     // A preparation retry opens a new writer, even on the same run. Drain this attempt before
     // releasing its authority. A refused hand-back can still enter failRun; don't close twice.
-    async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">) {
+    async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">, leaveOpen = false) {
       const writer = handle;
       if (!writer) return;
       try {
         await deferredLogRecovery;
       } finally {
         handle = null;
-        await store.finalize(writer, { computeDigest: false });
+        await store.finalize(writer, { computeDigest: false, ...(leaveOpen ? { leaveOpen } : {}) });
       }
       await flushOutputProgress({ force: true });
     },

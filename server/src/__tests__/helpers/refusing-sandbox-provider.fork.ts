@@ -103,6 +103,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/steer") log({ event: "steer", thread, text: JSON.stringify(params.input) });
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });

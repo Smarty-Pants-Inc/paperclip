@@ -1,3 +1,4 @@
+import type { WaiterEnd } from "../native-runtime/native-controller-recovery.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
@@ -1274,7 +1275,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true },
+    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true; waiterEnd?: WaiterEnd },
     terminalStderrExcerpt?: string,
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
@@ -1305,6 +1306,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        */
       onlyWhileNativeLeaseLapsed?: true;
       rowFenceAttempts?: number;
+      /** Fork: the end of a run that only waited joins this write. */
+      waiterEnd?: WaiterEnd;
     },
   ) {
     const inputPatch = patch;
@@ -1398,19 +1401,22 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
       ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
-      if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
+      const end = options?.waiterEnd;
+      const waiter = end && await end.before(writer, status === "failed");
+      if (waiter === "not_owned") return null;
+      if (!waiter && options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
             eq(nativeRunFinalizations.companyId, previousStatus.companyId),
             eq(nativeRunFinalizations.issueId, previousStatus.nativeIssueId)))
           .for("update");
-      } else if (options?.onlyWhileNativeLeaseLapsed && previousStatus) {
+      } else if (!waiter && options?.onlyWhileNativeLeaseLapsed && previousStatus) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && legacyTerminalization
+      const written = await (previousStatus && legacyTerminalization
         ? terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
@@ -1472,7 +1478,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .catch((error: unknown) => {
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
-            });
+            }));
+      if (written && end && waiter) await end.after(writer, written, waiter);
+      return written;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back

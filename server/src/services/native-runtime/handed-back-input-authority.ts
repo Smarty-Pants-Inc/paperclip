@@ -1,7 +1,9 @@
 import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { personStopOutcome } from "../person-stop-result.js";
+import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 
 /** The task's board decision a saved receipt was written under, as the shared saved-receipt authority check reads it. */
@@ -32,8 +34,8 @@ const record = (value: unknown): Record<string, unknown> =>
  *  (a) a person's Stop on a run of this task by this agent came at or after the receipt's request, in either order of
  *      the Stop's run and the receipt;
  *  (b) the board's current decision does not admit the agent's next turn: the task is done or cancelled, belongs to
- *      another assignee, or is blocked by a block newer than the receipt's request (a block decided since the receipt
- *      was saved, or the block current then if it came after the request). A block the input was written into is the
+ *      another assignee, or is blocked by a block newer than the request or its latest admission.
+ *      A block the input was written into is the
  *      task the person wrote to, and stays admitted, unless the board has since resolved the task's recovery action
  *      as blocked (that resolution leaves the status, and its version, unchanged): the same veto as the shared check,
  *      matched by the hold id, the source run, or a resolution at or after the receipt's request.
@@ -59,8 +61,7 @@ export async function savedReceiptCurrent(tx: Db, task: typeof issues.$inferSele
     const pressed = Date.parse(String(record(record(run.resultJson).personStop).requestedAt ?? ""));
     if (!Number.isFinite(pressed) || pressed >= requestedAt.getTime()) return false;
   }
-  // (b) The current block, when the task is blocked: admitted only if it is the one saved with the receipt and older
-  // than the receipt's request.
+  // (b) Keep the same block the person wrote into, or the exact one under which their comment was already admitted.
   if (task.status === "blocked") {
     if (task.statusVersion !== decision.statusVersion || task.lastStatusDecisionId !== decision.lastStatusDecisionId) return false;
     const [block] = await tx.select({ createdAt: activityLog.createdAt }).from(activityLog).where(and(
@@ -70,7 +71,14 @@ export async function savedReceiptCurrent(tx: Db, task: typeof issues.$inferSele
       sql`(${activityLog.details}->>'status' = 'blocked' or ${activityLog.details}->>'toStatus' = 'blocked'
         or ${activityLog.details}->'changes'->'status'->>'to' = 'blocked')`,
     )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-    if (!block || block.createdAt >= requestedAt) return false;
+    if (!block || block.createdAt >= requestedAt) {
+      const [owner] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, task.companyId),
+        eq(nativeRunFinalizations.issueId, task.id), eq(nativeRunFinalizations.runId, decision.sourceRunId),
+        eq(nativeRunFinalizations.phase, "terminal_failure")));
+      if (owner?.failureDetail?.[REFUSED_WAITER_ENDED_AT_BOUND] !== true) return false;
+      const admitted = record(currentSameRunResumeClaim(owner)?.admittedBlock);
+      if (admitted.version !== task.statusVersion || admitted.decisionId !== task.lastStatusDecisionId) return false;
+    }
     const holdId = typeof decision.wait?.recoveryActionId === "string" ? decision.wait.recoveryActionId : null;
     const [veto] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),

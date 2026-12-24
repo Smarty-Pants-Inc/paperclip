@@ -14748,6 +14748,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   afterFirstTurnAdmitted?: (reserved: boolean) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
+  handBackLog?: { save(): Promise<void>; retire(): Promise<void> };
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
   onSpanEvent?: Parameters<typeof createNativeRunTrace>[0]["onSpanEvent"];
   onEventBatch?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
@@ -15055,8 +15056,11 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   } catch (error) {
     executionFailure = error;
     if (error instanceof NativeControllerRecoveryWaitingError && !(error instanceof NativeRetiredRunnerStopPendingError)) {
+      await input.handBackLog?.save();
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
+      // A timeout throws above: only a successful hand-back gives up this writer.
+      await input.handBackLog?.retire();
     }
     if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && startup.executionContext?.signal.reason instanceof Error &&
         startup.executionContext.signal.reason.message === "native_session_cancelled") {
