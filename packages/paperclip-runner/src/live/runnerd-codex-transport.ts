@@ -4806,6 +4806,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * when it has its session. Nothing waits for a reader who may never come (#holdEvent).
    */
   #hasReader = false;
+  /** Fork: when the reader last asked for something, a notification or an event of the run's transcript. */
+  #readAt = 0;
   /** Fork: a turn/start is at work, and the turn before it has not ended here yet ("ending"), or the Runner is asked ("asked"). */
   #startingTurn: "ending" | "asked" | null = null;
   /** Fork: the last turn whose end was mapped. */
@@ -5046,6 +5048,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Fork: a read can be what a held event waits for.
     this.#queue.onRead = () => {
       this.#hasReader = true;
+      this.#readAt = Date.now();
       this.#wakeHeldEvent();
     };
     this.#authorityRunId = options.recoveryLaunch ? () => {
@@ -5725,6 +5728,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         "detach",
       ),
       onBlocked: (blockers) => this.#diagnostic(`warm attachment awaiting quiescence: ${JSON.stringify(blockers)}`),
+      progressAt: () => core?.committedEventProgressAt() ?? null, // Fork
+      replayMs: this.#sourceAttachmentDeadline === null ? RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS : 0, // Fork
     });
   }
 
@@ -9632,7 +9637,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const pendingTurnId = `turn_lab_${randomUUID().replaceAll("-", "")}`;
     // Fork: what is still to come of the turn before this one is mapped under that turn's identity: when its end is not here yet, the
     // identity changes only where the stream says that the new turn starts.
-    if (await this.#awaitEarlierTurn(commandDeadline)) commandDeadline = this.#waitNow() + turnStartTimeoutMs;
+    if (await this.#awaitEarlierTurn(turnStartTimeoutMs)) commandDeadline = this.#waitNow() + turnStartTimeoutMs;
     this.#startingTurn = "asked";
     if (this.#earlierTurnHasEnded()) this.#turnId = pendingTurnId;
     const responseEpoch = ++this.#turnStartResponseEpoch;
@@ -10828,7 +10833,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Fork: the driver tells which Runner event the oldest thing it made names that the transcript has not kept yet. */
   followTranscript(oldestUnkept: () => number | undefined): () => void {
     this.#oldestUnkeptSourceSeq = oldestUnkept;
-    return () => this.#wakeHeldEvent();
+    return () => {
+      this.#readAt = Date.now();
+      this.#wakeHeldEvent();
+    };
   }
 
   /** Fork: the journal of the run this Runner leaves is about to be replaced: hand on what is left in it, under that run's identity. */
@@ -10865,9 +10873,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * whether there was anything to wait for. The caller may read only when the turn has started, so what was held does not wait for
    * a reader now. And the Runner takes the end of a turn from its provider, without which it starts no other, only when all before
    * it is acknowledged: so that end is waited for as well, for as long as events come in. When the rest of the turn is more than
-   * may lie unread, or a backlog more than the journal holds, only a reader helps, and without one no turn is started.
+   * may lie unread, or a backlog more than the journal holds, only a reader helps, and without one no turn is started: `timeoutMs`
+   * after the last thing that was read or came in, however long all of it takes.
    */
-  async #awaitEarlierTurn(deadline: number): Promise<boolean> {
+  async #awaitEarlierTurn(timeoutMs: number): Promise<boolean> {
     const core = this.#core, from = Date.now();
     const unread = () => this.#backlogIsMissing() || core?.holdsEvents === true;
     const endIsMissing = unread() && runnerdTurnOutcome(core!.store.state, this.#turnId) === null;
@@ -10875,9 +10884,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       || (endIsMissing && this.#endedTurnId !== this.#turnId && Date.now() - Math.max(from, core!.committedEventProgressAt() ?? 0) < 5_000);
     const waited = waits();
     this.#heldEventWaiters.notify();
+    const progressAt = () => Math.max(this.#readAt, core?.committedEventProgressAt() ?? 0);
+    let seenAt = progressAt(), deadline = this.#waitNow() + timeoutMs;
     while (waits()) {
       this.#assertStartupOpen();
       this.#throwIfFailed();
+      const at = progressAt();
+      if (at !== seenAt) [seenAt, deadline] = [at, this.#waitNow() + timeoutMs];
       if (this.#waitNow() >= deadline)
         throw new Error("native_turn_start_backlog_unread: the driver has not read the Runner's backlog of the turn before this one");
       await this.#waitForStateChange(Math.min(250, deadline - this.#waitNow()));

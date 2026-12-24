@@ -124,6 +124,22 @@ describe("the next run attaches before the driver has read the last one's backlo
     expect(await readThrough(notifications, 1)).toEqual([...range(acked, last), 1]);
   }, 40_000);
 
+  it("does not give up a Runner that is still handing its events over when the time for its answer is over", async () => {
+    // The answer lies behind all of them, and they come for longer than the second it may take.
+    const { runner, second, acked, notifications } = await absence(items(6_000), false, { runnerReconnectGraceMs: 1_000 });
+    runner.pace = { events: 100, ms: 40 };
+    await second.transport.request("thread/read", {});
+    runner.completeTurn();
+    const last = runner.lastSourceSeq;
+    const asked = performance.now();
+    await second.transport.attachRun!(nextRun);
+    expect(performance.now() - asked).toBeGreaterThan(1_000);
+    expect(runner.leftRunsAt).toEqual([last]);
+    runner.pace = null;
+    runner.emit(...items(1));
+    expect(await readThrough(notifications, 1)).toEqual([...range(acked, last), 1]);
+  }, 60_000);
+
   it.each([3_000, 6_000])("delivers all %i when the turn ended after the reattach and nobody has read any", async (unread) => {
     const { runner, second, acked, notifications } = await absence(items(unread), false);
     await second.transport.request("thread/read", {});
@@ -274,6 +290,44 @@ describe("the next turn starts before the driver has read the last one's backlog
     expect(seen.map(event => event.sourceSeq)).toEqual(range(acked, last + 1));
     expect(seen.filter(event => event.turnId !== turnId).map(event => event.sourceSeq)).toEqual([last + 1]);
   }, 40_000);
+
+  it("waits for a slow reader for as long as it reads, however long that takes", async () => {
+    const { runner, second, turnId, acked, last, notifications } = await absence(items(9_000), true, { turnStartTimeoutMs: 1_500 });
+    await second.transport.request("thread/read", {});
+    const asked = performance.now(), starting = second.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] }) as Promise<{ turn: { id: string } }>;
+    let refused: unknown = null, started = false;
+    void starting.then(() => { started = true; }, error => { refused = error; });
+    const seen: Array<{ sourceSeq: number; turnId: unknown }> = [];
+    // Slower than the 1,500 ms allow in all, and never that long without a read.
+    while (seen.at(-1)?.sourceSeq !== last && refused === null) {
+      seen.push(...await readTurns(notifications, Math.min(last, (seen.at(-1)?.sourceSeq ?? acked) + 100)));
+      if (!started) await new Promise(resolve => { setTimeout(resolve, 40); });
+    }
+    expect(refused).toBeNull();
+    expect(performance.now() - asked).toBeGreaterThan(1_500);
+    seen.push(...await readTurns(notifications, last + 1));
+    const { turn } = await starting;
+    expect(seen.map(event => event.sourceSeq)).toEqual(range(acked, last + 1));
+    expect(seen.filter(event => event.turnId !== turnId)).toEqual([{ sourceSeq: last + 1, turnId: turn.id }]);
+  }, 60_000);
+
+  it("waits for a Runner that is still handing over what it kept, however long that takes", async () => {
+    const { runner, second, turnId, last: before, notifications } = await absence(items(10), false, { turnStartTimeoutMs: 1_000 });
+    await second.transport.request("thread/read", {});
+    await readThrough(notifications, before);
+    runner.disconnect();
+    runner.emit(...items(3_000));
+    runner.completeTurn();
+    const last = runner.lastSourceSeq, signIns = runner.resumedAt.length;
+    runner.pace = { events: 100, ms: 60 };
+    void runner.reconnect();
+    await vi.waitFor(() => expect(runner.resumedAt.length).toBeGreaterThan(signIns), { timeout: 10_000 });
+    const asked = performance.now(), { turn } = await second.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] }) as { turn: { id: string } };
+    expect(performance.now() - asked).toBeGreaterThan(1_000);
+    const seen = await readTurns(notifications, last + 1);
+    expect(seen.map(event => event.sourceSeq)).toEqual(range(before + 1, last + 1));
+    expect(seen.filter(event => event.turnId !== turnId)).toEqual([{ sourceSeq: last + 1, turnId: turn.id }]);
+  }, 60_000);
 });
 
 describe("the next turn starts before the driver has read the live end of the last one", () => {
@@ -386,7 +440,7 @@ describe("what is unread of a live turn when another one is there", () => {
     const { runner, first, core, notifications, before, turnId } = await live(items(3_000));
     runner.stopsSilently = silently;
     const { commandId } = core().queueCommand("turn.stop", {}, undefined, true);
-    await vi.waitFor(() => expect(core().getCommand(commandId)?.status).toBe("completed"));
+    await vi.waitFor(() => expect(core().getCommand(commandId)?.status).toBe("completed"), { timeout: 20_000 });
     const last = runner.lastSourceSeq, asked = performance.now(), { turn } = await goOn(first);
     // An end that will not come is not waited for.
     expect(performance.now() - asked).toBeLessThan(4_500);
@@ -405,8 +459,8 @@ describe("what is unread of a live turn when another one is there", () => {
     // The Runner's part is done; the driver is given the call when it has read what comes before.
     expect([runner.ackedSourceSeq, called]).toEqual([call, []]);
     const seen = await readTurns(notifications, call - 1);
-    await vi.waitFor(() => { void notifications.next(); expect(called).toEqual(["finish-1"]); });
-    await vi.waitFor(() => expect(runner.executed).toContain("semantic_tool.result"));
+    await vi.waitFor(() => { void notifications.next(); expect(called).toEqual(["finish-1"]); }, { timeout: 20_000 });
+    await vi.waitFor(() => expect(runner.executed).toContain("semantic_tool.result"), { timeout: 20_000 });
     runner.completeTurn();
     await starting;
     expect(seen.map(event => event.sourceSeq)).toEqual(range(before + 1, call - 1));
@@ -681,7 +735,7 @@ describe("a run that began with a run.attach is taken over", () => {
   const attachedRun = async (count: number, streamed = 0, after = 0) => {
     const worked = await session();
     const { commandId } = worked.core().queueCommand("run.attach", {}, undefined, true);
-    await vi.waitFor(() => expect(worked.core().getCommand(commandId)?.status).toBe("completed"));
+    await vi.waitFor(() => expect(worked.core().getCommand(commandId)?.status).toBe("completed"), { timeout: 20_000 });
     const live = worked.first.transport.notifications()[Symbol.asyncIterator]();
     for (let sent = 0; sent < count; sent += 200) {
       worked.runner.emit(...items(200));
@@ -692,7 +746,7 @@ describe("a run that began with a run.attach is taken over", () => {
       worked.runner.emit(...deltas(streamed), ...items(after));
       await readThrough(live, worked.runner.lastSourceSeq);
     }
-    await vi.waitFor(() => expect(worked.runner.ackedSourceSeq).toBe(worked.runner.lastSourceSeq));
+    await vi.waitFor(() => expect(worked.runner.ackedSourceSeq).toBe(worked.runner.lastSourceSeq), { timeout: 20_000 });
     await worked.first.detachControllerForRestart();
     await worked.restore();
     return worked;

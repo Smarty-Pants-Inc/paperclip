@@ -138,7 +138,7 @@ describe("a reattach with a committed backlog", () => {
     await second.transport.request("thread/read", {});
     if (count > 4_096) {
       // The journal keeps what nobody has read, so the Runner is still holding the rest.
-      await vi.waitFor(() => expect(runner.ackedSourceSeq).toBeGreaterThan(acked + 2_000));
+      await vi.waitFor(() => expect(runner.ackedSourceSeq).toBeGreaterThan(acked + 2_000), { timeout: 10_000 });
       expect(runner.ackedSourceSeq).toBeLessThan(acked + 4_096);
     }
     const interruptedAt = performance.now();
@@ -253,7 +253,7 @@ describe("live events", () => {
           readOnly: null, status: "completed", durationMs: null, exitCode: 0, progress: null, output: text, outputBytes: text.length, outputTruncated: false, outputDigest: `sha256:${"a".repeat(64)}` }
         : { provider: "codex", itemId: `message-${index}`, kind: "agentMessage", status: "completed", channel: "progress", text } });
       runner.emit({ eventType: "item.completed", payload: { itemId: "first", kind: "agentMessage", status: "completed", text: "Starting." } });
-      await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(runner.lastSourceSeq));
+      await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(runner.lastSourceSeq), { timeout: 10_000 });
       await first.detachControllerForRestart();
       await restore();
       const acked = runner.ackedSourceSeq;

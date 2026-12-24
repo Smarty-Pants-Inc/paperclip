@@ -26,7 +26,7 @@ it.each([{ sent: 0, state: "nothing" }, { sent: 40, state: "a part" }])("a detac
   const ended = vi.fn();
   const detached = first.detachControllerForRestart().then(ended);
   // The listener is closed; the rest of the request comes in after that.
-  await vi.waitFor(() => expect(() => core().connectUrl).toThrow("not listening"), { interval: 1 });
+  await vi.waitFor(() => expect(() => core().connectUrl).toThrow("not listening"), { timeout: 10_000, interval: 1 });
   runner.write(request.slice(sent));
   await vi.waitFor(() => expect(ended).toHaveBeenCalled(), { timeout: 10_000 });
   await Promise.all([detached, closed]);

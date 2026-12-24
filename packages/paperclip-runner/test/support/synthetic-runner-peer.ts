@@ -53,6 +53,9 @@ export class SyntheticRunnerPeer {
   stopsSilently = false;
   /** Close the socket once this source sequence has been sent. */
   cutAfterSourceSeq: number | null = null;
+  /** Send at most so many events, and the next ones after `ms`, as a Runner on a busy machine or behind a slow line does. */
+  pace: { events: number; ms: number } | null = null;
+  #paced: ReturnType<typeof setTimeout> | null = null;
   /** The last event of each run this Runner has left by a warm attachment, as acknowledged then. */
   readonly leftRunsAt: number[] = [];
   /** Run once every event is acknowledged: runnerd takes nothing more from its provider before that, not even the end of a turn. */
@@ -184,9 +187,14 @@ export class SyntheticRunnerPeer {
 
   #flush(): void {
     const channel = this.#channel;
-    if (channel === null) return;
+    if (channel === null || this.#paced !== null) return;
+    let sent = 0;
     for (const entry of this.#outbox) {
       if (entry.sourceSeq <= channel.sentSourceSeq) continue;
+      if (this.pace !== null && sent++ >= this.pace.events) {
+        this.#paced = setTimeout(() => { this.#paced = null; this.#flush(); }, this.pace.ms);
+        return;
+      }
       channel.send(entry.frame);
       channel.sentSourceSeq = entry.sourceSeq;
       if (this.cutAfterSourceSeq !== null && entry.sourceSeq >= this.cutAfterSourceSeq) {

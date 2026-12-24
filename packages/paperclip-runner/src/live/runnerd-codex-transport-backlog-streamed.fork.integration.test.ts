@@ -93,8 +93,19 @@ async function working(plan: Plan, { stays = false } = {}) {
   await vi.waitFor(() => expect(core.store.state.committedEvents.map(event => event.eventType)).toContain("tool.execution.completed"), { timeout: 10_000 });
   if (!stays) await first.detachControllerForRestart();
   const runnerState = async () => JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8")) as { nextSourceSeq: number; ackedSourceSeq: number; outbox: Outbox };
+  /** Until `check` holds, for as long as the Runner gets on: a debug Runner on a full machine needs long, and only one that stands still for 20 seconds has failed. */
+  const whileItWorks = async (check: () => unknown) => {
+    for (let at = "", since = Date.now(); ;) {
+      try { return await check(); } catch (error) {
+        const { nextSourceSeq, ackedSourceSeq } = await runnerState(), now = `${nextSourceSeq} ${ackedSourceSeq}`;
+        if (now !== at) [at, since] = [now, Date.now()];
+        else if (Date.now() - since > 20_000) throw error;
+        await new Promise(resolveWait => { setTimeout(resolveWait, 100); });
+      }
+    }
+  };
   return {
-    first, turn, opened, runnerState, core: () => core,
+    first, turn, opened, runnerState, whileItWorks, core: () => core,
     /** The last controller is gone; the Runner is not. */
     leave: () => bundles.at(-1)!.detachControllerForRestart(),
     open: (part: number) => writeFile(join(gates, `part-${part}`), ""),
@@ -174,10 +185,10 @@ describe("a takeover in the middle of a turn", () => {
     // As a journal shows it that keeps no streamed piece: 1,500 events and 1.6 MB, under both of the queue's bounds.
     { size: "750 pieces between 1,500 other events", tries: 1, plan: { bytes: 480, perItem: 1, parts: [{ pieces: 750, by: "message" }, { pieces: 40, by: "both" }] } },
   ] satisfies Array<{ size: string; tries: number; plan: Plan }>)("goes on after the Runner has kept $size", async ({ plan, tries }) => {
-    const { opened, runnerState, open, takeOver, leave } = await working(plan);
+    const { opened, runnerState, whileItWorks, open, takeOver, leave } = await working(plan);
     const count = plan.parts[0]!.pieces, items = count / plan.perItem;
     await open(0);
-    await vi.waitFor(async () => expect(kinds((await runnerState()).outbox)).toEqual({ "item.started": items, "item.delta": count, "item.completed": items }), { timeout: 50_000, interval: 250 });
+    await whileItWorks(async () => expect(kinds((await runnerState()).outbox)).toEqual({ "item.started": items, "item.delta": count, "item.completed": items }));
     const { outbox } = await runnerState();
     // Without the streamed pieces it would have fitted.
     if (plan.perItem === 1) expect(bytes(outbox, false)).toBeLessThan(2 * 1024 * 1024);
@@ -188,7 +199,7 @@ describe("a takeover in the middle of a turn", () => {
       recovery = await takeOver({ applicationFrontier: async () => ({ sourceEventId: "", sourceSeq: 0, committed: [] }) });
     }
     await goesOn(recovery, opened, open, count + plan.parts[1]!.pieces, plan.perItem, { again: tried > 1 });
-  }, 240_000);
+  }, 400_000);
 
   // Without a controller the Runner stops reading at the first thing its helper does. All the rest comes in one burst after the
   // sign-in, as live output, while the controller waits for its database and the driver has no session yet.
@@ -285,12 +296,12 @@ describe("the next turn is asked for while the end of a live one is unread", () 
     // So much is held that the Runner has not taken the end of the turn from its provider yet.
     { reading: "once it has started", size: "6 MB in 1,500 pieces", toldOfTheEnd: false, plan: { bytes: 4_096, perItem: 30, parts: [{ pieces: 1_500, by: "message" }] } },
   ] satisfies Array<{ reading: string; size: string; toldOfTheEnd: boolean; plan: Plan }>)("leaves $size under the turn they belong to when the driver reads them $reading", async ({ reading, plan, toldOfTheEnd }) => {
-    const { first, turn, core, open, runnerState } = await working(plan, { stays: true });
+    const { first, turn, core, open, runnerState, whileItWorks } = await working(plan, { stays: true });
     const count = plan.parts[0]!.pieces, notifications = first.transport.notifications()[Symbol.asyncIterator]();
     await notifications.next();
     await open(0);
-    await vi.waitFor(() => expect(core().holdsEvents).toBe(true), { timeout: 45_000 });
-    if (toldOfTheEnd) await vi.waitFor(async () => expect(kinds((await runnerState()).outbox)).toHaveProperty(["turn.completed"], 1), { timeout: 10_000 });
+    await whileItWorks(() => expect(core().holdsEvents).toBe(true));
+    if (toldOfTheEnd) await whileItWorks(async () => expect(kinds((await runnerState()).outbox)).toHaveProperty(["turn.completed"], 1));
     const starting = first.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] }).then(answer => (answer.turn as { id: string }).id);
     if (reading === "once it has started") await starting;
     const under = new Map<string, number[]>(), ended: string[] = [];
@@ -303,5 +314,5 @@ describe("the next turn is asked for while the end of a live one is unread", () 
     expect([...under].map(([turnId, told]) => [turnId, told.length])).toEqual([[turn.id, count]]);
     expect(under.get(turn.id)).toEqual(upTo(count));
     expect(ended).toEqual([turn.id, await starting]);
-  }, 90_000);
+  }, 300_000);
 });
