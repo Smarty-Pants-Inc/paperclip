@@ -1,3 +1,4 @@
+import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -534,10 +535,13 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   // Fork: the failed attachment owns the suspension, not a result. The lease,
   // allocation and Runner's own settled identity must still match below.
   const modelRefusal = owner?.failureCode === "native_provider_model_rejected" && Boolean(await suspendedModelRefusal(db, input));
+  // Fork: a turn that ended with an accepted answer and its own save, whose files were saved only later. It binds only this read.
+  const filesLate = owner?.failureCode === "native_workspace_sync_out_retry_exhausted"
+    && await onlyItsFilesCameLate(db, { ...input, providerLeaseId: target.sandboxLeaseAcquisition.providerLeaseId ?? null });
   // Fork: a stopped turn that ended by itself, with its own save after that end. It binds only this read too.
   const stoppedTurn = !stoppedFollower && owner?.failureCode === "native_retry_cancelled"
     && await stoppedTurnEndedAndSaved(db, { ...input, providerLeaseId: target.sandboxLeaseAcquisition.providerLeaseId ?? null });
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal || stoppedTurn;
+  const stoppedWithoutResult = filesLate || startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal || stoppedTurn;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
