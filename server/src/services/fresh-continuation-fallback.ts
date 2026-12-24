@@ -50,7 +50,7 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -216,6 +216,33 @@ export function freshContinuationKeepsSession(evidence: Record<string, unknown> 
 export function requiresCrashResume(evidence: Record<string, unknown>): boolean {
   const fresh = object(evidence.freshContinuation);
   return evidence.crashSession !== undefined || (fresh.failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && fresh.awaitedTasksDone !== true);
+}
+
+/** Fork: whether nobody has decided the task anew since this continuation was recorded. That is asked whether or not the run
+ * must go on in the saved conversation. The record left the task open, so any other status was set after it: hours can pass
+ * until the run starts, for example while the agent is paused. Whatever ended the run, a Blocked that says what else the
+ * task waits for is such a decision. */
+export function continuationDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null; unblockDescriptor: unknown },
+  evidence: Record<string, unknown>): boolean {
+  if (requiresCrashResume(evidence)) return crashDecisionCurrent(task, evidence);
+  const fresh = object(evidence.freshContinuation);
+  if (fresh.awaitedTasksDone === true) return ["todo", "in_progress"].includes(task.status);
+  // Restoring only the files leaves the task Blocked, and an operator's own record has no fresh continuation.
+  return !(fresh.recordedAt && fresh.delivery !== "restore_only" && task.status === "blocked" && task.unblockDescriptor);
+}
+
+/** Fork: somebody blocked the task after its continuation was recorded and before any run took it, and said what else it waits
+ * for. The awaited tasks were done by then: their end is no reason to start it, not for that edit's own wake nor for a sweep. */
+export async function blockedAfterContinuation(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt" | "unblockDescriptor">): Promise<boolean> {
+  if (issue.status !== "blocked" || !issue.unblockDescriptor || !issue.blockedTransitionAt) return false;
+  const recordedAt = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}')::timestamptz`;
+  const [record] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.status, "resolved"),
+    or(sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`, sql`${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'task_changed'`),
+    sql`${recordedAt} <= ${issue.blockedTransitionAt.toISOString()}::timestamptz`,
+    sql`not exists (select 1 from heartbeat_runs later where later.company_id = ${issue.companyId}
+      and (later.native_issue_id = ${issue.id} or later.issue_id = ${issue.id}) and later.created_at >= ${recordedAt})`)).limit(1);
+  return record !== undefined;
 }
 
 export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";
@@ -1187,10 +1214,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // (b) Causes that are the person's.
   // A company pause whose saved work is preserved continues despite its stop code; a person's Stop never does.
   // Fork: the end of the last task that this one waited for is new work. A failure that says something about that one run
-  // only doesn't keep it from starting. A record that is still open does, unless it only tells that this run stopped, or how
-  // the saving of its files ended.
+  // only doesn't keep it from starting, and until then the task waits for those tasks, not for a person. A record that is
+  // still open does, unless it only tells that this run stopped, or how the saving of its files ended.
   const awaited = issue.status === "blocked" && !failureOwnsBlock(holds, issue, run) ? await awaitedTasks(tx, issue, run) : null;
-  const newWork = awaited !== null && awaited !== "open" && awaited.finishedAt > run.createdAt && FAILURES_OF_ONE_RUN.includes(run.errorCode)
+  const newWork = awaited !== null && (awaited === "open" || awaited.finishedAt > run.createdAt) && FAILURES_OF_ONE_RUN.includes(run.errorCode)
     && !holds.some(hold => {
       if (!["active", "escalated"].includes(hold.status)) return false;
       const saving = readSystemRecovery(hold.evidence)?.state;
@@ -1704,7 +1731,11 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
   const firstPendingAt = result.kind === "exact_recovery_pending"
     ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
+  // Fork: when the task stopped waiting for another one. The system's time for the hold begins then.
+  const waitedUntil = result.kind === "dependency_wait" ? undefined : prior.kind === "dependency_wait" ? now.getTime()
+    : typeof prior.waitedUntil === "number" ? prior.waitedUntil : undefined;
   const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
+    ...(waitedUntil !== undefined ? { waitedUntil } : {}),
     ...(firstPendingAt !== null ? { firstPendingAt,
       progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
       savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };
@@ -1741,8 +1772,8 @@ async function awaitedTasks(tx: Db, issue: typeof issues.$inferSelect, run: type
   return finished?.at ? { finishedAt: finished.at } : null;
 }
 
-/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or said what else
- * it waits for and that still stands. The status and the time of the block can both be unchanged by that. */
+/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or has said, before
+ * or after, what else it waits for and that still stands. The status and the time of the block can both be unchanged by that. */
 async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
   const names = sql<boolean>`coalesce(jsonb_typeof(${activityLog.details}->'blockedByIssueIds') = 'array'
     and ${activityLog.details}->'blockedByIssueIds' <> '[]'::jsonb, false)`;
@@ -1751,10 +1782,11 @@ async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: t
     eq(activityLog.entityId, issue.id), gt(activityLog.createdAt, run.createdAt));
   // The other tasks can't bring that action about, also when somebody names them again beside it.
   if (issue.unblockDescriptor) {
-    const [entered] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(sinceRun, action,
-      inArray(activityLog.action, ["kept_task_blocked", "issue.updated"]), or(eq(activityLog.actorType, "user"),
-        and(eq(activityLog.actorType, "agent"), sql`${activityLog.agentId} is distinct from ${issue.assigneeAgentId}`)))).limit(1);
-    if (entered) return true;
+    const [entered] = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId }).from(activityLog).where(and(
+      eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), action,
+      inArray(activityLog.action, ["kept_task_blocked", "issue.updated"]), inArray(activityLog.actorType, ["user", "agent"])))
+      .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+    if (entered && (entered.actorType === "user" || entered.agentId !== issue.assigneeAgentId)) return true;
   }
   const blocks = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId, names }).from(activityLog).where(and(
     sinceRun, or(and(eq(activityLog.action, "kept_task_blocked"), sql`(${action}) is not true`),
