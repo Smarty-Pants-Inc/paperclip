@@ -156,23 +156,8 @@ import {
 } from "@/components/task-chat/task-chat-model";
 import { TaskChatQuestionInteractionsContext } from "@/components/task-chat/TaskChatQuestionInteractionsContext";
 import { TaskChatSeenCardsContext, taskChatSeenCards, useSeenCardDraftCleanup } from "@/components/task-chat/TaskChatSeenCard";
-type TaskChatInteractionCardComponent =
-  typeof import("@/components/task-chat/TaskChatInteractionCard")["TaskChatInteractionCard"];
-let resolvedTaskChatInteractionCard: TaskChatInteractionCardComponent | null = null;
-let taskChatInteractionCardPromise: Promise<TaskChatInteractionCardComponent> | null = null;
-
-export function loadTaskChatInteractionCard(): Promise<TaskChatInteractionCardComponent> {
-  if (resolvedTaskChatInteractionCard) return Promise.resolve(resolvedTaskChatInteractionCard);
-  if (!taskChatInteractionCardPromise) {
-    taskChatInteractionCardPromise = import("@/components/task-chat/TaskChatInteractionCard").then(
-      (m) => {
-        resolvedTaskChatInteractionCard = m.TaskChatInteractionCard;
-        return m.TaskChatInteractionCard;
-      },
-    );
-  }
-  return taskChatInteractionCardPromise;
-}
+import { getResolvedTaskChatInteractionCard, loadTaskChatInteractionCard } from "@/components/task-chat/interaction-card-chunk";
+export { loadTaskChatInteractionCard };
 
 const LazyTaskChatInteractionCard = lazy(() =>
   loadTaskChatInteractionCard().then((Component) => ({ default: Component })),
@@ -6301,12 +6286,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? selectedPendingInput.interaction.id
     : null;
   const [interactionCardLoaded, setInteractionCardLoaded] = useState(() =>
-    Boolean(resolvedTaskChatInteractionCard),
+    Boolean(getResolvedTaskChatInteractionCard()),
   );
   const [protocolCardLoaded, setProtocolCardLoaded] = useState(() =>
     Boolean(getResolvedTaskChatProtocolCard()),
   );
-  const InteractionCardComponent = resolvedTaskChatInteractionCard ?? LazyTaskChatInteractionCard;
+  const InteractionCardComponent = getResolvedTaskChatInteractionCard() ?? LazyTaskChatInteractionCard;
   const ProtocolCardComponent = getResolvedTaskChatProtocolCard() ?? LazyTaskChatProtocolCard;
   // Only a plan with a source run reads the runs; otherwise a run's start and end leave the cards as they are.
   const planPreviewRuns = useMemo(() => planDocument && planDocumentSourceRunId ? { settledRunIds, tailRunId } : { settledRunIds: EMPTY_RUN_IDS, tailRunId: null },
@@ -6774,13 +6759,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // in a non-urgent transition while TaskMessageScroller remains pinned.
   const INITIAL_CONVERSATION_TAIL_ITEMS = 16;
   const [expandedTailHistoryKey, setExpandedTailHistoryKey] = useState<string | null | undefined>(undefined);
-  const olderConversationItemsDeferred = Boolean(
-    conversationMode &&
-    !scrollNavigation.hash &&
-    !scrollNavigation.hasSavedPosition &&
-    displayedItems.length > INITIAL_CONVERSATION_TAIL_ITEMS &&
-    expandedTailHistoryKey !== historyKey,
-  );
+  // What the commit that revealed this history drew: the tail from this item on, or
+  // everything (null). The scroller saves its position in that same commit, so on a
+  // refresh or a new tab the saved position must not be read again after it: that
+  // rendered every older message before the first paint. A thread that was revealed
+  // whole stays whole, so a later message never removes a row that is on screen.
+  const revealedTail = useRef<{ historyKey: typeof historyKey; firstItemId: string | null } | null>(null);
+  const tailRevealed = revealedTail.current?.historyKey === historyKey ? revealedTail.current : null;
+  const tailStart = !conversationMode || scrollNavigation.hash || expandedTailHistoryKey === historyKey ? 0
+    : tailRevealed ? tailRevealed.firstItemId === null ? 0
+      : Math.max(0, displayedItems.findIndex((item) => item.id === tailRevealed.firstItemId))
+    : scrollNavigation.hasSavedPosition ? 0
+    : Math.max(0, displayedItems.length - INITIAL_CONVERSATION_TAIL_ITEMS);
+  const olderConversationItemsDeferred = tailStart > 0;
+  const tailFirstItemId = olderConversationItemsDeferred ? displayedItems[tailStart]!.id : null;
+  useLayoutEffect(() => {
+    // Once everything is drawn, nothing is left out again.
+    if (historyRevealed && (revealedTail.current?.historyKey !== historyKey || tailFirstItemId === null)) {
+      revealedTail.current = { historyKey, firstItemId: tailFirstItemId };
+    }
+  }, [historyRevealed, historyKey, tailFirstItemId]);
   useEffect(() => {
     if (!olderConversationItemsDeferred || !historyRevealed) return;
     let cancelled = false;
@@ -6809,8 +6807,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [olderConversationItemsDeferred, historyRevealed, historyKey]);
   const initialPaintItems = useMemo(
-    () => (olderConversationItemsDeferred ? displayedItems.slice(-INITIAL_CONVERSATION_TAIL_ITEMS) : displayedItems),
-    [displayedItems, olderConversationItemsDeferred],
+    () => (tailStart > 0 ? displayedItems.slice(tailStart) : displayedItems),
+    [displayedItems, tailStart],
   );
   const retryHistory = () => {
     onRetryInitialHistory?.();

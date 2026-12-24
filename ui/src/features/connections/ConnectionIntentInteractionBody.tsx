@@ -24,8 +24,6 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
-import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { defaultAiConnectionName } from "@/components/ai-connections/model";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -38,11 +36,8 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import {
-  ConnectionSetupFlow,
-  type ConnectionSetupCompletion,
-  type ConnectionSetupFlowProps,
-} from "./ConnectionSetupFlow";
+import type { ConnectionSetupCompletion, ConnectionSetupFlowProps } from "./ConnectionSetupFlow";
+import { LazyAiConnectionCredentialStep, LazyAiProviderSetup, LazyConnectionSetupFlow } from "./lazy-setup";
 
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
@@ -488,7 +483,7 @@ export function ConnectionIntentInteractionBody({
                   />
                 </div>
               ) : setupProps ? (
-                renderSetup ? renderSetup(setupProps) : <ConnectionSetupFlow {...setupProps} />
+                renderSetup ? renderSetup(setupProps) : <LazyConnectionSetupFlow {...setupProps} />
               ) : null;
   const aiConnection = setupQuery.data?.aiConnection;
   const needsOwnAiConnection = isAi && (!repair || setupQuery.data?.aiConnectionRequiresAdoption) && aiConnection?.mode === "responsible_user";
@@ -509,13 +504,13 @@ export function ConnectionIntentInteractionBody({
           {completeMutation.isPending ? "Continuing…" : "Continue task"}
         </Button>
       </div>
-    : repair ? repair.canReconnect ? repair.connection.routing ? <AiProviderSetup
+    : repair ? repair.canReconnect ? repair.connection.routing ? <LazyAiProviderSetup
         companyId={interaction.companyId}
         agentId={interaction.payload.requestingAgentId}
         reconnect={repair.connection}
         onComplete={(binding) => selectAiAccountMutation.mutate({ connectionId: binding.connectionId, grantId: binding.grantId, method: binding.method ?? "api_key", generation })}
         onCancel={() => { closeSetup(); returnFocusToCard(); }}
-      /> : <AiConnectionCredentialStep
+      /> : <LazyAiConnectionCredentialStep
         companyId={interaction.companyId}
         provider={repair.connection.provider}
         initialMethod={repair.connection.method}
@@ -535,7 +530,7 @@ export function ConnectionIntentInteractionBody({
       </p>
     : aiConnection && aiConnection.mode !== "responsible_user"
       ? <p role="status" className="text-sm text-muted-foreground">The selected account is no longer available to you. Ask its owner to restore access, or choose an available AI connection in the agent’s settings.</p>
-      : aiConnection ? <AiConnectionCredentialStep
+      : aiConnection ? <LazyAiConnectionCredentialStep
           companyId={interaction.companyId}
           provider={aiConnection.provider}
           name={defaultAiConnectionName(addresseeName ?? addresseeLabel, aiConnection.provider, "subscription")}

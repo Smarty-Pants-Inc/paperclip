@@ -48,7 +48,8 @@ import { useOpenAutomationConversation } from "@/hooks/useOpenAutomationConversa
 import { cn, issueUrl } from "@/lib/utils";
 import { AutomationStartIcon, webhookSecuredWords } from "./AutomationParts";
 import { BoardAreaHeader } from "./BoardLayout";
-import { localTimeZone, MakeRoutineDialog, type RoutineTaskTarget } from "./MakeRoutineDialog";
+import { localTimeZone } from "@/lib/local-time-zone";
+import { MakeRoutineDialog, type RoutineTaskTarget } from "./MakeRoutineDialog";
 import { ResponsibilitiesEmpty } from "./ResponsibilitiesEmpty";
 import { ProposalsNotice } from "./ResponsibilityViewParts";
 import type { DashboardViewProps } from "./view-props";

@@ -14,7 +14,7 @@ import { responsibilityPath, routinePath } from "@/lib/responsibilities";
 import { Link } from "@/lib/router";
 import { issueUrl } from "@/lib/utils";
 import { AutomationStartIcon, WebhookDetails } from "./AutomationParts";
-import { localTimeZone } from "./MakeRoutineDialog";
+import { localTimeZone } from "@/lib/local-time-zone";
 
 const DEFAULT_NOT_RIGHT = "That automation isn't right yet.";
 
