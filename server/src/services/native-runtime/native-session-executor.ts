@@ -242,7 +242,7 @@ import {
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
-import { besideNewPackLimitMs, isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, packCheckLimitMs, packReplacementLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
+import { isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, packCheckLimitMs, packReplacementLimitMs, startCommandLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -21910,7 +21910,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         reuseRoots: preinstalledProviderPackRoots,
         trace: input.trace,
         replacementLimitMs: packReplacementLimitMs(remoteTarget), // Fork
-        probeLimitMs: besideNewPackLimitMs(isKeptSandbox(remoteTarget)), // Fork
+        probeLimitMs: startCommandLimitMs(isKeptSandbox(remoteTarget)), // Fork
         verifyDirectory: async (sourceRoot) => { await verifyRemoteProviderPackManifest(sourceRoot); },
         stageDirectory: (sourceRoot) => stageRemoteRunnerDirectory({
           target: remoteTarget,
@@ -25733,8 +25733,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // A lease created for this run holds no runtime bundle until its first
   // launch stages one, so that launch skips the on-box presence probe.
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
-  // Fork: this start put a new pack into a kept sandbox, so its disk is busy. It ends with the launch of the Runner.
-  let newPackInKeptSandbox = false;
+  // Fork: this start is in a kept sandbox, so its disk may still be coming back. It ends with the launch of the Runner.
+  let startsInKeptSandbox = remoteTarget !== null && isKeptSandbox(remoteTarget);
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -25957,7 +25957,6 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = prepared.manifest;
       }
       activeRemoteProviderPackRoot = prepared.root;
-      newPackInKeptSandbox = prepared.source === "uploaded" && isKeptSandbox(remoteTarget); // Fork
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -26104,7 +26103,7 @@ async function createRunnerdBackendWithinSessionClaim(
           : `base64 < '${escapedRunnerState}'`),
       ],
       bypassSession: true,
-      timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
+      timeoutMs: startCommandLimitMs(source === "host_preparation" && startsInKeptSandbox), // Fork
     });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {
@@ -27767,7 +27766,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
-            limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+            limitMs: startCommandLimitMs(startsInKeptSandbox),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
@@ -27824,7 +27823,7 @@ async function createRunnerdBackendWithinSessionClaim(
           onSpawn: input.onSpawn,
           onLog: input.onLog,
           trace: input.trace,
-          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; newPackInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
+          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; startsInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
         })
       : undefined;
   const runnerExecution: NativeExecutionInput = remoteTarget
@@ -28530,7 +28529,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     readRemoteRunnerState({
                       runner: remoteCommandRunner,
                       stateDirectory: remoteStateDirectory,
-                      limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+                      limitMs: startCommandLimitMs(startsInKeptSandbox),
                     })
                 : undefined,
             prepareExternalRunnerState,
