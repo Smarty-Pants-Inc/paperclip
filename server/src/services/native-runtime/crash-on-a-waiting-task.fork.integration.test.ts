@@ -1,7 +1,8 @@
 // Fork: a run on a task that waits for other tasks fails in a way that counts as a person's matter: Pi crashed while it opened
 // the conversation, or in the turn. The wake that the end of the last awaited task sends was thrown away, while the server still
 // saved the files and after it had closed the failure's records as "blocked", so the task stood still for good. That end is new
-// work: it starts one run. Real queue, worker, PostgreSQL, executor and Runner; the sandbox provider and the model are stand-ins.
+// work: it starts one run. Now the server keeps such a record open while the task waits; those that it closed before are still
+// there. Real queue, worker, PostgreSQL, executor and Runner; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -44,7 +45,7 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
   const say = (change: Record<string, unknown>) => issueService(t.db).update(t.issueId, { ...change, actorUserId: t.owner } as never);
 
   /** The task waits for these tasks, and a person's message starts a run. Pi crashes once while it opens the conversation, or in
-   * the turn after it changed a file. Then the server has done all it does by itself: no record of the failure is open. */
+   * the turn after it changed a file. */
   async function crash(where: "opening" | "turn", awaited = 1) {
     await t.say("Check March.");
     const [first] = await t.drain();
@@ -81,13 +82,20 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
   }
   /** What a failure of this kind records. The stand-ins can't bring about each of them. */
   const recordAs = (runId: string, errorCode: string) => t.db.update(heartbeatRuns).set({ errorCode }).where(eq(heartbeatRuns.id, runId));
-  /** The server has done what it does by itself: no record of the failure is open. */
-  async function closed() {
-    for (let minutes = 0; minutes < 35 || (await open()).length; minutes += 5) await pass(minutes);
-    expect(await t.holds()).toContainEqual(expect.objectContaining({ status: "resolved", outcome: "blocked",
-      resolutionNote: expect.stringContaining("Workspace repair required.") }));
+  /** The server has done what it does by itself while an awaited task is open: the failure's record is its own, and it waits. */
+  async function kept() {
+    const waits = (holds: Awaited<ReturnType<typeof open>>) => holds.length > 0
+      && holds.every(hold => (hold.evidence.freshContinuationCheck as { kind?: string } | undefined)?.kind === "dependency_wait");
+    for (let minutes = 0; minutes < 35 || !waits(await open()); minutes += 5) await pass(minutes);
+    expect((await open()).map(hold => hold.ownerType)).toEqual(["system"]);
     expect(await task()).toMatchObject({ status: "blocked" });
     expect(await t.runs(), "nothing starts while an awaited task is open").toHaveLength(2);
+  }
+  /** A server before this one has closed the record, as it did after its first look. */
+  async function closed() {
+    await kept();
+    await t.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", ownerType: "board", resolvedAt: new Date(),
+      resolutionNote: "Workspace repair required. Verify safe staging or repair before continuing." }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
   }
   /** The server tries to save the files for half an hour. That time is over here. */
   async function savingEnds() {
@@ -142,16 +150,29 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
     expect(await task()).toMatchObject({ status: "blocked" });
   }
 
-  boxIt.each([CRASHED, INTERACTION_DELIVERY_DENIED])("one run starts when the last of two awaited tasks is done: %s", async code => {
+  boxIt.each([
+    [CRASHED, "kept", kept], [CRASHED, "closed by an older server", closed],
+    [INTERACTION_DELIVERY_DENIED, "kept", kept], [INTERACTION_DELIVERY_DENIED, "closed by an older server", closed],
+  ] as const)("one run starts when the last of two awaited tasks is done: %s, its record %s", async (code, _, look) => {
     const { failed, others } = await crash("opening", 2);
     await recordAs(failed.id, code);
-    await closed();
+    await look();
     await done(others[0]!);
     await noRun();
     await done(others[1]!);
     await wake(others);
     await oneRun();
     expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  boxIt("a person is asked when one of the awaited tasks is cancelled", async () => {
+    const { failed, others } = await crash("opening", 2);
+    await recordAs(failed.id, CRASHED);
+    await kept();
+    await issueService(t.db).update(others[0]!, { status: "cancelled" });
+    await pass(31);
+    expect((await open()).map(hold => hold.ownerType)).toEqual(["board"]);
+    await noRun();
   }, 300_000);
 
   boxIt.each([
@@ -175,7 +196,7 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
   boxIt("the run finds the file that the crashed turn had changed", async () => {
     const { failed, others } = await crash("turn");
     await recordAs(failed.id, CRASHED);
-    await closed();
+    await kept();
     await done(others[0]!);
     await wake(others);
     await oneRun();
@@ -207,7 +228,7 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
 
   boxIt.each(["before", "after"])("a person's Blocked keeps the task, said %s the awaited task is done", async when => {
     const { others } = await crash("opening");
-    await closed();
+    await kept();
     if (when === "before") await say({ status: "blocked" });
     await done(others[0]!);
     if (when === "after") await say({ status: "blocked" });

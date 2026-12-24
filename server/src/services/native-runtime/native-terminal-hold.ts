@@ -237,6 +237,22 @@ export function systemHeldNativeTerminalHoldCondition() {
   )!;
 }
 
+/** Fork: a hold whose task only waits for another task has nothing to hand off. That can take longer than the bound.
+ * A wait for a cancelled task never ends by itself: a person must say what comes in its place. */
+export function nativeTerminalHoldHandOffCondition() {
+  return and(systemHeldNativeTerminalHoldCondition(),
+    sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait' or exists (
+      select 1 from issue_relations awaits inner join issues awaited on awaited.company_id = awaits.company_id and awaited.id = awaits.issue_id
+      where awaits.company_id = ${issueRecoveryActions.companyId} and awaits.related_issue_id = ${issueRecoveryActions.sourceIssueId}
+        and awaits.type = 'blocks' and awaited.status = 'cancelled'))`)!;
+}
+
+/** Fork: when the bound of a hold begins: with the hold, or, if its task waited for another task after that, with the end of that wait. */
+export function nativeTerminalHoldBoundFromSql() {
+  return sql`greatest(date_trunc('milliseconds', ${issueRecoveryActions.createdAt}),
+    to_timestamp((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,waitedUntil}')::bigint / 1000.0))`;
+}
+
 /** Fork: evidence key of a superseded review's hold. Only the proof that its Runner ended clears it. */
 export const AWAITS_REVIEW_STOP_KEY = "awaitsReviewStop";
 const awaitsReviewStop = () => sql`${issueRecoveryActions.evidence} ? ${sql.raw(`'${AWAITS_REVIEW_STOP_KEY}'`)}`;
@@ -244,7 +260,7 @@ const awaitsReviewStop = () => sql`${issueRecoveryActions.evidence} ? ${sql.raw(
 /** Fork: the holds that the 30-minute bound hands to the board. A superseded review's hold counts also when the recovery
  * pass closed it without replay, but only while its task still waits for it and no other hold is open there. */
 export function timedNativeTerminalHoldCondition() {
-  return or(and(systemHeldNativeTerminalHoldCondition(), sql`not (${awaitsReviewStop()})`), and(
+  return or(and(nativeTerminalHoldHandOffCondition(), sql`not (${awaitsReviewStop()})`), and(
     eq(issueRecoveryActions.ownerType, "system"), awaitsReviewStop(),
     or(eq(issueRecoveryActions.status, "active"), sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
@@ -284,7 +300,7 @@ export function runOnlyCancellationCondition(db: Db) {
  * system's own next check by then, just after that check is due. A check made after the bound earns no further wait. */
 export function nativeTerminalHoldHandOffAtSql() {
   const check = (key: "checkedAt" | "nextCheckAt") => sql`(${issueRecoveryActions.evidence}#>>${sql.raw(`'{freshContinuationCheck,${key}}'`)})::bigint`;
-  const bound = sql`((extract(epoch from date_trunc('milliseconds', ${issueRecoveryActions.createdAt})) * 1000)::bigint
+  const bound = sql`((extract(epoch from ${nativeTerminalHoldBoundFromSql()}) * 1000)::bigint
     + ${sql.raw(String(NATIVE_TERMINAL_HOLD_HANDOFF_MS))})`;
   return sql<string>`(case when not (${awaitsReviewStop()}) and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
     and ${check("checkedAt")} < ${bound}
