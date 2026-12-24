@@ -28,6 +28,7 @@
     "tests/e2e/agent-chat-messages.spec.ts": 65450,
     "tests/e2e/agent-chat-projects-handoff.spec.ts": 59700,
     "tests/e2e/agent-chat-projects.spec.ts": 61808,
+    "tests/e2e/agent-chat-request-budget.fork.spec.ts": 33100,
     "tests/e2e/agent-chat-sessions-navigation.spec.ts": 41400,
     "tests/e2e/agent-chat-sessions.spec.ts": 38500,
     "tests/e2e/agent-configuration-revisions.spec.ts": 46100,
