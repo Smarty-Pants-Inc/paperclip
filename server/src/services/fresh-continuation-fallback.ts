@@ -218,10 +218,15 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
 
 /** Fork: whether nobody has decided the task anew since this continuation was recorded. That is asked whether or not the run
  * must go on in the saved conversation. The record left the task open, so any other status was set after it: hours can pass
- * until the run starts, for example while the agent is paused. */
-export function continuationDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null }, evidence: Record<string, unknown>): boolean {
+ * until the run starts, for example while the agent is paused. Whatever ended the run, a Blocked that says what else the
+ * task waits for is such a decision. */
+export function continuationDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null; unblockDescriptor: unknown },
+  evidence: Record<string, unknown>): boolean {
   if (requiresCrashResume(evidence)) return crashDecisionCurrent(task, evidence);
-  return object(evidence.freshContinuation).awaitedTasksDone !== true || ["todo", "in_progress"].includes(task.status);
+  const fresh = object(evidence.freshContinuation);
+  if (fresh.awaitedTasksDone === true) return ["todo", "in_progress"].includes(task.status);
+  // Restoring only the files leaves the task Blocked, and an operator's own record has no fresh continuation.
+  return !(fresh.recordedAt && fresh.delivery !== "restore_only" && task.status === "blocked" && task.unblockDescriptor);
 }
 
 export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";

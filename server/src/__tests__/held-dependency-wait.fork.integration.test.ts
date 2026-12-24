@@ -408,6 +408,7 @@ suite("a held native task waits for an open dependency blocker", () => {
 
   it.each([
     ["Pi crashed", "native_provider_process_crashed", true], ["the delivery was refused", INTERACTION_DELIVERY_DENIED, true],
+    ["the run was cut off", "native_session_interrupted", true], ["the run was cut off, and nobody decides anything", "native_session_interrupted", false],
     ["Pi crashed, and nobody decides anything", "native_provider_process_crashed", false],
   ] as const)("a person's Blocked counts that is set while the paused agent can't start yet: %s", async (_, code, blocks) => {
     const { companyId, workerId, leadId } = await company();
@@ -422,7 +423,8 @@ suite("a held native task waits for an open dependency blocker", () => {
     await settleUnrecoverableExecutions(db, new Date());
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const record = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, task.hold.id)))[0]!;
-    expect((await record()).evidence).toMatchObject({ continuationDelivery: "pending", freshContinuation: { awaitedTasksDone: true } });
+    expect((await record()).evidence).toMatchObject({ continuationDelivery: "pending",
+      freshContinuation: code === "native_session_interrupted" ? { delivery: "recorded" } : { awaitedTasksDone: true } });
     if (blocks) {
       // Written the way the route does it. The route also wakes the agent when the awaited tasks are all done: an older rule, not asked here.
       const unblockDescriptor = { owner: { userId: PERSON }, action: "Wait for my answer." };
