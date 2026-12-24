@@ -33,7 +33,7 @@ import {
   reusableSandboxReplacementPlan,
   reusableSandboxBackupState,
   warmSaveDeadline,
-  anySaveOpens,
+  anySave,
   lastTurnsOpen,
   waitForOnlyCopy,
   type ReusableSandboxReplacementPlan,
@@ -2579,7 +2579,7 @@ function createSandboxEnvironmentDriver(
         // Fork: a run that begins a new conversation needs nothing of the one that the person has left: it doesn't wait for it, and loses nothing.
         let leaves: Promise<boolean> | undefined;
         const leavesConversation = () => leaves ??= import("./native-runtime/last-saved-turn.fork.js").then(({ beginsNewConversation }) => beginsNewConversation(db, input));
-        const noSaveOpens = async () => !await leavesConversation() && !await anySaveOpens(db, input);
+        const noSaveOpens = async () => !await leavesConversation() && !await anySave(db, input);
         let savedConversationLost = outgrownLease !== null && await noSaveOpens();
         // Fork: no save of the conversation opens, and that sandbox is not proven gone. It is stopped and keeps its disk.
         let mayHoldOnlyCopy = false;
