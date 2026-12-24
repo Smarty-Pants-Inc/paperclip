@@ -1,0 +1,231 @@
+name: Runner crate cache
+
+# GitHub serves a cache entry only to workflow runs on the branch that saved
+# it or on the default branch (plus the pull request base branch for
+# pull_request events). A cache saved by a fix-line push is therefore invisible
+# to a workflow_dispatch run on ci/gate/*. This dispatch-only workflow runs on
+# master, checks out a named fix-line (or ci/gate merge) commit, builds the
+# Runner release and debug crate artifacts with the same keys the
+# fix-line-ci readers compute, and saves them in master's scope.
+#
+# Keep the checkout (default path, so GITHUB_WORKSPACE is the same), the pinned
+# toolchain selection, the release path/key expressions, and the debug key
+# script identical to fix-line-ci.yml. The release key hashes the checkout
+# root, the compiler and the files in HASHED_INPUTS; the debug key hashes the
+# checkout root, the compiler, DEBUG_INPUTS and the build environment.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character commit SHA to warm caches for (a fix-line commit or a ci/gate merge commit)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-crate-cache-${{ inputs.sha }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    name: Warm Runner crate caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    cache-mode: write
+    steps:
+      - name: Require a full commit SHA
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error title=Runner crate cache::inputs.sha must be a full 40-character lowercase commit SHA"
+            exit 1
+          }
+
+      - name: Checkout the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          version: 9.15.4
+
+      # Same step as the fix-line-ci readers: it pins the compiler whose
+      # version enters both keys and sets RUSTUP_TOOLCHAIN in the job
+      # environment that the debug key hashes.
+      - name: Select the pinned Runner Rust toolchain
+        working-directory: packages/paperclip-runner
+        run: |
+          set -euo pipefail
+          rustup show
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+      # Release cache. The path list and key expression match the readers in
+      # fix-line-ci.yml and scripts/runner-release-crate-cache.mjs exactly.
+      - name: Compute the Runner release crate cache key
+        id: runner_release_crate_key
+        run: echo "scope=$(node scripts/runner-release-crate-cache.mjs scope)" >> "$GITHUB_OUTPUT"
+
+      - name: Check for the Runner release crate
+        id: runner_release_crate
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: |
+            packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-runner-core-*
+            packages/paperclip-runner/runner/target/release/deps/libpaperclip_runner_core-*
+            packages/paperclip-runner/runner/target/release/deps/paperclip_runner_core-*.d
+            packages/paperclip-runner/runner/target/release/deps/paperclip_runnerd-*
+            packages/paperclip-runner/runner/target/release/paperclip-runnerd
+            packages/paperclip-runner/runner/target/release/paperclip-runnerd.d
+            packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-process-table-*
+            packages/paperclip-runner/runner/target/release/deps/libpaperclip_process_table-*
+            packages/paperclip-runner/runner/target/release/deps/paperclip_process_table-*.d
+          key: runner-release-crate-v1-${{ steps.runner_release_crate_key.outputs.scope }}-${{ hashFiles('packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'tests/runner-e2e/fixtures/**') }}
+
+      - name: Build the Runner release crate for its cache
+        if: steps.runner_release_crate.outputs.cache-hit != 'true'
+        working-directory: packages/paperclip-runner
+        run: |
+          set -euo pipefail
+          cargo clean --release --manifest-path runner/Cargo.toml -p paperclip-runner-core
+          pnpm build:binary
+
+      - name: Save the Runner release crate
+        if: steps.runner_release_crate.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-runner-core-*
+            packages/paperclip-runner/runner/target/release/deps/libpaperclip_runner_core-*
+            packages/paperclip-runner/runner/target/release/deps/paperclip_runner_core-*.d
+            packages/paperclip-runner/runner/target/release/deps/paperclip_runnerd-*
+            packages/paperclip-runner/runner/target/release/paperclip-runnerd
+            packages/paperclip-runner/runner/target/release/paperclip-runnerd.d
+            packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-process-table-*
+            packages/paperclip-runner/runner/target/release/deps/libpaperclip_process_table-*
+            packages/paperclip-runner/runner/target/release/deps/paperclip_process_table-*.d
+          key: runner-release-crate-v1-${{ steps.runner_release_crate_key.outputs.scope }}-${{ hashFiles('packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'tests/runner-e2e/fixtures/**') }}
+
+      # Debug cache. plan prints the exact key and path globs from the same
+      # script the readers run.
+      - name: Compute the Runner debug crate cache key
+        id: runner_debug_crate_key
+        run: node scripts/runner-debug-crate-cache.mjs plan
+
+      - name: Check for the Runner debug crate
+        id: runner_debug_crate
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ steps.runner_debug_crate_key.outputs.paths }}
+          key: ${{ steps.runner_debug_crate_key.outputs.key }}
+
+      - name: Build the Runner debug crate for its cache
+        if: steps.runner_debug_crate.outputs.cache-hit != 'true'
+        working-directory: packages/paperclip-runner
+        run: |
+          set -euo pipefail
+          cargo clean --profile dev --manifest-path runner/Cargo.toml -p paperclip-runner-core -p paperclip-process-table
+          pnpm build:rust
+
+      - name: Save the Runner debug crate
+        if: steps.runner_debug_crate.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.runner_debug_crate_key.outputs.paths }}
+          key: ${{ steps.runner_debug_crate_key.outputs.key }}
+
+  compose_binary:
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    name: Warm Docker Compose binary cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    cache-mode: write
+    steps:
+      # docker/setup-compose-action@v2 (pinned to its commit) restores
+      # compose-dl-bin-5.5.1-linux-x64 and its post step saves the directory
+      # ~/.bin/docker-compose/5.5.1/linux-x64 under that exact key through
+      # the toolkit's saveCache. cache-binary defaults to true; cache-mode:
+      # write lets this master dispatch write the entry, while the reader
+      # jobs set cache-mode: read so only master ever writes it.
+      - name: Set up Docker Compose
+        uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2
+        with:
+          version: v5.5.1
+
+  trace_search_model:
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    name: Warm trace-search model cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    cache-mode: write
+    steps:
+      # Exact key, no restore-keys. The test job that runs packages/trace-search
+      # restores this same key read-only and runs offline in CI.
+      - name: Check for the trace-search model cache
+        id: trace_search_model
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ github.workspace }}/.cache/trace-search-model
+          key: trace-search-model-v1-Xenova-bge-small-en-v1.5-ea104dacec62c0de699686887e3f920caeb4f3e3
+
+      - name: Download the pinned trace-search model files
+        if: steps.trace_search_model.outputs.cache-hit != 'true'
+        env:
+          MODEL_ID: Xenova/bge-small-en-v1.5
+          MODEL_REVISION: ea104dacec62c0de699686887e3f920caeb4f3e3
+          CACHE_DIR: ${{ github.workspace }}/.cache/trace-search-model
+        run: |
+          set -euo pipefail
+          base="https://huggingface.co/${MODEL_ID}/resolve/${MODEL_REVISION}"
+          dest="${CACHE_DIR}/${MODEL_ID}/${MODEL_REVISION}"
+          mkdir -p "${dest}/onnx"
+          # Files read by @huggingface/transformers 4.3.2 for AutoTokenizer and
+          # AutoModel (dtype q8): config.json, tokenizer.json,
+          # tokenizer_config.json, onnx/model_quantized.onnx. Sizes and SHA-256
+          # are pinned so a changed upstream file fails the warm run.
+          fetch() {
+            local path="$1" bytes="$2" sha256="$3"
+            curl --fail --location --silent --show-error --retry 4 --retry-delay 2 --retry-all-errors \
+              "${base}/${path}" --output "${dest}/${path}"
+            [[ "$(stat -c %s "${dest}/${path}")" == "${bytes}" ]] || {
+              echo "::error title=Trace search model::${path} size does not match ${bytes}"
+              exit 1
+            }
+            [[ "$(sha256sum "${dest}/${path}" | awk '{print $1}')" == "${sha256}" ]] || {
+              echo "::error title=Trace search model::${path} sha256 does not match ${sha256}"
+              exit 1
+            }
+          }
+          # path, bytes, sha256 at revision ea104dacec62c0de699686887e3f920caeb4f3e3
+          fetch config.json 683 fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350
+          fetch tokenizer.json 711396 d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66
+          fetch tokenizer_config.json 366 9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3
+          fetch onnx/model_quantized.onnx 34014426 6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4
+          # transformers.js 4.3.2 get_tokenizer_files() probes tokenizer_config.json
+          # without the revision option (main-revision cache key); keep the same
+          # bytes there so offline loading finds the tokenizer files.
+          cp "${dest}/tokenizer_config.json" "${CACHE_DIR}/${MODEL_ID}/tokenizer_config.json"
+
+      - name: Save the trace-search model cache
+        if: steps.trace_search_model.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/trace-search-model
+          key: trace-search-model-v1-Xenova-bge-small-en-v1.5-ea104dacec62c0de699686887e3f920caeb4f3e3

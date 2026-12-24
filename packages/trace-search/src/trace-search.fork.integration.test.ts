@@ -35,7 +35,11 @@ const line = (value: unknown) => JSON.stringify(value);
 
 let embedder: Embedder;
 beforeAll(async () => {
-  embedder = createLocalEmbedder({ threads: 2, cacheDir: process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined });
+  const cacheDir = process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined;
+  // A CI job that restores the pinned model cache sets PAPERCLIP_TRACE_SEARCH_MODEL_CACHE,
+  // and there a missing file fails the test instead of falling back to a Hugging Face
+  // download. A caller that provisions no cache (upstream's pr-trusted.yml) downloads as before.
+  embedder = createLocalEmbedder({ threads: 2, cacheDir, localFilesOnly: Boolean(process.env.CI && cacheDir) });
   await embedder.countTokens("warm up");
 }, 300_000);
 

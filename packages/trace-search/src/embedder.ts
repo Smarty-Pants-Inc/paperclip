@@ -17,6 +17,8 @@ export type LocalEmbedderOptions = {
   threads?: number;
   /** Where the model files are cached. */
   cacheDir?: string;
+  /** If true, never fetch a missing model or tokenizer file from Hugging Face. */
+  localFilesOnly?: boolean;
   /** Texts per model call. */
   batchSize?: number;
 };
@@ -38,12 +40,18 @@ export function createLocalEmbedder(options: LocalEmbedderOptions = {}): Embedde
   const load = () => loading ??= (async () => {
     const transformers = await import("@huggingface/transformers");
     if (options.cacheDir) transformers.env.cacheDir = options.cacheDir;
+    const localFilesOnly = options.localFilesOnly === true;
+    if (localFilesOnly) transformers.env.allowRemoteModels = false;
     const threads = options.threads;
     const [tokenizer, model] = await Promise.all([
-      transformers.AutoTokenizer.from_pretrained(EMBEDDING_MODEL, { revision: EMBEDDING_MODEL_REVISION }),
+      transformers.AutoTokenizer.from_pretrained(EMBEDDING_MODEL, {
+        revision: EMBEDDING_MODEL_REVISION,
+        local_files_only: localFilesOnly,
+      }),
       transformers.AutoModel.from_pretrained(EMBEDDING_MODEL, {
         revision: EMBEDDING_MODEL_REVISION,
         dtype: "q8",
+        local_files_only: localFilesOnly,
         ...(threads ? { session_options: { intraOpNumThreads: threads, interOpNumThreads: 1 } } : {}),
       }),
     ]);
