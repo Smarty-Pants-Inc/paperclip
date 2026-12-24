@@ -421,7 +421,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // Reapply the restriction only to this receiver, including a checkpoint
     // written before restart. The executor still checks the writer and thread.
     const pin = record(run.contextSnapshot?.preTurnRetrySession);
-    if (pin.receivingRunId === run.id && pin.sessionId === identity.sessionId && snapshot.providerRecoveryPolicy == null) {
+    // So does the first save of a run that goes on after a crash.
+    const savedAfterCrash = run.contextSnapshot?.requireSameSession === true && run.sessionIdAfter !== null;
+    if ((savedAfterCrash || pin.receivingRunId === run.id && pin.sessionId === identity.sessionId) && snapshot.providerRecoveryPolicy == null) {
       snapshot.providerRecoveryPolicy = "same_session_only";
     }
     return structuredClone(snapshot as PersistedNativeSession);
