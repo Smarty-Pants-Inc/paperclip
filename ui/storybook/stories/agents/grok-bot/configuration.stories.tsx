@@ -51,7 +51,8 @@ function Configuration({ disconnected = false }: { disconnected?: boolean }) {
     <h1 className="text-xl font-semibold">Night Shift · Runtime</h1>
     {ready && <ConfigurationTab agent={agent} companyId={agent.companyId} content="runtime"
       onDirtyChange={ignore} onSaveActionChange={ignore} onCancelActionChange={ignore} onSavingChange={ignore}
-      updatePermissions={{ mutate: ignore, isPending: false }} />}
+      updatePermissions={{ mutate: ignore, isPending: false }}
+      updatePermissionGrant={{ mutate: ignore, isPending: false }} />}
   </main></QueryClientProvider>;
 }
 
