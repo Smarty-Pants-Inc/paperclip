@@ -52,6 +52,8 @@ import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -11094,6 +11096,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
 }, root: string): Promise<void> {
+  // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
+  if ((await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted") return;
   const target = input.runnerExecutionTarget;
   const prior = readRunnerdDurableIdentity(root);
   // PRP and lifecycle evidence have different owners. A failed remote read can
@@ -26255,6 +26259,24 @@ async function createRunnerdBackendWithinSessionClaim(
     return moved.exitCode === 0 && !moved.timedOut;
   };
 
+  /**
+   * Fork: this sandbox stopped in the middle of the last turn, and this run goes on from a save (crashedTurn). Everything its
+   * Runner left is moved as it is, never read and never deleted, so that the save goes beside it. From then on that folder,
+   * `<session>.crashed-before-<run>`, holds the ONLY copy of the turn that was cut. Whoever clears this sandbox loses it. Once for each run: the folder
+   * it was moved to says that it was done, and is made empty when an earlier try has moved everything. A later start of this run finds its own Runner's files here, and a provider can run
+   * a command a second time after a crash. Neither moves anything.
+   */
+  const putCrashedSessionAside = async (): Promise<boolean> => {
+    if (!remoteCommandRunner || !remoteSessionRoot
+      || (await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox !== "restarted") return false;
+    const aside = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
+      'set -eu; if test -e "$2" || test -L "$2"; then exit 0; fi; if test ! -e "$1" && test ! -L "$1"; then mkdir -p -- "$2"; echo moved; exit 0; fi; if test ! -d "$1" || test -L "$1"; then exit 1; fi; mv -- "$1" "$2"; echo moved',
+      "paperclip-runner-crashed-session", remoteSessionRoot, `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`],
+      bypassSession: true, timeoutMs: 10_000 });
+    if (aside.exitCode !== 0 || aside.timedOut) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
+    return aside.stdout.trim() === "moved";
+  };
+
   type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
   let idleCaptureRefusal = "idle_checkpoint_capture_failed";
   let savedIdleProof: {
@@ -26667,6 +26689,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ) {
       throw new Error("runner_harness_state_mismatch: restored_provider_identity_changed");
     }
+    await continueHistoryAfterSave(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+      normalizedSessionId: nativeSessionKey(input.execution), backupRoot: backup.root }); // Fork
     return backup;
   };
 
@@ -26920,6 +26944,8 @@ async function createRunnerdBackendWithinSessionClaim(
                       input.remoteWarmRecovery!.revalidate(),
                     );
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new warm runner from the saved state of the exited runner.\n");
+                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !adoptedProcess && await putCrashedSessionAside()) {
+                    await restoreVerifiedHarnessBackup();
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !unsentAttachPending()
                       && (interruptedStart = await loadBackupAndClearInterruptedStart())) {
                     await input.onLog?.("stdout", "[paperclip-runner] The interrupted start never started its runner; restoring the saved session.\n");
