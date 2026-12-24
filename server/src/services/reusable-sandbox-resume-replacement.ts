@@ -198,15 +198,17 @@ export async function reusableSandboxReplacementPlan(input: {
     eq(executionWorkspaceSnapshots.status, "committed"),
   ));
   if (!snapshot) return null;
+  // Fork: a spent export: the result exists, but this box could not return its
+  // files. Never send the next turn there again. Keep the disk, whatever else
+  // was saved of that turn; restore only the committed workspace. The mark says
+  // so too, also when the files were recovered just now.
+  if (input.unretiredOwnerRunId && (readReplaceBeforeReuseMarker(lease.metadata)?.refusedSave
+    || await spentExport(db, lease, input.unretiredOwnerRunId))) return "keep";
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
   if (backup === "unsaved_owner") {
-    // Fork: a spent export is not a warm close still paying. The result
-    // exists but this box could not return it. Never send the next turn
-    // there again. Keep the disk; restore only the committed workspace.
-    if (input.unretiredOwnerRunId && await spentExport(db, lease, input.unretiredOwnerRunId)) return "keep";
     // Fork: give this writer two close windows, not a new window per
     // attempt. With committed files, leave its disk intact for collection.
     const deadline = warmSaveDeadline(lease);
