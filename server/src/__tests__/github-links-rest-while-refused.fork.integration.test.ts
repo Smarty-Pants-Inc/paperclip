@@ -202,7 +202,7 @@ describeWithDatabase("links to GitHub while GitHub refuses", () => {
     const elsewhere = await companyWithLinks(1, { providerKey: "made-up", objectType: "ticket" });
     vi.useFakeTimers({ toFake: ["Date"], now: start });
     const github = madeUpGitHub(start, 1);
-    const tokens = new Map([[allowed.companyId, "token-a"]]);
+    const tokens = new Map<string, string>([[allowed.companyId, "token-a"]]);
     const elsewhereAsked = vi.fn(async () => ({ ok: true as const,
       snapshot: { statusCategory: "open" as const, statusTone: "info" as const, ttlSeconds: 300 } }));
     const only = await server({
