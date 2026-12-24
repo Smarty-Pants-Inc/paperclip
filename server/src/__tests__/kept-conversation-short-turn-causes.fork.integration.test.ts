@@ -66,6 +66,8 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(row, JSON.stringify([row.error, row.errorCode])).toMatchObject({ status: "succeeded" });
     return { row, session: undefined, turn: t.turns.find(turn => turn.runId === row.id)! } as unknown as Ran;
   }
+  /** The line that keeps the agent from checking its task out a second time. A task that waits for another is not checked out. */
+  const CHECKED_OUT = "already claimed by the harness for this run";
   function expectSameConversation(first: Ran, second: Ran) {
     expect(second.row.nativeSessionId).toBe(first.row.nativeSessionId);
     expect(second.turn!.how).toBe("recovered");
@@ -95,7 +97,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
   it("a task that its agent blocked, and then went on with, says each new status", async () => {
     const { t, first } = await started();
     const blocker = randomUUID(), other = await helper(t);
-    await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, title: "Repair the scale", status: "in_progress", priority: "medium",
+    await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, identifier: "BOX-9", title: "Repair the scale", status: "in_progress", priority: "medium",
       assigneeAgentId: other, responsibleUserId: t.owner });
     await issueService(t.db).update(t.issueId, { status: "blocked", blockedByIssueIds: [blocker] });
     const note = await issueService(t.db).addComment(t.issueId, "The scale is back on Friday.", { agentId: other }, { authorType: "agent" });
@@ -104,14 +106,18 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await expectShort(t, second);
     expect(said(second)).toContain("The scale is back on Friday.");
     expect(short(second)!.statusChanges).toEqual({ task: { from: "in_progress", to: "blocked" } });
-    // The rule that a blocked task's long turn gives stands beside it.
+    // The rule that a blocked task's long turn gives stands beside it, and so does the name of what it waits for.
     expect(short(second)!.executionScope).toContain("dependency-blocked interaction");
+    expect(short(second)!.unresolvedBlockers).toEqual(["BOX-9 Repair the scale (in_progress)"]);
+    expect(short(second)!.checkout).toBeUndefined();
 
     await t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, blocker));
     await issueService(t.db).update(t.issueId, { status: "in_progress" });
     const third = await wake(t, "issue_blockers_resolved", { source: "issue.blockers_resolved" });
     await expectShort(t, third);
-    expect(short(third)).toMatchObject({ wake: { reason: "issue_blockers_resolved" }, statusChanges: { task: { from: "blocked", to: "in_progress" } } });
+    expect(short(third)).toMatchObject({ wake: { reason: "issue_blockers_resolved" }, statusChanges: { task: { from: "blocked", to: "in_progress" } },
+      checkout: CHECKED_OUT });
+    expect(short(third)!.unresolvedBlockers).toBeUndefined();
     const fourth = await say(t, "Weigh it again.");
     expect(said(fourth)).toEqual(["Weigh it again."]);
     expect(short(fourth)!.statusChanges).toBeUndefined();
@@ -130,6 +136,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await expectShort(t, second);
     expect(said(second)).toEqual(["Now the red ones."]);
     expect(short(second)!.statusChanges).toEqual({ parents: [{ task: "BOX-1", from: "in_progress", to: "done" }] });
+    expect(short(second)!.checkout).toBe(CHECKED_OUT);
 
     // Its title is part of the assignment: another title is another assignment, also with another status beside it.
     await t.db.update(issues).set({ status: "in_progress", completedAt: null, title: "Stocktaking, hall 2 only" }).where(eq(issues.id, parentId));
@@ -165,6 +172,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await expectShort(t, second);
     expect(short(second)!.wake).toEqual({ reason: "issue_recovery_action_restored",
       instruction: "Do not narrate the recovery in your next comment — at most one short sentence; lead with the work." });
+    expect(short(second)!.checkout).toBe(CHECKED_OUT);
   }, 120_000);
 
   // The saved conversation can be older than a turn that was cut: what only that turn said may be gone, and it may have acted.
@@ -209,6 +217,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     const told = String(short(second)!.stalledDependency);
     expect(told).toContain("Your blocker BOX-7 Repair the scale (blocked) cannot continue on its own");
     expect(told).toContain("Press Retry on the scale's task");
+    expect(short(second)!.unresolvedBlockers).toEqual(["BOX-7 Repair the scale (blocked)"]);
     for (const choice of ["- Reassign:", "- Escalate:", "- Block this issue"]) expect(told).toContain(choice);
   }, 120_000);
 
@@ -220,7 +229,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
       livenessContinuationReason: "pi_tool_call_limit_reached", livenessContinuationInstruction: instruction });
     expectSameConversation(first, second);
     await expectShort(t, second);
-    expect(short(second)).toMatchObject({ wake: { reason: "pi_tool_call_limit_reached" },
+    expect(short(second)).toMatchObject({ wake: { reason: "pi_tool_call_limit_reached" }, checkout: CHECKED_OUT,
       livenessContinuation: { sourceRunId: first.row.id, reason: "pi_tool_call_limit_reached", instruction } });
   }, 120_000);
 

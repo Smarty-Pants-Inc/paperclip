@@ -1,5 +1,5 @@
 import { asString, isPaperclipAssignmentRefusal, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE,
-  PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION, paperclipStalledDependencyLines, parseObject } from "@paperclipai/adapter-utils/server-utils";
+  PAPERCLIP_HARNESS_CHECKOUT_LINE, PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION, paperclipBlockerLabel, paperclipStalledDependencyLines, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -301,7 +301,7 @@ export function buildNativeContinuationPrompt(input: {
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return long("nothing_new");
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
-  const render = (messages: DeltaMessage[], shortened = 0) => JSON.stringify({ ...events, messages: messages.map((message) =>
+  const render = (messages: DeltaMessage[], shortened = 0, beside = {}) => JSON.stringify({ ...events, ...beside, messages: messages.map((message) =>
     message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)),
     // Fork: what the turn does with new messages that don't fit in it together (boundDeltaMessages).
     ...(shortened ? { messagesNote: shortened === 1 ? "1 earlier message is shortened here; it follows whole."
@@ -311,7 +311,15 @@ export function buildNativeContinuationPrompt(input: {
   // the bootstrap prompt instead, whose continuation history is bounded. The
   // delta is serialized twice more (model envelope, then the PRP command), and
   // each layer escapes quotes and backslashes again, so measure that form.
-  if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return compact;
+  if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) {
+    // Fork: what the full framing also says of the wake: the names, titles and statuses of the tasks that this one waits for,
+    // and that the task is checked out already. Both give way in a turn that a long message fills: it comes whole without them.
+    const said = render(events.messages, 0, {
+      ...(wake.unresolvedBlockerSummaries.length ? { unresolvedBlockers: wake.unresolvedBlockerSummaries.map(paperclipBlockerLabel) } : {}),
+      ...(wake.checkedOutByHarness && !externalChat ? { checkout: PAPERCLIP_HARNESS_CHECKOUT_LINE } : {}),
+    });
+    return commandBytes(said) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES ? said : compact;
+  }
   // Fork: when the conversation knows of everything else, the long form would only tell it the same history again, and
   // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
   // (an older server's receipt) takes the long form, once.

@@ -553,6 +553,9 @@ export const PAPERCLIP_EARLIER_READ_COMMENT_NOTE = "An earlier turn already read
 export const PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION =
   "Do not narrate the recovery in your next comment — at most one short sentence; lead with the work.";
 
+/** Fork: the task is already checked out for this run, in the full framing and in a short turn. */
+export const PAPERCLIP_HARNESS_CHECKOUT_LINE = "already claimed by the harness for this run";
+
 type PaperclipWakeComment = {
   id: string | null;
   issueId: string | null;
@@ -1439,6 +1442,11 @@ export function paperclipStalledDependencyLines(stall: PaperclipWakeBlockerStall
     `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
     `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
   ];
+}
+
+/** Fork: how a wake names a task that this one waits for, in the full framing and in a short turn. */
+export function paperclipBlockerLabel(blocker: PaperclipWakeBlockerSummary): string {
+  return `${blocker.identifier ?? blocker.id ?? "unknown"}${blocker.title ? ` ${blocker.title}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`;
 }
 
 function normalizePaperclipWakeBlockerSummary(
@@ -2990,7 +2998,7 @@ function renderPaperclipWakePromptBody(
     }
   }
   if (normalized.checkedOutByHarness && !externalChatContract) {
-    lines.push("- checkout: already claimed by the harness for this run");
+    lines.push(`- checkout: ${PAPERCLIP_HARNESS_CHECKOUT_LINE}`);
   }
   if (!resumedSession && normalized.executionWorkspace?.branchName) {
     lines.push(
@@ -3008,12 +3016,7 @@ function renderPaperclipWakePromptBody(
       "- execution scope: respond or triage the human comment; do not treat blocker-dependent deliverable work as unblocked",
     );
     if (normalized.unresolvedBlockerSummaries.length > 0) {
-      const blockers = normalized.unresolvedBlockerSummaries
-        .map(
-          (blocker) =>
-            `${blocker.identifier ?? blocker.id ?? "unknown"}${blocker.title ? ` ${blocker.title}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`,
-        )
-        .join("; ");
+      const blockers = normalized.unresolvedBlockerSummaries.map(paperclipBlockerLabel).join("; ");
       lines.push(`- unresolved blockers: ${blockers}`);
     } else if (normalized.unresolvedBlockerIssueIds.length > 0) {
       lines.push(
