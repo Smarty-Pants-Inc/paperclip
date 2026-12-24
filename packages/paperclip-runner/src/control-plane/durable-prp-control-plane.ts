@@ -350,6 +350,7 @@ interface PendingChallenge {
   serverNonce: string;
   selectedVersion: number;
   warmTransitionVersion?: 1;
+  startStopVersion?: 1; // Fork: the Runner's hello names it, see endRunningStart.
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
@@ -3412,6 +3413,7 @@ class AuthorityConnection {
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
   warmTransitionVersion: 1 | null = null;
+  startStopVersion: 1 | null = null; // Fork: this Runner takes a start_stop.
   identity: DurableRecoveryIdentity | null = null;
   replayOnly = false;
   readonly deliveredAtAttach = new Set<string>();
@@ -5866,6 +5868,7 @@ export class DurablePrpControlPlane {
       ...(payload.warmTransitionVersion === 1
         ? { warmTransitionVersion: 1 as const }
         : {}),
+      ...(payload.startStopVersion === 1 ? { startStopVersion: 1 as const } : {}),
       ...(typeof payload.warmTransitionId === "string"
         ? { warmTransitionId: payload.warmTransitionId }
         : {}),
@@ -6059,6 +6062,7 @@ export class DurablePrpControlPlane {
     connection.lease = lease;
     connection.identity = structuredClone(requestedIdentity);
     connection.warmTransitionVersion = pending.warmTransitionVersion ?? null;
+    connection.startStopVersion = pending.startStopVersion ?? null;
     connection.activationReceipt =
       this.#store.state.warmTransition?.phase === "activated"
         ? structuredClone(this.#store.state.warmTransition.receipt)
@@ -6170,6 +6174,32 @@ export class DurablePrpControlPlane {
             : {}),
       },
     }, false, () => { connection.authStage = "welcome_sent"; });
+    this.#sendStartStop(connection); // Fork: a start that was to end before this Runner signed in, or signed in again.
+  }
+
+  /** Fork: the command whose provider start is to end. Kept for a Runner that signs in later. */
+  #startStopCommandId: string | null = null;
+
+  /**
+   * Fork: ends the provider start of the cold `run.attach` or `session.open` that is not answered yet. The Runner gets one
+   * command at a time, so nothing queued behind that command can reach it before the start is over. This message names
+   * the command and asks for nothing else: the Runner stops the provider and answers the command as failed, or the start
+   * was faster and the answer is on its way. What is queued behind it follows as always. False when no such command is
+   * open. A Runner that does not name `startStopVersion` in its hello is not told, and its start ends by its own limit.
+   */
+  endRunningStart(): boolean {
+    const [command] = this.#nextPendingCommand();
+    if (!command || !["run.attach", "session.open"].includes(command.type) || command.payload.paperclipNextAuthority !== undefined) return false;
+    this.#startStopCommandId = command.commandId;
+    for (const connection of this.#connections) this.#sendStartStop(connection);
+    return true;
+  }
+
+  #sendStartStop(connection: AuthorityConnection): void {
+    const commandId = this.#startStopCommandId;
+    if (commandId === null || connection.secureChannel === null || connection.replayOnly || connection.startStopVersion !== 1
+      || this.#nextPendingCommand()[0]?.commandId !== commandId) return;
+    this.#sendJson(connection, this.#controlEnvelope(connection, `start_stop_${commandId}`, "start_stop", { commandId }), true);
   }
 
   #wireCommand(
