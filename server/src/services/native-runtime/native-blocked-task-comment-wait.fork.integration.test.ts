@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, expect } from "vitest";
 import { agents, agentWakeupRequests, assets, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { currentProcessStartedAtMs } from "../controller-process-identity.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
@@ -44,6 +45,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   let beforePut: ((path: string, bytes: Buffer) => Promise<void>) | undefined;
   const proxy = createServer();
   beforeAll(async () => {
+    await currentProcessStartedAtMs(); // A server knows its own start time before its first claim.
     const target = process.env.PAPERCLIP_STORAGE_S3_ENDPOINT!;
     proxy.on("request", async (req, res) => {
       const url = new URL(req.url!, target);
@@ -511,12 +513,13 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
         .where(eq(nativeRunFinalizations.runId, second.id));
     };
     if (change === "rollback") {
-      // Reject one commit after all the writes (including the receipt). A sequence survives the rollback.
+      // Reject one commit after all the writes (including the receipt). A sequence survives the rollback. Only this run
+      // counts: the reaper can end one that an earlier case left running.
       await t.db.execute(sql`create sequence refuse_first_end`);
       await t.db.execute(sql`create function reject_one_end() returns trigger language plpgsql as $$
         begin if nextval('refuse_first_end') = 1 then raise exception 'status commit refused'; end if; return new; end $$`);
       await t.db.execute(sql`create constraint trigger reject_one_end after update on heartbeat_runs deferrable initially deferred
-        for each row when (old.status = 'running' and new.status = 'failed') execute function reject_one_end()`);
+        for each row when (new.id = '${sql.raw(second.id)}' and old.status = 'running' and new.status = 'failed') execute function reject_one_end()`);
     }
     const open = await shutFolder();
     try {
