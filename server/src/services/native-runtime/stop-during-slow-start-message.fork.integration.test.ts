@@ -1,10 +1,12 @@
 // Fork: Pi is asked to open a saved conversation in a sandbox and doesn't answer. A person presses Stop, and somebody writes. Two server processes on
 // one database share the work, as in production: the Stop is pressed on the one that starts Pi, or on the other. Real routes, queue, PostgreSQL,
 // executor, Runner and sandbox files; the provider and the model are stand-ins.
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
@@ -54,7 +56,15 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task, endWork = async () => {}, working: Promise<unknown> = Promise.resolve();
   let clockBack = () => {};
+  /** A process that looks like a Runner at work on this folder. All stand-in sandboxes share this machine's process table. */
+  let runner: ChildProcess | null = null;
+  const runnerOn = async (folder: string) => {
+    runner = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)", folder], { argv0: "paperclip-runnerd", stdio: ["ignore", "pipe", "ignore"] });
+    await once(runner.stdout!, "data");
+  };
+  const endRunner = async () => { const ended = runner && once(runner, "exit"); runner?.kill("SIGKILL"); runner = null; await ended; };
   afterEach(async () => {
+    await endRunner();
     clockBack();
     clockBack = () => {};
     vi.restoreAllMocks();
@@ -591,6 +601,43 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       await heardOnce("Only April, please.", conversation);
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
     }, 500_000);
+
+  // The conversation's state is put back only when nobody else could have a hand in it, and what lies in its place by then is never replaced. The one
+  // that lies aside stays as it is. `before` runs right before the sandbox puts it back.
+  type PutBack = { place: string; aside: string; folder: string; saved: string };
+  const changed = (member: string, value: string) => async ({ aside, saved }: PutBack) => writeFile(aside, JSON.stringify({ ...JSON.parse(saved) as object, [member]: value }));
+  boxIt.each<[string, "the same" | "a new", { aside?: (at: PutBack) => Promise<unknown>; before?: (at: PutBack) => Promise<unknown>; left: (saved: string) => string | null; asked: number }]>([
+    ["half a copy of an earlier try lies beside it", "the same", { before: ({ place, saved }) => writeFile(join(dirname(place), "runner-state.put-back-earlier"), saved.slice(0, 9)), left: saved => saved, asked: 1 }],
+    ["another server was faster", "the same", { before: ({ place, saved }) => writeFile(place, saved), left: saved => saved, asked: 1 }],
+    ["the one aside was changed after it was read", "a new", { before: ({ aside, saved }) => writeFile(aside, `${saved}\n`), left: () => null, asked: 1 }],
+    ["a Runner still works on that folder", "a new", { before: ({ folder }) => runnerOn(folder), left: () => null, asked: 1 }],
+    ["the one aside is another run's", "a new", { aside: changed("runId", randomUUID()), left: () => null, asked: 0 }],
+    ["the one aside is not settled", "a new", { aside: changed("lifecycle", "ready"), left: () => null, asked: 0 }],
+  ])("is heard when the stopped start left its place empty and %s", async (_what, conversation, { aside: change, before, left, asked }) => {
+    await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    await allEnded();
+    const { place: none, aside: [aside] } = await runnerStates(), saved = await readFile(aside!, "utf8");
+    expect(none).toEqual([]);
+    const at: PutBack = { aside: aside!, saved, folder: "", place: join(dirname(dirname(dirname(aside!))), "runner", "runner-state.json") };
+    await change?.(at);
+    const seen: { place: string | null; aside: string; ownFile: boolean; replaced: boolean }[] = [], kept = await readFile(at.aside, "utf8");
+    t.provider.around = async (args, run) => {
+      if (!args.some(arg => arg.startsWith("runner-state.put-back-"))) return run();
+      at.folder = args.find(arg => arg.endsWith("/runner"))!;
+      await before?.(at);
+      const file = (path: string) => stat(path).catch(() => null), there = await file(at.place), lies = await readFile(at.aside, "utf8"), answer = await run();
+      await endRunner();
+      const copy = await file(at.place), own = await file(at.aside);
+      seen.push({ place: await readFile(at.place, "utf8").catch(() => null), aside: await readFile(at.aside, "utf8") === lies ? "as it was" : "changed",
+        ownFile: !copy || copy.ino !== own!.ino && copy.nlink === 1, replaced: there !== null && copy?.ino !== there.ino });
+      return answer;
+    };
+    await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", conversation);
+    expect(seen).toEqual(Array.from({ length: asked }, () => ({ place: left(saved), aside: "as it was", ownFile: true, replaced: false })));
+    if (!asked) expect(await readFile(at.aside, "utf8")).toBe(kept);
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
 
   // The database alone is no proof, and neither is the sandbox. Without both a new conversation answers, in the first run.
   boxIt.each(["the database doesn't say that the start did nothing", "the Runner's state in the sandbox isn't what that start left"])("begins a new conversation on a server without files when %s", async what => {
