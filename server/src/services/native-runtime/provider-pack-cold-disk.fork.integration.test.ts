@@ -21,6 +21,9 @@ describeEmbeddedPostgres("a kept conversation on a box whose pack is read back s
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   const succeeded = { status: "succeeded", errorCode: null }, saved = { closed: 1, busy: 0, failed: 0 };
 
+  /** Both boxes below are boxes that the provider kept: there every try has the longer time from the start. */
+  const KEPT = 120_000;
+
   /** One finished turn whose conversation was saved. Then the box sleeps, and another server process works for the task. */
   async function slept() {
     t = await sandboxConversation(fixture);
@@ -32,15 +35,15 @@ describeEmbeddedPostgres("a kept conversation on a box whose pack is read back s
     return t.startController();
   }
 
-  boxIt.each([["within one longer try", 40_000], ["only with what the first try has read", 80_000]] as const)(
-    "goes on in one start when the check needs %s", async (_name, needs) => {
+  boxIt.each([["longer than a usual try", 40_000], ["longer than two usual tries", 80_000]] as const)(
+    "goes on in one start when the check takes %s", async (_name, needs) => {
       const controller = await slept();
       t.coolPack(needs);
       expect(await controller.say("Check April too.")).toMatchObject(succeeded);
       const thread = (await t.opens())[0]!.thread;
       expect(await t.opens()).toEqual([{ event: "start", thread }, { event: "resume", thread }]);
       expect(await t.turns()).toEqual([{ thread, before: 0 }, { thread, before: 1 }]);
-      expect(t.packChecks()).toHaveLength(2);
+      expect(t.packChecks()).toEqual([KEPT]);
     }, 240_000);
 
   boxIt("does not ask twice about a pack that is not the released one, and stages it again", async () => {
@@ -49,8 +52,7 @@ describeEmbeddedPostgres("a kept conversation on a box whose pack is read back s
     await t.spoilPack();
     expect(await controller.say("Check April too.")).toMatchObject(succeeded);
     expect((await t.turns()).map(({ before }) => before)).toEqual([0, 1]);
-    // A refusal is an answer: nothing was given the longer time of a second try.
-    expect(new Set(t.packChecks())).toEqual(new Set([30_000]));
+    expect(new Set(t.packChecks())).toEqual(new Set([KEPT]));
   }, 240_000);
 
   /** One finished turn whose Runner the server still keeps, and then another model for the agent: the next message starts a new Runner. */
@@ -64,12 +66,12 @@ describeEmbeddedPostgres("a kept conversation on a box whose pack is read back s
   }
 
   boxIt.each([["on a server that starts the conversation anew", slept], ["on the server that ends the Runner of the turn before", changed]] as const)(
-    "ends at once when the person stops it during the longer try: %s", async (_name, before) => {
+    "ends at once when the person stops it during the check: %s", async (_name, before) => {
       const controller = await before();
       t.coolPack(80_000);
-      t.silencePack(2);
+      t.silencePack(1);
       const run = controller.say("Check April too.");
-      await expect.poll(() => t.packChecks(), { timeout: 60_000 }).toEqual([30_000, 90_000]);
+      await expect.poll(() => t.packChecks(), { timeout: 60_000 }).toEqual([KEPT]);
       const pressed = Date.now();
       expect(await controller.stop()).toMatchObject({ status: "cancelled" });
       expect(await run).toMatchObject({ status: "cancelled" });
