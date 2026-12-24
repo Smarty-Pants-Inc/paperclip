@@ -121,12 +121,20 @@ export interface IssueLivenessFinding {
   incidentKey: string;
 }
 
+/** Fork: a cancelled-blocker wake that is queued or running for its waiter. */
+export interface IssueLivenessCancelledBlockerWakeInput {
+  companyId: string;
+  issueId: string;
+  blockerIssueId: string;
+}
+
 export interface IssueGraphLivenessInput {
   issues: IssueLivenessIssueInput[];
   relations: IssueLivenessRelationInput[];
   agents: IssueLivenessAgentInput[];
   activeRuns?: IssueLivenessExecutionPathInput[];
   queuedWakeRequests?: IssueLivenessExecutionPathInput[];
+  cancelledBlockerWakes?: IssueLivenessCancelledBlockerWakeInput[];
   pendingInteractions?: IssueLivenessWaitingPathInput[];
   pendingApprovals?: IssueLivenessWaitingPathInput[];
   externalResponseWaits?: IssueLivenessWaitingPathInput[];
@@ -162,6 +170,7 @@ interface IssueGraphLivenessIndex {
   invokableAgents(companyId: string): readonly IssueLivenessAgentInput[];
   activeRuns(issue: IssueLivenessIssueInput): readonly IssueLivenessExecutionPathInput[];
   queuedWakeRequests(issue: IssueLivenessIssueInput): readonly IssueLivenessExecutionPathInput[];
+  cancelledBlockerWakes(issue: IssueLivenessIssueInput): readonly IssueLivenessCancelledBlockerWakeInput[];
   pendingInteractions(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
   pendingApprovals(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
   externalResponseWaits(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
@@ -232,6 +241,7 @@ export function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): I
     },
     activeRuns: pathsByIssue(input.activeRuns),
     queuedWakeRequests: pathsByIssue(input.queuedWakeRequests),
+    cancelledBlockerWakes: pathsByIssue(input.cancelledBlockerWakes),
     pendingInteractions: pathsByIssue(input.pendingInteractions),
     pendingApprovals: pathsByIssue(input.pendingApprovals),
     externalResponseWaits: pathsByIssue(input.externalResponseWaits),
@@ -696,6 +706,9 @@ export function classifyIssueGraphLiveness(
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
     if (blocker.status === "cancelled") {
+      // Fork: while the one-shot cancellation wake is queued or running, no card.
+      if (index.cancelledBlockerWakes(source).some((wake) =>
+        wake.companyId === source.companyId && wake.blockerIssueId === blocker.id)) return null;
       return finding({
         issue: source,
         state: "blocked_by_cancelled_issue",
