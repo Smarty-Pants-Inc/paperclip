@@ -14,6 +14,7 @@ import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from
 import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { firstTurnGiven } from "./first-turn-given.fork.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -405,6 +406,9 @@ export async function checkPreTurnOpening(db: Db, binding: Required<Source>, res
   context: Record<string, unknown>) {
   const pin = record(context.preTurnRetrySession);
   if (!pin.failedStartId || pin.receivingRunId !== binding.runId || pin.refused) return false;
+  // Fork: with this run's first turn in it, the conversation is open. A server that takes the run over opens nothing anew.
+  const [open] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId), firstTurnGiven(binding)));
+  if (open) return false;
   const verifiedRetrySourceId = (await failedStartChain(db, binding, pin, binding.runId))?.first;
   if (!verifiedRetrySourceId) {
     context.preTurnRetrySession = { ...pin, refused: true };
@@ -417,12 +421,24 @@ export async function checkPreTurnOpening(db: Db, binding: Required<Source>, res
   return true;
 }
 
+/** Fork: the conversation that this run was allowed to open, once its own first turn is in it. A newer pointer, or none, no longer
+ * withdraws that leave when another server takes the run over. The run's checkpoint must still name this very conversation. */
+async function conversationOnceOpened(db: AttemptReader, binding: Required<Source>, pin: Record<string, unknown>) {
+  if (typeof pin.id !== "string" || typeof pin.lastRunId !== "string" || !isUuidLike(pin.lastRunId) || typeof pin.sessionId !== "string") return null;
+  const [writer] = await db.select({ lastRunId: heartbeatRuns.id, sessionId: sql<string>`${heartbeatRuns.nativeSessionId}`, nativeSessionId: heartbeatRuns.nativeSessionId,
+    providerSessionId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`,
+    threadId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,sessionId}'` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+    eq(heartbeatRuns.id, pin.lastRunId), eq(heartbeatRuns.nativeSessionId, pin.sessionId), firstTurnGiven(binding)));
+  return writer ? { ...writer, id: pin.id } : null;
+}
+
 /** This restriction never supplies a session. Selection must already have rebound the same saved
  * thread, and Reset Sessions or a newer writer can still withdraw it before Runner admission. */
 export async function assertPreTurnRetrySession(db: AttemptReader, binding: Required<Source>,
   saved: unknown, checkpoint: PersistedNativeSession | null | undefined, stage?: "dispatch") {
   const pin = record(saved);
-  const pointer = await savedTaskSession(db, binding, stage === "dispatch");
+  const pointer = (stage ? null : await conversationOnceOpened(db, binding, pin)) ?? await savedTaskSession(db, binding, stage === "dispatch");
   const lostProof = stage === "dispatch" && pin.failedStartId && !await failedStartChain(db, binding, pin, binding.runId);
   if (pin.refused || lostProof || !pointer || !pointer.nativeSessionId || !pointer.threadId || !pointer.providerSessionId || pin.receivingRunId !== binding.runId
     || pointer.id !== pin.id || pointer.lastRunId !== pin.lastRunId || pointer.sessionId !== pin.sessionId
