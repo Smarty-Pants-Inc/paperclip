@@ -277,7 +277,7 @@ describe("a fresh continuation never hands on a failed native writer's workspace
     expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
   });
 
-  it.each([["had begun a turn", [CONTINUED_FROM_LAST_SAVE_NOTICE]], ["had not", []]] as const)(
+  it.each([["had begun a turn", [CONTINUED_FROM_LAST_SAVE_NOTICE]], ["had sent a turn that was cut before its first word", [CONTINUED_FROM_LAST_SAVE_NOTICE]], ["had not", []]] as const)(
     "when the stop stays unproven, the continuation waits for one round of the capture, not for the next: a run that %s", async (turn, notices) => {
     const f = await resumedWriter(20_000);
     await failWithoutInlineSave(f);
@@ -285,6 +285,7 @@ describe("a fresh continuation never hands on a failed native writer's workspace
     await preservationPass();
     if (turn === "had begun a turn") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 2,
       eventType: "turn.accepted", payload: { prpEvent: { turnId: "turn-1" } } });
+    if (turn.startsWith("had sent")) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 2, eventType: "turn.submitted" });
     const at = (minutes: number) => f.finishedAt.getTime() + minutes * 60_000;
     const decide = (minutes: number) => ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "recovery_refused", now: new Date(at(minutes)) });
     const save = async () => (await holdsOf(f, "native-workspace"))[0]!;

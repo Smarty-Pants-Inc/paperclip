@@ -40,6 +40,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readStopProofRecovery, readSystemRecovery, STOP_PROOF_WAIT_CODE } from "./system-recovery-state.js";
 import { lastSaveNoticeOwed } from "./last-save-notice.fork.js";
+import { turnWasSent } from "./native-runtime/turn-was-sent.fork.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -1479,7 +1480,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: the stop of a run that had begun a turn stayed unproven, so nobody saved what it changed since the last save, and no later
   // round will. The start that has the restored folder tells the person.
   const filesLeft = fenced?.snapshotId && (captureRepeats || savedWork.some(recovery => recovery!.failure?.code === STOP_PROOF_WAIT_CODE))
-    && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) !== "provider_not_started"
+    && (await tx.select({ sent: turnWasSent() }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id))))[0]?.sent
     ? lastSaveNoticeOwed({ sourceRunId: run.id, workspaceId: fenced.workspaceId, failure: savedWork.find(recovery => recovery!.failure)?.failure
       ?? { code: STOP_PROOF_WAIT_CODE, retryClass: "recheck_evidence", evidenceFingerprint: "" } }) : {};
   const ownerHold = crash ?? owned.find(hold => issue.status === "blocked" && holdOwnsBlockedStatus(hold, issue, run)) ?? owned.at(-1);
