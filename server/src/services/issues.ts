@@ -75,7 +75,7 @@ import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { storedAssetKind } from "./tool-access/connections/stored-object-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
+import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply, reopenedReportNotice } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -16574,6 +16574,14 @@ export function issueService(db: Db) {
               ? { sections: [], ...options.metadata, version: 1, bodyFormat: "plain" }
               : (options?.metadata ?? null),
         );
+      // Fork: the answer to a report, new or in words the run had already written, and the server's line under it.
+      const acknowledgeReports = async (reply: typeof issueComments.$inferSelect) => {
+        if (!options?.completionReply || !actor.agentId || !createdByRunId) return;
+        const reopened = await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, reply.id);
+        if (!reopened.length) return;
+        const notice = reopenedReportNotice(createdByRunId, reopened, reply.createdAt);
+        await addComment(issueId, notice.body, {}, notice.options, dbOrTx);
+      };
       let comment: typeof issueComments.$inferSelect | null = null;
       if (createdByRunId && !options?.proactiveChatMessage && !options?.headlessPeerComment && !(actor.userId && options?.clientRequestId)) {
         const existing = await dbOrTx
@@ -16627,7 +16635,7 @@ export function issueService(db: Db) {
             !shouldUpgradeAttachmentAuthorization &&
             !shouldBindAttachments
           ) {
-            if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, existing.id);
+            await acknowledgeReports(existing);
             return redactIssueComment(
               existing,
               currentUserRedactionOptions.enabled,
@@ -16724,7 +16732,7 @@ export function issueService(db: Db) {
         const { recordSavedInputReply } = await import("./fresh-continuation-fallback.js");
         await recordSavedInputReply(dbOrTx, comment);
       }
-      if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
+      await acknowledgeReports(comment);
 
       const boundAttachments: Array<{
         id: string;
