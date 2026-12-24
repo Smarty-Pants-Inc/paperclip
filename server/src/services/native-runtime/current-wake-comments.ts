@@ -15,6 +15,7 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
+import { nativeRunSavedSucceeded } from "./native-accepted-outcome.js";
 
 export const READ_CURRENT_WAKE_COMMENTS_TOOL_NAME =
   "read_current_wake_comments";
@@ -286,6 +287,8 @@ export async function resolveCurrentWakeCommentsBinding(
     runId: string;
     agentId: string;
   },
+  /** The caller proved that a cancel released the task's lock after this run answered. Only the lock is excused. */
+  lockReleased = false,
 ): Promise<CurrentWakeCommentsBinding | null> {
   const bound = await db
     .select({
@@ -313,7 +316,7 @@ export async function resolveCurrentWakeCommentsBinding(
     bound.run.runtimeMode !== "native" ||
     bound.run.status !== "running" ||
     bound.issueAssigneeAgentId !== input.agentId ||
-    bound.issueExecutionRunId !== input.runId
+    bound.issueExecutionRunId !== (lockReleased ? null : input.runId)
   ) {
     return null;
   }
@@ -783,6 +786,7 @@ export async function assertCurrentWakeCommentsRead(
         issueAssigneeAgentId: issues.assigneeAgentId,
         issueAssigneeUserId: issues.assigneeUserId,
         issueExecutionRunId: issues.executionRunId,
+        issueStatus: issues.status,
       })
       .from(heartbeatRuns)
       .innerJoin(
@@ -809,6 +813,10 @@ export async function assertCurrentWakeCommentsRead(
     // task authority. Its finalizer preserves the person's task.
     const handedOff = nativeRunHandedOffTask(locked.resultJson, { id: input.issueId,
       assigneeAgentId: locked.issueAssigneeAgentId, assigneeUserId: locked.issueAssigneeUserId });
+    // The task was cancelled after this run's answer was accepted. The cancel released the task's lock and leaves the
+    // run alone, so only the lock is excused below. Its finalizer keeps the task cancelled.
+    const cancelledAfterAnswer = locked.issueStatus === "cancelled" && locked.issueExecutionRunId === null &&
+      locked.issueAssigneeAgentId === input.agentId && nativeRunSavedSucceeded(locked.resultJson);
     if (readNativeReviewAssignmentContext(locked.contextSnapshot)) {
       // Accepting a review can release the child's execution lock. The exact
       // resolving run may still finish; it does not regain task write access.
@@ -818,7 +826,7 @@ export async function assertCurrentWakeCommentsRead(
       if (!review || (review.interaction.status === "pending" && locked.issueExecutionRunId !== input.runId)) {
         throw new CurrentWakeCommentsFenceError("review_binding_changed");
       }
-    } else if (!handedOff && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
+    } else if (!handedOff && !cancelledAfterAnswer && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
       throw new CurrentWakeCommentsFenceError(locked.issueAssigneeAgentId !== input.agentId
         ? "issue_assignee_mismatch" : "execution_run_id_mismatch");
     }
@@ -832,6 +840,7 @@ export async function assertCurrentWakeCommentsRead(
         runId: input.runId,
         agentId: input.agentId,
       },
+      cancelledAfterAnswer,
     );
     if (expectedBinding !== undefined) {
       const matchesExpected =
