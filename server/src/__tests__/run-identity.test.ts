@@ -497,10 +497,8 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     const pending = await reserveSteeredIdentity(db, { ...input, messageId: input.messageIds[1] });
     expect(pending?.status).toBe("pending");
     const timer = setTimeout(async () => {
-      await db.transaction(async tx => {
-        await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
-        await acceptSteeredIdentity(tx, pending!);
-      });
+      // Fork design difference (Ruling C, signed): standalone acknowledgement uses the product's task-then-run lock order.
+      await reconcileSteeredIdentity(db, pending!);
     }, 30);
     try {
       const resolved = await resolveRequestRunIdentity(db, input, {
