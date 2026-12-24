@@ -30,6 +30,17 @@ pnpm paperclipai db:backup
 pnpm db:backup
 ```
 
+A backup reads every table as of one moment. Like `pg_dump`, it holds a read lock on
+each table it has read until it ends. Do not start an update that changes tables while
+a backup runs: the migration waits for the backup, and new messages and runs wait
+behind the migration. Update at a quiet time, after the running backup has finished.
+
+A backup that leaves tables out copies each other table's own rows only. If one of
+those is partitioned, or inherits from another table or is inherited from, the backup
+stops with an error that names it and writes no archive. Paperclip has no such table;
+a plugin or an operator can add one. Back up with `pg_dump` then, or leave those
+tables out too.
+
 Environment overrides:
 
 - `PAPERCLIP_DB_BACKUP_ENABLED=true|false`

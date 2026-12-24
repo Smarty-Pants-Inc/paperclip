@@ -678,6 +678,28 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         ORDER BY table_schema, table_name
       `;
       const tables = allTables;
+      if (effectiveBackupEngine !== "javascript") {
+        // A COPY section holds the named table's own rows (FROM ONLY, below), and the archive's CREATE TABLE statements
+        // do not declare partitions or inheritance. A partitioned table would be archived empty, and a parent restored
+        // without its children's rows, from a backup that says it succeeded. So the backup stops here instead.
+        const relatedTables = await sql<TableDefinition[]>`
+          SELECT n.nspname AS schema_name, c.relname AS tablename
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+            AND (c.relkind = 'p' OR (c.relkind = 'r' AND EXISTS (
+              SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)))
+          ORDER BY n.nspname, c.relname
+        `;
+        const refused = relatedTables
+          .map(({ schema_name, tablename }) => tableKey(schema_name, tablename))
+          .filter((key) => !excludedTableNames.has(key) && !nullifiedColumnsByTable.has(key));
+        if (refused.length > 0) {
+          throw new Error(
+            `The backup stopped before it copied any table: it cannot copy partitioned or inherited tables whole (${refused.join(", ")}). Back up with pg_dump, or exclude these tables`,
+          );
+        }
+      }
       const includedTableNames = new Set(tables.map(({ schema_name, tablename }) => tableKey(schema_name, tablename)));
       const includedSchemas = new Set(tables.map(({ schema_name }) => schema_name));
 

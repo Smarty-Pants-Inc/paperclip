@@ -1653,24 +1653,57 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
-  it("writes no row of an excluded inheriting table through its parent's COPY section", async () => {
-    // A fixture parent table has one inheriting table, which holds the only row; the backup excludes the inheriting
-    // table. COPY TO reads the named table alone, so the archive must not hold that row anywhere.
-    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-only-"));
-    const marker = `inherited-${randomUUID()}`;
-    await db.execute(sql.raw("create table kept_storage_copy_parent (label text)"));
+  it("stops a COPY backup that meets a partitioned table, and keeps no archive", async () => {
+    // A fixture table has two partitions with one row each. Its own COPY section would hold none of them, so the backup
+    // must fail with an error that names the tables, leave no file and call no check before pruning.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-partitioned-"));
+    let verified = 0;
     try {
+      await db.execute(sql.raw("create table kept_storage_copy_partitioned (id int not null, label text) partition by range (id)"));
+      await db.execute(sql.raw("create table kept_storage_copy_partition_a partition of kept_storage_copy_partitioned for values from (0) to (10)"));
+      await db.execute(sql.raw("create table kept_storage_copy_partition_b partition of kept_storage_copy_partitioned for values from (10) to (20)"));
+      await db.execute(sql.raw("insert into kept_storage_copy_partitioned values (1, 'a'), (11, 'b')"));
+      await expect(runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+        verifyBeforePrune: async () => { verified += 1; },
+      })).rejects.toThrow("cannot copy partitioned or inherited tables whole (public.kept_storage_copy_partition_a, " +
+        "public.kept_storage_copy_partition_b, public.kept_storage_copy_partitioned)");
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+    } finally {
+      await db.execute(sql.raw("drop table if exists kept_storage_copy_partitioned cascade"));
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("stops a COPY backup that meets an inherited table, and takes it once the tables are excluded", async () => {
+    // A fixture parent table has one inheriting table, which holds the only row. The parent's own COPY section would hold
+    // no row and the archive would not say the two belong together, so the backup must fail with an error that names
+    // them, also when only the inheriting table is excluded. With both excluded it must finish, without that row.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-inherited-"));
+    const marker = `inherited-${randomUUID()}`;
+    let verified = 0;
+    const backup = (excluded: string[]) => runDatabaseBackup({
+      connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+      backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes", ...excluded],
+      verifyBeforePrune: async () => { verified += 1; },
+    });
+    try {
+      await db.execute(sql.raw("create table kept_storage_copy_parent (label text)"));
       await db.execute(sql.raw("create table kept_storage_copy_child () inherits (kept_storage_copy_parent)"));
       await db.execute(sql`insert into kept_storage_copy_child (label) values (${marker})`);
-      const { backupFile } = await runDatabaseBackup({
-        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
-        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes", "kept_storage_copy_child"],
-      });
+      await expect(backup([])).rejects.toThrow(
+        "cannot copy partitioned or inherited tables whole (public.kept_storage_copy_child, public.kept_storage_copy_parent)");
+      await expect(backup(["kept_storage_copy_child"])).rejects.toThrow(
+        "cannot copy partitioned or inherited tables whole (public.kept_storage_copy_parent)");
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+      const { backupFile } = await backup(["kept_storage_copy_child", "kept_storage_copy_parent"]);
       const archive = gunzipSync(await readFile(backupFile)).toString("utf8");
       expect(archive.includes(marker), "the excluded table's row is in the archive").toBe(false);
     } finally {
-      await db.execute(sql.raw("drop table if exists kept_storage_copy_child"));
-      await db.execute(sql.raw("drop table if exists kept_storage_copy_parent"));
+      await db.execute(sql.raw("drop table if exists kept_storage_copy_parent cascade"));
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);
