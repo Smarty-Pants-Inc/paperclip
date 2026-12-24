@@ -52,7 +52,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
-import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
+import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
@@ -857,6 +857,8 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
 
 /** Why a continuation waits for a failed native writer's files (`failedWriterFilesWait`). */
 export const FAILED_WRITER_SAVE_PENDING = "failed_writer_save_pending" as const;
+/** The same for a stopped one, until the rescue of its files is written down. */
+export const STOPPED_WRITER_SAVE_PENDING = "stopped_writer_save_pending" as const;
 
 /**
  * Ours (fork). A failed native writer that still holds its task's dirty epoch has files on that workspace only.
@@ -872,7 +874,13 @@ async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.
   const waiting = (reason: string, retryAt: Date): FreshContinuationResult => ({ kind: "exact_recovery_pending", reason,
     progressAt, savedWorkSignature, retryAt: new Date(Math.max(now.getTime() + 1_000, Math.min(retryAt.getTime(), now.getTime() + input.step))) });
   const save = await failedWriterWorkspaceSave(tx, run);
-  if (save === "none") return null;
+  if (save === "none") {
+    // A stopped run's rescue is written down a moment after its Stop. From then on it is waited for like any other; this only covers
+    // that moment, and no longer than this fallback waits for anything.
+    if (input.waitBounded || !await stoppedWriterOwesSave(tx, run)) return null;
+    await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+    return waiting(STOPPED_WRITER_SAVE_PENDING, recheck);
+  }
   if (save === "owed") {
     // A result's files stay with their finalizer, and a run that may have done provider work with its own recovery.
     if (!await failedWriterSaveIsSystems(tx, run)) return null;
