@@ -28,6 +28,7 @@ import { cn, relativeTime } from "../lib/utils";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { describeRunRetryState } from "../lib/runRetryState";
+import { isListedActivity } from "../lib/activity-format";
 import { ProviderLimitMessage } from "./ProviderLimitMessage";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
 import { indexRecoveredRetryRuns } from "../lib/recovered-retry-runs";
@@ -674,6 +675,7 @@ export function IssueRunLedgerContent({
     }
     if (canRenderActivityEvents) {
       for (const event of activityEvents ?? []) {
+        if (!isListedActivity(event)) continue;
         items.push({
           kind: "activity",
           id: event.id,
