@@ -103,7 +103,7 @@ import {
   secretService,
   type MissingRuntimeBinding,
 } from "../secrets.js";
-import { createToolGatewayService } from "../tool-gateway.js";
+import { createToolGatewayService, namedGatewayTokenId } from "../tool-gateway.js";
 import { withIgnoredAssignedMcpNewUnboundProfileInsert } from "../assigned-mcp-invalidation-guard.js";
 import { toolAccessService } from "../tool-access.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
@@ -1131,17 +1131,28 @@ export async function connectionsLeftOutForHealth(input: { db: Db; agent: Runtim
   return (await resolveRuntimeMcpAssignment(input)).leftOutForHealth;
 }
 
+type RuntimeMcpTool = Pick<typeof toolCatalogEntries.$inferSelect, "id" | "applicationId" | "connectionId" | "toolName">;
+
 export async function buildPaperclipRuntimeMcpServers(input: {
   db: Db;
   agent: RuntimeMcpAgent;
   runId: string;
   expectedAssignmentDigest?: string | null;
   runIdentity?: RuntimeMcpRunIdentity;
+  /** Fork: only these of the run's assigned tools, for a step of the server's own (openRunStepMcpGateway). The gateway
+   * then names each tool and never includes a whole connection. */
+  selectTools?: (tools: RuntimeMcpTool[]) => RuntimeMcpTool[];
 }): Promise<AdapterRuntimeMcpServer[]> {
-  const { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth,
-    expectedProfileKey, prefetchedProfileGatewayRows, findProfileWithGateways } = await resolveRuntimeMcpAssignment(input);
+  const { access, effective, readPermittedNotInstalledConnections, leftOutForHealth, expectedProfileKey, prefetchedProfileGatewayRows,
+    findProfileWithGateways, ...assigned } = await resolveRuntimeMcpAssignment(input);
+  // Fork: the selection narrows what the run is assigned; it never adds to it.
+  const assignedTools = input.selectTools ? input.selectTools(assigned.assignedTools) : assigned.assignedTools;
+  const assignedConnections = input.selectTools
+    ? assigned.assignedConnections.filter((connection) => assignedTools.some((tool) => tool.connectionId === connection.id))
+    : assigned.assignedConnections;
   const service = createToolGatewayService(input.db);
-  if (assignedConnections.length === 0 || leftOutForHealth.length) {
+  // Fork: the diagnostic is about the agent's own delivery, not about a step's selection.
+  if (!input.selectTools && (assignedConnections.length === 0 || leftOutForHealth.length)) {
     const permittedNotInstalledConnections = assignedConnections.length === 0
       ? await readPermittedNotInstalledConnections()
       : [];
@@ -1160,6 +1171,8 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     agentId: input.agent.id,
     connections: assignedConnections.map((connection) => connection.id).sort(),
     tools: assignedTools.map((tool) => tool.id).sort(),
+    // Fork: never the profile of the agent's own assignment, which can include whole connections.
+    ...(input.selectTools ? { selectedTools: true } : {}),
   };
   const assignmentDigest = createHash("sha256")
     .update(JSON.stringify(assignment))
@@ -1190,7 +1203,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     );
 
   if (!profile) {
-    const fullConnectionIds = new Set(
+    const fullConnectionIds = new Set(input.selectTools ? [] : // Fork: a selection is by tool only
       effective.entries
         .filter(
           (entry) =>
@@ -1375,6 +1388,30 @@ export async function buildPaperclipRuntimeMcpServers(input: {
       connectionId: `assignment:${assignmentDigest}`,
     },
   ];
+}
+
+/**
+ * Fork: a gateway for one step the server itself runs beside a run, with the selected ones of the run's assigned tools only.
+ * Null when none of them is assigned. The key is the run's (its end revokes it too) and stays in this process; `close` revokes
+ * exactly this key, so the step ends it as soon as it is done.
+ */
+export async function openRunStepMcpGateway(
+  input: Omit<Parameters<typeof buildPaperclipRuntimeMcpServers>[0], "expectedAssignmentDigest" | "selectTools"> & {
+    selectTools: (tools: RuntimeMcpTool[]) => RuntimeMcpTool[];
+  },
+): Promise<{ url: string; token: string; tools: RuntimeMcpTool[]; close: () => Promise<void> } | null> {
+  let tools: RuntimeMcpTool[] = [];
+  const [server] = await buildPaperclipRuntimeMcpServers({ ...input, selectTools: (assigned) => (tools = input.selectTools(assigned)) });
+  if (!server) return null;
+  const tokenId = namedGatewayTokenId(server.token)!;
+  return {
+    url: server.url,
+    token: server.token,
+    tools,
+    close: () => withIgnoredHeartbeatRunTokenRevocationInvalidation(async () => {
+      await createToolGatewayService(input.db).revokeNamedGatewayToken({ companyId: input.agent.companyId, tokenId });
+    }),
+  };
 }
 
 export function createAdapterRuntimeMcpAccess(
