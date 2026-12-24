@@ -8,13 +8,16 @@
  * whose retries are exhausted), nothing told the waiting agent: restart chaos
  * w-20261108T181313-s9701 t05 left a parent silently blocked for 50+ minutes.
  *
- * A stall is the issue's latest recovery action needing the board, on an
+ * A stall is the issue's latest recovery action needing a person, on an
  * issue that is not done or cancelled:
- * - open (`active` or `escalated`) and board-owned or escalated; or
- * - board-owned and resolved with outcome `blocked` while the issue is still
- *   `blocked`. Recovery resolves its action this way when it gives the issue
- *   to the board (t05: created and resolved within six seconds), so an open
- *   action alone misses the common case.
+ * - open (`active` or `escalated`) and owned by the board or a person, or
+ *   escalated, but never owned by the system; an automatic system-owned
+ *   recovery (workspace recovery, fresh continuation) is still progressing
+ *   and must not wake a waiter as if a person had to act; or
+ * - owned by the board or a person and resolved with outcome `blocked` while
+ *   the issue is still `blocked`. Recovery resolves its action this way when
+ *   it gives the issue to a person (t05: created and resolved within six
+ *   seconds), so an open action alone misses the common case.
  * Each open, agent-assigned waiter (the parent, and every issue the stalled
  * one `blocks`) is woken once per stall. The idempotency key names the
  * recovery action, so a repeated sweep never wakes twice, and a later stall
@@ -30,7 +33,7 @@
  * reservation would still refuse that hold (remoteWorkspaceHoldRefusesStart):
  * its run could only fail the same way. It is woken once the hold settles.
  */
-import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
 import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import type { BlockerStallGate, StallTarget } from "../issue-recovery-notifications.js";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
@@ -90,6 +93,12 @@ export function issueBlockerStalledWakeKey(input: { waiterIssueId: string; stall
   return [ISSUE_BLOCKER_STALLED_WAKE_REASON, input.waiterIssueId, input.stalledIssueId, input.recoveryActionId].join(":");
 }
 
+/** Board-owned or person-owned (a user owner with a person id). */
+function personOwnedRecovery() {
+  return or(eq(issueRecoveryActions.ownerType, "board"),
+    and(eq(issueRecoveryActions.ownerType, "user"), isNotNull(issueRecoveryActions.ownerUserId)));
+}
+
 /** Stop keeps its board watchdog for repair proof. Until adoption, a conservative
  * file hold is not a request to Retry. Missing evidence (SQL UNKNOWN), proven
  * copy-back failures and exhausted hand-backs must still reach the waiters. */
@@ -98,7 +107,7 @@ function resolvedBoardStall() {
     sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_failed'`,
     sql`not (${issueRecoveryActions.evidence} ? 'filesNotPutBack')`);
   return and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-    eq(issueRecoveryActions.ownerType, "board"), sql`(${pending}) is not true`);
+    personOwnedRecovery(), sql`(${pending}) is not true`);
 }
 
 /**
@@ -165,8 +174,10 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
             eq(issueRecoveryActions.returnOwnerAgentId, issues.assigneeAgentId),
             sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`) : undefined,
           // A final board refusal is not a request to the old maker via a parent edge.
+          // A system-owned recovery is still automatic work, not a stall.
           and(sql`${issueRecoveryActions.evidence}->>'routingPolicy' is distinct from ${REFUSED_ASSIGNMENT_POLICY}`,
-            or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated"))),
+            ne(issueRecoveryActions.ownerType, "system"),
+            or(personOwnedRecovery(), eq(issueRecoveryActions.status, "escalated"))),
         ),
         latestActionCondition,
       ))
