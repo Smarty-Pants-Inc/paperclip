@@ -4,7 +4,8 @@
 // agent and the person read from which hour the save is. Nothing is deleted: the damaged save stays, and the next one goes on from here.
 //
 // THE SANDBOX OF THE LOST SAVE COMES FIRST, for it holds the last turn too. A start that got it goes on in it, without the save. The earlier
-// save is taken only when what that sandbox holds doesn't open, or when it is gone or given up. While it stands and another start may get it, the task waits.
+// save is taken only when what that sandbox holds doesn't open, or when it is gone or given up. While it stands and another start may get it, the
+// task waits. After the last of these tries the card says what comes next, and the start after a person's Retry or message goes on without it.
 //
 // The start that finds this out only decides it and ends. The next start, which follows at once, binds it to its own run, on the road
 // that already leads back to a last saved turn (last-saved-turn.fork.ts), with every check that opens a save.
@@ -16,14 +17,17 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBack
 import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
 import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
-import { reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 
 /** What a start decided: the save to go on from, and the newest turn that the conversation does without. */
-export type EarlierSave = { backupId: string; savedRunId: string; savedAt: string; lostBackupId: string; lostRunId: string };
+export type EarlierSave = { backupId: string; savedRunId: string; savedAt: string; lostBackupId: string; lostRunId: string; /** Of the turns that it doesn't have. */ missingFrom?: string; missingTo?: string };
 /** How many saves are opened to find one, and how often a start may go on from the same one. */
 const MOST_OPENED = 5, MOST_TRIES = 2;
+/** The turns of the conversation lie behind every start that waited since, and those can be more than the runs that a start looks at otherwise. */
+const MOST_RUNS = 200;
 const ENDED = ["succeeded", "failed", "cancelled", "interrupted", "timed_out"];
 
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -43,7 +47,7 @@ async function runsBefore(db: Db, { companyId, agentId, issueId, sessionId, curr
     .leftJoin(nativeRunnerCheckpoints, and(eq(nativeRunnerCheckpoints.companyId, heartbeatRuns.companyId), eq(nativeRunnerCheckpoints.runId, heartbeatRuns.id), eq(nativeRunnerCheckpoints.part, "header")))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
       ne(heartbeatRuns.id, currentRunId), sql`${heartbeatRuns.createdAt} <= (select created_at from heartbeat_runs where id = ${currentRunId}::uuid)`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(MOST_RUNS);
 }
 type Runs = Awaited<ReturnType<typeof runsBefore>>;
 
@@ -89,7 +93,8 @@ export async function findEarlierSave(db: Db, storage: StorageService, start: { 
     const root = await mkdtemp(join(os.tmpdir(), "pc-earlier-save-"));
     try {
       if (await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest: lost.scopeDigest, backupId: save.id, backupRoot: root, downloadIdleTimeoutMs: 60_000 })) {
-        return { backupId: save.id, savedRunId: save.runId, savedAt: save.createdAt.toISOString(), lostBackupId: lost.id, lostRunId: newest.id };
+        return { backupId: save.id, savedRunId: save.runId, savedAt: save.createdAt.toISOString(), lostBackupId: lost.id, lostRunId: newest.id,
+          ...missingHours(runs.slice(0, runs.findIndex(run => run.id === save.runId)).filter(run => run.resultId)) };
       }
     } catch (error) {
       if (!isGone(error)) throw error;
@@ -111,11 +116,15 @@ const storeWasAway = (detail: unknown) => ["away", "refused"].includes(String(re
 export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentRunId"> & { runId: string }): Promise<boolean> {
   const { companyId, agentId, issueId, sessionId, runId } = input;
   const pin = await readLastSavedTurnPin(db, runId);
-  if (pin) return pin.sandbox === "save_lost"; // Another server had begun this very start.
+  if (pin) { // Another server had begun this very start.
+    if (pin.sandbox === "save_lost") await keepSandboxOfMissingTurn(db, { companyId, runId, sessionId });
+    return pin.sandbox === "save_lost";
+  }
   const runs = await runsBefore(db, { companyId, agentId, issueId, sessionId, currentRunId: runId });
   // Only starts that failed before a turn stand between the decision and this one.
-  const newest = runs.findIndex(run => run.resultId), decided = runs.slice(0, Math.max(newest, 0)).find(run => record(run.detail).earlierSave);
-  const save = record(record(decided?.detail).earlierSave) as Partial<EarlierSave>;
+  const newest = runs.findIndex(run => run.resultId), decision = (run: Runs[number] | undefined) => record(run?.detail).earlierSave ?? record(run?.detail).wayOn;
+  // Or the last try asked a person, and named this save on the card. This start is his answer.
+  const save = record(decision(runs.slice(0, Math.max(newest, 0)).find(decision))) as Partial<EarlierSave>;
   if (typeof save.backupId !== "string" || typeof save.savedRunId !== "string" || typeof save.savedAt !== "string" || save.lostRunId !== runs[newest]?.id) return false;
   if (!goesOnFrom(runs, save.savedRunId) || runs.filter(run => run.wentBackTo === save.backupId && !storeWasAway(run.detail)).length >= MOST_TRIES) return false;
   // A save that came in meanwhile, late, from the server of the lost turn, is newer than both.
@@ -124,8 +133,25 @@ export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentR
   if (rows.find(row => row.id === save.lostBackupId)?.status !== "current" || rows.find(row => row.id === save.backupId)?.status !== "superseded") return false;
   const missing = runs.slice(0, runs.findIndex(run => run.id === save.savedRunId));
   const { bindLastSavedTurn } = await import("./last-saved-turn.fork.js");
-  return bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: save.lostRunId! }, { savedRunId: save.savedRunId, missingRunIds: missing.map(run => run.id),
+  const bound = await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: save.lostRunId! }, { savedRunId: save.savedRunId, missingRunIds: missing.map(run => run.id),
     answers: missing.filter(run => run.resultId).length, ...missingHours(missing.filter(run => run.resultId)), sandbox: "save_lost", savedAt: save.savedAt, backupId: save.backupId }, "store");
+  if (bound) await keepSandboxOfMissingTurn(db, { companyId, runId, sessionId });
+  return bound;
+}
+
+/**
+ * The sandbox of the lost save holds the only copy of the turn that the conversation now does without: one that waits to be removed, one that
+ * no start could use, one whose state doesn't open. Once a new save is the current one, nothing else says so. So it gets the mark of a replaced
+ * sandbox with an only copy (replaced-sandbox-cleanup.ts): no start gets it, the cleanup stops it and never destroys it, and its lease keeps
+ * its record. `replacementLeaseId` is no lease here: the earlier save takes its place, and nobody tries the sandbox once more.
+ */
+async function keepSandboxOfMissingTurn(db: Db, run: { companyId: string; runId: string; sessionId: string }) {
+  const kept = (await sandboxesOfLastSave(db, run)).map(({ lease }) => lease.id);
+  if (!kept.length) return;
+  const mark = JSON.stringify({ runId: run.runId, recordedAt: new Date().toISOString(), disposition: "retire", onlyCopy: true, replacementLeaseId: "earlier-save" });
+  await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || jsonb_build_object(${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text,
+    coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, '{}'::jsonb) || ${mark}::jsonb)` })
+    .where(and(eq(environmentLeases.companyId, run.companyId), inArray(environmentLeases.id, kept), inArray(environmentLeases.status, ["active", "retained", "released", "pending_cleanup"])));
 }
 
 /** Which save this run opens, when it isn't the current one. After its own turn the run has a save of its own, and that is the current one. */
@@ -137,15 +163,17 @@ export async function earlierSaveOfRun(db: Db, run: { companyId: string; runId: 
   return own ? undefined : pin.backupId;
 }
 
-/** The sandboxes that the last save of a conversation came from, by the stamp on their leases. */
-async function sandboxesOfLastSave(db: Db, run: { companyId: string; runId: string }) {
-  const [own] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+/** The sandboxes that the last save of a conversation came from, by the stamp on their leases. The lease of a sandbox that replaced one carries the
+ * stamp of the replaced one on, and the stamp still names that one: such a sandbox never held this conversation. */
+async function sandboxesOfLastSave(db: Db, run: { companyId: string; runId: string; /** Before the run itself names its conversation. */ sessionId?: string }) {
+  const [own] = run.sessionId ? [{ sessionId: run.sessionId }] : await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
   if (!own?.sessionId) return [];
-  return db.select({ manifestSha256: nativeHarnessBackups.manifestSha256, lease: environmentLeases }).from(nativeHarnessBackups)
+  const stamped = await db.select({ manifestSha256: nativeHarnessBackups.manifestSha256, lease: environmentLeases }).from(nativeHarnessBackups)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, nativeHarnessBackups.companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId), eq(heartbeatRuns.nativeSessionId, own.sessionId)))
     .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, nativeHarnessBackups.companyId), eq(environmentLeases.issueId, nativeHarnessBackups.issueId),
       sql`${environmentLeases.metadata}#>>'{nativeHarnessBackup,manifestSha256}' = ${nativeHarnessBackups.manifestSha256}`))
     .where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.status, "current")));
+  return stamped.filter(({ lease }) => lease.providerLeaseId && readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId));
 }
 
 /** Whether the sandbox that this start got is the one the lost save came from. */
@@ -156,7 +184,8 @@ export async function startsInSandboxOfLastSave(db: Db, run: { companyId: string
 /** Whether a later start may still get that sandbox. `failed`: this start got it, and what it holds doesn't open. */
 export async function sandboxOfLastSaveStands(db: Db, run: { companyId: string; runId: string }, failed?: string): Promise<boolean> {
   return (await sandboxesOfLastSave(db, run)).some(({ lease }) => lease.providerLeaseId !== failed && lease.leasePolicy === "reuse_by_environment"
-    && ["active", "retained", "released"].includes(lease.status) && !reusableSandboxRetired(lease)
+    // A cleanup that is at work on it has not decided yet.
+    && (["active", "retained", "released"].includes(lease.status) || lease.status === "pending_cleanup" && lease.metadata?.pendingCleanupInFlight === true) && !reusableSandboxKeptAfterReplacement(lease)
     && !["reusableLeaseSuccessor", SUPERSEDED_REUSABLE_SANDBOX_KEY].some(mark => Object.hasOwn(lease.metadata ?? {}, mark)));
 }
 
@@ -164,9 +193,13 @@ export async function sandboxOfLastSaveStands(db: Db, run: { companyId: string; 
  * A new sandbox takes a save only with the proof that nothing newer is anywhere else: the sandbox it came from is gone or given up, and
  * nothing was done after the save (native-retired-backup-source.ts). Here that has to be true of the lost save, the newest one. The
  * earlier one is behind it on purpose. Undefined: this run opens the current save. Null: the sandbox of the lost save is not known.
+ * `kept`: that sandbox bears the mark of one that is kept (keepSandboxOfMissingTurn, or an earlier start did it). No start gets it any more, whatever it holds, so nothing else is to be shown.
  */
-export async function lostSaveBehindRun(db: Db, run: { companyId: string; runId: string }): Promise<{ sourceProviderLeaseId: string; manifestSha256: string } | null | undefined> {
+export async function lostSaveBehindRun(db: Db, run: { companyId: string; runId: string }): Promise<{ sourceProviderLeaseId: string; manifestSha256: string; kept: boolean } | null | undefined> {
   if (!await earlierSaveOfRun(db, run)) return undefined;
-  const boxes = await sandboxesOfLastSave(db, run), ids = new Set(boxes.map(({ lease }) => lease.providerLeaseId)), [box] = boxes;
-  return ids.size === 1 && box?.lease.providerLeaseId ? { sourceProviderLeaseId: box.lease.providerLeaseId, manifestSha256: box.manifestSha256 } : null;
+  // The lease that a later one took over from says nothing any more.
+  const all = await sandboxesOfLastSave(db, run), last = all.filter(({ lease }) => !Object.hasOwn(lease.metadata ?? {}, "reusableLeaseSuccessor")), boxes = last.length ? last : all, ids = new Set(boxes.map(({ lease }) => lease.providerLeaseId)), [box] = boxes;
+  return ids.size === 1 && box?.lease.providerLeaseId ? { sourceProviderLeaseId: box.lease.providerLeaseId, manifestSha256: box.manifestSha256,
+    kept: boxes.every(({ lease }) => reusableSandboxKeptAfterReplacement(lease) && (!reusableSandboxRetired(lease)
+      || (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true)) } : null;
 }

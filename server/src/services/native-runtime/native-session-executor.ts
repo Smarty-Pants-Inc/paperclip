@@ -134,7 +134,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
-import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart } from "./unread-saved-conversation.fork.js";
+import { saveIsGone, isUnreadSave, unreadSaveError, type UnreadStart } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -12043,7 +12043,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
     onRestored: timings => logger.info({ runId: execution.binding.runId, provider: execution.provider.kind, ...timings },
       "Native harness backup downloaded") }).catch(async (error: unknown) => {
     if (stop?.aborted) throw error;
-    const sandbox = isLostSave(error) ? await stateInSandboxOfLostSave(db, execution, start.runnerExecutionTarget) : undefined;
+    const sandbox = saveIsGone(error) ? await stateInSandboxOfLostSave(db, execution, start.runnerExecutionTarget) : undefined;
     if (sandbox !== "opens") throw await unreadSaveError(db, storage, execution.binding, start, error, sandbox);
     logger.error({ err: error, ...execution.binding }, "A saved conversation is missing or damaged in the file storage; the task goes on in its sandbox, which holds the same state");
   });
@@ -26659,6 +26659,7 @@ async function createRunnerdBackendWithinSessionClaim(
     retiredSourceBackup = backup;
     const lost = await lostSaveBehindRun(input.db, input.execution.binding);
     if (lost === null) return false;
+    if (lost?.kept) return true;
     return retiredSourceAuthorizesNativeBackupRestore(input.db, {
       companyId: input.execution.binding.companyId, currentRunId: input.execution.binding.runId,
       normalizedSessionId: sessionId, manifest: lost ? { ...backup.manifest, sourceProviderLeaseId: lost.sourceProviderLeaseId } : backup.manifest,

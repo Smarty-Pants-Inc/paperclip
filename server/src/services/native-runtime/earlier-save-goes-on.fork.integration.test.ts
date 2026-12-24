@@ -1,18 +1,20 @@
 // Fork: the last save of a conversation is really gone or damaged. The task goes on by itself in the same conversation, from the last
 // earlier save that opens, and the agent and the person read from which hour that is.
 // Real queue, worker, PostgreSQL, executor, Runner and S3 client; the other server is a process of its own.
+import { randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readdir, readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { requestTaskRetry } from "../task-retry.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { LOST_SAVE, SAVED_CONVERSATION_LOST_HANDOFF } from "./unread-saved-conversation.fork.js";
 
@@ -27,6 +29,7 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
   const front = createServer((incoming, answer) => {
     const url = incoming.url!, lies = incoming.method === "GET" && ([...bad].some(key => url.includes(key)) || good.size > 0 && url.includes("native-harness-backups") && ![...good].some(key => url.includes(key)));
     if (incoming.method === "DELETE") deleted.push(url);
+    if (incoming.method === "PUT" && good.size > 0) good.add(new URL(url, store).pathname); // What this server saves itself, it finds.
     if (lies) asked++;
     if (lies && fault === "gone") {
       answer.writeHead(404, { "Content-Type": "application/xml" }).end("<Error><Code>NoSuchKey</Code><Message>NoSuchKey</Message></Error>");
@@ -200,6 +203,104 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
     expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before), runs).toEqual([0, 1, 1]);
     expect(await t.heard(WORDS), runs).toBe(1);
+  }, 280_000);
+
+  boxIt("takes the earlier copy when the start itself finds the sandbox of the lost one gone", async () => {
+    fault = "gone";
+    const { first, other } = await twoTurns((_first, second) => [second], true), died = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await died;
+    const [lost] = t.boxes.keys();
+    for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
+    await t.say(WORDS);
+    await t.drain();
+    await until(() => answered(WORDS));
+    const runs = await story();
+    expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), runs).toEqual([0, 1, 1]);
+    expect(await t.heard(WORDS), runs).toBe(1);
+    // The lease of the new sandbox carries the stamp of the lost one on. It is not the lost one: nobody waits for it, and it is not put aside.
+    expect(runs).not.toContain("Its sandbox still holds the conversation");
+    const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
+    expect(leases.filter(lease => lease.providerLeaseId !== lost && lease.metadata?.reusableSandboxKeptAfterReplacement), runs).toEqual([]);
+    const boxOf = async (runId: string) => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId)))[0]?.providerLeaseId, went = await boxOf((await t.runs()).at(-1)!.id);
+    await t.say("And May?");
+    await t.drain();
+    await until(() => answered("And May?"));
+    expect((await t.turns()).at(-1)!.before, await story()).toBe(2);
+    expect(went && await boxOf((await t.runs()).at(-1)!.id), "the same new sandbox for both").toBe(went);
+  }, 280_000);
+
+  boxIt("leaves the kept sandbox of the lost copy alone: waits while a cleanup is at work on it, then takes the earlier copy and never destroys it", async () => {
+    fault = "gone";
+    const { first, other } = await twoTurns((_first, second) => [second], true), died = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await died;
+    const [kept, box] = [...t.boxes][0]!;
+    box.halt();
+    // As the cleanup leaves it when the save doesn't open: first at work, then the sandbox is kept for its save.
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, kept)).orderBy(desc(environmentLeases.createdAt)))[0]!;
+    const cleanup = async (state: object) => t.db.update(environmentLeases).set({ status: "pending_cleanup", failureReason: "saved_conversation_not_opened", cleanupStatus: "failed",
+      metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(state)}::jsonb` }).where(eq(environmentLeases.id, (await lease()).id));
+    await cleanup({ pendingCleanupInFlight: true, pendingCleanupAttemptId: randomUUID(), pendingCleanupLeaseExpiresAtMs: Date.now() + 60 * 60_000 });
+    const waits = async () => (await t.runs()).filter(run => run.error?.includes("Its sandbox still holds the conversation")).length;
+    await t.say(WORDS);
+    await t.drain();
+    await until(async () => await waits() >= 2);
+    expect(await waits(), await story()).toBeGreaterThanOrEqual(2);
+    expect(await t.opens(), await story()).toHaveLength(1);
+    await cleanup({ pendingCleanupInFlight: false });
+    await until(() => answered(WORDS));
+    const runs = await story(), stamp = (await lease()).metadata?.nativeHarnessBackup;
+    expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), runs).toEqual([0, 1, 1]);
+    expect(await t.heard(WORDS), runs).toBe(1);
+    // The new save is the current one now, and nothing asks for the lost one any more. The sandbox stays, with its record.
+    await expect.poll(async () => (await saves()).find(save => save.status === "current")?.runId, { timeout: 15_000 }).toBe((await t.runs()).at(-1)!.id);
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (let sweep = 0; sweep < 3; sweep++) {
+      await t.heartbeat.sweepPendingCleanupLeases();
+      await runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    }
+    expect(t.boxes.has(kept), "the sandbox with the only copy of the missing turn").toBe(true);
+    expect((await lease()).metadata).toMatchObject({ reusableSandboxKeptAfterReplacement: { onlyCopy: true }, nativeHarnessBackup: stamp });
+  }, 280_000);
+
+  boxIt("asks a person after the last try while the sandbox stands, and a Retry goes on from the earlier copy, not into another day", async () => {
+    fault = "gone";
+    const { first, second, before, other } = await twoTurns((_first, second) => [second], true), died = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await died;
+    const [kept, box] = [...t.boxes][0]!;
+    box.halt();
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, kept)).orderBy(desc(environmentLeases.createdAt)))[0]!;
+    // A cleanup that never ends: the sandbox stands, and no start gets it.
+    await t.db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed", metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ pendingCleanupInFlight: true,
+      pendingCleanupAttemptId: randomUUID(), pendingCleanupLeaseExpiresAtMs: Date.now() + 60 * 60_000 })}::jsonb` }).where(eq(environmentLeases.id, (await lease()).id));
+    const waits = async () => (await t.runs()).filter(run => run.error?.includes("Its sandbox still holds the conversation")).length;
+    await t.say(WORDS);
+    await t.drain();
+    await until(async () => await waits() >= 1);
+    // The clock is put forward to the last of its tries.
+    await t.db.update(heartbeatRuns).set({ scheduledRetryAttempt: 36 }).where(eq(heartbeatRuns.id, (await t.runs()).at(-1)!.id));
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "scheduled_retry", scheduledRetryAttempt: 36 });
+    await until(async () => (await t.holds()).length > 0);
+    const from = before.find(save => save.runId === first.id)!.createdAt.toISOString(), turn = (await t.runs()).find(run => run.id === second.id)!, waited = await waits();
+    expect((await t.holds()).at(-1)?.nextAction, await story()).toContain(`the agent goes on from the saved copy of ${from}, and what came after it (from ${turn.startedAt!.toISOString()} to ${turn.finishedAt!.toISOString()}) is missing. The sandbox is kept.`);
+    expect(await t.opens(), await story()).toHaveLength(1);
+    const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "local_implicit",
+      observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
+    expect(receipt).toMatchObject({ accepted: true });
+    await t.heartbeat.retryScheduledRetryNow({ issueId: t.issueId, actor: { actorType: "user", actorId: t.owner } }); // As the board's route does.
+    await t.drain();
+    await until(() => answered(WORDS));
+    const runs = await story();
+    expect(await waits(), runs).toBe(waited);
+    expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), runs).toEqual([0, 1, 1]);
+    expect(await t.heard(WORDS), runs).toBe(1);
+    expect(t.boxes.has(kept), "the sandbox with the only copy of the missing turn").toBe(true);
+    expect((await lease()).metadata).toMatchObject({ reusableSandboxKeptAfterReplacement: { onlyCopy: true }, nativeHarnessBackup: { manifestSha256: before[0]!.manifestSha256 } });
   }, 280_000);
 
   boxIt("waits when the earlier save can't be read just now, and then goes on from it", async () => {
