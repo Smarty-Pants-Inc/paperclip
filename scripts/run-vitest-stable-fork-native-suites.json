@@ -124,6 +124,7 @@
   "server/src/services/native-runtime/waits-for-another-task.fork.integration.test.ts",
   "server/src/services/native-runtime/crash-on-a-waiting-task.fork.integration.test.ts",
   "server/src/services/native-runtime/missing-saved-folder.fork.integration.test.ts",
+  "server/src/services/native-runtime/store-refuses-saved-work.fork.integration.test.ts",
   "server/src/__tests__/native-terminal-hold-saved-work-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/ended-sandbox-probe.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-hold.fork.integration.test.ts",

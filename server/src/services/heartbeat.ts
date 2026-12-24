@@ -58,7 +58,7 @@ import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace,
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
-import { isUnreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -5160,7 +5160,7 @@ export function heartbeatService(
           return null;
         });
         // Fork: a start that couldn't read its saved conversation changed no file. failRun hands its folder on once the run has ended.
-        const workspacePreserved = Boolean(predecessorRetirementFallback) || isUnreadSave(err) || await preserveNativeWorkspaceOnFailure({ error: err });
+        const workspacePreserved = Boolean(predecessorRetirementFallback) || isUnreadSave(err) || isLostSave(err) || await preserveNativeWorkspaceOnFailure({ error: err });
         if (resumeHandedBack) return;
         if (!predecessorRetirementFallback && !workspacePreserved) {
           const claim = runOptions.nativeRestartRecovery;
