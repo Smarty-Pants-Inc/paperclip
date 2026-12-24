@@ -33,6 +33,7 @@ import {
   type ExecutionProjectionRunInput,
 } from "./live-run-projection-columns.js";
 import { preparedStatement } from "./prepared-statements.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 export type { ExecutionProjectionRunInput } from "./live-run-projection-columns.js";
 
 function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
@@ -264,6 +265,7 @@ export async function executionProjectionsForRuns(
             eq(issueThreadInteractions.companyId, companyId),
             inUuidArray(issueThreadInteractions.issueId, succeededIssueIds),
             eq(issueThreadInteractions.status, "pending"),
+            activeIssueInteractionCondition(),
           ),
         ))
       : Promise.resolve([]),

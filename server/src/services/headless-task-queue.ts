@@ -40,6 +40,7 @@ import {
   type TaskClaimView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-channels.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
@@ -415,6 +416,7 @@ export async function claimTask(
                 eq(issueThreadInteractions.companyId, companyId),
                 eq(issueThreadInteractions.issueId, fresh.id),
                 eq(issueThreadInteractions.status, "pending"),
+                activeIssueInteractionCondition(),
               ),
             )
             .limit(1);

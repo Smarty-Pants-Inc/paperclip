@@ -1,6 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { heartbeatRuns, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
-import { ordinaryQuestionCondition } from "../issue-question-context.js";
+import { notDismissedInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { enqueueWake } from "./status-decision-committer.js";
 
 const PROVIDER_MESSAGE_REF = /^provider:[a-z0-9_-]+:agent-message$/i;
@@ -26,7 +26,7 @@ export async function pendingOwnQuestionId(db: Pick<Db, "select">, input: {
     eq(issueThreadInteractions.issueId, input.issueId),
     eq(issueThreadInteractions.createdByAgentId, input.agentId),
     eq(issueThreadInteractions.status, "pending"),
-    isNull(issueThreadInteractions.dismissedAt),
+    notDismissedInteractionCondition(),
     ordinaryQuestionCondition(),
   )).limit(1);
   return row?.id ?? null;

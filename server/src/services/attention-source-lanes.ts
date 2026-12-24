@@ -213,6 +213,7 @@ export async function loadInteractionLane(
         effectiveResolverPolicy: issueThreadInteractions.effectiveResolverPolicy,
         resolverPolicyProvenance: issueThreadInteractions.resolverPolicyProvenance,
         effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
+        dismissedAt: issueThreadInteractions.dismissedAt,
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
         active: listedForPersonCondition(),
@@ -229,26 +230,32 @@ export async function loadInteractionLane(
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
   );
+  // A human-dismissed card is deferred to history even when a board reader still sees
+  // its stored status as pending. `row.active` already carries the shared dismissal
+  // predicate (and keeps governed approval/review gates); request confirmations do not
+  // bypass it.
   const feedInteractionRows = rows.filter(
     (row) =>
       !EXCLUDED_FEED_INTERACTION_KINDS.has(row.kind) &&
-      (row.kind === "request_confirmation" || row.active) &&
+      row.active &&
       !row.isDashboardIssue,
   );
-  const pendingInteractionFacts: InteractionFact[] = rows.map((row) => ({
-    id: row.id,
-    companyId,
-    issueId: row.issueId,
-    status: row.status,
-    kind: row.kind,
-    continuationPolicy: row.continuationPolicy,
-    createdByAgentId: row.createdByAgentId,
-    sourceRunId: row.sourceRunId,
-    addresseeAgentId: row.addresseeAgentId,
-    effectiveResolverPolicy: row.effectiveResolverPolicy,
-    resolverPolicyProvenance: row.resolverPolicyProvenance,
-    createdAt: row.createdAt,
-  }));
+  const pendingInteractionFacts: InteractionFact[] = rows
+    .filter((row) => row.dismissedAt === null)
+    .map((row) => ({
+      id: row.id,
+      companyId,
+      issueId: row.issueId,
+      status: row.status,
+      kind: row.kind,
+      continuationPolicy: row.continuationPolicy,
+      createdByAgentId: row.createdByAgentId,
+      sourceRunId: row.sourceRunId,
+      addresseeAgentId: row.addresseeAgentId,
+      effectiveResolverPolicy: row.effectiveResolverPolicy,
+      resolverPolicyProvenance: row.resolverPolicyProvenance,
+      createdAt: row.createdAt,
+    }));
   return { feedInteractionRows, pendingInteractionFacts };
 }
 

@@ -102,6 +102,7 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -5891,6 +5892,7 @@ async function readIssueBlockerAttentionBatch(
                   and(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
+                    activeIssueInteractionCondition(),
                     inArray(issueThreadInteractions.issueId, chunk),
                   ),
                 )),
@@ -7536,6 +7538,7 @@ async function listIssueBlockedInboxAttentionMap(
               inArray(issueThreadInteractions.status, [
                 ...BLOCKED_INBOX_PENDING_INTERACTION_STATUSES,
               ]),
+              activeIssueInteractionCondition(),
               inArray(issueThreadInteractions.issueId, graphIssueIds),
             ),
           ),

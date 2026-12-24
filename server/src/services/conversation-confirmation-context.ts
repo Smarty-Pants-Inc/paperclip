@@ -1,5 +1,6 @@
 import { and, asc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { notDismissedInteractionCondition } from "./issue-question-context.js";
 
 /** Supply current card identities even when they were created outside the provider session. */
 export async function getConversationConfirmationContext(input: {
@@ -19,6 +20,7 @@ export async function getConversationConfirmationContext(input: {
   const rows = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
     eq(issueThreadInteractions.status, "pending"),
+    notDismissedInteractionCondition(),
     inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation"]),
     // Dedicated approval payloads are not conversational confirmations.
     sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,

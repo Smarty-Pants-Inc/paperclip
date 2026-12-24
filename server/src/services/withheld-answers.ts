@@ -280,16 +280,19 @@ export async function withholdLegacyAnswer(db: Db, scope: { companyId: string; i
 }
 
 /**
- * What an agent reads of a task's cards (GET /issues/:id/interactions): each card masked with the values registered for
- * the task's runs and the reading run, as its provider input is. A card whose question or choice id holds one of them is
- * left out, so an agent never reads back an id the provider input refused to send.
+ * What an agent reads of a task's cards (GET /issues/:id/interactions): a human-dismissed card is deferred to history
+ * and left out, and each remaining card is masked with the values registered for the task's runs and the reading run, as
+ * its provider input is. A card whose question or choice id holds one of them is left out, so an agent never reads back
+ * an id the provider input refused to send.
  */
 export async function agentVisibleInteractions<T extends { id: string }>(db: Db, interactions: T[],
   scope: { companyId: string; issueId: string; runId: string | null }): Promise<T[]> {
-  if (interactions.length === 0) return interactions;
+  // A card a person dismissed is deferred to history: it is not a live card an agent reads.
+  const live = interactions.filter((item) => !(item as T & { dismissedAt?: unknown }).dismissedAt);
+  if (live.length === 0) return live;
   const mask = await providerInputRedactor(db, scope);
-  if (mask.values.length === 0) return interactions;
-  return maskEachLeavingOutRefused(mask, interactions as unknown as Array<T & Record<string, unknown>>, item => item.id).kept;
+  if (mask.values.length === 0) return live;
+  return maskEachLeavingOutRefused(mask, live as unknown as Array<T & Record<string, unknown>>, item => item.id).kept;
 }
 
 /**
