@@ -1,4 +1,5 @@
-import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+// Fork: one shared access check, decoration and serialization per live event and access class.
+import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryEncoded, type LiveDeliveryReads, type LiveDeliveryShared } from "./live-event-delivery.js";
 import { crossProcessLiveEventKey } from "./cross-process-live-events.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
@@ -34,6 +35,7 @@ import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
 import { createActivityToastIdentity } from "./activity-toast-identity.js";
 import { recentSubtaskParents } from "./recent-subtask-parents.js";
+// Fork: one shared access check, decoration and serialization per live event and access class.
 import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { trackIdleWork } from "../services/task-admission.js";
@@ -431,6 +433,42 @@ export function setupLiveEventsWebSocketServer(
   // later makes its own read. A joined read is not kept for that socket's later events.
   // A failed read is not handed on either: each joining socket then makes its own read.
   const eventReads = new Map<number | string, LiveDeliveryReads>();
+  // Fork: one shared access check, decoration and serialization per live event and access class.
+  // One authorization, decoration and serialization result per event and
+  // authorization context for sockets that receive the event in the same turn.
+  // A socket that starts later makes its own fresh check; a failed shared
+  // pipeline falls back to the joining socket's own check.
+  const preparedByEvent = new WeakMap<LiveEvent, Map<string, { owner: boolean; pending: Promise<LiveDeliveryEncoded | null> }>>();
+  const sharedPrepared: LiveDeliveryShared = {
+    prepare(source, accessKey, run) {
+      let entries = preparedByEvent.get(source);
+      if (!entries) {
+        const opened = new Map<string, { owner: boolean; pending: Promise<LiveDeliveryEncoded | null> }>();
+        preparedByEvent.set(source, entries = opened);
+        // Join only sockets that ask in the turn the first one opened the event, before its read is sent.
+        setImmediate(() => { if (preparedByEvent.get(source) === opened) preparedByEvent.delete(source); }).unref?.();
+      }
+      const existing = entries.get(accessKey);
+      if (existing) return { owner: false, pending: existing.pending };
+      const pending = run();
+      entries.set(accessKey, { owner: true, pending });
+      return { owner: true, pending };
+    },
+  };
+  const toastResults = new WeakMap<object, Map<string, Promise<boolean>>>();
+  function toastEligibleFor(source: LiveEvent, visible: LiveEvent, userId: string | null) {
+    const key = userId ?? "";
+    let results = toastResults.get(source);
+    if (!results) toastResults.set(source, results = new Map());
+    let pending = results.get(key);
+    if (!pending) {
+      // Fork: same-viewer results are shared here; the upstream three-argument check is unchanged.
+      pending = taskToastEligible(db, visible, userId);
+      results.set(key, pending);
+      pending.catch(() => { if (results!.get(key) === pending) results!.delete(key); });
+    }
+    return pending;
+  }
   // The reads every socket delivering this event shares, or null for an event without a publisher mark.
   function eventSharedReads(event: LiveEvent): LiveDeliveryReads | null {
     // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
@@ -518,6 +556,8 @@ export function setupLiveEventsWebSocketServer(
         : authorizeVisibleEvent(event, reads, useSessionReads);
     }
     async function authorizeVisibleEvent(event: LiveEvent, reads: LiveDeliveryReads, useSessionReads: boolean): Promise<LiveEvent | null> {
+      // Fork: one shared access check, decoration and serialization per live event and access class.
+      const navigationReads = socketAndEventReads(reads, event);
       // Issue-scoped notices carry only the task ID; the page reads the content itself.
       const issueIdOnlyNotice = event.type === "issue.queued_comments.updated" || event.type === "email.thread.updated"
         || event.type === "browser.task.updated";
@@ -547,11 +587,13 @@ export function setupLiveEventsWebSocketServer(
               bodySnippet: "notificationDetails" in identity ? identity.notificationDetails?.bodySnippet : undefined } } : {}),
             taskIdentityChanged: issueActivityChangesTaskIdentity(event.payload.action, event.payload.details),
             ...identity,
-            ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, reads) } };
+            // Fork: one shared access check, decoration and serialization per live event and access class.
+            ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, navigationReads, undefined, viewer) } };
         }
         if (event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued") {
           return { ...event, payload: { ...event.payload,
-            ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, reads) } };
+            // Fork: one shared access check, decoration and serialization per live event and access class.
+            ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, navigationReads, undefined, viewer) } };
         }
         return event;
       }
@@ -735,7 +777,8 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("heartbeat.run.")) {
         if (!runId) return null;
         return event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued"
-          ? { ...event, payload: { ...event.payload, ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads, navigationTask) } }
+          // Fork: one shared access check, decoration and serialization per live event and access class.
+          ? { ...event, payload: { ...event.payload, ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, navigationReads, navigationTask, viewer) } }
           : event;
       }
       if (issueIdOnlyNotice) return issueId ? { ...event, payload: { issueId } } : null;
@@ -751,7 +794,8 @@ export function setupLiveEventsWebSocketServer(
         // task chat threads invalidate live without sending restricted record details.
         ...(recordSourceIssueId ? { sourceIssueId: recordSourceIssueId } : {}),
         ...(issueId && payload.entityType !== "record" ? await readActivityIdentity(event) : {}),
-        ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
+        // Fork: one shared access check, decoration and serialization per live event and access class.
+        ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, navigationReads, undefined, viewer),
       } };
       if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };
       if (event.type === "agent.runtime_state.updated") return { ...event, payload: { agentId: payload.agentId } };
@@ -777,7 +821,8 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, authorize: async (event, reads) => {
+    // Fork: one shared access check, decoration and serialization per live event and access class.
+    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, accessKey: viewer, shared: sharedPrepared, authorize: async (event, reads) => {
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;
@@ -785,10 +830,12 @@ export function setupLiveEventsWebSocketServer(
       // The run's redactions do not depend on the viewer: every socket delivering this event shares them.
       return redactRunEvent(visible, socketAndEventReads(reads, event));
     },
-      decorate: async visible => {
+      // Fork: one shared access check, decoration and serialization per live event and access class.
+      decorate: async (visible, source) => {
         let toastEligible = false;
         try {
-          toastEligible = await taskToastEligible(db, visible,
+          // Fork: one shared access check, decoration and serialization per live event and access class.
+          toastEligible = await toastEligibleFor(source ?? visible, visible,
             context.actor.type === "board" ? context.actor.userId ?? null : null);
         } catch (err) { logger.warn({ err, companyId: context.companyId }, "task toast eligibility failed"); }
         return { ...visible, toastEligible };
