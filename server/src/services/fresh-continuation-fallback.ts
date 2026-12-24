@@ -1666,7 +1666,9 @@ export async function settleStoppedFilesHold(db: Db, scope: { companyId: string;
   const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
     eq(issueRecoveryActions.fingerprint, `native-workspace:${scope.runId}`), eq(issueRecoveryActions.status, "resolved"),
-    eq(issueRecoveryActions.outcome, "blocked"))).limit(1);
+    eq(issueRecoveryActions.outcome, "blocked"),
+    // Asked first: most stopped runs have no save that was given up, and need no lock on their task here.
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`)).limit(1);
   return hold ? settleHoldIntoAbandonedEpochContinuation(db, { ...scope, actionId: hold.id }) : false;
 }
 
