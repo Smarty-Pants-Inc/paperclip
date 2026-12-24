@@ -2826,6 +2826,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
+    // Fork: a run has taken the request that this look at the queue names. A message that was queued again after its run has a new one.
+    const queueId = authoritativeQueuedCommentQueue?.queueId;
+    const olderLook = conversationMode && !classicTaskInterfaceEnabled && Boolean(queueId) &&
+      resolvedLinkedRuns.some(run => run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId!));
+    // The page can still wait to hear of that run. A message that was taken after the start of the run this look waits behind shows the same.
+    const lookedBehind = conversationMode && !classicTaskInterfaceEnabled && queueId
+      ? resolvedLinkedRuns.find(run => run.runId === authoritativeQueuedCommentQueue?.targetRunId) : undefined;
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2882,7 +2889,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
-      if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
+      // Fork: an older look at the queue can still name a message that a run has taken since. It stands in the log, and waits for nothing.
+      const takenBy = resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId);
+      const takenAt = new Date(takenBy?.createdAt ?? comment.conversationAnchorAt ?? NaN).getTime();
+      const taken = Boolean(comment.consumedByRunId) && (!takenBy || ["queued", "running", "succeeded"].includes(takenBy.status)) && (olderLook ||
+        Boolean(lookedBehind && comment.consumedByRunId !== lookedBehind.runId && takenAt > new Date(lookedBehind.createdAt).getTime()));
+      if (inThread || pendingPlacement || heldForResume || waitsInLog || taken) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
