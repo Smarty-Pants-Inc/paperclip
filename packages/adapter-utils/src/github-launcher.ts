@@ -44,7 +44,11 @@ if (!['git', 'gh'].includes(program) || !executable) {
   process.stderr.write('Paperclip: requested GitHub command is not installed.\n');
   process.exit(127);
 }
-const localGitCommands = new Set(['init', 'status', 'add', 'config', 'rev-parse', 'log', 'diff', 'diff-files', 'write-tree', 'show', 'branch', 'checkout', 'switch', 'restore', 'reset', 'rm', 'mv', 'worktree', 'grep', 'blame', 'describe', 'ls-files', 'ls-tree', 'cat-file', 'rev-list', 'merge-base', 'show-ref', 'for-each-ref', 'symbolic-ref', 'check-ignore', 'version', 'help']);
+const localGitCommands = new Set(['init', 'status', 'add', 'config', 'rev-parse', 'log', 'diff', 'diff-files', 'write-tree', 'show', 'branch', 'checkout', 'switch', 'restore', 'reset', 'rm', 'mv', 'worktree', 'grep', 'blame', 'describe', 'ls-files', 'ls-tree', 'cat-file', 'rev-list', 'merge-base', 'show-ref', 'for-each-ref', 'symbolic-ref', 'check-ignore', 'version', 'help',
+  // Plumbing and upkeep of the local repository. A repository-building test calls these thousands of times.
+  'check-ref-format', 'update-ref', 'pack-refs', 'reflog', 'hash-object', 'update-index', 'read-tree', 'diff-index', 'diff-tree', 'index-pack', 'bundle', 'count-objects', 'fsck', 'repack', 'gc']);
+// git remote is local except for the subcommands and flags that contact the remote.
+const remoteContactArguments = new Set(['update', 'prune', 'show', 'set-head', '-f', '--fetch']);
 const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'];
 const gitFlagOptions = ['-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects', '--no-lazy-fetch', '--no-optional-locks', '--no-advice', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
 const localGhCommands = new Set(['--version', '--help', '-h', 'version', 'help']);
@@ -56,6 +60,7 @@ function isLocalCommand(args) {
     if (gitValueOptions.includes(arg)) { index += 1; continue; }
     if (gitValueOptions.some(option => arg.startsWith(option + '='))) continue;
     if (gitFlagOptions.includes(arg)) continue;
+    if (arg === 'remote') return !args.slice(index + 1).some(value => remoteContactArguments.has(value));
     return arg === '--version' || arg === '--help' || localGitCommands.has(arg);
   }
   return false;
