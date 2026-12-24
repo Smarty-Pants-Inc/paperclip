@@ -16819,6 +16819,8 @@ export function issueRoutes(
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
+        expectedTitle,
+        expectedDescription,
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
@@ -18209,6 +18211,8 @@ export function issueRoutes(
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedTitle,
+        expectedDescription,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
@@ -18289,6 +18293,8 @@ export function issueRoutes(
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
         );
+        // Fork: the record keeps a replaced text whole; the receipt's copy is cut short.
+        if (changes.description) previous.description = expectedDescription ?? existing.description;
         await logActivity(
           tx as unknown as Db,
           {
@@ -18693,6 +18699,7 @@ export function issueRoutes(
         Object.entries(issueChanges).map(([key, change]) => [key, change.from]),
       );
       const hasFieldChanges = Object.keys(issueChanges).length > 0;
+      if (issueChanges.description) previous.description = expectedDescription ?? existing.description; // Fork: whole.
       let workspaceChange = null;
       if (hasIssueWorkspaceAuditChange(previous)) {
         try {
