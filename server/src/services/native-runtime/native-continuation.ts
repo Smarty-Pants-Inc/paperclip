@@ -101,9 +101,12 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
   // full framing would give the session its whole history, messages it has already answered among them.
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
+  // Fork: the task's saved files were missing, so its folder is a new one. Said until a turn with it has succeeded.
+  const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
+    ...(savedFolderNotice ? { savedFolderNotice } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.

@@ -26,6 +26,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
+import { manyLostTheirSave, retryGoesOnWithout } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -5089,6 +5090,7 @@ export function recoveryService(
             resultJson: parseObject(input.latestRun.resultJson),
             ...failureStage,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
+            savedFilesMissing: manyLostTheirSave(input.latestRun.error) ? "many_at_once" : retryGoesOnWithout(input.latestRun.error) !== null,
           }
         : null,
     });
