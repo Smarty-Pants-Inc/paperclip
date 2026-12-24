@@ -641,6 +641,9 @@ describe("a person's message after a startup Stop starts a run once the task's r
   async function openLog(f: Stopped) {
     await db.update(heartbeatRuns).set({ logStore: "s3_segments", logRef: `${f.companyId}/${f.agentId}/${f.runId}` }).where(eq(heartbeatRuns.id, f.runId));
   }
+  /** After a failed try the log's repair pauses, for up to ten minutes, and keeps that with the run (native-run-log-recovery.ts). Its pause is over. */
+  const repairPauseEnds = (f: Stopped) => db.update(heartbeatRunEvents).set({ createdAt: sql`${heartbeatRunEvents.createdAt} - interval '11 minutes'` })
+    .where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "run_log.repair_deferred")));
   const logIsFinal = async (f: Stopped) => (await db.select({ bytes: heartbeatRuns.logBytes }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.bytes !== null;
 
   /** A later run of the agent on this task has finished (the executor writes this run). The passes then release the
@@ -1546,6 +1549,12 @@ describe("a person's message after a startup Stop starts a run once the task's r
 
         const next = out === "message" ? await comment(f, PERSON, "Hello again?") : null;
         if (out && !next) await decide(f, { status: out });
+        await passes(f);
+        if (away) {
+          // Within the pause nobody tries again, and the message waits.
+          expect(await laterRuns(f)).toEqual([]);
+          await repairPauseEnds(f);
+        }
         await passes(f);
         await passes(f);
         const started = await laterRuns(f);

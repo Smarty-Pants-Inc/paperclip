@@ -176,7 +176,8 @@ task lock:
 - The recovery callback makes the stopped run's log final once the save is
   verified, whatever else refuses the message then. If that fails, admission asks
   for the log again after each refusal for it, outside the task lock, and the next
-  pass starts the message.
+  pass starts the message. A failed repair pauses first, for 30 seconds up to ten
+  minutes, so the message can start that much later.
 - A saved conversation that cannot be verified is not such a refusal. The message
   is handed back once, with one notice, and that stays also when the task did not
   change. The owner's next message then starts it, in a new conversation.
