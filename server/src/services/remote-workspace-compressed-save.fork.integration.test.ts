@@ -87,6 +87,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>, directory: string, storage: StorageService;
   let ids: { company: string; agent: string; issue: string; environment: string };
+  /** Alter an archive on its way into a sandbox. The save in the store stays as it is. */
+  let arriving: ((archive: Buffer) => Buffer) | null = null;
   /** Whether sandboxes save in the compressed format. Nothing in the product can ask them to yet. */
   let compressing = false;
   /** Alter an archive before the sandbox reports it, with a matching receipt. */
@@ -118,6 +120,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     if (database) await closeRegisteredClients(database.connectionString);
     await database?.cleanup();
     vi.unstubAllEnvs();
+    if (directory) await exec("chmod", ["-R", "u+w", directory]);
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
   beforeEach(async () => {
@@ -128,6 +131,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "TEST worker", adapterType: "paperclip_runner" });
     await db.insert(environments).values({ id: ids.environment, name: `sandbox-${ids.environment}`, driver: "sandbox", config: {} });
     await db.insert(issues).values({ id: ids.issue, companyId: ids.company, title: "Saved work", status: "in_progress", assigneeAgentId: ids.agent });
+    arriving = null;
   });
 
   /**
@@ -140,6 +144,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       for (const file of operation.files) {
         await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
         await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
+        if (arriving && file.targetPath.endsWith(".pcws")) await fs.writeFile(file.targetPath, arriving(await fs.readFile(file.targetPath)));
         if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
       }
       return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
@@ -308,6 +313,67 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(await gitState(second.root)).toEqual(state);
     expect(await second.save()).toMatchObject({ format: PLAIN, status: "committed", manifestDigest: ordinary.manifestDigest });
     expect(await answers()).toEqual(fromCompressed);
+  }, 120_000);
+
+  it("restores files around the size limits, read-only folders and links the same from both formats", async () => {
+    const mebibyte = 1024 * 1024, first = await nextRun(), { root, save } = await first.prepare();
+    // In the archive's order: a file one byte too large to share a read, eight that share one of exactly 8 MiB, and more.
+    await fs.writeFile(path.join(root, "above.bin"), randomBytes(mebibyte + 1));
+    await fs.mkdir(path.join(root, "full"));
+    for (let index = 0; index < 8; index++) await fs.writeFile(path.join(root, "full", String(index)), randomBytes(mebibyte));
+    await fs.writeFile(path.join(root, "nothing"), "");
+    await fs.mkdir(path.join(root, "sealed/inner"), { recursive: true });
+    await fs.writeFile(path.join(root, "sealed/inner/note.txt"), "read only\n".repeat(100), { mode: 0o444 });
+    await fs.writeFile(path.join(root, "sealed/nothing"), "", { mode: 0o400 });
+    await fs.symlink("../full/7", path.join(root, "sealed/link"));
+    await fs.symlink("sealed/inner", path.join(root, "to-folder"));
+    await fs.writeFile(path.join(root, "text-above.log"), "x".repeat(mebibyte + 1));
+    await fs.writeFile(path.join(root, "text-exact.log"), "x".repeat(mebibyte), { mode: 0o750 });
+    await fs.chmod(path.join(root, "sealed/inner"), 0o555); await fs.chmod(path.join(root, "sealed"), 0o500);
+    const written = await tree(root);
+    const restored = async (saved: { id: string; manifestDigest: string | null }) => {
+      const targetDir = path.join(directory, randomUUID());
+      await restoreRemoteWorkspaceArchive({ archivePath: await load(first.workspaceId, saved.id), targetDir, expectedManifestDigest: saved.manifestDigest! });
+      return tree(targetDir);
+    };
+
+    compressing = true;
+    const compressed = await save();
+    expect(compressed.format).toBe(COMPRESSED);
+    const { stored } = openCompressed(await fs.readFile(await load(first.workspaceId, compressed.id)));
+    expect(Object.fromEntries(stored.map(file => [file.path, file.deflated]))).toMatchObject({ "above.bin": false, "full/0": false, "full/7": false,
+      nothing: false, "sealed/inner/note.txt": true, "text-above.log": true, "text-exact.log": true });
+    expect(await restored(compressed)).toEqual(written);
+
+    // Each new sandbox restores the save before it: first the compressed one, then the ordinary one.
+    compressing = false;
+    const second = await (await nextRun(first.workspaceId)).prepare();
+    expect(await tree(second.root)).toEqual(written);
+    const ordinary = await second.save();
+    expect(ordinary).toMatchObject({ format: PLAIN, manifestDigest: compressed.manifestDigest });
+    expect(await restored(ordinary)).toEqual(written);
+    const third = await (await nextRun(first.workspaceId)).prepare();
+    expect(await tree(third.root)).toEqual(written);
+  }, 120_000);
+
+  it.each([["small", "code.txt"], ["large", "large.log"]])("refuses a %s file damaged on its way to a new sandbox, leaves nothing there, and restores the save in the next one", async (_, name) => {
+    compressing = true;
+    const first = await nextRun(), { root, save } = await first.prepare();
+    await work(root);
+    const saved = await save(), targetDir = path.join(directory, randomUUID());
+    await restoreRemoteWorkspaceArchive({ archivePath: await load(first.workspaceId, saved.id), targetDir, expectedManifestDigest: saved.manifestDigest! });
+
+    // The files behind the damaged one in the archive are already written when the restore gets to it.
+    arriving = archive => openCompressed(archive).withBody(name, body => { body[body.length >> 1]! ^= 0xff; return body; });
+    const refused = await nextRun(first.workspaceId);
+    await expect(refused.prepare()).rejects.toThrow(/stage=extract .*archive=(?:file_hash_mismatch|file_size_exceeded)(?: |$)/);
+    expect(await fs.readdir(path.join(refused.remoteCwd, ".paperclip-workspaces"))).toEqual([".paperclip-runtime"]);
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, refused.runId));
+    await setAuthority(first.workspaceId, { writerRunId: null, dirty: false, location: null });
+
+    arriving = null;
+    const next = await (await nextRun(first.workspaceId)).prepare();
+    expect(await tree(next.root)).toEqual(await tree(targetDir));
   }, 120_000);
 
   it.each([["shorter", false], ["longer", true]] as const)("gives both formats the same Files limits when the compressed save is the %s one", async (_, grows) => {
