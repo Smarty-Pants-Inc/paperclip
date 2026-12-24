@@ -12,7 +12,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
-import { emptyStartupStopMayResume } from "../native-runtime/startup-stop-release.fork.js";
+import { emptyStartupStopMayResume, resumableStartupStop } from "../native-runtime/startup-stop-release.fork.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
@@ -1644,10 +1644,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        or(exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         executionBlockerPredicate(),
-      ))), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+      ))),
+        // Fork: an empty startup Stop leaves no hold. A message kept back after it (the task was blocked, or the environment was
+        // not settled) has only this pass. The loop below checks the exact record.
+        and(inArray(issues.status, ["todo", "in_progress", "in_review"]), exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.nativeIssueId, issues.id),
+          eq(heartbeatRuns.agentId, agentWakeupRequests.agentId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
+          sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user'`,
+          sql`${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatched}' = 'false'`))))),
+        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
@@ -1670,9 +1678,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // Match normal admission's deterministic current blocker selection. An
       // arbitrary historical action must not choose the retry's source run.
       const blocker = await getExecutionBlocker(db, wake.companyId, issueId);
-      const sourceId = blocker?.runId;
+      const stoppedStart = blocker ? null : await resumableStartupStop(db, wake.companyId, issueId, wake.agentId);
+      const sourceId = blocker?.runId ?? stoppedStart;
       if (!sourceId || !isUuidLike(sourceId)) continue;
-      const run = await getRunExecutionWait(wake.companyId, sourceId);
+      // The time of the Stop is only in the whole record. It decides which messages came after it.
+      const run = stoppedStart ? await getRun(stoppedStart) : await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {

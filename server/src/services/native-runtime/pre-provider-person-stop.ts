@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { parseObject } from "../../adapters/utils.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
@@ -22,13 +23,22 @@ const PROVIDER_WORK_EVIDENCE_EVENT_TYPES = [
   "item.completed",
 ] as const;
 
+/** Ours (fork). A message that interrupts a run names a person too, but it is not
+ * a Stop. Its source is saved only when the cancellation completes. While it is
+ * pending, the code of its request is the only record. */
+export function messageInterruptedRun(result: Record<string, unknown> | null): boolean {
+  return result?.queuedCommentInterruptQueueId != null || result?.queuedCommentInterruptTarget != null ||
+    result?.interruptionSource != null || parseObject(result?.startupCancellation).errorCode === "operator_interrupted";
+}
+
 /** Ours (fork). A person's run-only Stop that is recorded and still pending: it
  * dispatched nothing. A message that interrupted the run, a record without a
- * known state, and a cancellation that names somebody else are not one. */
+ * known state or with an acknowledgement, and a cancellation that names somebody
+ * else are not one. */
 export function isUnacknowledgedPersonRunOnlyStop(run: Parameters<typeof hasPendingNativeRunStop>[0]): boolean {
   const result = run.resultJson;
   if (result?.cancelledByActorType !== "user" || typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId ||
-      result.queuedCommentInterruptQueueId != null || result.queuedCommentInterruptTarget != null) return false;
+      messageInterruptedRun(result) || parseObject(result.nativeCancellation).acknowledgementAuditId != null) return false;
   const cancellation = readRunCancellation(result);
   return (!cancellation || (cancellation.source === "operator" && cancellation.initiator.type === "user" &&
     cancellation.initiator.id === result.cancelledByUserId)) && hasPendingNativeRunStop(run);

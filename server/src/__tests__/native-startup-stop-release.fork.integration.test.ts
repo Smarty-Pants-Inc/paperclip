@@ -50,6 +50,7 @@ type Stop = {
   pending?: boolean;
   deadline?: boolean;
   interrupt?: boolean;
+  directInterrupt?: boolean;
   event?: string;
 };
 
@@ -103,8 +104,8 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       nativeIssueId: issueId, nativePhase: "observed", startedAt, createdAt: startedAt, finishedAt: stop.deadline ? null : finishedAt,
       contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_reopened_via_comment" },
       resultJson: {
-        ...actor, cancellation: requestedRunCancellation(actor, "Cancelled"), stopReason: "cancelled",
-        startupCancellation: { requestedAt, beforeNativeSelection: false, errorCode: "cancelled" },
+        ...actor, cancellation: { ...requestedRunCancellation(actor, "Cancelled"), recordedAt: requestedAt }, stopReason: "cancelled",
+        startupCancellation: { requestedAt, beforeNativeSelection: false, errorCode: stop.directInterrupt ? "operator_interrupted" : "cancelled" },
         executionCancellation: { state: "requested", requestedAt },
         nativeCancellation: {
           schema: "paperclip.native-cancellation.v1", scope: "run", reasonCode: "cancellation_run_only", intentId: `native-cancellation:${randomUUID()}`,
@@ -217,7 +218,7 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
   it.each([
     { event: "workspace.ready" }, { event: "adapter.invoke" }, { event: "tool.execution.started" },
     { event: "provider.event" }, { event: "turn.completed" }, { event: "session.started", stamped: true },
-    { interrupt: true }, { actor: "agent" }, { actor: "system" }, { pending: true },
+    { interrupt: true }, { directInterrupt: true }, { actor: "agent" }, { actor: "system" }, { pending: true },
   ] satisfies Stop[])("keeps reconciliation for %j", async stop => {
     const { released, settled } = await (await seed(stop)).settle();
     const cause = "native_continuation_requires_reconciliation";
@@ -350,40 +351,120 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     expect(await t.carried()).toBe(1);
   });
 
-  // Each of these leases has a pass that ends it later and then goes through the saved messages again.
-  it.each(["active", "pending_cleanup"])("a message saved after the Stop waits while the stopped run's environment is %s, then starts once", async lease => {
+  // A message saved after the Stop. The run's release goes through it once. After that, only the server's regular pass does.
+  async function messageAfterEmptyStop(lease?: "active" | "pending_cleanup", behindSettledHold = false, withdrawn = false) {
     const { db } = h;
     const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat, settle } = await seed();
     await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
       .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
-    const [environment] = await db.insert(environments).values({ name: `sandbox-${runId}`, driver: "sandbox" }).returning();
-    await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, environmentId: environment!.id,
-      provider: "sandbox-test", providerLeaseId: `box-${runId}`, status: lease, releasedAt: lease === "active" ? null : new Date(),
-      cleanupStatus: lease === "active" ? null : "failed" });
+    if (lease) {
+      const [environment] = await db.insert(environments).values({ name: `sandbox-${runId}`, driver: "sandbox" }).returning();
+      await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, environmentId: environment!.id,
+        provider: "sandbox-test", providerLeaseId: `box-${runId}`, status: lease, releasedAt: lease === "active" ? null : new Date(),
+        cleanupStatus: lease === "active" ? null : "failed" });
+    }
+    const [hold] = behindSettledHold ? await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", status: "resolved",
+      outcome: "restored", ownerType: "system", returnOwnerAgentId: workerId, resolvedAt: new Date(), fingerprint: `native-continuation:${runId}`,
+      evidence: { runId, sourceRunId: runId }, nextAction: "Resume saved work." }).returning() : [];
     const createdAt = new Date(pressedAt.getTime() + 500);
     const [comment] = await db.insert(issueComments).values({
       companyId, issueId, authorType: "user", authorUserId: userId, body: "Check the revision.", createdAt,
     }).returning();
-    const commentId = comment!.id;
-    await db.insert(agentWakeupRequests).values({
+    const commentId = comment!.id, earlier: string[] = [];
+    // The receipt still names a message that its writer deleted. Admission drops that one from the receipt.
+    if (withdrawn) earlier.push((await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Check the draft.", createdAt: new Date(createdAt.getTime() - 100), deletedAt: new Date() }).returning())[0]!.id);
+    const [wake] = await db.insert(agentWakeupRequests).values({
       companyId, agentId: workerId, requestedByActorType: "user", requestedByActorId: userId, requestedAt: createdAt,
       source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
-      payload: { issueId, commentId, mutation: "comment", _paperclipWakeContext: { issueId, taskId: issueId, commentId, wakeCommentId: commentId,
-        wakeCommentIds: [commentId], source: "issue.comment", wakeReason: "issue_commented" } },
-    });
-    expect((await settle()).released).toEqual(clear);
-    const pass = async () => {
-      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-      await heartbeat.resumeRemoteStopComments(run!);
+      payload: { issueId, commentId, mutation: "comment", ...(hold ? { executionWait: { recoveryActionId: hold.id, reason: "execution_recovery" } } : {}),
+        _paperclipWakeContext: { issueId, taskId: issueId, commentId, wakeCommentId: commentId,
+          wakeCommentIds: [...earlier, commentId], source: "issue.comment", wakeReason: "issue_commented" } },
+    }).returning();
+    const released = (await settle()).released;
+    const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id))))[0]!;
+    const started = async () => {
       await heartbeat.drainActiveRunExecutions();
       return (await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)))).filter(row => row.context?.wakeCommentId === commentId);
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)))).filter(row => row.context?.wakeCommentId === commentId).length;
     };
-    expect(await pass()).toHaveLength(0);
-    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+    const callback = async () => {
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await heartbeat.resumeRemoteStopComments(run!);
+      return started();
+    };
+    // The pass leaves a message alone for 30 s after each look.
+    const serverPass = async () => {
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      const errors: unknown[] = [];
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: error => { errors.push(error); } });
+      expect(errors).toEqual([]);
+      return started();
+    };
+    const setStatus = (status: string) => issueService(db).update(issueId, { status, actorUserId: userId });
+    const settleLease = () => db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
-    expect(await pass()).toHaveLength(1);
-    expect(await pass()).toHaveLength(1);
+    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt, callback, serverPass, setStatus, settleLease };
+  }
+
+  it.each(["active", "pending_cleanup"] as const)("a message saved after the Stop waits while the stopped run's environment is %s, then starts once", async lease => {
+    const t = await messageAfterEmptyStop(lease);
+    expect(t.released).toEqual(clear);
+    expect(await t.callback()).toBe(0);
+    await t.settleLease();
+    expect(await t.callback()).toBe(1);
+    expect(await t.callback()).toBe(1);
+  });
+
+  it.each(["active", "pending_cleanup"] as const)("the server's own pass starts the message once after the environment was %s and nothing else reports its end", async lease => {
+    const t = await messageAfterEmptyStop(lease);
+    expect(await t.callback()).toBe(0);
+    expect(await t.serverPass()).toBe(0);
+    await t.settleLease();
+    expect(await t.serverPass()).toBe(1);
+    expect(await t.serverPass()).toBe(1);
+  });
+
+  it.each(["todo", "in_progress", "in_review"])("the server's own pass starts the message once after a person's block is lifted to %s", async status => {
+    const t = await messageAfterEmptyStop();
+    await t.setStatus("blocked");
+    expect(await t.callback()).toBe(0);
+    expect(await t.serverPass()).toBe(0);
+    expect((await t.receipt()).status).toBe("deferred_issue_execution");
+    await t.setStatus(status);
+    expect(await t.serverPass()).toBe(1);
+    expect(await t.serverPass()).toBe(1);
+  });
+
+  it("a message behind a settled hold also waits for the environment's cleanup, then starts once", async () => {
+    const t = await messageAfterEmptyStop("pending_cleanup", true);
+    const before = await t.receipt();
+    expect(await t.serverPass()).toBe(0);
+    const after = await t.receipt();
+    expect(after).toEqual({ ...before, updatedAt: after.updatedAt });
+    await t.settleLease();
+    expect(await t.serverPass()).toBe(1);
+    expect(await t.serverPass()).toBe(1);
+  });
+
+  it("leaves the saved message as it was when a person's block wins", async () => {
+    const { db } = h;
+    const t = await messageAfterEmptyStop(undefined, false, true);
+    const before = await t.receipt();
+    const waiting = async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'`))[0]!.n;
+    let settled = false, resumed: Promise<unknown> | undefined;
+    await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(t.task).for("update");
+      resumed = t.callback().finally(() => { settled = true; });
+      await expect.poll(async () => settled || await waiting() > 0, { timeout: 15_000 }).toBe(true);
+      await issueService(tx as unknown as Db).update(t.issueId, { status: "blocked", actorUserId: t.userId }, tx);
+    });
+    expect(await resumed).toBe(0);
+    expect(await t.receipt()).toEqual(before);
   });
 
   it.each<Stop & { name: string }>([

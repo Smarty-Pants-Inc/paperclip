@@ -208,6 +208,9 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
     ["has a state this server does not know", { intent: { dispatchState: "unknown" } }],
     ["names no effect", { intent: { effects: [] } }],
     ["has no audit record", { audited: false }],
+    ["has an acknowledgement although it is still pending", { intent: { acknowledgementAuditId: randomUUID() } }],
+    ["interrupted the run for a message sent at once", { result: { startupCancellation: {
+      requestedAt: new Date().toISOString(), errorCode: "operator_interrupted", beforeNativeSelection: false } } }],
     ["interrupted the run for a queued message", { result: { queuedCommentInterruptQueueId: randomUUID() } }],
     ["names another person than its cancellation", { result: { cancellation: { source: "operator", expected: true,
       initiator: { type: "user", id: randomUUID() }, reason: "Cancelled by a user", recordedAt: new Date().toISOString() } } }],

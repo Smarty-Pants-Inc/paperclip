@@ -205,7 +205,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
-import { startupStopHasLateWork } from "../native-runtime/startup-stop-release.fork.js";
+import { savedMessageAwaitsEnvironment, startupStopHasLateWork } from "../native-runtime/startup-stop-release.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
 import { checkPreTurnOpening, preTurnRetrySession, replacementRetryPin, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
@@ -5617,6 +5617,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   : eq(agentWakeupRequests.requestedByActorId, opts.requestedByActorId ?? ""),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             ));
+            // Fork: ask before anything below changes the receipt. A refusal must leave it as it was.
+            if (pending && opts.stillAdmissible && !await opts.stillAdmissible(tx as unknown as Db)) return { kind: "deferred" as const };
+            if (pending && lockedIssue && pending.requestedByActorType === "user" && !durableRequest && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+                && await savedMessageAwaitsEnvironment(tx as unknown as Db, agent.companyId, issueId, agentId)) return { kind: "deferred" as const };
             // The issue lock serializes cleanup callbacks and periodic workers.
             // An adopted, discarded, or edited receipt is no longer authority.
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
@@ -6000,7 +6004,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
-          if (opts.stillAdmissible && !await opts.stillAdmissible(tx as unknown as Db)) return { kind: "deferred" as const };
           const issueStateGuard = opts.issueStateGuard;
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
