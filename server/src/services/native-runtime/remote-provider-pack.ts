@@ -288,7 +288,7 @@ export async function prepareVerifiedRemoteProviderPack(input: {
   verifyStaged: () => Promise<void>;
   usePreinstalled: (onRejected: (check: string) => void) => Promise<boolean>;
   stageAndVerify: () => Promise<void>;
-}): Promise<"staged" | "preinstalled" | "uploaded"> {
+}): Promise<"staged" | "preinstalled" | "uploaded" | "unavailable"> {
   const scope = input.trace?.start("provider_pack.select");
   let failed = false;
   let preinstalledCheck = "no_preinstalled_pack";
@@ -301,15 +301,23 @@ export async function prepareVerifiedRemoteProviderPack(input: {
       if (isRemoteProviderCommandUnconfirmed(error)) throw error;
     }
     let rejected = false;
-    if (await input.usePreinstalled(check => { if (!rejected) preinstalledCheck = check; rejected = true; })) return "preinstalled" as const;
+    let verifierUnavailable = false;
+    if (await input.usePreinstalled(check => {
+      if (!rejected) preinstalledCheck = check;
+      rejected = true;
+      if (check === "pack_verifier_unavailable") verifierUnavailable = true;
+    })) return "preinstalled" as const;
+    // A timed-out preinstalled verification would spend the same 30 s budget
+    // again after uploading several gigabytes. Keep the run unavailable.
+    if (verifierUnavailable) return "unavailable" as const;
     await input.stageAndVerify();
     return "uploaded" as const;
   };
   try {
     const source = scope ? await input.trace!.run(scope, select) : await select();
     if (scope) input.trace!.annotate(scope, { stateSource: source,
-      reason: source === "uploaded" ? "cached_packs_unverified" : "verified_pack_reused",
-      ...(source === "uploaded" ? { check: preinstalledCheck } : {}) });
+      reason: source === "uploaded" || source === "unavailable" ? "cached_packs_unverified" : "verified_pack_reused",
+      ...(source === "uploaded" || source === "unavailable" ? { check: preinstalledCheck } : {}) });
     return source;
   } catch (error) {
     failed = true;

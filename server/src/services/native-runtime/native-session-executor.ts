@@ -21837,6 +21837,12 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       selectedProviderPackManifest = expectedProviderPackManifest;
     },
   });
+  if (packSource === "unavailable") {
+    throw Object.assign(
+      new Error("runner_remote_provider_verification_unavailable: preinstalled provider pack verification unavailable after 2 verification attempts"),
+      { failureCheck: "pack_verifier_unavailable" },
+    );
+  }
   activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
   if (packSource === "staged") {
     await input.onLog?.(

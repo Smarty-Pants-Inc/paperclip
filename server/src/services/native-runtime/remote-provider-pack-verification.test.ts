@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { describe, expect, it, vi } from "vitest";
 import { canonicalProviderPackJson, clearSealedProviderPacksForTest, PROVIDER_PACK_IDENTITY_FUNCTION, verifyRemoteProviderPack, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { prepareVerifiedRemoteProviderPack, useVerifiedPreinstalledRemoteProviderPack } from "./remote-provider-pack.js";
 
 const sha = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 const manifest = (revision: string): ProviderPackIdentity => {
@@ -49,6 +50,29 @@ describe("installed provider pack compatibility", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+  it("does not fall back to uploading when a preinstalled pack's verification command times out", async () => {
+    const expected = manifest("b");
+    const execute = vi.fn(async () => ({ exitCode: null, signal: null, pid: null, startedAt: null, timedOut: true, stdout: "", stderr: "" }));
+    let uploaded = 0;
+    let rejectionCheck: string | undefined;
+    await prepareVerifiedRemoteProviderPack({
+      verifyStaged: async () => { throw new Error("staged pack absent"); },
+      usePreinstalled: onRejected => useVerifiedPreinstalledRemoteProviderPack({
+        candidates: ["/opt/paperclip-runner/provider-pack"],
+        onRejected: check => { rejectionCheck = check; onRejected(check); },
+        verifyAndLink: root => verifyRemoteProviderPack({
+          runner: { execute }, cwd: "/workspace", packRoot: root, manifest: expected, provider: { kind: "pi_rpc" },
+        }),
+      }),
+      stageAndVerify: async () => { uploaded += 1; },
+    });
+    expect(rejectionCheck).toBe("pack_verifier_unavailable");
+    expect(execute).toHaveBeenCalledTimes(2);
+    // RED: the current fallback re-uploads a multi-gigabyte pack after the 30 s
+    // verifier times out twice; a timeout on a preinstalled pack must not stage
+    // an upload just to run the same 30 s full verification again.
+    expect(uploaded).toBe(0);
   });
   it("reuses a protected pack across app revisions without executing verification commands", async () => {
     const installed = manifest("a");

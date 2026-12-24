@@ -123,6 +123,11 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     "const tree=(treeRoot)=>{try{return walk(treeRoot)}catch{return 'unreadable'}}",
     "for(const name of ['nodeCommand','productionLock','opencodeCommand','opencodeExecutable','opencodeProxy','acpxSidecar','grokLauncher']){const artifact=manifest.payload.artifacts[name];if(!artifact&&piOnly&&name!=='nodeCommand'&&name!=='productionLock')continue;if(hash(artifact.path)!==artifact.sha256)fail('artifact_digest:'+name,name+' digest mismatch')}",
     "if(tree(path.join(root,'dist'))!==manifest.payload.distDigest)fail('dist_digest','dist tree digest mismatch')",
+    ...(provider?.kind === "pi_rpc" ? [
+      "const piClosure=manifest?.payload?.pi_rpc",
+      "if(!piClosure)fail('pi_runtime_digest','Pi runtime closure missing from provider pack manifest')",
+      "for(const [name,entry] of [['runtime',piClosure.runtime],['resources',piClosure.resources]]){if(!entry||typeof entry.path!=='string'||!/^sha256:[a-f0-9]{64}$/.test(entry.sha256||'')||tree(path.join(root,entry.path))!==entry.sha256)fail('pi_'+name+'_digest','Pi '+name+' digest mismatch')}",
+    ] : []),
     "const requiredCandidates=process.argv[4]?JSON.parse(process.argv[4]):null",
     "for(const [name,candidate] of Object.entries({...manifest.payload.providers,...manifest.payload.candidateProviders})){if(requiredCandidates!==null&&!requiredCandidates.includes(name))continue;if(tree(path.join(root,candidate.path))!==candidate.sha256)fail('candidate_digest','candidate asset tree digest mismatch')}",
     "const version=process.versions.node.split('.').map(Number)",
