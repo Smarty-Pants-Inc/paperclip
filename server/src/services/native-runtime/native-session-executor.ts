@@ -16816,6 +16816,9 @@ async function executePaperclipNativeSessionAttempt(
         if (!(error instanceof RunAttemptOwnerLostError)) throw error;
       }
     };
+  // Fork: fresh runs skip resumed secret-tail matching.
+  // A fresh run's first attempt cannot continue a secret stream from an earlier controller.
+  const resumedRun = input.restartRecovery !== undefined || attempt > 1;
   const controlPlane = new PaperclipControlPlanePort(
     input.db,
     {
@@ -16832,6 +16835,7 @@ async function executePaperclipNativeSessionAttempt(
     {
       privateKeyPem: input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY,
       secrets: input.outputSecrets,
+      resumedRun,
       assertControllerActive,
       assertRunAdmissionActive,
       taskSessionPublication: input.taskSessionPublication,
