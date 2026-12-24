@@ -77,7 +77,8 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
   if (!issueId || !sessionId || (source.status !== "failed" && !stalled) || !checkpoint || (stage && remaining < 2)) return;
   const failed = alias(heartbeatRuns, "interrupted");
   const [pointer] = await db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
-    previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, mode: heartbeatRuns.runtimeMode,
+    previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, mode: heartbeatRuns.runtimeMode,
+    samePerson: sql<boolean>`${heartbeatRuns.responsibleUserId} is not distinct from ${failed.responsibleUserId}`,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
     superseded: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
     phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId,
@@ -118,6 +119,14 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
         { companyId, agentId, id: pointer.previousId, nativeIssueId: issueId, nativeSessionId: sessionId,
           status: pointer.status, errorCode: pointer.errorCode, runnerProfileJson: { sessionCheckpoint: saved } }, remaining - 1);
       if (!prior?.stage || prior.pointerId !== pointer.id) return;
+      writerId = prior.writerId;
+      writerDigest = prior.writerDigest;
+      uploads.push(...prior.uploads);
+    } else if (pointer.status === "failed" && pointer.phase === "terminal_failure" && pointer.samePerson && failedAtRunnerStageUpload(pointer)) {
+      // Another upload failed in the same burst, and the person wrote before the server had decided. That message took its place.
+      const prior = await pinKeptRestart(db, { companyId, agentId, id: pointer.previousId, nativeIssueId: issueId, nativeSessionId: sessionId,
+        status: pointer.status, errorCode: pointer.errorCode }, saved, true, undefined, remaining - 1);
+      if (prior?.pointerId !== pointer.id) return;
       writerId = prior.writerId;
       writerDigest = prior.writerDigest;
       uploads.push(...prior.uploads);
