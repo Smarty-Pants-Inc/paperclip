@@ -19,6 +19,7 @@ import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/sha
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { withoutRepeatableWrites } from "../repeatable-writes.fork.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 
@@ -360,7 +361,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         });
       }
       const nextConfig = {
-        ...connection.config,
+        ...(personalCredential ? connection.config : withoutRepeatableWrites(connection.config)),
         oauth: {
           ...oauthConfig(connection),
           strategy: "paperclip_cloud_connector",

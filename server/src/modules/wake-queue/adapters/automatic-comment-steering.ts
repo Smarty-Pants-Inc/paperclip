@@ -14,6 +14,7 @@ import { queuedInteractionId } from "../../../services/queued-interaction-respon
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
+import { settleLateSteers } from "./late-steering-receipt.fork.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -62,7 +63,7 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
   const state: SteeringDrain = { requested: true, promise: Promise.resolve() };
   drains.set(key, state);
   state.promise = (async () => {
-    do {
+    try { do {
       state.requested = false;
       // The messages this pass found the live turn cannot take: each stays queued for its own turn, and the pass goes on to the next one instead of stopping at it.
       const refused = new Set<string>();
@@ -70,7 +71,10 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
         const accepted = await steerCommittedQueuedComment(db, { ...scope, refused });
         if (!accepted) break;
       }
-    } while (state.requested);
+    } while (state.requested); } finally {
+      // Fork: what the drain does not send now can have been sent before, by a press that gave up waiting.
+      await settleLateSteers(db, scope);
+    }
   })().catch(error => {
     // Drizzle exceptions can contain private input in SQL parameters or in the driver cause.
     logger.warn({ issueId: scope.issueId, sqlState: steeringSqlState(error), ...steeringErrorFields(error) }, "automatic queued-comment steering left input pending");

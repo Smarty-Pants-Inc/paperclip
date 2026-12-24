@@ -2,31 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { Server } from "node:http";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/index.js";
+import { environmentRoutes } from "../routes/environments.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 
-// The lease read route against a real database: only modules with provider or process side effects are replaced.
-vi.mock("../services/index.js", async () => {
-  const { environmentService } = await import("../services/environments.js");
-  return {
-    environmentService,
-    issueService: () => ({}),
-    instanceSettingsService: () => ({ get: async () => ({ defaultEnvironmentId: null }) }),
-    environmentCustomImageService: () => ({}),
-    logActivity: vi.fn(),
-    projectService: () => ({}),
-  };
-});
-vi.mock("../services/environment-probe.js", () => ({ probeEnvironment: vi.fn() }));
-vi.mock("../services/environment-runtime.js", () => ({ environmentRuntimeService: () => ({}) }));
-vi.mock("../services/native-runtime/native-session-executor.js", () => ({ closeWarmNativeSessionsForEnvironment: vi.fn() }));
-vi.mock("../services/native-runtime/held-native-turn.js", () => ({ requestHeldNativeConfigurationEndForTargets: vi.fn() }));
-
-const { environmentRoutes } = await import("../routes/environments.js");
-const { errorHandler } = await import("../middleware/index.js");
-const { remoteTerminationReceipt } = await import("../services/remote-execution-termination.js");
-
+// The lease read route on a real database with the real services.
 const support = await getEmbeddedPostgresTestSupport();
 
 (support.supported ? describe : describe.skip)("environment lease read route", () => {

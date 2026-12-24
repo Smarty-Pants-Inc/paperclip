@@ -15,7 +15,7 @@ import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { mkdir } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
@@ -216,6 +216,57 @@ export interface AcpxBootstrapTiming {
   spans: readonly AcpxBootstrapSpan[];
 }
 
+export interface AcpxAgyLaunchRecord {
+  /** The fixed label `agy` followed by the sealed agy arguments, with account-home paths reduced to their basenames. */
+  argv: readonly string[];
+  /** The single update switch that prevents the operator-owned CLI from self-updating during the launch. */
+  updateSwitch: Readonly<{ AGY_CLI_DISABLE_AUTO_UPDATE: string | null }>;
+  /** SHA-256 of the operator-owned agy binary admitted for this launch. */
+  binarySha256: string;
+}
+
+/** Remove any path beneath the account home from launch arguments, keeping only basenames. */
+function redactAgyLaunchArgument(argument: string, home: string): string {
+  const prefix = `${home}/`;
+  if (argument === home) return basename(home);
+  if (argument.startsWith(prefix)) return basename(argument);
+  const at = argument.indexOf(prefix);
+  if (at >= 0) {
+    const before = argument.slice(0, at);
+    const pathStart = at;
+    const boundary = argument.slice(pathStart).search(/\s/);
+    const path = boundary < 0 ? argument.slice(pathStart) : argument.slice(pathStart, pathStart + boundary);
+    const after = boundary < 0 ? "" : argument.slice(pathStart + boundary);
+    return `${before}${basename(path)}${after}`;
+  }
+  if (argument.includes(home)) return argument.split(home).join("").replace(/^\/+/, "");
+  return argument;
+}
+
+function createAcpxAgyLaunchRecord(
+  agy: InstalledAgy,
+  command: VerifiedAcpxCommandLease,
+  launchEnvironment: Readonly<NodeJS.ProcessEnv>,
+): AcpxAgyLaunchRecord {
+  const fixedArguments = command.fixedArguments;
+  if (!fixedArguments) {
+    throw new Error("The operator-owned agy launch omitted its sealed arguments");
+  }
+  const value = launchEnvironment.AGY_CLI_DISABLE_AUTO_UPDATE;
+  return Object.freeze({
+    argv: Object.freeze([
+      // The operator names the executable file, and a name can hold anything, a credential included. The record
+      // names it by a fixed label; binarySha256 identifies the binary.
+      "agy",
+      ...fixedArguments.map(argument => redactAgyLaunchArgument(argument, agy.home)),
+    ]),
+    updateSwitch: Object.freeze({
+      AGY_CLI_DISABLE_AUTO_UPDATE: typeof value === "string" ? value : null,
+    }),
+    binarySha256: agy.sha256,
+  });
+}
+
 export interface AcpxRuntimePortOpenOptions {
   /** A durable identity was admitted; restored native mode must already match. */
   resumeIdentity?: AcpxRuntimePortIdentity;
@@ -258,6 +309,11 @@ export interface AcpxRuntimePortOpenOptions {
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
   /** Record numeric bootstrap sub-spans (e.g. acpx.spawn, acpx.initialize, acpx.session_open). */
   onBootstrapSpan?: (span: AcpxBootstrapSpan) => void;
+  /**
+   * Called once, when the provider process answers its first protocol request (so it has started) and before its
+   * session is created. A process the launcher refused never calls it.
+   */
+  onProviderStarted?: () => void;
   /**
    * Transfer the provider cleanup proof before a failed open settles. The host
    * keeps credentials fenced until this exact cleanup succeeds.
@@ -337,6 +393,8 @@ export interface OpenAcpxRuntimeHostOptions {
   semanticTools?: AcpxSemanticToolSession;
   assignedMcpTransport?: "prp";
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
+  /** Receives the launch facts of an operator-owned agy once, when its process has started, even if the open then fails. */
+  onAgyLaunch?: (record: AcpxAgyLaunchRecord) => void;
 }
 
 const RETAINED_CLEANUP_RETRY_INITIAL_DELAY_MS = 10;
@@ -886,6 +944,18 @@ export class AcpxRuntimeHost {
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
+      const agyLaunchRecord = agy
+        ? createAcpxAgyLaunchRecord(agy, command, launchEnvironment)
+        : null;
+      // One record per launch, once agy answers and before its session is created.
+      let agyLaunchRecorded = false;
+      const recordAgyLaunch = agyLaunchRecord && options.onAgyLaunch
+        ? () => {
+          if (agyLaunchRecorded) return;
+          agyLaunchRecorded = true;
+          options.onAgyLaunch?.(structuredClone(agyLaunchRecord));
+        }
+        : undefined;
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
@@ -951,6 +1021,7 @@ export class AcpxRuntimeHost {
               startOffsetMs: (runtimeOpenStartedAtMs - bootstrapStartedAtMs) + span.startOffsetMs,
               durationMs: span.durationMs,
             }),
+            ...(recordAgyLaunch ? { onProviderStarted: recordAgyLaunch } : {}),
             retainFailedAdmissionCleanup,
           });
         },

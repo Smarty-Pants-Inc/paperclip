@@ -11,6 +11,7 @@ import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/sha
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { withoutRepeatableWrites } from "../repeatable-writes.fork.js";
 import { deriveVercelConnectSubject, vercelGrantReference, vercelTokenRequest, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { OAuthStateStore } from "./state.js";
@@ -207,9 +208,10 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
         )
         .limit(1);
       const connectedAt = now();
-      const currentConfig = currentConnection?.config ?? activating.config;
-      const currentTransportConfig =
-        currentConnection?.transportConfig ?? activating.transportConfig;
+      const kept = grantKind === "user" ? (config: Record<string, unknown>) => config : withoutRepeatableWrites;
+      const currentConfig = kept(currentConnection?.config ?? activating.config);
+      const currentTransportConfig = kept(
+        currentConnection?.transportConfig ?? activating.transportConfig);
       const nextConfig = {
         ...currentConfig,
         oauth: {

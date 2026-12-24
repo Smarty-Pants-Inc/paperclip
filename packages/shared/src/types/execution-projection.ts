@@ -179,6 +179,15 @@ export interface TaskInterruptionPresentation {
     output: string | null;
     message: string;
   };
+  /**
+   * Fork: the run got no computer, or its workspace could not be set up. `waiting`: Paperclip tries again by itself. `stopped`: it stopped trying,
+   * and a person decides. `blocked`: a person blocked the task meanwhile. Plain-language copy only. `state` stays "failed", because nothing is scheduled at a set time.
+   */
+  setupWait?: { state: "waiting" | "stopped" | "blocked"; title: string; message: string;
+    /** The message for a person who cannot press Retry. */
+    readerMessage?: string;
+    /** Name the agent's environment as the place to look: a link for who may change it. */
+    checkEnvironment?: true };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
   /** This saved Agent Chat turn can be retried with a different model, not unchanged. */

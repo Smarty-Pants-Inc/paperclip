@@ -41,6 +41,7 @@ import {
   DEFAULT_BACKUP_RETENTION,
   PAPERCLIP_CLOUD_MANAGED_BY,
   instanceGeneralSettingsSchema,
+  readSavedModelAfterRefusal,
   type InstanceGeneralSettings,
   instanceExperimentalSettingsSchema,
   type InstanceExperimentalSettings,
@@ -57,7 +58,7 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is, getTableColumns } from "drizzle-orm";
+import { and, eq, is, getTableColumns, sql } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
@@ -232,8 +233,11 @@ export async function resolveWorktreeRunExecutionActivationState(options: {
 }
 
 function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
-  const parsed = instanceGeneralSettingsStorageSchema.safeParse(raw ?? {});
+  // Fork: the lists of models are read apart, so that a damaged one costs no other setting.
+  const { modelAfterRefusal: savedLists, ...others } = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const parsed = instanceGeneralSettingsStorageSchema.safeParse(others);
   if (parsed.success) {
+    const listedCompanies = Object.entries(readSavedModelAfterRefusal(savedLists)).filter(([, list]) => !Array.isArray(list) || list.length > 0);
     return {
       censorUsernameInLogs: parsed.data.censorUsernameInLogs ?? false,
       feedbackDataSharingPreference:
@@ -243,6 +247,8 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
+      // Fork: see model-after-refusal.fork.ts.
+      ...(listedCompanies.length ? { modelAfterRefusal: Object.fromEntries(listedCompanies) } : {}),
     };
   }
   return {
@@ -535,12 +541,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       updatedAt: new Date(row.updatedAt.getTime()),
     } as InstanceSettings;
   }
-  async function getOrCreateRow(runner: InstanceSettingsWriteDb = db): Promise<EverydayRow> {
-    const existing = await runner
+  async function getOrCreateRow(runner: InstanceSettingsWriteDb = db, lock = false): Promise<EverydayRow> {
+    const query = runner
       .select(EVERYDAY_COLUMNS)
       .from(instanceSettings)
-      .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY))
-      .then((rows) => rows[0] ?? null);
+      .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+    const existing = await (lock ? query.for("update") : query).then((rows) => rows[0] ?? null);
     if (existing) return existing;
 
     const now = new Date();
@@ -662,17 +668,22 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
-      const save = async (runner: InstanceSettingsWriteDb) => {
-      const current = await getOrCreateRow(runner);
+      // Fork: the settings are one object, so a save writes only over the settings that it read. One that another save overtook
+      // starts again in a transaction with the row locked, and neither is lost.
+      const save = async (runner: InstanceSettingsWriteDb): Promise<InstanceSettings> => {
+      const inTransaction = runner !== db;
       const consumers = Object.hasOwn(patch, "executionMode")
         ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
+      const current = await getOrCreateRow(runner, inTransaction);
       const storedGeneral = normalizeGeneralSettings(current.general);
       // A full-GET echo carries the overlaid operator value for a field the
       // user never chose; stripping it keeps the overlay strictly read-time,
       // so changing or unsetting the variable later still takes effect.
       const nextGeneral = stripOperatorGeneralEchoes(
         storedGeneral,
-        normalizeGeneralSettings({ ...storedGeneral, ...patch }),
+        normalizeGeneralSettings({ ...storedGeneral, ...patch,
+          // Fork: a save names the companies it changes; the others keep their lists.
+          ...(patch.modelAfterRefusal ? { modelAfterRefusal: { ...storedGeneral.modelAfterRefusal, ...patch.modelAfterRefusal } } : {}) }),
         operatorDefaults,
       );
       const switchesBefore = Object.hasOwn(patch, "primaryAgentLinksStopped") ? await readLinkSwitches(runner, true) : null;
@@ -685,8 +696,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           ...(Object.hasOwn(patch, "primaryAgentLinksStopped") ? { primaryAgentLinksStopped: patch.primaryAgentLinksStopped === true } : {}),
           updatedAt: now,
         })
-        .where(eq(instanceSettings.id, current.id))
+        .where(and(eq(instanceSettings.id, current.id),
+          inTransaction ? undefined : sql`${instanceSettings.general} = ${JSON.stringify(current.general)}::jsonb`))
         .returning();
+      if (!updated && !inTransaction) return retryDeadlockedTransactionOnce(() => db.transaction(save));
       await announceInstanceSettingsChange(runner);
       // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
       // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.

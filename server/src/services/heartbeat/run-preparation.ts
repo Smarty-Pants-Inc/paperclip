@@ -1,3 +1,4 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -97,6 +98,7 @@ import {
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
+import { finishedCallsOfRefusedTurns } from "../native-runtime/native-provider-failure-evidence.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -3160,6 +3162,9 @@ export async function buildPaperclipWakePayload(input: {
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
+    // Fork: after refused turns, the calls they had finished.
+    finishedCalls: issueId && input.agentId
+      ? await finishedCallsOfRefusedTurns(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
@@ -3240,7 +3245,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,

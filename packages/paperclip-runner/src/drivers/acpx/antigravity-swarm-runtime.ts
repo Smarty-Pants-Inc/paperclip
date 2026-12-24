@@ -317,6 +317,8 @@ export async function openAntigravitySwarmRuntime(
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: "paperclip-runner", version: "1" },
     }, requestTimeoutMs);
+    // The native process answered, so it started: the launcher did not refuse it.
+    options.onProviderStarted?.();
     await stage("initialized");
     guard.initialize(initialized);
     const sessionParams: Json = {
