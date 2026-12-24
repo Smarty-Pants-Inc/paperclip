@@ -5,6 +5,41 @@
  ],
  "guards": [
   {
+   "title": "@paperclipai/server src/__tests__/pause-stops-every-run.integration.test.ts > a Stop that fails on one run still reaches the agent's other runs > a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged run when its terminal write succeeds",
+   "at": "expect(intent).toMatchObject({ ...budgetScope, deliveredAt: expe…",
+   "never": true
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/pause-stops-every-run.integration.test.ts > a Stop that fails on one run still reaches the agent's other runs > a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged run when its terminal write fails",
+   "at": "expect(intent).toMatchObject(budgetScope);",
+   "never": true
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/budgets-overview-fast-path.test.ts > budgetService.overview single-statement fast path > prunes unrelated-scope unpriced_events and pending_runs, deduplicates lost_receipt_run probes, and skips unused MTD grouping sets",
+   "at": "expect(projectMtdCompanyScans).toBeLessThanOrEqual(1);",
+   "never": true
+  },
+  {
+   "title": "[chromium] › tests/e2e/chat-adapters-ui-messaging.spec.ts › Board send delivery refresh › opens external task links in their own organization and uploads safely (uuid, classic=false)",
+   "at": "await expect(page.getByTestId(\"task-chat-history-content\")).toBeVisible({ timeout: 30_000 });",
+   "never": true
+  },
+  {
+   "title": "[chromium] › tests/e2e/chat-adapters-ui-messaging.spec.ts › Board send delivery refresh › opens external task links in their own organization and uploads safely (uppercase-uuid, classic=false)",
+   "at": "await expect(page.getByTestId(\"task-chat-history-content\")).toBeVisible({ timeout: 30_000 });",
+   "never": true
+  },
+  {
+   "title": "[chromium] › tests/e2e/chat-adapters-ui-messaging.spec.ts › Board send delivery refresh › opens external task links in their own organization and uploads safely (wrong-prefix-identifier, classic=false)",
+   "at": "await expect(page.getByTestId(\"task-chat-history-content\")).toBeVisible({ timeout: 30_000 });",
+   "never": true
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/photon/channel.integration.test.ts > iMessage Photon channel control plane > recovers a Photon transport loss through the receiver worker and cancels fatal recovery",
+   "at": "...[...this.failureDebt].map(([error, reportingError]) => new Ag…",
+   "never": true
+  },
+  {
    "title": "[fork-parallel] › tests/e2e/chat-messages-stay-in-log.fork.journey.ts › a waiting message moves at once also while messages wait behind a new session",
    "at": "expect(await stored(), \"the server has not been asked yet\").toEqual([first, second, third, after]);"
   },

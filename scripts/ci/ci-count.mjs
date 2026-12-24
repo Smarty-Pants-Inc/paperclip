@@ -13,14 +13,18 @@
  *   a red in a test file that the change itself edits: in all three runs of the line
  *   a suite whose set-up or clean-up failed: in all three runs of the line, because its tests may not have run at all
  *   a crashed test process, or an error outside any test that names no test file: never, a person reads it
+ *   an AggregateError: never by the line's runs, because its text is the same whatever failed inside it
+ *   a line under `guards` with `never`: not by the line's runs and not by a green second look, a person reads it each time
  * When red parts ran a second time, a title that is red twice with the same error is the change's own, unless all three runs of
- * the line show it. Red once and green once is cleared and named in the report; a crashed test process never is.
+ * the line show it. Red once and green once is cleared and named in the report; a crashed test process and a `never` line are not.
  * A run speaks only for a head that is part of the commit it tested.
  * scripts/ci/known-reds.json holds only what the line's runs can't tell:
  *   summaryJobs   jobs that only repeat the result of others
- *   guards        title and failing line of a test that is never known by chance; seen again and again, it has to be mended
+ *   guards        title and failing line of a test that is never known by chance; seen again and again, it has to be mended.
+ *                 With `never` it doesn't pass either when the line always shows it
  *   byDesign      red on purpose; title, error and failing line have to match, and the named twin has to be green in this run
- *   read          a red that a person has read and that isn't the change's; title, error and failing line have to match
+ *   read          a red that a person has read and that isn't the change's; title, error and failing line have to match. With `pr`
+ *                 it holds for that pull request alone, and a `never` line takes no other row
  *   elsewhere     tests and jobs that this run leaves out on purpose: the start of a path, or "job NAME", and where they run
  * A row comes by a reviewed pull request, and the count takes the list as it stands on fix-line, never the change's own.
  * A change to the suite's own workflow is counted too. Then every log is read, also those of green jobs, and what ran in the
@@ -248,6 +252,8 @@ export function checkKnown(known) {
   if (loose.length) throw new Error(`Rows that would cover other faults too: ${loose.map((row) => `${row.title}: ${row.error ?? 'no error'}`).join('; ')}`);
   const wide = (known.elsewhere ?? []).filter((row) => !row.where || !/^job .{4}|^[^/]+\/.{4}/.test(row.path));
   if (wide.length) throw new Error(`Rows that leave out too much, or don't say where it runs: ${wide.map((row) => row.path).join('; ')}`);
+  const forAll = (known.read ?? []).filter((row) => !row.pr && known.guards?.some((guard) => guard.never && plain(guard.title) === plain(row.title) && plain(guard.at) === plain(row.at)));
+  if (forAll.length) throw new Error(`Rows for a line that is read for each change, without the pull request they were read in: ${forAll.map((row) => row.title).join('; ')}`);
   return known;
 }
 
@@ -334,11 +340,16 @@ const timesShown = (line, title, error) => line.filter((run) => run.reds.get(tit
 /**
  * `run` comes from joinLooks, each entry of `line` from readRun, with the `id` of its run. `before` is what the line's newest run
  * showed, with every log read, for a change to the suite itself; `there` says whether a path is still in the tree that was tested.
- * @param {{ run: ReturnType<typeof joinLooks>, line: { id: number, reds: Map<string, object>, cut: Map<string, string>, missing: string[] }[], known: object, ownTests?: string[], before?: ReturnType<typeof readRun>, there?: (path: string) => boolean }} input
+ * `pr` is the number of the pull request.
+ * @param {{ run: ReturnType<typeof joinLooks>, pr?: string, line: { id: number, reds: Map<string, object>, cut: Map<string, string>, missing: string[] }[], known: object, ownTests?: string[], before?: ReturnType<typeof readRun>, there?: (path: string) => boolean }} input
  */
-export function judge({ run: { reds, once, cut, missing, ran, ended }, line, known, ownTests = [], before, there = () => true }) {
+export function judge({ run: { reds, once: both, cut, missing, ran, ended }, pr, line, known, ownTests = [], before, there = () => true }) {
+  const guard = (red, { at }) => known.guards?.find((row) => plain(row.title) === red.title && plain(row.at) === at);
+  const never = (red) => red.errors.some((error) => guard(red, error)?.never);
+  const once = both.filter((red) => !never(red));
+  const read = known.read?.filter((row) => !row.pr || String(row.pr) === pr) ?? [];
   const list = (jobs) => [...jobs].map(([name, why]) => `${name}: ${why}`);
-  const verdict = { own: [], unread: [...list(cut), ...missing], standing: 0, chance: [], once, byDesign: [], read: [], notRun: [], elsewhere: [], gone: [], titles: reds.size,
+  const verdict = { own: [], unread: [...list(cut), ...missing], standing: 0, chance: [], once, byDesign: [], read: [], notRun: [], elsewhere: [], gone: [], titles: reds.size + both.length - once.length,
     compared: line.map((run) => `run ${run.id}: ${run.reds.size} reds${run.cut.size ? `; without a whole result: ${list(run.cut).join(', ')}` : ''}`) };
   if (line.length < LINE_RUNS) verdict.unread.push(`the line has ${line.length} whole runs, not ${LINE_RUNS}`);
   for (const run of line) verdict.unread.push(...run.missing.map((entry) => `the line's run ${run.id}, ${entry}`));
@@ -350,14 +361,14 @@ export function judge({ run: { reds, once, cut, missing, ran, ended }, line, kno
     const [file, ...title] = twin.split(' > ');
     return didRun(file) && ![...reds.values()].some((red) => red.file === file && red.title.includes(plain(title.at(-1) ?? '')));
   };
-  for (const red of reds.values()) {
+  for (const red of [...reds.values(), ...both.filter(never)]) {
     if (matching(known.byDesign ?? [], red).some((row) => row.twin && twinGreen(row.twin))) { verdict.byDesign.push(red); continue; }
-    if (matching(known.read ?? [], red).length && !ownTests.includes(red.file)) { verdict.read.push(red); continue; }
-    const shown = red.errors.map((error) => ({ ...error, times: red.person ? 0 : timesShown(line, red.title, error) }));
-    const guarded = ({ at }) => known.guards?.some((row) => plain(row.title) === red.title && plain(row.at) === at);
+    if (matching(read, red).length && !ownTests.includes(red.file)) { verdict.read.push(red); continue; }
+    const shown = red.errors.map((error) => ({ ...error, times: red.person || /^AggregateError\b/.test(error.error) ? 0 : timesShown(line, red.title, error) }));
     // In every run of the line, or by chance: then not twice here, no failed suite, not in a test file that the change edits, and with a
     // failing line and an error that tell it apart.
-    const passes = (error) => error.times >= LINE_RUNS || (error.times > 0 && error.at && !red.twice && !red.suite && telling(error) && !timedOut(error) && !guarded(error) && !ownTests.includes(red.file));
+    const passes = (error) => !guard(red, error)?.never && (error.times >= LINE_RUNS
+      || (error.times > 0 && error.at && !red.twice && !red.suite && telling(error) && !timedOut(error) && !guard(red, error) && !ownTests.includes(red.file)));
     const open = shown.filter((error) => !passes(error));
     if (!open.length) {
       if (shown.every((error) => error.times >= LINE_RUNS)) verdict.standing += 1; else verdict.chance.push(red);
@@ -365,7 +376,7 @@ export function judge({ run: { reds, once, cut, missing, ran, ended }, line, kno
     }
     // Beside a known error the new one is what a person has to read, with what the line shows under the same title.
     const words = (errors) => [...new Set(errors)].join(' ; also: ').slice(0, 600);
-    verdict.own.push({ ...red, error: words(open.map(({ error, times }) => (times ? `${error} (in ${times} of the line's ${LINE_RUNS} runs)` : error))),
+    verdict.own.push({ ...red, error: words(open.map(({ times, ...error }) => [error.error, times && `(in ${times} of the line's ${LINE_RUNS} runs)`, guard(red, error)?.never && '(a line that a person reads each time)'].filter(Boolean).join(' '))),
       line: words(line.flatMap((run) => run.reds.get(red.title)?.errors ?? []).map(({ error }) => error)) });
   }
   for (const file of ownTests) if (!didRun(file)) (elsewhere(file) ? verdict.elsewhere : verdict.notRun).push(file);
@@ -514,7 +525,7 @@ async function main() {
   const commit = about.merge ?? about.head_sha;
   const before = every && line.length ? readRun({ jobs: await addLogs(repo, await listJobs(repo, line[0].id), true), ...options }) : undefined;
   const tree = before && new Set((await gh([`repos/${repo}/git/trees/${commit}?recursive=1`, '--jq', 'if .truncated then error("not the whole tree") else .tree[].path end'])).split('\n'));
-  const verdict = judge({ run: joinLooks(looks), line, known, ownTests, before, there: (path) => tree.has(path) });
+  const verdict = judge({ run: joinLooks(looks), pr: values.pr, line, known, ownTests, before, there: (path) => tree.has(path) });
   // The status names the commit of the line that the run stands on, so that a reader sees whether the line has moved since.
   const tip = values.base || (await gh([`repos/${repo}/compare/${branch}...${commit}?per_page=1`, '--jq', '.merge_base_commit.sha'], 1).catch(() => '')).trim() || 'unknown';
   const head = pull ? process.env.HEAD_SHA || pull.head : '';
