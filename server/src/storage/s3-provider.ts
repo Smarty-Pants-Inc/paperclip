@@ -9,7 +9,7 @@ import {
   ListMultipartUploadsCommand,
   AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
-import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
+import { assertSourceFileSize, filePartBytes, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
   sendThrottledRequestWithRetry, withBufferedUploadBody } from "./s3-multipart.js";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
@@ -249,6 +249,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
+  // A wrong PAPERCLIP_STORAGE_S3_FILE_PART_MIB stops the server here, not a save.
+  filePartBytes();
   const client = new S3Client({
     region,
     endpoint: config.endpoint,
