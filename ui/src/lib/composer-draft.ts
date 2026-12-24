@@ -638,6 +638,27 @@ export function saveDraftAttachments(draftKey: string, attachments: unknown, att
     /* Disabled/full browser storage must not break the composer. */
   }
 }
+
+const DRAFT_UPLOAD_FINISHED = "paperclip:draft-upload-finished";
+
+/** Fork: an upload can end after the person left the page it was started on. Its file still belongs to the draft they left:
+ * it is saved there, and a composer that shows this draft again by then takes it in. */
+export function addFinishedDraftUpload(draftKey: string, attachment: ComposerDraftAttachment) {
+  if (draftOwnerChangedSinceRead(draftKey)) return;
+  const saved = loadDraftAttachments(draftKey);
+  if (!saved.some(item => item.attachmentId === attachment.attachmentId)) saveDraftAttachments(draftKey, [...saved, attachment]);
+  window.dispatchEvent(new CustomEvent(DRAFT_UPLOAD_FINISHED, { detail: { draftKey, attachment } }));
+}
+
+export function onFinishedDraftUpload(draftKey: string, take: (attachment: ComposerDraftAttachment) => void) {
+  const listen = (event: Event) => {
+    const detail = (event as CustomEvent<{ draftKey: string; attachment: ComposerDraftAttachment }>).detail;
+    if (detail.draftKey === draftKey) take(detail.attachment);
+  };
+  window.addEventListener(DRAFT_UPLOAD_FINISHED, listen);
+  return () => window.removeEventListener(DRAFT_UPLOAD_FINISHED, listen);
+}
+
 export function loadStructuredDraft<T>(draftKey: string, fallback: T): T {
   try {
     const value = draftStorage(draftKey).getItem(draftKey);
