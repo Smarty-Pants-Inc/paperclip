@@ -187,7 +187,7 @@ describe("a takeover in the middle of a turn", () => {
     { size: "3,000 small pieces", tries: 3, plan: { bytes: 24, perItem: 300, parts: [{ pieces: 3_000, by: "message" }, { pieces: 600, by: "both" }] } },
     { size: "5 MB in 1,280 pieces", tries: 3, plan: { bytes: 4_096, perItem: 32, parts: [{ pieces: 1_280, by: "message" }, { pieces: 64, by: "both" }] } },
     // As a journal shows it that keeps no streamed piece: 1,500 events and 1.6 MB, under both of the queue's bounds.
-    { size: "750 pieces between 1,500 other events", tries: 1, plan: { bytes: 480, perItem: 1, parts: [{ pieces: 750, by: "message" }, { pieces: 40, by: "both" }] } },
+    { size: "750 pieces between 1,500 other events", tries: 3, plan: { bytes: 480, perItem: 1, parts: [{ pieces: 750, by: "message" }, { pieces: 40, by: "both" }] } },
   ] satisfies Array<{ size: string; tries: number; plan: Plan }>)("goes on after the Runner has kept $size", async ({ plan, tries }) => {
     const { opened, runnerState, whileItWorks, open, takeOver, leave } = await working(plan);
     const count = plan.parts[0]!.pieces, items = count / plan.perItem;
