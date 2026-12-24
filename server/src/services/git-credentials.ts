@@ -68,6 +68,8 @@ export type GitAuthInvocation = {
   env: Record<string, string>;
   source: GitCredential["source"];
   secretName: string | null;
+  /** Ends a login made for one clone alone. The caller runs it when that clone ends, also when it fails. */
+  release?: () => Promise<void>;
 };
 
 /**
@@ -102,7 +104,7 @@ export function gitHubRepositoryHint(value: string, allowOwner = false): string 
   return (allowOwner ? /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9_.-]+)?$/i : /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i).test(path) ? path.toLowerCase() : undefined;
 }
 
-function isSupportedGitHubRemoteUrl(remoteUrl: string): boolean {
+export function isSupportedGitHubRemoteUrl(remoteUrl: string): boolean {
   if (isGitHubHttpsRemoteUrl(remoteUrl)) return true;
   if (/^git@(?:www\.)?github\.com:[^\s]+$/i.test(remoteUrl)) return true;
   try {
@@ -404,6 +406,8 @@ export async function resolveManagedGitHubIdentitySelection(
     excludeGrantId?: string;
     explicitGrantId?: string;
     repository?: string;
+    /** Return every App in `serving` instead: those whose saved list names `repository`, never a person's grant. */
+    servingAppsOnly?: boolean;
   },
   // Separate from run context: only the gateway supplies this after matching an operator binding.
   gatewayIssueReadConnectionId?: string,
@@ -413,6 +417,8 @@ export async function resolveManagedGitHubIdentitySelection(
   grant?: typeof connectionGrants.$inferSelect;
   connection?: typeof toolConnections.$inferSelect;
   error?: string;
+  /** With `servingAppsOnly`: this run's own Apps first, then the shared ones, oldest first. */
+  serving?: { grant: typeof connectionGrants.$inferSelect; connection: typeof toolConnections.$inferSelect }[];
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
@@ -427,7 +433,11 @@ export async function resolveManagedGitHubIdentitySelection(
     const transportConfig = connection.transportConfig && typeof connection.transportConfig === "object"
       ? connection.transportConfig as Record<string, unknown>
       : {};
-    return config.sourceTemplateKey === "github" || transportConfig.sourceTemplateKey === "github";
+    if (config.sourceTemplateKey !== "github" && transportConfig.sourceTemplateKey !== "github") return false;
+    if (!context.servingAppsOnly) return true;
+    const saved = (config.methodConfig as Record<string, unknown> | undefined)?.repositories;
+    return isGitHubAppConnection(connection) && typeof saved === "string"
+      && saved.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === context.repository?.trim().toLowerCase());
   });
   if (githubConnections.length === 0) return { configured: false };
 
@@ -461,7 +471,8 @@ export async function resolveManagedGitHubIdentitySelection(
     context.explicitGrantId ? eq(connectionGrants.id, context.explicitGrantId) : undefined,
     or(eq(connectionGrants.kind, "agent"), eq(connectionGrants.kind, "user"), eq(connectionGrants.kind, "organization")),
   ));
-  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId));
+  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId)
+    && (!context.servingAppsOnly || grant.status === "active"));
   const disabledDedicated = installedGrants.some(grant => grant.kind === "agent" && grant.subjectAgentId === context.agentId && !connectionsById.has(grant.connectionId));
   const ownDedicated = context.agentId
     ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
@@ -503,6 +514,13 @@ export async function resolveManagedGitHubIdentitySelection(
   const shared = appSharedGrants.filter(grant => (!context.responsibleUserId || members.length > 0) &&
     (!audience.some(member => member.grantId === grant.id) || audience.some(member =>
       member.grantId === grant.id && member.subjectType === "user" && member.subjectId === context.responsibleUserId)));
+  // The caller tries each App in turn, so that neither their order nor one App's fault decides alone.
+  if (context.servingAppsOnly) {
+    const oldestFirst = shared.map(grant => ({ grant, connection: connectionsById.get(grant.connectionId)! })).sort((a, b) =>
+      a.connection.createdAt.getTime() - b.connection.createdAt.getTime() || a.connection.id.localeCompare(b.connection.id));
+    return { configured: true, serving: [
+      ...dedicated.map(grant => ({ grant, connection: connectionsById.get(grant.connectionId)! })), ...oldestFirst] };
+  }
   if (gatewayIssueReadConnectionId) {
     const eligible = shared.filter(grant => grant.status === "active");
     if (eligible.length === 1) {
