@@ -51,15 +51,16 @@ export function isContextCompactionRun(context: unknown): boolean {
 /**
  * Harnesses that can compact on request. Compaction needs the Paperclip
  * runner, which resumes the provider session: Codex through its app-server,
- * Claude through ACP. For Pi, advertise the managed Astra model only. The
- * attached process still has to prove that it can compact natively.
+ * Claude through ACP. For Pi, advertise the managed Astra and Claude models
+ * only. The attached process still has to prove that it can compact natively.
  */
 export function contextCompactionSupport(agent: AgentBinding): { supported: true } | { supported: false; reason: string } {
   const unsupported = { supported: false as const, reason: "This agent's harness can't compact on request." };
   if (agent.adapterType !== "paperclip_runner") return unsupported;
   const config = asRecord(agent.adapterConfig);
   const provider = typeof config.provider === "string" ? config.provider : "codex";
-  if (provider === "pi_rpc" && typeof config.model === "string" && /^(paperclip|openai)\/gpt-6\.3-astra$/.test(config.model)) {
+  if (provider === "pi_rpc" && typeof config.model === "string" &&
+      /^((paperclip|openai)\/gpt-6\.3-astra|(paperclip|anthropic)\/claude-[a-z0-9-]+)$/.test(config.model)) {
     return { supported: true };
   }
   if (provider === "codex") return { supported: true };

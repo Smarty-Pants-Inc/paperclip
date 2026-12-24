@@ -2429,7 +2429,7 @@ async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourc
       if (e.eventType === "context.compacted") {
         const p = e.payload;
         if (receipt || p.schema !== "paperclip.context.compacted.v1" || p.reason !== "manual" || p.sameSession !== true ||
-            typeof p.compactionId !== "string" || !/^cmp_[a-zA-Z0-9_-]{1,124}$/.test(p.compactionId) ||
+            typeof p.compactionId !== "string" || !/^(cmp|msg)_[a-zA-Z0-9_-]{1,124}$/.test(p.compactionId) ||
             typeof p.preTokens !== "number" || !Number.isSafeInteger(p.preTokens) || p.preTokens < 0 || p.postTokens !== null) ambiguous = true;
         receipt = e;
       }

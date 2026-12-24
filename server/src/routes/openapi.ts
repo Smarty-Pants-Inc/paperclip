@@ -7193,7 +7193,7 @@ registry.registerPath({
   path: "/api/issues/{id}/context/compact",
   tags: ["issues"],
   summary: "Ask the assignee agent to compact its context window",
-  description: "Users only. Queues a short run that resumes the assignee's runner session and asks it to compact (Codex, Claude, or managed Astra on Pi RPC). The response only confirms queuing. Unavailable while the agent is running on the task.",
+  description: "Users only. Queues a short run that resumes the assignee's runner session and asks it to compact (Codex, Claude, or a managed Astra or Claude model on Pi RPC). The response only confirms queuing. Unavailable while the agent is running on the task.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 202: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });

@@ -760,7 +760,10 @@ fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
         _ => return None,
     };
     let id = params.get("compactionId")?.as_str()?;
-    let suffix = id.strip_prefix("cmp_")?;
+    // Responses compaction items use cmp_; a managed Claude route uses Anthropic's msg_ id.
+    let suffix = id
+        .strip_prefix("cmp_")
+        .or_else(|| id.strip_prefix("msg_"))?;
     let before = params.get("preTokens")?.as_u64()?;
     if suffix.is_empty()
         || id.len() > 128
@@ -8379,19 +8382,33 @@ done
             ("trigger", json!("unknown")),
             ("summary", json!("not public")),
             ("preTokens", Value::Null),
+            ("compactionId", json!("msg_")),
+            ("compactionId", json!("resp_abc")),
         ] {
             let mut invalid = params.clone();
             invalid[key] = value;
             assert!(receive(&invalid).is_empty());
         }
-        let events = receive(&params);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "context.compacted");
-        assert_eq!(
-            events[0].payload,
-            json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
-                "compactionId":"cmp_abc", "sameSession":true, "preTokens":829905, "postTokens":null})
-        );
+        // A managed Claude route reports Anthropic's message id, manual or automatic.
+        for (id, reason) in [
+            ("cmp_abc", "context_window"),
+            ("msg_01Ab-c_9", "context_window"),
+            ("msg_01Ab-c_9", "manual"),
+        ] {
+            let mut event = params.clone();
+            event["compactionId"] = json!(id);
+            if reason == "manual" {
+                event.as_object_mut().unwrap().remove("trigger");
+            }
+            let events = receive(&event);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, "context.compacted");
+            assert_eq!(
+                events[0].payload,
+                json!({"schema":"paperclip.context.compacted.v1", "reason":reason,
+                    "compactionId":id, "sameSession":true, "preTokens":829905, "postTokens":null})
+            );
+        }
     }
 
     #[test]
