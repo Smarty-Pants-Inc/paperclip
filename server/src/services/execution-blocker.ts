@@ -656,17 +656,18 @@ export async function listExecutionBlockersForIssues(
   const result = new Map<string, ExecutionBlocker | null>(uniqueIds.map((id) => [id, null]));
   if (!uniqueIds.length) return result;
 
-  const loadCandidateRecoveryActions = (restoreOnly: boolean) => {
-    if (uniqueIds.length === 1) {
-      return candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
+  let anyActivePauseHold = false;
+  const loadCandidateRecoveryActions = async (restoreOnly: boolean): Promise<BlockerAction[]> => {
+    const rows = uniqueIds.length === 1
+      ? await candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
         companyId,
         issueId: uniqueIds[0]!,
+      })
+      : await candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
+        companyId,
+        issueIds: uniqueIds,
       });
-    }
-    return candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
-      companyId,
-      issueIds: uniqueIds,
-    });
+    return rows.map(({ anyActivePauseHold: active, ...action }) => { anyActivePauseHold = active; return action; });
   };
   const loadIssues = (ids: readonly string[]) => {
     const missing = ids.filter((id) => { const l = options?.lockedIssues?.get(id); return !(l && l.id === id && l.companyId === companyId); });
@@ -1017,7 +1018,7 @@ export async function listExecutionBlockersForIssues(
       : [],
     canRetryStoppedRunIds(db, companyId, [...retryableRunCandidatesMap.values()]),
     heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
-    issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds),
+    issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds, { anyActivePauseHold }),
   ]);
 
   const exportLeasesById = new Map(exportLeaseRows.map((lease) => [lease.id, lease]));

@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import {
   heartbeatRuns,
   heartbeatRunEvents,
@@ -6,7 +6,11 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { ObjectJournalConflictError } from "../object-byte-journal.js";
 import type { RunLogHandle, RunLogReadOptions, RunLogStore } from "../run-log-store.js";
+import { readArchivedRunLogExcerpts } from "../run-log-excerpts.js";
+import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { canonicalNativeRunLogRedactionForms, redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
 import { beginIdleTrackedWork } from "../task-admission.js";
@@ -23,6 +27,79 @@ interface Recovery {
   readers: number;
 }
 const recoveries = new WeakMap<Db, Map<string, Recovery>>();
+/** The store's own page size, when a read names none. */
+const DEFAULT_READ_BYTES = 256_000;
+/**
+ * Fork: a run page gives up on a request after 15 seconds. So a read waits less than that for its log to be completed. The work goes on
+ * without a reader, and the next read has its result.
+ */
+const COMPLETION_WAIT_MS = 8_000;
+const COMPLETION_MS = 2 * 60_000;
+const MAX_PAUSE_MS = 600_000;
+const REOPENED = "native_log_reopened";
+const DEFERRED = "native_log_repair_deferred";
+
+// A failed repair can cost a full prefix scan. Keep its pause with the run, not the reader or the process.
+// Only open logs need this lookup. A new reopening starts a fresh budget, even after an earlier failure.
+async function lastRepair(db: Db, companyId: string, runId: string) {
+  const [event] = await db.select({ seq: heartbeatRunEvents.seq, at: heartbeatRunEvents.createdAt, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), isNull(heartbeatRunEvents.sourceEventId),
+      inArray(heartbeatRunEvents.eventType, ["lifecycle", "run_log.repair_deferred"]),
+      sql`${heartbeatRunEvents.payload}->>'reason' in (${REOPENED}, ${DEFERRED})`,
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const deferred = event?.payload?.reason === DEFERRED;
+  const delay = event?.payload?.retryAfterMs;
+  const ms = deferred && typeof delay === "number" && Number.isSafeInteger(delay) ? Math.min(MAX_PAUSE_MS, Math.max(0, delay)) : 0;
+  return { seq: event?.seq, deferred, ms, paused: !!event && ms > 0 && event.at.getTime() + ms > Date.now() };
+}
+
+/**
+ * An old head can still have cursor zero after a successful comparison. The reopening event precedes
+ * that comparison, so it proves nothing on its own. Use it only with a verified, reclosed prefix at
+ * the same byte count and source row. A failed attempt leaves the size null, even across restarts.
+ * Undefined means no matching receipt; null is a matching seal that never had a digest.
+ */
+async function reopenedDigest(db: Db, companyId: string, agentId: string, runId: string, bytes: number, through: number) {
+  const [receipt] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRunEvents.runId, runId),
+    gt(heartbeatRunEvents.seq, through), isNull(heartbeatRunEvents.sourceEventId),
+    eq(heartbeatRunEvents.eventType, "lifecycle"), eq(heartbeatRunEvents.stream, "system"),
+    sql`${heartbeatRunEvents.payload}->>'reason' = ${REOPENED}`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const seal = receipt?.payload;
+  if (seal?.oldLogBytes !== bytes || seal.newestSourceSeq !== through) return undefined;
+  const digest = seal.oldLogSha256;
+  return digest === null || typeof digest === "string" ? digest : undefined;
+}
+
+type RepairState = Awaited<ReturnType<typeof lastRepair>>;
+class RecoverySuperseded extends Error {}
+
+function repairPauseMs(prior: RepairState, error: unknown, timedOut: boolean, prefixReadFailed: boolean) {
+  if (timedOut || (error instanceof Error && (error.name === "TimeoutError" ||
+    ["native_log_source_coverage_unproven", "native_run_log_source_integrity_error"].includes(error.message)))) return MAX_PAUSE_MS;
+  if (error instanceof ObjectJournalConflictError) return 60_000;
+  if (prefixReadFailed && !prior.deferred) return 0;
+  return Math.min(MAX_PAUSE_MS, Math.max(30_000, prior.ms * 2));
+}
+
+/** An ended native run whose log no controller writes any more. */
+const endedNativeRunLog = (companyId: string, agentId: string, runId: string, logRef: string) =>
+  and(
+    eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.agentId, agentId),
+    eq(heartbeatRuns.logStore, "s3_segments"),
+    eq(heartbeatRuns.logRef, logRef),
+    eq(heartbeatRuns.runtimeMode, "native"),
+    inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
+    sql`not exists (select 1 from ${nativeRunFinalizations} where ${and(
+      eq(nativeRunFinalizations.runId, runId),
+      eq(nativeRunFinalizations.companyId, companyId),
+      gt(nativeRunFinalizations.leaseExpiresAt, new Date()),
+    )})`,
+  );
 function awaitRecovery(recovery: Recovery, signal?: AbortSignal) {
   signal?.throwIfAborted();
   recovery.readers++;
@@ -52,6 +129,80 @@ function awaitRecovery(recovery: Recovery, signal?: AbortSignal) {
   });
 }
 
+/**
+ * Fork: a closed log can lack events of its run: one that was committed while the log closed or after it, or all since a failure of the
+ * export under an earlier release. So the read of a closed log's end compares its last event with the run's newest exportable row. If
+ * the log is behind, the run's row gives up the size, and says what the row of an open log says. The recovery then adds the missing
+ * events at the end. Returns the size in the row now: null for an open log.
+ */
+async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, logBytes: number, signal?: AbortSignal): Promise<number | null> {
+  const [companyId, agentId, runId, extra] = logRef.split("/");
+  if (!companyId || !agentId || !runId || extra !== undefined || !store.closedSourceCursor) return logBytes;
+  const lastLogged = await store.closedSourceCursor({ store: "s3_segments", logRef }, logBytes, signal);
+  // Missing, deleted, unsealed or at another size: none proves that the recorded seal is behind.
+  if (lastLogged === null) return logBytes;
+  const newestSource = (client: Db) => client.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+    .where(nativeRunLogSourceWhere(companyId, runId)).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const [newest] = await newestSource(db);
+  if (!newest || newest.seq <= lastLogged) return logBytes;
+  const [run] = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, logStore: heartbeatRuns.logStore,
+    logRef: heartbeatRuns.logRef, logBytes: heartbeatRuns.logBytes, logSha256: heartbeatRuns.logSha256, logExcerptRef: heartbeatRuns.logExcerptRef,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+  if (!run) return logBytes;
+  // Another read was first.
+  if (run.logBytes !== logBytes) return run.logBytes;
+  if (await reopenedDigest(db, companyId, agentId, runId, logBytes, newest.seq) === run.logSha256) return logBytes;
+  // The run's excerpts can be a reference into the closed log, which only its recorded size makes readable. The row gets the text.
+  const excerpts = await readArchivedRunLogExcerpts(run, { signal, store });
+  const reopened = await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    // Fence the same seal under the event allocator's lock. The append reserves the sequence and
+    // gives up the seal in ONE update. A losing reader or a failed insert leaves neither change.
+    const [locked] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      endedNativeRunLog(companyId, agentId, runId, logRef),
+      eq(heartbeatRuns.logBytes, logBytes),
+      sql`${heartbeatRuns.logSha256} is not distinct from ${run.logSha256}`,
+      sql`${heartbeatRuns.logExcerptRef} is not distinct from ${run.logExcerptRef === null ? null : JSON.stringify(run.logExcerptRef)}::jsonb`,
+      sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
+    )).for("no key update");
+    if (!locked) return false;
+    const [latest] = await newestSource(tx);
+    if (!latest || latest.seq <= lastLogged) return false;
+    // Another reader may have reopened and restored the very same seal before we took the lock.
+    if (await reopenedDigest(tx, companyId, agentId, runId, logBytes, latest.seq) === run.logSha256) return false;
+    await appendHeartbeatRunEvent(tx, {
+      companyId, agentId, runId, eventType: "lifecycle", stream: "system", level: "info",
+      message: "Reopened a short native run log",
+      payload: { reason: REOPENED, oldLogBytes: logBytes, oldLogSha256: run.logSha256,
+        lastLoggedSeq: lastLogged || null, newestSourceSeq: latest.seq },
+      runUpdate: { logBytes: null, logSha256: null, ...(excerpts ? { ...excerpts, logExcerptRef: null } : {}) },
+    });
+    return true;
+  });
+  return reopened ? null : recordedSize(db, companyId, runId, logBytes);
+}
+
+async function recordedSize(db: Db, companyId: string, runId: string, otherwise: number | null) {
+  const [run] = await db.select({ logBytes: heartbeatRuns.logBytes }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  return run ? run.logBytes : otherwise;
+}
+
+/** Fork: completes an open log for a reader, who waits for a part of the time only. Returns the size in the run's row after that. */
+async function completeForReader(db: Db, store: RunLogStore, logRef: string, signal?: AbortSignal) {
+  // Once the log is open, a disconnect can end the wait but must not strand the repair.
+  const completing = recoverSettledNativeRunLog(db, store, logRef, undefined, undefined, COMPLETION_MS).catch(() => {
+    logger.warn({ runId: logRef.split("/").at(-1) }, "Native run log repair is incomplete; serving the published prefix");
+  });
+  signal?.throwIfAborted();
+  const waited = AbortSignal.any([AbortSignal.timeout(COMPLETION_WAIT_MS), ...(signal ? [signal] : [])]);
+  await Promise.race([completing, new Promise<void>(resolve => { waited.addEventListener("abort", () => resolve(), { once: true }); })]);
+  signal?.throwIfAborted();
+  const [companyId, , runId] = logRef.split("/");
+  return recordedSize(db, companyId!, runId!, null);
+}
+
 export async function readRecoverableRunLog(
   db: Db,
   store: RunLogStore,
@@ -59,22 +210,24 @@ export async function readRecoverableRunLog(
   options?: RunLogReadOptions,
   known?: { runtimeMode?: string | null; status?: string; logBytes?: number | null },
 ) {
+  options?.signal?.throwIfAborted();
+  let size = known?.logBytes ?? null;
   if (
     handle.store === "s3_segments" &&
     known?.runtimeMode !== "legacy" &&
-    known?.status !== "running" &&
-    (known?.logBytes === undefined || known.logBytes === null)
-  )
-    await recoverSettledNativeRunLog(db, store, handle.logRef, undefined, options?.signal).catch(
-      () => {
+    known?.status !== "running"
+  ) {
+    // Missing events are at the end, so only a read that reaches the end of a closed log looks for them.
+    if (size !== null && process.env.PAPERCLIP_REPAIR_CLOSED_RUN_LOGS !== "false" &&
+        (options?.offset ?? 0) + (options?.limitBytes ?? DEFAULT_READ_BYTES) >= size)
+      size = await sizeAfterComparison(db, store, handle.logRef, size, options?.signal).catch(() => {
         options?.signal?.throwIfAborted();
-        logger.warn(
-          { runId: handle.logRef.split("/").at(-1) },
-          "Native run log repair is incomplete; serving the published prefix",
-        );
-      },
-    );
-  return store.read(handle, { priority: "interactive", ...options });
+        logger.warn({ runId: handle.logRef.split("/").at(-1) }, "Could not compare a closed run log with its events");
+        return size;
+      });
+    if (size === null) size = await completeForReader(db, store, handle.logRef, options?.signal);
+  }
+  return store.read(handle, { priority: "interactive", ...options, ...(size === null ? {} : { recordedBytes: size }) });
 }
 
 export async function recoverSettledNativeRunLog(
@@ -85,6 +238,7 @@ export async function recoverSettledNativeRunLog(
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   }),
   requestSignal?: AbortSignal,
+  lifetimeMs = 30_000,
 ) {
   requestSignal?.throwIfAborted();
   const binding = /^([a-f0-9-]+)\/([a-f0-9-]+)\/([a-f0-9-]+)$/.exec(logRef);
@@ -97,31 +251,20 @@ export async function recoverSettledNativeRunLog(
   const existing = pending.get(logRef);
   if (existing) return awaitRecovery(existing, requestSignal);
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(lifetimeMs)]);
   const finishWork = beginIdleTrackedWork();
   const runId = binding[3]!,
     companyId = binding[1]!;
-  const eligible = () =>
-    and(
-      eq(heartbeatRuns.id, runId),
-      eq(heartbeatRuns.companyId, companyId),
-      eq(heartbeatRuns.agentId, binding[2]!),
-      eq(heartbeatRuns.logStore, "s3_segments"),
-      eq(heartbeatRuns.logRef, logRef),
-      eq(heartbeatRuns.runtimeMode, "native"),
-      inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
-      isNull(heartbeatRuns.logBytes),
-      sql`not exists (select 1 from ${nativeRunFinalizations} where ${and(
-        eq(nativeRunFinalizations.runId, runId),
-        eq(nativeRunFinalizations.companyId, companyId),
-        gt(nativeRunFinalizations.leaseExpiresAt, new Date()),
-      )})`,
-    );
+  const eligible = () => and(endedNativeRunLog(companyId, binding[2]!, runId, logRef), isNull(heartbeatRuns.logBytes));
+  let previous: RepairState | undefined;
+  let prefixReadFailed = false;
   const recover = (async () => {
     signal.throwIfAborted();
     const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eligible());
     signal.throwIfAborted();
     if (!run) return;
+    previous = await lastRepair(db, companyId, runId);
+    if (previous.paused) return;
     const [redaction, identityRedactor, secrets] = await Promise.all([
       getRedactionOptions(),
       agentIdentityService(db).createExistingLogRedactor(companyId, binding[2]!),
@@ -143,7 +286,7 @@ export async function recoverSettledNativeRunLog(
           .select({ id: heartbeatRuns.id })
           .from(heartbeatRuns)
           .where(eligible());
-        if (!current) throw new Error("native_run_log_recovery_authority_lost");
+        if (!current) throw new RecoverySuperseded("native_run_log_recovery_authority_lost");
       },
     });
     let sequence = handle.initialSequence ?? 0;
@@ -152,7 +295,12 @@ export async function recoverSettledNativeRunLog(
     let failure: unknown;
     try {
       lastSourceCursor = await nativeRunLogPrefixCursor({
-        db, companyId, runId, store, handle, signal,
+        db, companyId, runId, handle, signal,
+        store: {
+          // A transient failure reading the prefix gets one immediate retry. A refused write never does.
+          read: (target, options) => store.read(target, options).catch(error => { prefixReadFailed = true; throw error; }),
+          recordVerifiedSourcePrefix: store.recordVerifiedSourcePrefix?.bind(store),
+        },
         redactChunks: (chunk) => canonicalNativeRunLogRedactionForms(chunk, {
           redactIdentity: identityRedactor.redact, currentUser: redaction,
         }),
@@ -193,14 +341,22 @@ export async function recoverSettledNativeRunLog(
       failure ??= error;
     } finally {
       const summary = await store.finalize(handle, { computeDigest: false });
-      if (summary.bytes === null) failure ??= new Error("native_run_log_recovery_incomplete");
+      if (summary.bytes === null) {
+        prefixReadFailed = false; // A failed close is a write failure too.
+        failure ??= new Error("native_run_log_recovery_incomplete");
+      }
       if (!failure && summary.bytes !== null) {
+        // The journal only appends. Restore the old digest only if verification added no bytes,
+        // including when a different reader finished an earlier failed attempt.
+        const oldDigest = summary.bytes === handle.initialBytes && lastSourceCursor > 0
+          ? await reopenedDigest(db, companyId, binding[2]!, runId, summary.bytes, lastSourceCursor)
+          : undefined;
         signal.throwIfAborted();
         const updated = await db
           .update(heartbeatRuns)
           .set({
             logBytes: summary.bytes,
-            logSha256: summary.sha256,
+            logSha256: oldDigest ?? summary.sha256,
             lastOutputSeq: sequence,
             lastOutputBytes: summary.bytes,
           })
@@ -214,7 +370,7 @@ export async function recoverSettledNativeRunLog(
             ),
           )
           .returning({ id: heartbeatRuns.id });
-        if (!updated.length) throw new Error("native_run_log_recovery_source_changed");
+        if (!updated.length) throw new RecoverySuperseded("native_run_log_recovery_source_changed");
       }
     }
     if (failure) throw failure;
@@ -222,7 +378,26 @@ export async function recoverSettledNativeRunLog(
   const recovery: Recovery = {
     controller,
     readers: 0,
-    work: recover.finally(() => {
+    work: recover.catch(async (error: unknown) => {
+      // Charge once per attempt, not once per waiting reader. Never delay the winner or a newly closed log.
+      const prior = previous;
+      if (prior && !controller.signal.aborted && !(error instanceof RecoverySuperseded)) {
+        const retryAfterMs = repairPauseMs(prior, error, signal.aborted, prefixReadFailed);
+        await db.transaction(async transaction => {
+          const tx = transaction as unknown as Db;
+          const [open] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eligible()).for("no key update");
+          if (!open || (await lastRepair(tx, companyId, runId)).seq !== prior.seq) return;
+          await appendHeartbeatRunEvent(tx, {
+            companyId, agentId: binding[2]!, runId, eventType: "run_log.repair_deferred", stream: "system", level: "warn",
+            message: "Native run log repair is incomplete", payload: { reason: DEFERRED, retryAfterMs },
+          });
+        }).catch(() => {
+          // Failure to save the pause must not replace the original coverage or storage error.
+          logger.warn({ runId }, "Could not record the native run log repair pause");
+        });
+      }
+      throw error;
+    }).finally(() => {
       pending.delete(logRef);
       finishWork();
     }),

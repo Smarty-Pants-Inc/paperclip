@@ -40,6 +40,21 @@ const extraExecutionScalarColumns = {
   scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
 } as const;
 
+/**
+ * The newest retry that took over from an ended run, read with the run's own row through
+ * heartbeat_runs_company_retry_of_idx. A cancelled or interrupted retry is no successor: it may
+ * never have started, and it offers no Retry itself, so naming it would leave the failed run
+ * without one. Drizzle drops table names in single-table selects, so the outer row is named here.
+ */
+export const automaticSuccessorRunId = sql<string | null>`case
+  when "heartbeat_runs"."status" in ('failed', 'timed_out', 'cancelled', 'interrupted', 'scheduled_retry') then (
+    select (array_agg(retry.id order by retry.created_at desc, retry.id desc))[1]
+    from "heartbeat_runs" retry
+    where retry.company_id = "heartbeat_runs"."company_id"
+      and retry.retry_of_run_id = "heartbeat_runs"."id"
+      and retry.status not in ('cancelled', 'interrupted')
+  ) end`;
+
 type SharedScalarKey = keyof typeof sharedLiveRunExecutionScalarColumns;
 type ExtraScalarKey = keyof typeof extraExecutionScalarColumns;
 type PrefixedExtraScalarColumns = {
@@ -49,6 +64,7 @@ type PrefixedExtraScalarColumns = {
 export const executionRunColumns = {
   ...sharedLiveRunExecutionScalarColumns,
   ...extraExecutionScalarColumns,
+  automaticSuccessorRunId,
   contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
     'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
     'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
@@ -62,18 +78,22 @@ export const executionRunColumns = {
 
 export type ExecutionProjectionRunInput = Pick<
   typeof heartbeatRuns.$inferSelect,
-  keyof typeof executionRunColumns
->;
+  Exclude<keyof typeof executionRunColumns, "automaticSuccessorRunId">
+> & { automaticSuccessorRunId?: string | null };
 
 const extraScalarKeys = Object.keys(extraExecutionScalarColumns) as ExtraScalarKey[];
 
 /** Prefixed extra scalar columns derived directly from `extraExecutionScalarColumns`. */
-export const executionProjectionExtraScalarColumns = Object.fromEntries(
-  extraScalarKeys.map((key) => [`_${key}`, extraExecutionScalarColumns[key]]),
-) as PrefixedExtraScalarColumns;
+export const executionProjectionExtraScalarColumns = {
+  ...(Object.fromEntries(
+    extraScalarKeys.map((key) => [`_${key}`, extraExecutionScalarColumns[key]]),
+  ) as PrefixedExtraScalarColumns),
+  _automaticSuccessorRunId: automaticSuccessorRunId.as("_automaticSuccessorRunId"),
+};
 
 const internalProjectionKeys = new Set<string>([
   ...extraScalarKeys.map((key) => `_${key}`),
+  "_automaticSuccessorRunId",
   "_ctx",
   "_usage",
   "_result",
@@ -86,6 +106,7 @@ type PrefixedExtraScalarValues = {
 export type PreloadedLiveRunProjectionRow = Pick<typeof heartbeatRuns.$inferSelect, SharedScalarKey>
   & PrefixedExtraScalarValues
   & {
+    _automaticSuccessorRunId?: string | null;
     _ctx: Record<string, unknown> | null;
     _result: Record<string, unknown> | null;
   };
@@ -93,12 +114,12 @@ export type PreloadedLiveRunProjectionRow = Pick<typeof heartbeatRuns.$inferSele
 /** Removes internal `_`-prefixed single-pass projection columns before emitting a public run row. */
 export function stripLiveRunProjectionInternals<T extends Record<string, unknown>>(
   row: T,
-): Omit<T, keyof PrefixedExtraScalarColumns | "_ctx" | "_usage" | "_result"> {
+): Omit<T, keyof PrefixedExtraScalarColumns | "_automaticSuccessorRunId" | "_ctx" | "_usage" | "_result"> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
     if (!internalProjectionKeys.has(key)) out[key] = value;
   }
-  return out as Omit<T, keyof PrefixedExtraScalarColumns | "_ctx" | "_usage" | "_result">;
+  return out as Omit<T, keyof PrefixedExtraScalarColumns | "_automaticSuccessorRunId" | "_ctx" | "_usage" | "_result">;
 }
 
 /**
@@ -231,6 +252,7 @@ export function buildPreloadedExecutionProjectionRun(
   }
   return {
     ...(scalars as Pick<typeof heartbeatRuns.$inferSelect, SharedScalarKey | ExtraScalarKey>),
+    automaticSuccessorRunId: row._automaticSuccessorRunId ?? null,
     contextSnapshot: {
       issueId: ctx.issueId ?? null,
       wakeReason: ctx.wakeReason ?? null,

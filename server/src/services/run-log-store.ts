@@ -36,6 +36,8 @@ export interface RunLogReadOptions {
   signal?: AbortSignal;
   priority?: ObjectJournalIOPriority;
   requireSealedBytes?: number;
+  /** Fork: the closed log's size in the run's row. A cached head that ends before it is an old one, and is read again. */
+  recordedBytes?: number;
 }
 
 export interface RunLogReadResult {
@@ -108,11 +110,18 @@ export interface RunLogStore {
     event: Parameters<RunLogStore["append"]>[1],
   ): Promise<{ committed: Promise<number> }>;
   flush?(handle: RunLogHandle): Promise<void>;
+  /**
+   * Fork: the row number of the last native event in a log that is closed at exactly this size, 0 if the log does not say. Null: the
+   * log is not closed at this size.
+   */
+  closedSourceCursor?(handle: RunLogHandle, bytes: number, signal?: AbortSignal): Promise<number | null>;
   /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
   recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
   finalize(handle: RunLogHandle, options?: {
     computeDigest?: boolean;
     excerpts?: { stdoutExcerpt: string; stderrExcerpt: string };
+    /** Fork: publish what was admitted and give the writer up, but do not close the log: it lacks events. The summary is unknown. */
+    leaveOpen?: boolean;
   }): Promise<RunLogFinalizeSummary>;
   read(handle: RunLogHandle, opts?: RunLogReadOptions): Promise<RunLogReadResult>;
   remove?(handle: RunLogHandle, signal?: AbortSignal): Promise<void>;
@@ -703,6 +712,10 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
     },
     flush: async handle => { await writable(handle).flush?.(handle); },
+    closedSourceCursor: async (handle, bytes, signal) => {
+      if (handle.store !== "s3_segments" || !external?.closedSourceCursor) throw new Error("Object run log storage is not configured");
+      return external.closedSourceCursor(handle, bytes, signal);
+    },
     finalize: (handle, options) => writable(handle).finalize(handle, options),
     read: (handle, opts) => {
       if (handle.store === "s3_segments" || handle.store === "s3_archive") {

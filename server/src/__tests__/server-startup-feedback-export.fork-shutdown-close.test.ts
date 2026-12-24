@@ -25,7 +25,13 @@ const managedEnvironmentMocks = vi.hoisted(() => {
 const cloudMigrationMocks = vi.hoisted(() => ({ migrate: vi.fn(async () => null), qualify: vi.fn(async () => null) }));
 vi.mock("../services/cloud-configuration-migration.js", () => ({ migrateCloudConfiguration: cloudMigrationMocks.migrate }));
 vi.mock("../services/cloud-configuration-qualification.js", () => ({ qualifyCloudConfigurationForCurrentImage: cloudMigrationMocks.qualify }));
-vi.mock("../telemetry.js", () => ({ initTelemetry: cloudRuntimeStartupMocks.telemetry, getTelemetryClient: vi.fn(() => null) }));
+vi.mock("../telemetry.js", () => ({
+  initTelemetry: cloudRuntimeStartupMocks.telemetry,
+  getTelemetryClient: vi.fn(() => null),
+  createPluginWorkerTelemetrySink: vi.fn(() => vi.fn(() => "refused" as const)),
+  setServerTelemetryPluginSink: vi.fn(),
+  shutdownTelemetry: vi.fn(async () => {}),
+}));
 // Keep this shutdown fixture on a single controller with no deployment channels.
 const volumeFreeMocks = vi.hoisted(() => ({
   config: vi.fn((): string | null => null),
@@ -441,6 +447,7 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  companySkillService: () => ({ listLocalSkillSources: async () => [], refreshLocalSkills: vi.fn() }),
   tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
   recordExistingCredentialDestinations: vi.fn(async () => ({
     recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},

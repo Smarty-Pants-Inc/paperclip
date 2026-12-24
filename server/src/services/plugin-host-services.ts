@@ -1479,7 +1479,9 @@ export function buildHostServices(
   };
 
   const redactInvite = (invite: typeof invites.$inferSelect) => {
-    const { tokenHash: _tokenHash, defaultsPayload, ...safeInvite } = invite;
+    // Fork: which agent an invite names for its person, and who named it, are not given to a plugin.
+    const { tokenHash: _tokenHash, defaultsPayload, primaryAgentId: _primaryAgentId,
+      primaryAgentNamedByUserId: _primaryAgentNamedByUserId, ...safeInvite } = invite;
     return {
       ...safeInvite,
       allowedJoinTypes: safeInvite.allowedJoinTypes as InviteJoinType,
