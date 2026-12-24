@@ -1676,6 +1676,13 @@ export function environmentService(db: Db) {
         }
         await lockAllocation(tx);
       };
+      // A sandbox that this lease leaves behind is marked before the lease becomes visible, also when the lease resumes another one.
+      const markReplaced = async <T extends { id: string }>(tx: DbTransaction, lease: T | undefined): Promise<T | null> => {
+        if (lease && input.markReplacedSandbox && !await input.markReplacedSandbox(tx as unknown as Db, lease.id)) {
+          throw conflict("Reusable sandbox lease ownership changed during replacement.");
+        }
+        return lease ?? null;
+      };
       const row = await withLeaseAllocation(db, values, lockAllocation =>
         input.replacesReusableLeaseId || input.reusesReusableLeaseId
           ? db.transaction(async (tx) => {
@@ -1734,7 +1741,7 @@ export function environmentService(db: Db) {
                   } }).where(eq(environmentLeases.id, retired[0]!.id)),
                   tx.insert(environmentLeases).values(values).returning(),
                 ]);
-                return insertedRows[0] ?? null;
+                return markReplaced(tx, insertedRows[0]);
               }
               if (input.reusesReusableLeaseId) {
                 const [previous] = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -1788,7 +1795,7 @@ export function environmentService(db: Db) {
                     "Reusable sandbox lease ownership changed during reacquisition.",
                   );
                 }
-                return reacquired;
+                return markReplaced(tx, reacquired);
               }
               return tx
                 .insert(environmentLeases)
@@ -1799,10 +1806,7 @@ export function environmentService(db: Db) {
           : db.transaction(async tx => {
               await prepareLeaseWrite(tx, lockAllocation);
               const [inserted] = await tx.insert(environmentLeases).values(values).returning();
-              if (inserted && input.markReplacedSandbox && !await input.markReplacedSandbox(tx as unknown as Db, inserted.id)) {
-                throw conflict("Reusable sandbox lease ownership changed during replacement.");
-              }
-              return inserted ?? null;
+              return markReplaced(tx, inserted);
             }));
       if (!row) {
         throw new Error("Failed to acquire environment lease");

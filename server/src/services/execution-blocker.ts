@@ -84,6 +84,25 @@ function uncleanedEnvironmentLeaseCondition() {
  * Batched cleanup-pending check for predecessor runs in one company. Preserves the
  * `hasPendingRunCleanup` predicate in one fixed-arity SQL pass without `SELECT *`.
  */
+/** A native run whose turn or workspace is still being finished, on the run row that the query reads. */
+function nativeTurnPendingSql(companyId: string, except: SQL = sql``): SQL {
+  return sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
+      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
+          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))
+        ${except})
+    OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL)`;
+}
+
+/** The run's turn has ended and nobody is finishing it. Its result need not be committed. */
+export async function nativeTurnEnded(db: Pick<Db, "execute">, companyId: string, runId: string): Promise<boolean> {
+  const rows = await db.execute<{ ended: boolean }>(sql`SELECT (NOT ${nativeTurnPendingSql(companyId)}
+      AND EXISTS (SELECT 1 FROM ${nativeRunFinalizations} WHERE ${nativeRunFinalizations.companyId} = ${companyId}
+        AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})) AS ended
+    FROM ${heartbeatRuns} WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.id} = ${runId}`);
+  return rows[0]?.ended === true;
+}
+
 export async function pendingRunCleanupRunIds(
   db: Db, companyId: string, runIds: readonly string[],
   options?: { ignoreHeldReusableLease?: boolean },
@@ -106,12 +125,8 @@ export async function pendingRunCleanupRunIds(
       AND COALESCE(${environmentLeases.cleanupStatus}, 'success') = 'success'
       AND COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false'))`
     : uncleanedEnvironmentLeaseCondition();
-  const directPendingSql = sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
-      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
-          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))
-        ${options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``})
-    OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL)`;
+  const directPendingSql = nativeTurnPendingSql(companyId,
+    options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``);
   const manualHoldWhereSql = sql`${heartbeatRuns.runtimeMode} = 'native'
     AND ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
     AND ${nativeRunFinalizations.issueId} = ${heartbeatRuns.nativeIssueId} AND ${nativeRunFinalizations.phase} = 'terminal_failure'
