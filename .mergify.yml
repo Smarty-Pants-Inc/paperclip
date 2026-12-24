@@ -40,10 +40,13 @@ queue_rules:
           - '-files ~= ^\.github/workflows/fork-migration-snapshots\.yml$'
           - '-files ~= ^scripts/ci/fork-test-layout\.mjs$'
       # A change to the full run or to its count is judged by that same run, and a check that was only made weaker shows in
-      # no log. So on every rule it needs a second reader beside Paperclip Review, also on the early path below.
+      # no log. So on every rule it needs a second reader beside Paperclip Review, also on the early path below. The second
+      # line holds the programs that the full run starts by name, itself or through package.json; a new one belongs there too.
       - &second_reader_for_the_count
         or:
-          - '-files ~= ^(\.github/(workflows/(fix-line-ci|count-start|count-sign)\.yml$|actions/)|scripts/ci/)'
+          - and:
+              - '-files ~= ^(\.github/(workflows/(fix-line-ci|count-start|count-sign)\.yml$|actions/)|scripts/(ci|ci-profile)/)'
+              - '-files ~= ^(\.github/scripts/(check-lockfile-release-age|check-pr-migration-order|check-refresh-report-proof|lockfile-trust)|tests/runner-e2e/(run-unit|source-sdk-public-inputs)|scripts/(check-(docker-deps-stage|module-boundaries|no-git-push|node-version-policy|query-error-rendering|release-package-bootstrap|test-budget)|ci-typecheck-lane|e2e-shard|ensure-(plugin-build-deps|workspace-package-links)|release-package-map|run-(typecheck-build-gaps|vitest-stable)|runner-(debug|release)-crate-cache|test-sandbox-providers|typecheck-test-(programs|projects)))\.mjs$|^scripts/(release|server-boot-smoke)\.sh$'
           # From January 5 the second review bot reads in place of `review`: only this line changes then.
           - check-success = review
       - label = revert
