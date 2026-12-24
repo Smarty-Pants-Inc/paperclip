@@ -47,14 +47,11 @@ function coordinatorCardAsk(item: AttentionItem, taskTitle: string | null): stri
   return null;
 }
 
-/** Fork: a blocked task that waits for a person, who gets told what to do. The server's key tells it from a stalled chain of tasks, whose line is a general one. */
-export const blockedTaskWaitsForPerson = (item: AttentionItem) => item.dedupKey?.startsWith("blocked-owner:") === true;
-
 /** The context under a card's heading: what happened and what you can do about it. */
 export function coordinatorCardDetail(item: AttentionItem, detailLine: string | null): string | null {
   if (item.sourceKind === "blocker_attention" && item.detail?.kind === "blocker" && !item.detail.blockingIssue) {
-    // Fork: the card's panel says what the person has to do.
-    if (blockedTaskWaitsForPerson(item)) return null;
+    // Fork: a task that waits for a person says what that person has to do. The server's key tells it from a stalled chain, whose own line is a general one.
+    if (item.dedupKey?.startsWith("blocked-owner:")) return item.whyNow;
     const count = item.detail.blockedTaskCount ?? 0;
     const holding = count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}, and no` : "No";
     return `${holding} one is working on it. Unblock it, reassign it, or nudge its owner.`;
