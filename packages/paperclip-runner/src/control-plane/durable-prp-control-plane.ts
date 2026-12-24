@@ -1230,16 +1230,55 @@ function parseCheckpointHeader(contents: string): Record<string, unknown> & {
     state: { ...header.state, identity: header.state.identity } };
 }
 
+type ParsedCheckpointHeader = ReturnType<typeof parseCheckpointHeader>;
+
+// Fork: full decode and both bounded readers must agree on where the command lives.
+function hasSplitCompletedCommand(header: ParsedCheckpointHeader): boolean {
+  if (header.hasCompletedWarmTransitionCommandPart === undefined) return false;
+  const completed = header.state.completedWarmTransition;
+  if (header.hasCompletedWarmTransitionCommandPart !== true || header.schema !== "paperclip.runner.controller-checkpoint.v2"
+    || !isRecord(completed) || !isRecord(completed.receipt) || Object.hasOwn(completed, "command")) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  return true;
+}
+
+// Fork: the receipt binds the two identities and the command ID in the header. It names the runner of the
+// transition; a header saved after a runner upgrade names the new one, and its identity is still readable.
+// Only full decode can check the payload, template and result against the separate command.
+function validSplitReceipt(receipt: DurableWarmRunTransition): boolean {
+  const { transitionId, ...body } = receipt;
+  return body.schema === "paperclip.runner.warm-transition.v1"
+    && typeof body.runnerVersion === "string" && stableIdPattern.test(body.runnerVersion)
+    && typeof body.runnerDigest === "string" && runnerDigestPattern.test(body.runnerDigest) && isRecord(body.connection)
+    && typeof body.leaseId === "string" && stableIdPattern.test(body.leaseId)
+    && Number.isSafeInteger(body.leaseExpiresAtUnixMs) && body.leaseExpiresAtUnixMs > 0
+    && Number.isSafeInteger(body.leaseRevocationEpoch) && body.leaseRevocationEpoch >= 0
+    && Number.isSafeInteger(body.oldAckedSourceSeq) && body.oldAckedSourceSeq >= 0
+    && Number.isSafeInteger(body.controllerSeq) && body.controllerSeq > 0
+    && typeof body.commandFingerprint === "string" && /^[0-9a-f]{64}$/.test(body.commandFingerprint)
+    && typeof body.resultDigest === "string" && /^[0-9a-f]{64}$/.test(body.resultDigest)
+    && transitionId === canonicalDigest(body);
+}
+
+function inspectRecoveryHeader(contents: string) {
+  const header = parseCheckpointHeader(contents);
+  const state = header.state as unknown as StoredCoreState;
+  const split = hasSplitCompletedCommand(header);
+  if (split && canonicalJson(state.completedWarmTransition!.receipt.newIdentity) !== canonicalJson(state.identity)) return null;
+  if (header.schema !== "paperclip.runner.controller-checkpoint.v2"
+    || state.checkpointEventPolicy !== "control-v1"
+    || ![coreStateSchema, legacyCoreStateSchema, transitionCoreStateSchema, stagedCoreStateSchema].includes(String(state.schema))
+    || !validStagedRunAttachment(state, header)) return null;
+  return { header, state, split };
+}
+
 /** Bounded header evidence for rollout policy, not permission to restore or attach.
  * Full restoration still validates every record through decodeDurablePrpCheckpoint. */
 export function inspectDurablePrpCheckpointHeader(contents: string): DurableRecoveryIdentity | null {
   try {
-    const header = parseCheckpointHeader(contents);
-    if (header.schema !== "paperclip.runner.controller-checkpoint.v2"
-      || header.state.checkpointEventPolicy !== "control-v1"
-      || ![coreStateSchema, legacyCoreStateSchema, transitionCoreStateSchema, stagedCoreStateSchema].includes(String(header.state.schema))
-      || (header.state.schema === stagedCoreStateSchema && !validStagedRunAttachment(header.state as unknown as StoredCoreState, true))) return null;
-    return { ...header.state.identity };
+    const inspected = inspectRecoveryHeader(contents);
+    return inspected ? { ...inspected.state.identity } : null;
   } catch { return null; }
 }
 
@@ -1252,14 +1291,16 @@ export function inspectStagedRunAttachmentHeader(contents: string): {
 } | null {
   try {
     if (Buffer.byteLength(contents) > maxStateBytes) return null;
-    const header = parseCheckpointHeader(contents), state = header.state as unknown as StoredCoreState;
-    if (header.schema !== "paperclip.runner.controller-checkpoint.v2"
-      || state.checkpointEventPolicy !== "control-v1" || !validStagedRunAttachment(state, true)
-      || !state.stagedRunAttachment) return null;
+    const inspected = inspectRecoveryHeader(contents);
+    if (!inspected) return null;
+    const { header, state, split } = inspected;
+    if (!state.stagedRunAttachment) return null;
     const transition = state.warmTransition;
-    const completed = stagedTargetActivated(state) ? state.completedWarmTransition : undefined;
+    // Fork: only the validated target (not a new source retaining an earlier receipt) is complete.
+    const completed = !transition && state.identity.runId === state.stagedRunAttachment.targetIdentity.runId
+      ? state.completedWarmTransition : undefined;
     const bound = transition ?? completed;
-    if (bound) {
+    if (bound && (transition || !split)) {
       const receipt = bound.receipt;
       const result = transition?.phase === "awaiting_result" ? transition.expectedResult : bound.command.result;
       const expected = warmTransitionReceipt(receipt.oldIdentity, bound.command, result!, receipt.oldAckedSourceSeq,
@@ -1267,6 +1308,9 @@ export function inspectStagedRunAttachmentHeader(contents: string): {
         header.runnerVersion, header.runnerDigest);
       if (canonicalJson(expected) !== canonicalJson(receipt)) return null;
     }
+    // Fork: as in the inline form, a receipt of another runner is no staged evidence.
+    if (completed && split && (completed.receipt.runnerVersion !== header.runnerVersion
+      || completed.receipt.runnerDigest !== header.runnerDigest)) return null;
     return { attachment: structuredClone(state.stagedRunAttachment), protocolIdentity: structuredClone(state.identity),
       phase: transition?.phase ?? (completed ? "completed" : state.stagedRunAttachment.commandId ? "attachment_queued" : "source_bootstrap"),
       receipt: bound ? structuredClone(bound.receipt) : null,
@@ -1300,12 +1344,23 @@ function checkpointState(records: ReadonlyMap<string, string>) {
   if (hasAttachTemplatePart && (!v2 || header.state.runAttachTemplate !== undefined)) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  const hasCompletedWarmTransitionCommandPart = hasSplitCompletedCommand(header);
   const hasStagedTemplatePart = isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null;
   const cursor = v2 ? read("cursor") : header.state;
+  // Fork: the split completed-warm-transition command part is one more record in the size rule.
   if (!isRecord(cursor) || (v2 && (cursor.commandCount !== commandKeys.length || cursor.eventCount !== eventKeys.length
-    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
+    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)
+      + (hasCompletedWarmTransitionCommandPart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
   const state = { ...header.state, ackedSourceSeq: cursor.ackedSourceSeq, replayDeliveries: cursor.replayDeliveries,
     commands: commandKeys.map(read), committedEvents: eventKeys.map(read) } as unknown as StoredCoreState;
+  // Fork: restore the split completed-warm-transition command from its own checkpoint record.
+  if (hasCompletedWarmTransitionCommandPart) {
+    const completed = header.state.completedWarmTransition as { receipt: Record<string, unknown> };
+    const command = read("completed-warm-transition-command");
+    if (!isRecord(command)) throw new Error("native_runner_checkpoint_invalid");
+    state.completedWarmTransition = { receipt: completed.receipt as unknown as DurableWarmRunTransition,
+      command: command as unknown as DurableRecoveryCoreCommand };
+  }
   if (hasAttachTemplatePart) {
     const template = read("run-attach-template");
     if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
@@ -2009,17 +2064,22 @@ function stagedAttachmentTemplate(state: StoredCoreState): Record<string, unknow
   return template;
 }
 
+function stagedReceiptMatches(staged: Omit<StagedRunAttachment, "runAttachTemplate">, receipt: DurableWarmRunTransition): boolean {
+  return staged.commandId !== null && receipt.commandId === staged.commandId
+    && canonicalJson(receipt.oldIdentity) === canonicalJson(staged.sourceIdentity)
+    && canonicalJson(receipt.newIdentity) === canonicalJson(staged.targetIdentity);
+}
+
 function stagedTargetActivated(state: StoredCoreState): boolean {
   const staged = state.stagedRunAttachment, completed = state.completedWarmTransition;
   return !!staged && !state.warmTransition && !!completed
     && canonicalJson(state.identity) === canonicalJson(staged.targetIdentity)
-    && completed.receipt.commandId === staged.commandId
-    && canonicalJson(completed.receipt.oldIdentity) === canonicalJson(staged.sourceIdentity)
-    && canonicalJson(completed.receipt.newIdentity) === canonicalJson(staged.targetIdentity)
+    && stagedReceiptMatches(staged, completed.receipt)
     && stagedCommandMatches(staged, completed.command);
 }
 
-function validStagedRunAttachment(state: StoredCoreState, headerOnly = false): boolean {
+function validStagedRunAttachment(state: StoredCoreState, header?: ParsedCheckpointHeader): boolean {
+  const headerOnly = header !== undefined;
   const staged = state.stagedRunAttachment;
   if (staged === undefined) return state.schema !== stagedCoreStateSchema;
   if (!(state.schema === stagedCoreStateSchema && isRecord(staged)
@@ -2042,6 +2102,11 @@ function validStagedRunAttachment(state: StoredCoreState, headerOnly = false): b
       && canonicalJson(transition.receipt.oldIdentity) === canonicalJson(staged.sourceIdentity)
       && canonicalJson(transition.receipt.newIdentity) === canonicalJson(staged.targetIdentity)
       && (sourceCurrent ? transition.phase !== "activated" : transition.phase === "activated");
+  }
+  // Fork: this bounded path is unavailable to full restore and live activation.
+  if (!sourceCurrent && header?.hasCompletedWarmTransitionCommandPart === true) {
+    const receipt = state.completedWarmTransition?.receipt;
+    return !!receipt && stagedReceiptMatches(staged, receipt) && validSplitReceipt(receipt);
   }
   if (!sourceCurrent) return stagedTargetActivated(state);
   if (staged.commandId === null) return true;
