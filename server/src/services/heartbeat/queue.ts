@@ -195,6 +195,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { returnedMessageKeepsConversation } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -7718,6 +7719,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
                 sourceRunId: personRetryQuestionSource.sourceRunId }))
             delete enrichedContextSnapshot.forceFreshSession;
+
+          // Fork: nor does a message begin anew that came back after a start that left the conversation as it was. Asked again under the lock,
+          // and only for the person that start acted for. Else it begins anew (crash-start-returned.fork.ts).
+          const keptAfter = opts.contextSnapshot?.crashStartKept;
+          delete enrichedContextSnapshot.crashStartKept;
+          if (typeof keptAfter === "string" && !opts.taskRetryRequestId) {
+            if (opts.queuedCommentRequestId && enrichedContextSnapshot.previousRunId === keptAfter
+                && !failedChatRetry && !continuationToDeliver && !durableRequest && opts.contextSnapshot?.forceFreshSession !== true
+                && await returnedMessageKeepsConversation(tx as unknown as Db, { id: keptAfter, companyId: issue.companyId, agentId }, issue.id,
+                  { personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: wakeCommentId ?? null })) {
+              delete enrichedContextSnapshot.forceFreshSession;
+              enrichedContextSnapshot.crashStartKept = keptAfter;
+            } else enrichedContextSnapshot.forceFreshSession = true;
+          }
 
           // Recovery, Retry and a person's follow-up meet here under the task lock. Only
           // withdraw an implicit reset; /new and external chat isolation still win.

@@ -5,14 +5,16 @@ import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, 
 import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { waitedRunActedForWriter } from "../native-local-process-stop.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
+import { runFellOpeningConversation } from "./fallen-start.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { personBlockedTaskDuringRun } from "./person-block.fork.js";
 
-const RETURNED_TEXT = "The saved conversation could not be opened again. Your message is saved, and it is answered in a new conversation.";
+const RETURNED_TEXT = "The saved conversation could not be opened. Your message is saved, and it is answered next.";
 const STOPPED_BY_OTHER_TEXT = "Somebody else stopped the last start. Your message is saved, and it is answered next.";
 
 /** When a waiting message was said: what counts against a Stop, not when its request was saved. The newest of several. */
@@ -20,8 +22,9 @@ const saidAt = sql<string>`coalesce((select max(said.created_at) from issue_comm
   and (said.id::text = ${agentWakeupRequests.payload}->>'commentId' or ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? said.id::text)), ${agentWakeupRequests.requestedAt})`;
 
 /**
- * Messages that waited for that start are still saved, and were in no turn: whatever became of it, they are answered: in a new
- * conversation, or, when somebody else only stopped it, wherever ordinary admission sends them.
+ * Messages that waited for that start are still saved, and were in no turn: whatever became of it, they are answered: in the saved
+ * conversation when that start left it as it was (returnedMessageKeepsConversation), else in a new one, or, when somebody else only stopped it,
+ * wherever ordinary admission sends them.
  * What it carried itself is not saved: the message of the run that crashed first, and a Retry it was to answer. As long as the model cannot
  * have read them they come back to the queue, once, and go the same way, so nobody has to write or press again. A person's Stop holds back
  * their own words, and nobody else's. Called when the task is released, before anything new is let in.
@@ -33,25 +36,31 @@ const stoppersWordsAmong = async (...asked: Parameters<typeof import("../saved-r
 export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string; companyId: string }): Promise<void> {
   const { companyId } = scope;
   const [start] = await db.select({ status: heartbeatRuns.status, sourceId: heartbeatRuns.retryOfRunId,
-    issueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`, actionId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'recoveryActionId'` })
+    issueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`, actionId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
+    keptAfter: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'crashStartKept'` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
-  if (!start?.sourceId || !start.issueId || !start.actionId || !["failed", "timed_out", "interrupted", "cancelled"].includes(start.status)) return;
-  const { sourceId, issueId, actionId } = { ...start, sourceId: start.sourceId, issueId: start.issueId, actionId: start.actionId };
+  // A message that had come back and went on in the saved conversation comes back once more, for a new one.
+  const keptAfter = start?.keptAfter && isUuidLike(start.keptAfter) ? start.keptAfter : null;
+  if (!start?.issueId || !keptAfter && (!start.sourceId || !start.actionId) || !["failed", "timed_out", "interrupted", "cancelled"].includes(start.status)) return;
+  const issueId = start.issueId, sourceId = keptAfter ?? start.sourceId!, actionId = start.actionId ?? "";
   await db.transaction(async tx => {
     // The task before its runs, as everywhere.
     const [issue] = await tx.select({ ...decidedTaskFields, assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
-    const [run] = await tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, context: heartbeatRuns.contextSnapshot,
+    const [run] = await tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, context: heartbeatRuns.contextSnapshot,
       returned: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)`,
       resultJson: personStopRecords,
       dispatched: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
     const held = (by: string | null, at: Date) => ownStopHolds({ id: scope.id, resultJson: run!.resultJson }, by, at);
     if (!issue || !run || run.returned || run.status === "cancelled" && await stoppedAt({ id: scope.id, resultJson: run.resultJson }) === null || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)) return;
-    const [own] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+    const [own] = keptAfter ? [{ id: keptAfter }] : await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), sql`${issueRecoveryActions.id}::text = ${actionId}`,
       eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${scope.id}`,
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)).limit(1);
+    // Only the way to the conversation broke, for example because its sandbox did not show it whole: the server starts again by itself, in the
+    // saved conversation, and takes this start's input along. What waits goes with that start.
+    if (run.errorCode === "native_session_interrupted") return;
     // A turn that the provider took has the messages; what it did with them is the task's to say, and what still waits follows it as any other.
     const [accepted] = own ? await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
       eq(heartbeatRunEvents.runId, scope.id), or(inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]), sql`${heartbeatRunEvents.eventType} like 'tool.%'`))).limit(1) : [];
@@ -143,6 +152,20 @@ export async function returnedMessageMayStart(db: Db, run: { id: string; company
   const at = said ? new Date(said.at) : new Date(0);
   return !!open && !await personDecidedSince(db, open.task, open.run, at) && !await ownStopHolds({ id: run.id, resultJson: open.resultJson }, wake.requestedByActorId, at)
     && !await stoppersWordsAmong(db, run, issueId, wake.requestedByActorId, queuedCommentIdsFromWakePayload(wake.payload as Record<string, unknown>));
+}
+
+/** Whether a message that came back after this fallen start goes on in the saved conversation: it is from the person that start acted for, the
+ * start fell while the conversation opened, no turn, event or result of it exists, and a Retry would keep that conversation too. Once: when
+ * the start that the message then gets falls as well, a new conversation answers it. */
+export async function returnedMessageKeepsConversation(db: Db, run: { id: string; companyId: string; agentId: string }, issueId: string,
+  from: { personId: string | null | undefined; byPerson: boolean; commentId: string | null }): Promise<boolean> {
+  const [fallen] = await db.select({ kept: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'crashStartKept'` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.agentId, run.agentId)));
+  if (!fallen || fallen.kept !== null || !await waitedRunActedForWriter(db, { companyId: run.companyId, runId: run.id, ...from })
+    || !await runFellOpeningConversation(db, { companyId: run.companyId, runId: run.id })) return false;
+  // Loaded when it is asked: this file is read early, and that one reads much of the server.
+  const { retryKeepsSession } = await import("./retry-keeps-session.js");
+  return retryKeepsSession(db, { companyId: run.companyId, issueId, agentId: run.agentId, adapterType: "paperclip_runner", sourceRunId: run.id });
 }
 
 /** The message or Retry that came back has been answered in a new conversation, by a run that ended well. The fallen start's hold asks a person for
