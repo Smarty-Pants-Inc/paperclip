@@ -15,7 +15,7 @@ import { afterAll, beforeAll, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
-  issueComments, issueRecoveryActions, issues, plugins, principalPermissionGrants, type Db } from "@paperclipai/db";
+  issueComments, issueRecoveryActions, issues, plugins, principalPermissionGrants, nativeRunFinalizations, environmentLeases, type Db } from "@paperclipai/db";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
 import { closeWarmNativeSessionsForEnvironment, sha256DirectoryTree } from "../../services/native-runtime/native-session-executor.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -259,6 +259,31 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
   let made = 0;
+  const locations: string[] = [];
+  const halted = new Set<string>();
+  let sequence = 0;
+  const epoch = performance.now();
+  async function observe(event: string, boxId?: string) {
+    const step = ++sequence, ms = Math.round(performance.now() - epoch);
+    const inventory = [...boxes].map(([key, b]) => [locations.indexOf(key)+1, halted.has(key), b.runners()]);
+    const code = (v: unknown) => typeof v === 'string' && /^[a-z_]{1,70}$/.test(v) ? v : null;
+    const rows = await db.select({id:heartbeatRuns.id,status:heartbeatRuns.status,session:heartbeatRuns.nativeSessionId,
+      error:heartbeatRuns.errorCode,attempt:nativeRunFinalizations.attempt,phase:nativeRunFinalizations.phase,
+      detail:nativeRunFinalizations.failureDetail,retirement:nativeRunFinalizations.runnerRetirement,
+      context:heartbeatRuns.contextSnapshot}).from(heartbeatRuns).leftJoin(nativeRunFinalizations,eq(nativeRunFinalizations.runId,heartbeatRuns.id))
+      .where(and(eq(heartbeatRuns.companyId,companyId),eq(heartbeatRuns.agentId,agentId))).orderBy(asc(heartbeatRuns.createdAt));
+    const r = rows.at(-1);
+    console.info('PROBE264 stage',JSON.stringify({step,ms,event,inventory,run:rows.length,attempt:r?.attempt,status:code(r?.status),phase:code(r?.phase),
+      box:boxId ? locations.indexOf(boxId)+1 : null, boxes:boxes.size, error:code(r?.error), same:r?.session===rows[0]?.session,
+      fresh:r?.context?.forceFreshSession===true,retired:!!r?.retirement, before:r?.detail?.beforeFirstTurn===true,
+      upload:r?.detail?.recoveryUploadRefused===true,hint:typeof r?.detail?.transferRetryAfterMs==='number'?r.detail.transferRetryAfterMs:null}));
+    if(event!=='drain' && event!=='acquire_request' && event!=='acquire' && !event.endsWith('_refused'))return;
+    const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.issueId,issueId));
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    console.info('PROBE264 snapshot',JSON.stringify({step,holds:holds.map(h=>[code(h.cause),code(h.status),code(h.ownerType),code((h.evidence.systemRecovery as {state?:string}|undefined)?.state)]),
+      runs:rows.map(x=>[code(x.status),code(x.error),x.attempt,x.session===rows[0]?.session,!!x.retirement,typeof x.detail?.transferRetryAfterMs === 'number' ? x.detail.transferRetryAfterMs : null]),
+      leases:leases.map(l=>[locations.indexOf(l.providerLeaseId ?? '')+1,rows.findIndex(x=>x.id===l.heartbeatRunId)+1,code(l.status),code(l.cleanupStatus),code(l.leasePolicy)])}));
+  }
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
@@ -284,7 +309,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         const transfer = { providerLeaseId, direction, from: file.sourcePath, to: file.targetPath };
         const refused = await provider.refuse(transfer);
         transfers.push({ ...transfer, at: Date.now(), refused });
-        if (refused) throw refusal(direction, provider.retryAfterMs);
+        if (refused) {
+          await observe(direction === 'in' && transfer.to.includes('/sessions/') ? 'session_upload_refused' : 'other_refused', providerLeaseId);
+          throw refusal(direction, provider.retryAfterMs);
+        }
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -307,6 +335,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
+    if (refused) await observe(phase === 'extract' ? 'extract_refused' : 'reuse_refused', [...boxes].find(([,v])=>v===box)?.[0]);
     if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
@@ -347,8 +376,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
     if (method === "environmentAcquireLease") {
+      await observe('acquire_request');
       const providerLeaseId = randomUUID();
       boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
+      locations.push(providerLeaseId);
+      await observe('acquire',providerLeaseId);
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -360,15 +392,21 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
+      halted.delete(id);
+      await observe(remoteCwd === HOME ? 'resume_home' : 'resume_recorded',id);
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
-    if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentReleaseLease") { await observe('release',id); return undefined; }
     if (method === "environmentStopLease") {
+      await observe('stop',id);
       boxOf(id).halt();
+      halted.add(id);
+      await observe('halted',id);
       return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
     if (method === "environmentDestroyLease") {
+      await observe('destroy',id);
       await boxes.get(id)?.stop();
       boxes.delete(id);
       return { state: "destroyed", providerLeaseId: id };
@@ -454,7 +492,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const drain = async () => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
-    return runs();
+    const completed = await runs();
+    await observe('drain');
+    return completed;
   };
   const wake = async () => {
     await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
