@@ -173,12 +173,12 @@ const CONTINUE_FROM_SAVED_STATE = "You can use Retry to save them once more, or 
   + "for recovery, not applied.";
 
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
-function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | "unreadable_file" | null {
+function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "git_object_missing" | "unsupported_git_setting" | "unreadable_file" | null {
   const system = asObject(action.evidence.systemRecovery);
   const failure = asObject(system.failure);
   if (system.state !== "exhausted" || failure.retryClass !== "user_action_required") return null;
   const label = asObject(failure.cause).label;
-  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "unsupported_git_setting"
+  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "git_object_missing" || label === "unsupported_git_setting"
     || label === "unreadable_file" ? label : null;
 }
 
@@ -457,6 +457,9 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
         ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
         ? "A Git operation (such as a merge or rebase) was still in progress when Paperclip saved the files, so the save cannot finish."
+          + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
+      : userActionSaveRest === "git_object_missing" && !waiting
+        ? "A Git object is missing from a repository in the workspace, so the save cannot finish."
           + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : userActionSaveRest === "unsupported_git_setting" && !waiting
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
