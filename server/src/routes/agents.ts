@@ -1692,6 +1692,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Use the same reason and task-scope policy as session preparation.
     if (req.actor.type === "agent") {
       const payload = asRecord(req.body?.payload);
+      // Fork: people and the server assign tasks. The session policy below no longer resets for this reason, so it is named here.
+      if (req.body?.reason === "issue_assigned") throw forbidden("A peer wake cannot assign a task");
       if (shouldResetTaskSessionForWake({
         forceFreshSession: req.body?.forceFreshSession === true || payload?.forceFreshSession === true,
         wakeReason: req.body?.reason,

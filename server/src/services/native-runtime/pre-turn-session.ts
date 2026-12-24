@@ -39,7 +39,7 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     mode: heartbeatRuns.runtimeMode, createdAt: heartbeatRuns.createdAt, sessionIdBefore: heartbeatRuns.sessionIdBefore,
     adapter: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}'`,
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-    contextSnapshot: heartbeatRuns.contextSnapshot, person: heartbeatRuns.responsibleUserId,
+    contextSnapshot: heartbeatRuns.contextSnapshot, person: heartbeatRuns.responsibleUserId, retryOf: heartbeatRuns.retryOfRunId,
     remote: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'remoteWorkspace' is not null`,
     adopted: sql<boolean>`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is not null`,
     resultJson: heartbeatRuns.resultJson, sessionIdAfter: heartbeatRuns.sessionIdAfter,
@@ -63,6 +63,15 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
   // the source wake's reset, whether explicit or required by wake policy.
   const { shouldResetTaskSessionForWake } = await import("../heartbeat/run-state.js");
   if (shouldResetTaskSessionForWake(row.contextSnapshot)) return null;
+  // Fork: an assignment for another person than the saved conversation's opened a new one, and so does its Retry.
+  const [saved] = row.issueId ? await db.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, row.companyId), eq(agentTaskSessions.agentId, row.agentId),
+    eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, row.issueId))) : [];
+  if (saved) {
+    const { assignedToAnotherPerson } = await import("../heartbeat/conversation-keep-rule.fork.js");
+    if (await assignedToAnotherPerson(db, { companyId: row.companyId, agentId: row.agentId, lastRunId: saved.lastRunId, person: row.person,
+      wakeReason: row.contextSnapshot?.wakeReason, repeats: row.retryOf ?? row.contextSnapshot?.previousRunId })) return null;
+  }
   // An inconclusive remote check cannot prove this run's outcome, even on a first attempt.
   if (row.errorCode === "runner_remote_provider_verification_unavailable"
     || row.detail?.originalFailureCode === "runner_remote_provider_verification_unavailable") return null;
