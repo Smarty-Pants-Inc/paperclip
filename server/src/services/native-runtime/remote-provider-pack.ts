@@ -253,7 +253,7 @@ export class ProviderPackReadUnfinishedError extends Error {
 }
 
 /** The answer, or the reason of a Stop as soon as there is one: a slow read must not hold a Stop. */
-async function untilStopped<T>(answer: Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function untilStopped<T>(answer: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return answer;
   answer.catch(() => undefined);
   signal.throwIfAborted();
