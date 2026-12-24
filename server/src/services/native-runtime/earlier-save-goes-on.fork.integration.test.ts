@@ -303,6 +303,44 @@ describeEmbeddedPostgres("a conversation whose last save is gone or damaged", ()
     expect((await lease()).metadata).toMatchObject({ reusableSandboxKeptAfterReplacement: { onlyCopy: true }, nativeHarnessBackup: { manifestSha256: before[0]!.manifestSha256 } });
   }, 280_000);
 
+  boxIt("keeps the sandbox with the only copy when no earlier copy opens, and a Retry after the last try begins a new conversation", async () => {
+    fault = "gone";
+    const { other } = await twoTurns((first, second) => [first, second], true), died = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await died;
+    const [kept, box] = [...t.boxes][0]!;
+    box.halt();
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, kept)).orderBy(desc(environmentLeases.createdAt)))[0]!;
+    const cleanup = async (state: object) => t.db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
+      metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(state)}::jsonb` }).where(eq(environmentLeases.id, (await lease()).id));
+    await cleanup({ pendingCleanupInFlight: true, pendingCleanupAttemptId: randomUUID(), pendingCleanupLeaseExpiresAtMs: Date.now() + 60 * 60_000 });
+    const waits = async () => (await t.runs()).filter(run => run.error?.includes("Its sandbox still holds the conversation")).length;
+    await t.say(WORDS);
+    await t.drain();
+    await until(async () => await waits() >= 1);
+    await t.db.update(heartbeatRuns).set({ scheduledRetryAttempt: 36 }).where(eq(heartbeatRuns.id, (await t.runs()).at(-1)!.id));
+    await until(async () => (await t.holds()).length > 0);
+    const card = "the agent goes on from an earlier saved copy, or in a new conversation when none opens. The sandbox is kept.";
+    expect((await t.holds()).at(-1)?.nextAction, await story()).toContain(card);
+    expect((await t.runs()).at(-1)!.error, "the last run says the same, and nothing against the storage").toContain(card);
+    expect(await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "local_implicit",
+      observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() })).toMatchObject({ accepted: true });
+    await t.heartbeat.retryScheduledRetryNow({ issueId: t.issueId, actor: { actorType: "user", actorId: t.owner } });
+    await t.drain();
+    await until(() => answered(WORDS));
+    expect((await t.opens()).filter(open => open.event === "start"), await story()).toHaveLength(2);
+    expect((await t.turns()).at(-1)!.text).toContain(SAVED_CONVERSATION_LOST_HANDOFF);
+    // Now the cleanup that was at work on it goes on.
+    await cleanup({ pendingCleanupInFlight: false });
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (let sweep = 0; sweep < 3; sweep++) {
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    }
+    expect(t.boxes.has(kept), "the sandbox with the only copy of the conversation").toBe(true);
+    expect((await lease()).metadata).toMatchObject({ reusableSandboxKeptAfterReplacement: { onlyCopy: true } });
+  }, 280_000);
+
   boxIt("waits when the earlier save can't be read just now, and then goes on from it", async () => {
     fault = "gone";
     const { first, before } = await twoTurns((_first, second) => [second]), waits = async () => (await t.runs()).filter(run => run.error?.includes("refuses to give out")).length;

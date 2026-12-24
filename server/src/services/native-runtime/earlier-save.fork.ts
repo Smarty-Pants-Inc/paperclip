@@ -144,9 +144,10 @@ export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentR
  * no start could use, one whose state doesn't open. Once a new save is the current one, nothing else says so. So it gets the mark of a replaced
  * sandbox with an only copy (replaced-sandbox-cleanup.ts): no start gets it, the cleanup stops it and never destroys it, and its lease keeps
  * its record. `replacementLeaseId` is no lease here: the earlier save takes its place, and nobody tries the sandbox once more.
+ * The same when no earlier save opens and a new conversation begins (unreadSaveError): the sandbox then holds all that is left of the old one.
  */
-async function keepSandboxOfMissingTurn(db: Db, run: { companyId: string; runId: string; sessionId: string }) {
-  const kept = (await sandboxesOfLastSave(db, run)).map(({ lease }) => lease.id);
+export async function keepSandboxOfMissingTurn(db: Db, run: { companyId: string; runId: string; sessionId?: string }, /** What this one holds doesn't open. */ failed?: string) {
+  const kept = (await sandboxesOfLastSave(db, run)).filter(({ lease }) => lease.providerLeaseId !== failed).map(({ lease }) => lease.id);
   if (!kept.length) return;
   const mark = JSON.stringify({ runId: run.runId, recordedAt: new Date().toISOString(), disposition: "retire", onlyCopy: true, replacementLeaseId: "earlier-save" });
   await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || jsonb_build_object(${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text,

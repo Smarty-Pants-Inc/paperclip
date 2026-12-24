@@ -6,7 +6,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { and, desc, DrizzleQueryError, eq, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { findEarlierSave, sandboxOfLastSaveStands, type EarlierSave } from "./earlier-save.fork.js";
+import { findEarlierSave, keepSandboxOfMissingTurn, sandboxOfLastSaveStands, type EarlierSave } from "./earlier-save.fork.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
@@ -175,8 +175,13 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
       logger.error({ err: error, ...run, ...earlier }, "A saved conversation is missing or damaged in the file storage; the task goes on from an earlier save of it");
     } else {
       // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.
-      const [lost] = await db.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
-        .returning({ runId: nativeRunFinalizations.runId });
+      // So does its sandbox, when one stands that no start got: it holds the only copy.
+      const lost = await db.transaction(async tx => {
+        const [marked] = await tx.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
+          .returning({ runId: nativeRunFinalizations.runId });
+        if (marked) await keepSandboxOfMissingTurn(tx as unknown as Db, run, typeof sandbox === "object" ? sandbox.failed : undefined);
+        return marked;
+      });
       if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
       if (lost && typeof error === "object" && error !== null) lostSaves.add(error);
       return error;
