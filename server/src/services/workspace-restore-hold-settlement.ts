@@ -49,6 +49,21 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     const proof = await preTurnFailure(db, input);
     if (proof?.detail?.piSignInWait !== "await_remote_stop" || !("retiredLeases" in proof)) return [];
   } else if (!action || !Array.isArray(operationIds)) return [];
+  // A failed attachment already rotated its predecessor's Runner out of the live
+  // directory. Saving the workspace did not put it back. Leave the stopped lease
+  // retired so the next box can take the verified publication instead.
+  if (!unchanged && run.driverKind === "pi_rpc" && (run.errorCode === "native_continuation_requires_reconciliation" ||
+    run.errorCode === "runner_ingress_startup_failed")) {
+    const { preTurnFailure, preTurnRetrySession, repeatedSignInMiss } = await import("./native-runtime/pre-turn-session.js");
+    const source = { ...input, agentId: run.agentId };
+    const proof = await preTurnFailure(db, source);
+    if (proof && "retiredLeases" in proof && proof.journal) {
+      if (run.errorCode === "native_continuation_requires_reconciliation") return [];
+      // A full save must honor the same second-miss limit as unchanged recovery.
+      const writer = proof.detail?.piSignInWait === "await_remote_stop" && await preTurnRetrySession(db, source);
+      if (writer && await repeatedSignInMiss(db, source, writer)) return [];
+    }
+  }
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, run.id),
     eq(environmentLeases.leasePolicy, "retain_on_failure"), eq(environmentLeases.status, "released"),
