@@ -72,6 +72,9 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
     ["the start of the Runner", "did run, and its mark is seen late", "an agent", isLaunch],
     ["the start of the Runner", "did run, and its mark is never seen", "an agent", isLaunch],
     ["the start of the Runner", "did run, and its mark is seen in the middle of the turn", "an agent", isLaunch],
+    ["the start of the Runner", "ran only when nobody waited any more", "an agent", isLaunch],
+    ["the start of the Runner", "did not run, and another server goes on", "a person", isLaunch],
+    ["the start of the Runner", "ran only when nobody waited any more, and another server goes on", "an agent", isLaunch],
   ] as const)("goes on in the same conversation: %s got no answer, and it %s, after the message of %s", async (_what, ran, who, which) => {
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
@@ -87,7 +90,7 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
     const other = ran.endsWith("another server goes on") ? await t.otherServer() : null;
     const turnGoesOn = ran.endsWith("of the turn");
     if (turnGoesOn) await t.hold("answer");
-    let lost = 0, lostAt = 0, looks = 0;
+    let lost = 0, lostAt = 0, looks = 0, late: undefined | (() => Promise<unknown>);
     let second: Awaited<ReturnType<Task["runs"]>>[number] | undefined;
     const beside: number[] = [];
     manager.call = async (plugin, method, params, ...rest) => {
@@ -103,11 +106,13 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
       lost++; lostAt = Date.now();
       second = (await t.runs()).at(-1);
       if (ran.startsWith("did run")) await original(plugin, method, params, ...rest);
+      if (ran.startsWith("ran only")) late = () => original(plugin, method, params, ...rest);
       throw unconfirmed();
     };
     if (who === "an agent") await agentSays(WORDS); else await t.say(WORDS);
     await t.drain();
     expect(lost, "one answer was lost").toBe(1);
+    await late?.();
     await expect.poll(async () => { if (await t.heard(WORDS)) return 1; await pass(other?.wakeup as never); return t.heard(WORDS); }, { timeout: 120_000 }).toBe(1);
     await t.drain();
     const runs = await t.runs(), last = runs.at(-1)!;
