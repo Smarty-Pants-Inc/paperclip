@@ -3984,7 +3984,7 @@ export function heartbeatService(
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,
-        session: { taskSession, taskSessionForRun, sessionConfigMetadata },
+        session: { taskSession, taskSessionForRun, taskResumeSessionId: preparedSession.taskResumeSessionId, sessionConfigMetadata },
         workspace: { executionTarget: instructionsTarget, executionWorkspace, persistedExecutionWorkspace },
         appendRunEvent,
       });
