@@ -219,11 +219,13 @@ child.on('exit', code => process.exit(code ?? 0));
   }
   type Task = Awaited<ReturnType<typeof task>>;
 
-  /** The run a message started after the stopped run: it continued the task from that run, as the person's message. */
-  function expectContinuationOf(next: typeof heartbeatRuns.$inferSelect, stoppedRunId: string) {
+  async function expectOneAnswer(t: Task, next: typeof heartbeatRuns.$inferSelect) {
     expect(next.status, next.error ?? "the next run").toBe("succeeded");
-    expect(next.contextSnapshot).toMatchObject({ previousRunId: stoppedRunId,
-      explicitUserContinuation: { previousRunId: stoppedRunId, commentId: expect.any(String) } });
+    expect(next.contextSnapshot?.explicitUserContinuation).toBeUndefined();
+    expect(await t.runs()).toHaveLength(3);
+    expect(await t.db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId),
+      eq(issueComments.createdByRunId, next.id), eq(issueComments.authorAgentId, t.agentId)))).toHaveLength(1);
   }
 
   async function expectNewConversation(t: Task, next: typeof heartbeatRuns.$inferSelect) {
@@ -242,7 +244,7 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(await t.providerWork(stopped.id)).toEqual([]);
       await t.comment(t.avery, "Only April, please.");
       const next = (await t.drain()).at(-1)!;
-      expectContinuationOf(next, stopped.id);
+      await expectOneAnswer(t, next);
       expect(next.contextSnapshot?.forceFreshSession).toBeUndefined();
       expect(next.sessionIdBefore).toBe(t.first.sessionIdAfter);
       expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
@@ -277,13 +279,18 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.newSessionLine(next.id)).toBe(false);
   }, 180_000);
 
-  realProcessIt("(c) after a person's Stop while the run was starting, another person's next message still starts a new conversation", async () => {
+  realProcessIt("(c) another writer gets the conversation an ordinary message would use on this account", async () => {
     const t = await task();
     const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
+    expect(await t.providerWork(stopped.id)).toEqual([]);
     await t.comment(t.blake, "Only April, please.");
     const next = (await t.drain()).at(-1)!;
-    expectContinuationOf(next, stopped.id);
-    await expectNewConversation(t, next);
+    await expectOneAnswer(t, next);
+    expect(next.contextSnapshot?.forceFreshSession).toBeUndefined();
+    expect(next.sessionIdBefore).toBe(t.first.sessionIdAfter);
+    expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
+    expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+    expect(await t.newSessionLine(next.id)).toBe(false);
   }, 180_000);
 
   realProcessIt("(d) a Stop while the run was starting whose run journaled a Runner work command still starts a new conversation", async () => {
@@ -310,7 +317,7 @@ child.on('exit', code => process.exit(code ?? 0));
       .where(eq(nativeRunnerCheckpoints.runId, stopped.id))).not.toHaveLength(0);
     await t.comment(t.avery, "Only April, please.");
     const next = (await t.drain()).at(-1)!;
-    expectContinuationOf(next, stopped.id);
+    await expectOneAnswer(t, next);
     await expectNewConversation(t, next);
   }, 180_000);
 
