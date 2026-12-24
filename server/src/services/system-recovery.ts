@@ -61,8 +61,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   // A resolved action can still owe a file save. Check that obligation at
   // write time: a final disposition need not change the recovery revision.
   const exhausted = next.state === "exhausted";
-  // Fork: the six attempts can expire before the system's stop checks are spent.
-  const lastSave = exhausted ? await retryContinuesFromLastSave(db, source, next) : {};
+  // Binding a Retry to an already exhausted generation holds the task lock. Keep its
+  // recorded notice; admission checks the store separately before taking that lock.
+  const lastSave = exhausted && previous.state !== "exhausted" ? await retryContinuesFromLastSave(db, source, next) : {};
   const evidence = exhausted ? { ...await loadActionEvidence(db, source), ...lastSave } : null;
   const handoff = exhausted ? exhaustedSystemRecoveryAction(next, evidence) : null;
   const compatibility = {

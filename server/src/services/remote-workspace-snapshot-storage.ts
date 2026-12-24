@@ -11,6 +11,7 @@ import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { personTaskRetry } from "./saved-conversation-refused.fork.js";
 import { companyMemberships, executionWorkspaceSnapshots, heartbeatRuns, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -72,7 +73,7 @@ type SaveOfTask = { companyId: string; issueId: string; workspaceId: string; sna
 /** Fork: whether a start of this task could not open this very save, for a reason that stays. For a person's Retry any reason
  * counts once a Retry before it met it and no start has opened the save since: the next one has to answer. The save itself stays. */
 async function savedWorkspaceRefused(db: Db, input: SaveOfTask): Promise<boolean> {
-  const met = input.retry ? sql`(${heartbeatRuns.error} ~ ${NEVER_OPENS} or (${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null and not exists (
+  const met = input.retry ? sql`(${heartbeatRuns.error} ~ ${NEVER_OPENS} or (${personTaskRetry(input.issueId)} and not exists (
     select 1 from workspace_operations opened where opened.company_id = ${heartbeatRuns.companyId} and opened.execution_workspace_id = ${input.workspaceId}
       and opened.phase = 'remote_workspace_restore' and opened.status = 'succeeded'
       and opened.metadata->>'snapshotId' = ${input.snapshotId} and opened.finished_at > ${heartbeatRuns.createdAt})))` : sql`${heartbeatRuns.error} ~ ${NEVER_OPENS}`;

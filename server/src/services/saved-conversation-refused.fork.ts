@@ -8,12 +8,24 @@ import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
 const NEVER_OPENS = /^Failed to acquire lease for environment [^]*: (?:native_harness_storage_(?:hash_mismatch|size_mismatch|plaintext_mismatch|reference_invalid|binding_mismatch)|Object not found|runner_harness_backup_unavailable: [^]*)$/;
 const LOOKED_AT = 20;
 
+/** Automatic attempts have a task Retry ID too. Only the recorded request says who initiated it. */
+export function personTaskRetry(issueId: string) {
+  return sql<boolean>`exists (select 1 from ${agentWakeupRequests} asked
+    where asked.company_id = ${heartbeatRuns.companyId} and asked.agent_id = ${heartbeatRuns.agentId}
+      and asked.run_id = ${heartbeatRuns.id} and asked.id::text = ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'
+      and asked.reason = 'task_retry' and asked.requested_by_actor_type = 'user'
+      and asked.payload->>'issueId' = ${issueId} and asked.payload#>>'{taskRetry,generationId}' = asked.id::text
+      and asked.payload#>>'{taskRetry,actorId}' = asked.requested_by_actor_id
+      and asked.payload#>'{taskRetry,initiatedBy}' is null)`;
+}
+
 /** Whether a person's Retry has met this refusal, and every start since then has too. */
 export async function retryMetRefusedConversation(db: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }): Promise<boolean> {
   const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     // Retry on the task, or on the page of the failed run.
-    retry: sql<boolean>`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null or exists (select 1 from ${agentWakeupRequests} asked
-      where asked.id = ${heartbeatRuns.wakeupRequestId} and asked.reason = 'retry_failed_run' and asked.requested_by_actor_type = 'user')` }).from(heartbeatRuns).where(and(
+    retry: sql<boolean>`${personTaskRetry(input.issueId)} or exists (select 1 from ${agentWakeupRequests} asked
+      where asked.company_id = ${heartbeatRuns.companyId} and asked.id = ${heartbeatRuns.wakeupRequestId}
+        and asked.reason = 'retry_failed_run' and asked.requested_by_actor_type = 'user')` }).from(heartbeatRuns).where(and(
     // Not coalesce(): no index serves that, and each half has one.
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), or(eq(heartbeatRuns.nativeIssueId, input.issueId),
       and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, input.issueId)))))
