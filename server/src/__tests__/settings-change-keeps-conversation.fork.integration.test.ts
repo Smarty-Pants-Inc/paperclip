@@ -442,7 +442,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(turns).toHaveLength(1);
     return { row, turn: turns[0]! };
   };
-  const NOT_SAVED = "the last turn of the one before could not be saved", NOT_CONTINUED = "the saved one could not be continued";
+  const NOT_SAVED = "the last turn of the one before could not be saved";
   /** The message "One." finds the turn before it unsaved, and fails. */
   const refusedSave = async () => {
     const t = await seed({ warm: true });
@@ -495,9 +495,10 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expect(turn.how).toBe("opened");
       expect(row.nativeSessionId).not.toBe(first.row.nativeSessionId);
       expect(turn.message).toContain("Please go on.");
-      // The person and the agent read the same, and it is true.
+      // The person reads why, and it is true. The run of a skill test is handed no earlier session, and no word of one; an ordinary
+      // task's agent reads both (crash-start-owed.fork.integration.test.ts).
       await expect.poll(() => plainReason(t, row.id), { timeout: 10_000 }).toBe("the saved conversation could not be continued");
-      expect(turn.message).toContain(NOT_CONTINUED);
+      expect(turn.message).not.toContain("Why this conversation is new");
       expect(turn.message).not.toContain(NOT_SAVED);
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
   }, 180_000);

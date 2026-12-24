@@ -136,7 +136,7 @@ const AGENT_REFUSALS: Record<string, string> = {
  * is denied). It is decided now, at query time, because visibility can change
  * after a passage is indexed. A run missing from the database is denied.
  */
-async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string, runIds: Array<string | null>) {
+export async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string, runIds: Array<string | null>) {
   const readable = new Map<string, { link: string | null; agent: string }>();
   const ids = [...new Set(runIds.filter((id): id is string => typeof id === "string" && UUID.test(id)))];
   if (!ids.length) return readable;
@@ -200,15 +200,15 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * memoizes its forms, and they are not kept. A failed or unreadable read
  * throws, and the call fails closed with no hits.
  */
-async function companyScreenValues(db: Db, companyId: string): Promise<ScreenValues> {
-  const values = (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+export async function companyScreenValues(db: Db, companyId: string, includeShort = false): Promise<ScreenValues> {
+  const values = (await companyRegisteredSecretValues(db, companyId)).filter(value => includeShort || secretOutputForms([value]).length > 0);
   return { values, encoded: encodedValueForms(values) };
 }
 
 /** The company's registered values, and their base64 and percent-encoded forms (withheld for, never masked in place). */
 type ScreenValues = { values: string[]; encoded: EncodedForms };
 
-function unsafeField(field: string | null, screen: ScreenValues | null) {
+export function unsafeField(field: string | null, screen: ScreenValues | null) {
   if (typeof field !== "string" || !screen) return false;
   // Apply the decoding bound even when the registry has no eligible values.
   return hasUnsafeView(field, view =>

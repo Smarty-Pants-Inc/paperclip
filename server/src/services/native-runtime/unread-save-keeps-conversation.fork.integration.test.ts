@@ -193,6 +193,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     expect((await t.opens()).map(open => open.event), runs).toEqual(["start", "start"]);
     expect(await t.heard(WORDS), runs).toBe(1);
     expect((await t.turns()).at(-1)!.text, "what the agent reads").toContain(SAVED_CONVERSATION_LOST_HANDOFF);
+    expect((await t.turns()).at(-1)!.text, "nothing is left to read").not.toContain("read_previous_session");
     const comments = await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId} and ${issueComments.authorType} = 'system'`);
     expect(JSON.stringify(comments.map(comment => comment.metadata)), "what the person reads").toContain(SAVED_CONVERSATION_LOST_REASON);
     expect(await t.db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before!.id))).toHaveLength(1);

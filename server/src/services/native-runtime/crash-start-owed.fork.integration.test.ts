@@ -135,6 +135,9 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await answeredAnew(t, 5);
     const notices = await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system")));
     expect(JSON.stringify(notices), "nobody asked for a new one").toContain("the saved conversation could not be continued");
+    const read = (await t.inputs()).at(-1)!;
+    expect(read, "the agent reads why, too").toContain("Why this conversation is new: the saved one could not be continued.");
+    expect(read, "and what became of the one before").toMatch(/Read your previous session with read_previous_session|Your previous session exists but cannot be opened/);
     // Nothing is left for a person to decide.
     expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
   }, 180_000);

@@ -1,0 +1,1204 @@
+// A signed-in person's comment starts a native turn. Only the scripted provider sees the
+// assembled first input, the actual list of tools, and which pages reached its conversation.
+// The normal server, its startup sweep, runnerd and the stores run outside this process.
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { constants, existsSync } from "node:fs";
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { waitForCondition } from "./helpers/native-restart.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
+import { writeLoopbackSandboxPlugin } from "./helpers/stop-loopback-sandbox-plugin.js";
+
+const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
+const tool = "read_previous_session";
+/** Hang guards, far above a normal case. */
+const CASE_MS = 300_000, STEP_MS = 150_000, READY_MS = 180_000;
+type Provider = "codex" | "pi_rpc";
+
+// The provider: it speaks the Pi driver's frames and, as Pi does, keeps its conversation and last turn on disk. After a
+// restart it reports that turn as lost. It reads page by page. A page counts once it is in the conversation, so a
+// provider that died before that asks for it again, as a model would. It waits at a gate where a test made one.
+function standIn(root: string) {
+  return `#!${process.execPath}
+const { mkdirSync, appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { readFile } = require('node:fs/promises');
+const { randomUUID, createHash } = require('node:crypto');
+const { createInterface } = require('node:readline');
+const root = ${JSON.stringify(root)}, run = process.env.PAPERCLIP_RUN_ID ?? null;
+const record = value => appendFileSync(root + '/provider.jsonl', JSON.stringify({ run, ...value }) + '\\n');
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+const gate = name => existsSync(root + '/' + name) ? readFile(root + '/' + name) : undefined;
+if (process.argv[2] === '--version') { console.log('codex-cli 0.999.0'); process.exit(0); }
+record({ kind: 'process', pid: process.pid, runner: process.ppid });
+writeFileSync(root + "/boxes/owned-" + run, JSON.stringify([process.ppid, process.pid]));
+const runtime = process.env.PAPERCLIP_PI_RUNTIME_DIR;
+const sessionDir = runtime && runtime + '/pi-sessions/' + createHash('sha256').update(process.env.PAPERCLIP_NORMALIZED_SESSION_ID).digest('hex');
+if (sessionDir) mkdirSync(sessionDir, { recursive: true });
+const pending = new Map();
+let tools = [], threadId = null, turnId = null, contract = { revision: '1', criterionIds: ['objective'] };
+const transcript = entry => {
+  const line = JSON.stringify(entry) + '\\n';
+  if (sessionDir) appendFileSync(sessionDir + '/session.jsonl', line);
+  appendFileSync(root + '/transcripts/' + threadId + '.jsonl', line);
+};
+const said = (role, text) => transcript({ type: 'message', message: { role, content: [{ type: 'text', text }] } });
+const saved = name => root + '/transcripts/' + threadId + '.' + name;
+const call = (name, args, id = 'tool-' + randomUUID()) => new Promise(resolve => {
+  pending.set(id, resolve);
+  send({ id, method: 'item/tool/call', params: { threadId, turnId, callId: id, tool: name, arguments: args } });
+});
+const read = async args => {
+  const callId = 'tool-' + randomUUID();
+  record({ kind: 'request', callId, args });
+  const result = await call('read_previous_session', args, callId);
+  record({ kind: 'read', callId, args, result });
+  for (const item of result?.contentItems ?? result?.content ?? []) {
+    try { const parsed = JSON.parse(item.text); return parsed.value ?? parsed; } catch {}
+  }
+  return {};
+};
+async function readPages() {
+  writeFileSync(saved('asked'), '');
+  let at = existsSync(saved('next')) ? JSON.parse(readFileSync(saved('next'), 'utf8')) : 0;
+  while (typeof at === 'number') {
+    await gate('ask-' + at);
+    const page = await read(at ? { offset: at } : { limit: 2 });
+    await gate('got-' + at);
+    said('toolResult', JSON.stringify(page));
+    at = typeof page.nextOffset === 'number' ? page.nextOffset : null;
+    writeFileSync(saved('next'), JSON.stringify(at));
+  }
+}
+function prompt(input) {
+  for (const part of input ?? []) {
+    try {
+      const outer = JSON.parse(part.text);
+      const envelope = typeof outer.message === 'string' ? JSON.parse(outer.message) : outer;
+      const found = envelope.task?.completionContract ?? envelope.completionContract;
+      if (found?.revision && Array.isArray(found.criteria)) contract = { revision: found.revision, criterionIds: found.criteria.map(c => c.id) };
+      if (outer.completion?.revision) contract = outer.completion;
+      const text = envelope.task?.task?.prompt ?? envelope.task?.prompt;
+      if (typeof text === 'string') return text;
+    } catch {}
+  }
+  return (input ?? []).map(part => part.text ?? '').join('\\n');
+}
+async function turn(input) {
+  const raw = JSON.stringify(input), offered = tools.includes('read_previous_session');
+  record({ kind: 'input', threadId, text: prompt(input), raw, offered });
+  said('user', raw);
+  const replies = [];
+  // A resumed turn can carry the task's earlier comments too, so the newest instruction comes first.
+  if (raw.includes('READ-ANYWAY')) await read({ limit: 2 });
+  else if (raw.includes('CHOOSE-MARKERS') && !offered && !existsSync(saved('asked'))) {
+    // Only this conversation's transcript gets the markers: no reply, comment or summary carries them to a later input.
+    const first = 'first-' + randomUUID(), second = 'second-' + randomUUID();
+    record({ kind: 'markers', first, second });
+    said('assistant', first);
+    said('assistant', second);
+    replies.push('Span inspected.');
+  } else if (raw.includes('HOLD-TURN') && existsSync(root + '/turn')) {
+    // Work that no sealed copy has: this turn ends with its Runner.
+    const lost = 'lost-' + randomUUID();
+    record({ kind: 'lost', first: lost });
+    said('assistant', lost);
+    await gate('turn');
+  } else if (offered && raw.includes('LEAVE-UNREAD')) replies.push('I will leave that session unopened.');
+  else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
+  if (raw.includes('TRY-SELECT') && offered) await read({ runId: randomUUID() });
+  if (!replies.length) replies.push('Read done.');
+  record({ kind: 'finish', result: await call('paperclip_finish', { schema: 'paperclip.run_result.v1',
+    reportedWorkDisposition: 'done', summary: replies.join(' '), evidence: [], verification: [], artifacts: [], attentionRequests: [],
+    completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true, remainingWork: [],
+      criteria: contract.criterionIds.map(criterionId => ({ criterionId, status: 'satisfied', evidenceRefs: [] })) } }) });
+  for (const reply of replies) {
+    said('assistant', reply);
+    send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer-' + randomUUID(), type: 'agentMessage', text: reply } } });
+  }
+  settle('completed');
+}
+function settle(status, error) {
+  writeFileSync(saved('turn'), JSON.stringify({ id: turnId, status, items: [] }));
+  send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status, ...(error ? { error } : {}) } } });
+  turnId = null;
+}
+createInterface({ input: process.stdin }).on('line', async line => {
+  const message = JSON.parse(line);
+  if (!message.method) {
+    const resolve = pending.get(message.id);
+    pending.delete(message.id);
+    if (resolve) resolve(message.error ? { error: message.error } : message.result);
+    else record({ kind: 'unexpected', message });
+    return;
+  }
+  const { id, method, params } = message;
+  if (method === 'initialize') send({ id, result: { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'stand-in' } } });
+  else if (method === 'thread/start' || method === 'thread/resume') {
+    threadId = method === 'thread/resume' && params?.threadId ? params.threadId : randomUUID();
+    tools = (params?.dynamicTools ?? []).map(tool => tool.name);
+    const restored = method === 'thread/resume' && sessionDir && existsSync(sessionDir + '/session.jsonl')
+      ? readFileSync(sessionDir + '/session.jsonl', 'utf8') : undefined;
+    record({ kind: 'open', method, threadId, tools, offered: tools.includes('read_previous_session'), restored });
+    await gate('open');
+    if (!existsSync(root + '/transcripts/' + threadId + '.jsonl')) transcript({ type: 'session', id: threadId });
+    send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? 'stand-in', modelProvider: 'stand-in' } });
+  } else if (method === 'thread/read') {
+    let last = existsSync(saved('turn')) ? JSON.parse(readFileSync(saved('turn'), 'utf8')) : null;
+    if (last?.status === 'inProgress' && last.id !== turnId) last = { ...last, status: 'failed',
+      error: { code: 'provider_turn_lost_on_restore', recoverable: true, message: 'The previous Pi turn was lost when its process stopped.' } };
+    send({ id, result: { thread: { id: threadId, sessionId: threadId,
+      turns: [...(last && last.id !== turnId ? [last] : []), ...(turnId ? [{ id: turnId, status: 'inProgress' }] : [])] } } });
+  } else if (method === 'turn/steer') {
+    record({ kind: 'steer', threadId });
+    send({ id, result: { turnId } });
+  } else if (method === 'turn/start') {
+    turnId = randomUUID();
+    writeFileSync(saved('turn'), JSON.stringify({ id: turnId, status: 'inProgress', items: [] }));
+    send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+    send({ method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress' } } });
+    // Answer after runnerd has the turn/start response, as a provider does.
+    setImmediate(() => turn(params?.input).catch(error => {
+      record({ kind: 'error', message: String(error && error.message || error) });
+      settle('failed', { message: String(error) });
+    }));
+  } else if (id !== undefined) send({ id, result: {} });
+}).on('close', () => process.kill(process.pid, 'SIGKILL')); // Pi ends with its Runner, also while it waits at a gate.
+`;
+}
+
+/** A sealed provider pack that serves Pi only. Its Pi driver is this program. */
+async function sealPiPack(root: string, driver: string) {
+  const sha256 = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+  const file = async (path: string, text: string) => {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), text, { mode: 0o755 });
+    return { path, sha256: sha256(text) };
+  };
+  const tree = (path: string, entries: string[]) => ({ path, sha256: sha256(entries.join("")) });
+  const member = (path: string, digest: string) => "file\0" + path + "\0" + digest + "\n";
+  const command = await file("dist/cli/pi-rpc-command.sh", `#!/bin/sh\nexec '${driver}'\n`);
+  const resources = await file("pi-resources/README.md", "No resources.\n");
+  const artifacts = { nodeCommand: await file("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`),
+    productionLock: await file("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+    piProxy: await file("dist/cli/pi-app-server-proxy.cjs", "// The driver above has its own.\n"),
+    piExecutable: await file("pi-runtime/cli.js", "// The driver above has its own.\n") };
+  const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" }, runnerSourceRevision: "a".repeat(40),
+    target: { platform: process.platform, architecture: process.arch }, distDigest: tree("dist", ["directory\0cli\n", member("cli/pi-app-server-proxy.cjs", artifacts.piProxy.sha256), member("cli/pi-rpc-command.sh", command.sha256)]).sha256, artifacts,
+    pi_rpc: { version: "fixture", runtime: tree("pi-runtime", [member("cli.js", artifacts.piExecutable.sha256)]), resources: tree("pi-resources", [member("README.md", resources.sha256)]) } };
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload,
+    digest: sha256(JSON.stringify(payload, (_, value) => value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)) }));
+  return root;
+}
+
+function value(result: unknown): Record<string, unknown> {
+  const items = (result as { contentItems?: { text?: string }[]; content?: { text?: string }[] } | null)?.contentItems
+    ?? (result as { content?: { text?: string }[] } | null)?.content ?? [];
+  for (const item of items) {
+    try {
+      const parsed = JSON.parse(item.text ?? "") as Record<string, unknown>;
+      return (parsed.value ?? parsed) as Record<string, unknown>;
+    } catch { /* not JSON */ }
+  }
+  return (result ?? {}) as Record<string, unknown>;
+}
+
+type ProviderRecord = { run: string | null; kind: string; method?: string; threadId?: string; offered?: boolean; text?: string; raw?: string; restored?: string;
+  pid?: number; runner?: number; tools?: string[]; callId?: string; args?: unknown; result?: unknown; first?: string; second?: string };
+
+async function freePort() {
+  const reservation = createNetServer();
+  await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
+  const { port } = reservation.address() as AddressInfo;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  return port;
+}
+describe("previous session on a fresh native turn", () => {
+  let firstUser: Person, secondUser: Person;
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let root = "", origin = "", env: NodeJS.ProcessEnv;
+  const storage = createMaintenanceS3Boundary();
+  // Faults at the object store boundary only. Damage bytes in transit, never the sealed object.
+  let fault: "refuse" | "away" | "damage" | undefined, faultCount = 0;
+  let targetObject: string | undefined;
+  const endpoint = createServer((req, res) => {
+    const backup = req.url?.includes("/native-harness-backups/");
+    const action = backup && targetObject && req.url?.includes(targetObject) && req.method === "GET" ? fault : undefined;
+    if (backup && ((fault === "refuse" && req.method === "PUT") || action === "away")) {
+      faultCount++;
+      req.resume();
+      res.writeHead(403).end();
+      return;
+    }
+    const upstream = request({ host: "127.0.0.1", port: (storage.server.address() as AddressInfo).port,
+      path: req.url, method: req.method, headers: req.headers }, reply => {
+      res.writeHead(reply.statusCode!, reply.headers);
+      if (action !== "damage") return void reply.pipe(res);
+      faultCount++;
+      let changed = false;
+      reply.on("data", (bytes: Buffer) => {
+        if (!changed && bytes.length) { bytes[0] = bytes[0]! ^ 1; changed = true; }
+        res.write(bytes);
+      });
+      reply.on("end", () => res.end());
+    });
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+  });
+  type Server = { child: ChildProcess; name: string; exited: Promise<void>; output: string[]; ready: boolean };
+  let server: Server | undefined;
+
+  const running = new Set<Server>();
+  /** Runs a server as if on another host: in a PID namespace of its own, so no server can look the other's process up. */
+  function anotherHost() {
+    const ids = ["--reuid", String(process.getuid!()), "--regid", String(process.getgid!()), "--clear-groups"];
+    const found = [["bwrap", "--die-with-parent", "--unshare-pid", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--"],
+      ["sudo", "-n", "-E", "unshare", "--pid", "--fork", "--kill-child", "--mount-proc", "setpriv", ...ids, "env", "PATH=" + process.env.PATH, "HOME=" + root],
+    ].find(([command, ...args]) => spawnSync(command!, [...args, "true"], { stdio: "ignore" }).status === 0);
+    if (!found) throw new Error("This case needs a PID namespace: bubblewrap, or sudo without a password");
+    return found;
+  }
+  async function start(host: string[] = []) {
+    const port = await freePort();
+    origin = "http://127.0.0.1:" + port;
+    env.PORT = String(port);
+    env.PAPERCLIP_PUBLIC_URL = origin;
+    const name = "previous-session-" + randomUUID(); // The namespace's launcher can outlive a kill, so the server has a name.
+    const [command, ...args] = [...host, process.execPath, "--title=" + name, "--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"),
+      join(serverRoot, "src/index.ts")];
+    const child = spawn(command!, args, { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env });
+    const output: string[] = [];
+    const exited = new Promise<void>(resolve => { child.once("exit", () => resolve()).once("error", () => resolve()); });
+    // Owned from here on. A start that fails ends its server before the test goes on.
+    const started: Server = server = { child, name, exited, output, ready: false };
+    running.add(started);
+    let timer: NodeJS.Timeout | undefined;
+    await new Promise<void>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("The server was not ready by the deadline")), READY_MS);
+      void exited.then(() => reject(new Error("The server exited before it was ready")));
+      for (const stream of [child.stdout!, child.stderr!]) createInterface({ input: stream }).on("line", line => {
+        output.push(line.slice(0, 300));
+        if (output.length > 200) output.shift();
+        if (line.includes("Server startup recovery complete")) { started.ready = true; resolve(); }
+      });
+    }).catch(async (error: Error) => {
+      await kill(started);
+      throw new Error(`${error.message}:\n${output.slice(-40).join("\n")}`);
+    }).finally(() => clearTimeout(timer));
+  }
+  async function kill(target = server) {
+    if (target) spawnSync("pkill", ["-KILL", "-f", target.name]);
+    await target?.exited;
+    if (target) running.delete(target);
+    if (server === target) server = undefined;
+  }
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("previous-session-");
+    db = createDb(database.connectionString);
+    root = await mkdtemp(join(tmpdir(), "previous-session-"));
+    await mkdir(join(root, "transcripts"));
+    await writeFile(join(root, "provider.jsonl"), "");
+    await writeFile(join(root, "provider"), standIn(root), { mode: 0o755 });
+    const [port, runnerPort] = await Promise.all([freePort(), freePort()]);
+    const certificate = await writeLoopbackSandboxPlugin(join(root, "plugin"), join(root, "boxes"), runnerPort);
+    // Each sandbox can use the same real loopback port, one run at a time. Record the
+    // pid before exec so the test can distinguish loss of the controller from loss of runnerd.
+    execFileSync("cc", ["-x", "c", "-o", join(root, "runnerd"), "-"], { input: `#include <stdio.h>\n#include <string.h>\n#include <unistd.h>
+      int main(int argc, char **argv) {
+        for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--listen-port") == 0) {
+          argv[i + 1] = "${runnerPort}";
+          FILE *pid = fopen(${JSON.stringify(join(root, "runner-pid"))}, "w");
+          if (!pid) return 126;
+          fprintf(pid, "%d", getpid());
+          fclose(pid);
+        }
+        execv(${JSON.stringify(defaultCapabilityRunnerdBinary())}, argv);
+        return 127;
+      }` });
+    await writeFile(join(root, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
+    // A sandbox's task directory is saved to object storage.
+    await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>(resolve => endpoint.listen(0, "127.0.0.1", resolve));
+    origin = `http://127.0.0.1:${port}`;
+    await writeFile(join(root, "config.json"), JSON.stringify({
+      $meta: { version: 1, updatedAt: new Date().toISOString(), source: "onboard" },
+      database: { mode: "postgres", connectionString: database.connectionString, backup: { enabled: false, intervalMinutes: 60, dir: join(root, "backups") } },
+      logging: { mode: "file", logDir: join(root, "logs") },
+      server: { deploymentMode: "authenticated", exposure: "private", bind: "loopback", host: "127.0.0.1", port, serveUi: false },
+      auth: { baseUrlMode: "auto", disableSignUp: false },
+      secrets: { provider: "local_encrypted", strictMode: false, localEncrypted: { keyFilePath: join(root, "master.key") } },
+      telemetry: { enabled: false }, updates: { checkEnabled: false },
+    }), { mode: 0o600 });
+    // The next server process gets the same secrets, home and port, as the same installation does.
+    env = {
+      PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS: new URL(database.connectionString).host,
+      PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: certificate, TMPDIR: process.env.TMPDIR, HOME: root, NODE_ENV: "test",
+      PAPERCLIP_HOME: root, PAPERCLIP_CONFIG: join(root, "config.json"), PAPERCLIP_INSTANCE_ID: "previous-session",
+      PAPERCLIP_RUNNER_STATE_DIR: join(root, "state"), CODEX_HOME: join(root, "codex"), OPENAI_API_KEY: "fixture-key",
+      PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: join(root, "runnerd"), PAPERCLIP_RUNNER_REMOTE_CODEX_PATH: join(root, "provider"),
+      PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: await sealPiPack(join(root, "pack"), join(root, "provider")),
+      PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_STORAGE_S3_BUCKET: "maintenance-test", PAPERCLIP_STORAGE_S3_REGION: "us-east-1",
+      PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${(endpoint.address() as AddressInfo).port}`, PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
+      AWS_EC2_METADATA_DISABLED: "true", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture",
+      DATABASE_URL: database.connectionString, PAPERCLIP_PUBLIC_URL: origin,
+      PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: `${randomUUID()}${randomUUID()}`,
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(), BETTER_AUTH_SECRET: randomUUID(),
+      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
+      PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info", HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000",
+    };
+    await start();
+    firstUser = await signUp("First");
+    secondUser = await signUp("Second");
+    const bootstrap = execFileSync(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"),
+      join(serverRoot, "../packages/db/scripts/create-auth-bootstrap-invite.ts"), "--config", join(root, "config.json"), "--base-url", origin],
+      { encoding: "utf8", env });
+    await accept(bootstrap.split(/\s+/).find(part => part.startsWith("http"))!, firstUser);
+    await api("PATCH", "/instance/settings/experimental", { enableNativeRunner: true });
+    await api("POST", "/plugins/install", { packageName: join(root, "plugin"), isLocalPath: true });
+  }, 300_000);
+
+  // A case that stopped between the two servers leaves none, or one that is not ready.
+  beforeEach(async () => { if (!server?.ready) { await kill(); await start(); } }, 240_000);
+
+  afterEach(async context => {
+    fault = undefined;
+    faultCount = 0;
+    targetObject = undefined;
+    // A case that stopped half way must not leave a gate to the next one.
+    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
+      const path = join(root, name);
+      if (!existsSync(path)) continue;
+      const waiting = await open(path, constants.O_RDWR | constants.O_NONBLOCK);
+      await rm(path);
+      await waiting.close();
+    }
+    // Every sandbox has the same port, so a Runner that a failed case left would fail the next one too.
+    if (context.task.result?.state !== "fail") return;
+    for (const child of running) await kill(child);
+    spawnSync("pkill", ["-KILL", "-f", join(root, "boxes")]);
+  });
+
+  afterAll(async () => {
+    for (const child of running) await kill(child);
+    // A Runner outlives its server. Every one that is left has a sandbox of this file in its command.
+    if (root) spawnSync("pkill", ["-KILL", "-f", root]);
+    endpoint.closeAllConnections();
+    endpoint.close();
+    storage.server.closeAllConnections();
+    storage.server.close();
+    await db?.$client.end();
+    await database?.cleanup();
+    // The server keeps some of its files read-only.
+    if (root) { execFileSync("chmod", ["-R", "u+w", root]); await rm(root, { recursive: true, force: true }); }
+  }, 120_000);
+
+  async function signUp(name: string) {
+    const response = await fetch(`${origin}/api/auth/sign-up/email`, { method: "POST", redirect: "manual",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 6)}@example.test`, password: randomUUID() }) });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { user: { id: string } };
+    return { id: body.user.id, cookie: response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ") };
+  }
+  type Person = Awaited<ReturnType<typeof signUp>>;
+  async function api<T = { id: string }>(method: string, path: string, body?: unknown, person = firstUser): Promise<T> {
+    const response = await fetch(origin + "/api" + path, { method, headers: { origin, cookie: person.cookie, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    expect(response.status, method + " " + path).toBeLessThan(300);
+    return response.json() as Promise<T>;
+  }
+  async function accept(url: string, person: Person) {
+    const path = "/invites/" + new URL(url, origin).pathname.split("/").at(-1) + "/accept";
+    const response = await fetch(origin + "/api" + path, { method: "POST", headers: { cookie: person.cookie, origin, "content-type": "application/json" },
+      body: JSON.stringify({ requestType: "human" }) });
+    expect(response.ok, "accept invitation").toBe(true);
+  }
+  const seen = async () => (await readFile(join(root, "provider.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line) as ProviderRecord);
+  const records = async (id: string) => {
+    const own = (await seen()).filter(record => record.run === id);
+    const kind = (name: string) => own.filter(record => record.kind === name);
+    return { opens: kind("open"), inputs: kind("input"), requests: kind("request"), finishes: kind("finish"), unexpected: kind("unexpected"),
+      processes: kind("process"), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
+  };
+
+  /** The provider waits where this gate is, until the case opens it or the provider dies. */
+  async function gate(name: string) {
+    const path = join(root, name);
+    execFileSync("mkfifo", [path]);
+    // The write end opens when the provider waits there.
+    const writer = open(path, "w");
+    let timer: NodeJS.Timeout | undefined;
+    const reached = Promise.race([writer, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Provider did not reach " + name)), STEP_MS);
+    })]).finally(() => clearTimeout(timer));
+    reached.catch(() => undefined);
+    return { reached, async remove() { await rm(path); await (await reached).close(); } };
+  }
+
+  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false, warm = false, sharedAccount = false) {
+    const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
+    // The company's own AI account, for every person's runs. Nothing calls its address: the provider is the program above.
+    const account = sharedAccount ? await api<{ connectionId: string; grantId: string }>("POST", "/companies/" + companyId + "/ai-connections", {
+      provider: "openai", method: "api_key", ownership: "shared", name: "Company account", apiKey: "fixture-key", allAgents: true,
+      routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } }) : undefined;
+    const invite = await api<{ inviteUrl: string }>("POST", "/companies/" + companyId + "/invites", { allowedJoinTypes: "human", humanRole: "operator" });
+    await accept(invite.inviteUrl, secondUser);
+    const environment = await api("POST", "/companies/" + companyId + "/environments", { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
+    const native = (provider: Provider) => ({ adapterType: "paperclip_runner", defaultEnvironmentId: environment.id,
+      adapterConfig: { provider, ...(warm ? { lifecycleMode: "warm", idleTimeoutMs: 600_000 } : { lifecycleMode: "per_turn" }), ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) } });
+    // There is no live account to enroll. The direct command emits the CLI's session receipt, not a native record. Like a
+    // real agent it says that the task is done, with its own key.
+    const command = join(root, "legacy");
+    await writeFile(command, `#!${process.execPath}
+const { PAPERCLIP_API_URL: url, PAPERCLIP_API_KEY: key, PAPERCLIP_TASK_ID: task, PAPERCLIP_RUN_ID: run } = process.env;
+console.log(JSON.stringify({ role: "meta", type: "session.resume_hint", session_id: require("node:crypto").randomUUID() }));
+fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", body: JSON.stringify({ status: "done" }),
+  headers: { authorization: "Bearer " + key, "content-type": "application/json", "x-paperclip-run-id": run } }).then(response => {
+  if (!response.ok) throw new Error("The task was not updated: " + response.status);
+  console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." }));
+});\n`, { mode: 0o755 });
+    const agent = async (name: string) => {
+      const id = randomUUID();
+      await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "active",
+        ...(provider === "legacy" ? { adapterType: "kimi_local", adapterConfig: { command, cwd: root, engine: "cli" } } : native(provider)),
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, ...(account ? { aiConnection: { provider: "openai", method: "api_key", mode: "shared",
+          connectionId: account.connectionId, grantId: account.grantId } } : {}) }, permissions: {} });
+      return id;
+    };
+    const agentId = await agent("Worker");
+    const issueId = chat ? (await api("POST", "/companies/" + companyId + "/chats/" + agentId, {})).id
+      : (await api("POST", "/companies/" + companyId + "/issues", { title: "Inspect the bridge", status: "done", priority: "medium",
+        assigneeAgentId: agentId, workspaceSelection: { kind: "task_directory" } })).id;
+    const runs = (issueId: string) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId)))
+      .orderBy(asc(heartbeatRuns.createdAt));
+    const events = (runId: string, eventType: string) => db.select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, eventType)));
+    /** How the server started this run again. */
+    const disposition = async (runId: string) => (await events(runId, "native.recovery.transition")).map(event => event.payload?.runnerDisposition);
+    /** The task's run number `count` ended well, and the server has settled it and let the task go. */
+    async function ended(issueId: string, count: number) {
+      // One query, because the server moves these three together when it starts the run again itself.
+      const read = async () => (await db.select({ run: heartbeatRuns, next: nativeRunFinalizations.nextAttemptAt, holder: issues.executionRunId }).from(heartbeatRuns)
+        .innerJoin(issues, eq(issues.id, heartbeatRuns.issueId)).leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))).orderBy(asc(heartbeatRuns.createdAt)).offset(count - 1).limit(1))[0];
+      let row = await read();
+      await waitForCondition(`run ${count} ends`, async () => {
+        row = await read();
+        if (row && ["failed", "cancelled", "timed_out"].includes(row.run.status)) return true;
+        if (!row || row.next || ["queued", "running", "scheduled_retry"].includes(row.run.status)) return false;
+        const { id, status } = row.run;
+        if (status === "succeeded" && row.holder === id) return false;
+        // A run whose copy the store refused is accepted, and the server lets it go without the last measure.
+        if (fault === "refuse" && status === "succeeded") return true;
+        return (await events(id, "lifecycle")).some(event => event.message === "task.run.measured" && event.payload?.outcome === status);
+      }, STEP_MS).catch(error => {
+        console.info("state at deadline", { count, status: row?.run.status, phase: row?.run.nativePhase, code: row?.run.errorCode,
+          next: !!row?.next, held: !!row?.holder, fault, faultCount });
+        throw error;
+      });
+      if (row!.run.status !== "succeeded") console.info("ended", { status: row!.run.status, phase: row!.run.nativePhase, code: row!.run.errorCode,
+        disposition: await disposition(row!.run.id), reason: (row!.run.resultJson?.remoteRunnerRecovery as { reason?: string } | undefined)?.reason });
+      expect(row!.run.status, row!.run.error ?? "run").toBe("succeeded");
+      const run = await api<{ status: string }>("GET", "/heartbeat-runs/" + row!.run.id);
+      expect(run.status).toBe("succeeded");
+      return row!.run;
+    }
+
+    const comment = (body: string, person = firstUser) => api("POST", "/issues/" + issueId + "/comments", { body, ...(chat ? { clientRequestId: randomUUID() } : { reopen: true }) }, person);
+    const audits = (runId: string) => db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId),
+      eq(activityLog.action, "previous_session.redacted_viewed")));
+    const backups = (runId: string) => db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.runId, runId)));
+    const reset = () => api("POST", "/agents/" + agentId + "/runtime-state/reset-session", { taskKey: issueId });
+    async function firstTurn() {
+      await comment("CHOOSE-MARKERS for the first span.");
+      const first = await ended(issueId, 1);
+      expect(first.responsibleUserId).toBe(firstUser.id);
+      if (provider === "legacy") {
+        expect((await api<{ status: string }>("GET", "/issues/" + issueId)).status).toBe("done");
+        // The person wants to look at it first. The next message comes to a task in review.
+        await api("PATCH", "/issues/" + issueId, { status: "in_review" });
+        expect(first.nativeSessionId).toBeNull();
+        expect(first.sessionIdAfter).toBeTruthy();
+      } else {
+        expect(await backups(first.id)).toMatchObject([{ status: "current" }]);
+        expect(first.nativeSessionId).toBeTruthy();
+      }
+      await reset();
+      if (provider !== "pi_rpc") await api("PATCH", "/agents/" + agentId, native("pi_rpc"));
+      return first;
+    }
+    return { companyId, agentId, issueId, agent, native, environment, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
+  }
+
+  const refusal = "No previous session is available to this run. Continue from the task's current state.";
+  const instruction = "Read your previous session with read_previous_session to pick up where you left off.";
+  function expectHandoff(input: string, ids: string[], sentence = instruction) {
+    for (const id of ids) expect(input.includes(id), "earlier run ID in provider input").toBe(false);
+    expect(input.includes("Previous runs:")).toBe(false);
+    expect(input.includes(sentence), sentence).toBe(true);
+  }
+  /** What a run gets of a conversation that it may not see: one sentence. Its first input has no run ID, session ID or start time of the
+   * earlier runs, and none of the text that only the earlier conversation holds. There is no reader, no offer and no audit row. The
+   * task's own messages and summary stay. */
+  async function verifyRefused(c: Company, next: Run, earlier: Run[]) {
+    const { inputs, opens } = await records(next.id);
+    expect(inputs).toHaveLength(1);
+    expect(opens.map(open => open.method)).toEqual(["thread/start"]);
+    const input = inputs[0]!.raw!, found: string[] = [];
+    for (const run of earlier) {
+      const before = await records(run.id), finished = run.finishedAt!.toISOString();
+      const values = { run: run.id, nativeSession: run.nativeSessionId, session: run.sessionIdAfter, runner: run.runnerInstanceId,
+        thread: before.opens[0]?.threadId, started: run.startedAt?.toISOString(), first: before.markers?.first, second: before.markers?.second };
+      found.push(...Object.entries(values).filter(([, value]) => value && input.includes(value)).map(([name]) => name));
+      // The task's own summary dates its last run.
+      if (input.replaceAll(" at " + finished, "").includes(finished)) found.push("finished");
+    }
+    const observed = { found, reader: opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
+      explained: /Previous runs:|different person|does not have access|there is no|cannot be opened/.test(input.slice(0, input.indexOf("native-session-handoff.v1"))),
+      sentence: input.split(refusal).length - 1, audits: (await c.audits(next.id)).length };
+    console.info("may not see it", { earlier: earlier.map(run => run.id), next: next.id, ...observed });
+    expect(observed).toEqual({ found: [], reader: false, instruction: false, offer: false, explained: false, sentence: 1, audits: 0 });
+  }
+  it.each(["pi_rpc", "legacy"] as const)("another person's first input after %s", async provider => {
+    const c = await company(provider), first = await c.firstTurn();
+    await c.comment("Check the second span.", secondUser);
+    const next = await c.ended(c.issueId, 2);
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  /** A person sets the agent's trust, as on its page. */
+  const trust = (c: Company, trustPreset: "standard" | "low_trust_review") => api("PATCH", "/agents/" + c.agentId + "/permissions", { canCreateAgents: false,
+    canAssignTasks: false, trustPreset, authorizationPolicy: { trustPreset, ...(trustPreset === "low_trust_review"
+      ? { trustBoundary: { mode: trustPreset, companyId: c.companyId, rootIssueId: c.issueId, issueIds: [c.issueId] } } : {}) } });
+  const trustOf = (run: Run) => (run.contextSnapshot?.executionPolicy as { trustPreset?: string } | undefined)?.trustPreset;
+
+  it("an earlier run with low trust is not named to a run with standard trust", async () => {
+    const c = await company();
+    await trust(c, "low_trust_review");
+    const first = await c.firstTurn();
+    await trust(c, "standard");
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    expect(next.responsibleUserId).toBe(first.responsibleUserId);
+    expect(trustOf(first)).toBe("low_trust_review");
+    expect(next.contextSnapshot).not.toHaveProperty("executionPolicy");
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  it("an earlier run with standard trust is not named to a run with low trust", async () => {
+    const c = await company();
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    // Nobody resets the session. The change of trust starts the new conversation.
+    await trust(c, "low_trust_review");
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    expect(next.responsibleUserId).toBe(first.responsibleUserId);
+    expect(first.contextSnapshot).not.toHaveProperty("executionPolicy");
+    expect(trustOf(next)).toBe("low_trust_review");
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  /** The tool results that the provider's saved conversation holds. */
+  const conversation = async (threadId: string) => (await readFile(join(root, "transcripts", `${threadId}.jsonl`), "utf8")).split("\n")
+    .filter(line => line.includes('"role":"toolResult"')).join("\n");
+  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId]) {
+    const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
+    const { markers } = await records(firstId);
+    expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
+    expect(inputs).toHaveLength(1);
+    expectHandoff(inputs[0]!.raw!, earlier);
+    expect(unexpected).toHaveLength(0);
+    expect(finishes).toHaveLength(1);
+    expect(requests.map(row => row.args)).toEqual([{ limit: 2 }, { offset: 2 }]);
+    expect(new Set(requests.map(row => row.callId)).size).toBe(2);
+    expect(reads.map(row => row.callId)).toEqual(requests.map(row => row.callId));
+    expect(reads[0]!.result).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }], nextOffset: 2 });
+    expect(reads[1]!.result).toEqual({ entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
+    const saved = await conversation(opens[0]!.threadId!);
+    const audit = await c.audits(runId);
+    expect(audit).toHaveLength(2);
+    for (const row of audit) {
+      expect(row).toMatchObject({ actorType: "agent", actorId: c.agentId, entityId: firstId, runId });
+      expect(row.details).toEqual({ rawPayloadRevealed: false });
+    }
+    for (const marker of [markers!.first!, markers!.second!]) {
+      expect(inputs[0]!.raw!.includes(marker)).toBe(false);
+      expect(saved.split(marker)).toHaveLength(2);
+      expect(JSON.stringify(audit).includes(marker)).toBe(false);
+    }
+    return opens[0]!.threadId;
+  }
+
+  // The next server has completed its startup sweep while the first still owns this turn.
+  // PostgreSQL stops the read after admission, before any page can be returned.
+  async function holdBackups() {
+    let release!: () => void, locked!: () => void;
+    const until = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    const held = db.transaction(async tx => {
+      await tx.execute(sql`lock table native_harness_backups in access exclusive mode`);
+      locked();
+      await until;
+    });
+    await Promise.race([ready, held]);
+    return {
+      waiting: () => waitForCondition("the backup query to block", async () => (await db.execute(sql`select 1 from pg_locks
+        where not granted and relation = 'native_harness_backups'::regclass and mode = 'AccessShareLock'`)).length > 0, STEP_MS),
+      async release() { release(); await held; },
+    };
+  }
+
+  /** The Runner and its provider are not there any more. */
+  const gone = (pids: number[]) => waitForCondition("Runner and provider exit", () => pids.every(pid => {
+    try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  }), STEP_MS);
+
+  type Company = Awaited<ReturnType<typeof company>>;
+  type Run = Awaited<ReturnType<Company["ended"]>>;
+  const owner = async (c: Company) => (await db.select().from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, c.companyId), eq(nativeRunFinalizations.issueId, c.issueId)))
+    .orderBy(asc(nativeRunFinalizations.createdAt))).at(-1)!;
+
+  async function takeover(c: Company, stop: "pending" | "received" | "between", loss: "alive" | "gone" | "restart" = "alive", change = false) {
+    const first = await c.firstTurn(), a = server!;
+    const ask = await gate("ask-0"), later = stop === "pending" ? undefined : await gate(stop === "received" ? "got-0" : "ask-2");
+    const acquire = change ? await gate("acquire") : null;
+    await c.comment("Check the second span.");
+    if (acquire) {
+      await acquire.reached;
+      await api("PATCH", "/agents/" + c.agentId, { adapterConfig: { ...c.native("pi_rpc").adapterConfig, env: { BRIDGE_SPAN: "second" } } });
+      await acquire.remove();
+    }
+    await ask.reached;
+    const rows = await c.runs(c.issueId), run = rows.at(-1)!, before = await owner(c);
+    if (change) {
+      // The run that was prepared with the old settings opened nothing and was offered nothing. The server prepares it
+      // again. In a sandbox it then finds the first box's workspace, gives this run up and starts one retry.
+      const parked = rows[1]!;
+      console.info("settings changed", { parked: parked.status, error: parked.error, again: parked.id === run.id, retry: run.retryOfRunId === parked.id });
+      expect(parked.resultJson?.configurationSupersession).toMatchObject({ attempt: 1 });
+      expect(rows).toHaveLength(parked.id === run.id ? 2 : 3);
+      if (parked.id !== run.id) {
+        expect(run.retryOfRunId).toBe(parked.id);
+        expect(parked.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+        expect((await records(parked.id)).processes).toHaveLength(0);
+      }
+    }
+    expect(before.runId).toBe(run.id);
+    expect(before.controllerPid).toBe(a.child.pid);
+    await start();
+    const b = server!;
+    const lock = later ? undefined : await holdBackups();
+    try {
+      await ask.remove();
+      if (later) await later.reached;
+      else await lock!.waiting();
+      const prior = await records(run.id);
+      expect(prior.requests).toHaveLength(1);
+      expect(prior.reads).toHaveLength(later ? 1 : 0);
+      expectHandoff(prior.inputs[0]!.raw!, [first.id]);
+      expect((await owner(c)).controllerBootId).toBe(before.controllerBootId);
+      const runner = Number(await readFile(join(root, "runner-pid"), "utf8"));
+      expect(runner).toBeGreaterThan(1);
+      expect(prior.processes[0]!.runner).toBe(runner);
+      expect(a.child.exitCode).toBeNull();
+      expect(b.child.exitCode).toBeNull();
+      await kill(a);
+      process.kill(runner, 0);
+      process.kill(prior.processes[0]!.pid!, 0);
+      console.info("at cut", { stop, run: run.id, a: a.child.pid, b: b.child.pid, runner, parent: prior.processes[0]!.runner, generation: before.controllerGeneration });
+      if (loss !== "alive") {
+        process.kill(runner, "SIGKILL");
+        await gone([runner, prior.processes[0]!.pid!]);
+        if (loss === "restart") await writeFile(join(root, "boxes", c.environment.id, "rebooted"), new Date().toISOString());
+      }
+    } finally {
+      await lock?.release();
+      await later?.remove();
+    }
+    if (loss !== "alive") {
+      // A remote Runner is not a local checkpoint. Its loss ends this run, and the server starts one new run by itself: at
+      // once when the sandbox was stopped, and after it has settled the task when the sandbox says that it was restarted.
+      await waitForCondition("the failed run and the one that follows", async () => {
+        const runs = await c.runs(c.issueId);
+        return runs[1]?.status === "failed" && runs.length > 2;
+      }, 2 * STEP_MS);
+      const failed = (await c.runs(c.issueId))[1]!;
+      expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
+      expect(failed.id).toBe(run.id);
+      expect(failed.error).toBe(loss === "restart" ? "runner_state_identity_mismatch: authority_indeterminate" : "runner_remote_process_identity_unavailable");
+      expect((await records(run.id)).inputs).toHaveLength(1);
+      expect(await c.audits(run.id)).toHaveLength(later ? 1 : 0);
+      const markers = (await records(first.id)).markers!;
+      const kept = await conversation((await records(run.id)).opens[0]!.threadId!);
+      expect(kept.split(markers.first!).length - 1).toBe(stop === "between" ? 1 : 0);
+      expect(kept.includes(markers.second!)).toBe(false);
+      expect((await c.events(run.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual(loss === "restart" ? [] : [false]);
+      const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
+      expect((await c.runs(c.issueId)).map(item => item.id)).toEqual([first.id, run.id, retry.id]);
+      expect(retry.nativeSessionId).not.toBe(run.nativeSessionId);
+      expect(follow.opens.map(entry => entry.method)).toEqual(["thread/start"]);
+      expect(follow.opens[0]!.threadId).not.toBe((await records(run.id)).opens[0]!.threadId);
+      expect(follow.inputs).toHaveLength(1);
+      const input = follow.inputs[0]!.raw!;
+      console.info("retry", { stop, loss, failed: run.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
+        namesLost: input.includes(run.id), results: follow.reads.map(entry => entry.result.code), audits: (await c.audits(retry.id)).length });
+      expect(follow.opens[0]!.offered).toBe(true);
+      // Selection policy: the interrupted conversation wins, not the older sealed one.
+      expectHandoff(handoffOf(follow.inputs[0]!.text!), [run.id, first.id], "Your previous session exists but cannot be opened because there is no sealed backup.");
+      expect(input.includes(first.id)).toBe(false);
+      expect(follow.reads.map(entry => entry.result)).toEqual([{ outcome: "failed", code: "no_backup",
+        message: "Your previous session exists but cannot be opened because there is no sealed backup." }]);
+      expect(await c.audits(retry.id)).toHaveLength(0);
+      for (const marker of [markers.first!, markers.second!]) {
+        expect(input.includes(marker)).toBe(false);
+        expect(JSON.stringify(follow.reads).includes(marker)).toBe(false);
+      }
+      return;
+    }
+    const finished = await c.ended(c.issueId, rows.length);
+    const after = await records(run.id), now = await owner(c);
+    console.info("takeover", { run: finished.id, generation: now.controllerGeneration, disposition: await c.disposition(run.id),
+      opens: after.opens.map(entry => entry.method), results: after.reads.map(entry => entry.result.nextOffset ?? entry.result.code ?? "end"),
+      audits: (await c.audits(run.id)).length });
+    expect(b.child.exitCode).toBeNull();
+    expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
+    expect(finished.id).toBe(run.id);
+    expect(now.controllerGeneration).toBeGreaterThan(before.controllerGeneration);
+    expect(now.controllerPid).toBe(b.child.pid);
+    expect(now.controllerBootId).not.toBe(before.controllerBootId);
+    expect((await c.runs(c.issueId)).map(row => row.id)).toEqual(rows.map(row => row.id));
+    const thread = await verifyPages(c, first.id, run.id);
+    await c.comment("READ-ANYWAY, then go on.");
+    const ordinary = await c.ended(c.issueId, rows.length + 1);
+    expect(ordinary.nativeSessionId).toBe(finished.nativeSessionId);
+    expect(ordinary.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    const resumed = await records(ordinary.id);
+    expect(resumed.opens.map(row => [row.method, row.threadId, row.offered])).toEqual([["thread/resume", thread, false]]);
+    expect(resumed.reads.map(row => row.result)).toMatchObject([{ success: false }]);
+    expect(JSON.stringify(resumed.reads)).toContain("Paperclip did not authorize tool " + tool + " for this run");
+    expect(await c.audits(ordinary.id)).toHaveLength(0);
+  }
+  it.each(["pending", "received", "between"] as const)(
+    "a running peer takes over: %s", async stop => { await takeover(await company(), stop); }, CASE_MS);
+
+  it.each(["pending", "received", "between"] as const)(
+    "remote Runner lost: %s", async stop => { await takeover(await company(), stop, "gone"); }, CASE_MS);
+  it("sandbox restarted during a pending read", async () => { await takeover(await company(), "pending", "restart"); }, 2 * CASE_MS);
+
+  it("a later turn dies: the retry reads only the last sealed turn", async () => {
+    const c = await company(), a = server!;
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    expect(await c.backups(first.id)).toMatchObject([{ status: "current" }]);
+    const turn = await gate("turn");
+    await c.comment("HOLD-TURN at the second span.");
+    await turn.reached;
+    const lost = (await c.runs(c.issueId)).at(-1)!, during = await records(lost.id), [provider] = during.processes;
+    expect(during.opens.map(entry => [entry.method, entry.offered])).toEqual([["thread/resume", false]]);
+    expect(lost.nativeSessionId).toBe(first.nativeSessionId);
+    await start(); // This peer runs before the stop. Nothing tells it which run to take.
+    await kill(a);
+    process.kill(provider!.runner!, "SIGKILL");
+    await gone([provider!.runner!, provider!.pid!]);
+    await turn.remove();
+    const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
+    const [, failed] = await c.runs(c.issueId);
+    expect((await c.runs(c.issueId)).map(run => run.id)).toEqual([first.id, lost.id, retry.id]);
+    expect(failed).toMatchObject({ status: "failed", error: "runner_remote_process_identity_unavailable" });
+    expect((await c.events(lost.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual([false]);
+    const input = follow.inputs[0]!.raw!;
+    console.info("retry after a later turn", { lost: lost.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
+      namesLost: input.includes(lost.id), results: follow.reads.map(row => row.result.nextOffset ?? row.result.code ?? "end"), audits: (await c.audits(retry.id)).length,
+      sealed: (await c.backups(lost.id)).length });
+    // The lost turn is not sent again, and the conversation that it was in gets no more input.
+    expect((await records(lost.id)).inputs).toHaveLength(1);
+    expect(retry.nativeSessionId).not.toBe(lost.nativeSessionId);
+    expect(await verifyPages(c, first.id, retry.id, [lost.id, first.id])).not.toBe(during.opens[0]!.threadId);
+    // Nothing sealed the lost turn, so nothing of it comes back. What it had until it broke off may lie beside the saves; the reader leaves it.
+    expect((await c.backups(lost.id)).filter(row => row.status !== "broken_off")).toEqual([]);
+    expect(during.lost).toBeTruthy();
+    expect(input.includes(during.lost!) || JSON.stringify(follow.reads).includes(during.lost!)).toBe(false);
+  }, CASE_MS);
+
+  it("another person's handoff after a lost Runner", async () => {
+    const c = await company(), a = server!, turn = await gate("turn");
+    await c.comment("HOLD-TURN at the first span.");
+    await turn.reached;
+    const lost = (await c.runs(c.issueId)).at(-1)!, during = await records(lost.id), [provider] = during.processes;
+    await start();
+    await kill(a);
+    process.kill(provider!.runner!, "SIGKILL");
+    await gone([provider!.runner!, provider!.pid!]);
+    await turn.remove();
+    const retry = await c.ended(c.issueId, 2);
+    await c.reset();
+    await c.comment("Check the second span.", secondUser);
+    const next = await c.ended(c.issueId, 3), { inputs, opens } = await records(next.id), input = inputs[0]!.raw!, text = inputs[0]!.text!;
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    const handoff = text.slice(0, text.indexOf("## Paperclip Wake Payload"));
+    expect(handoff.startsWith("## Fresh session handoff")).toBe(true);
+    expect(handoff.split(refusal)).toHaveLength(2);
+    for (const run of [lost, retry]) expect(handoff.includes(run.id) || handoff.includes(run.nativeSessionId!)).toBe(false);
+    expect(opens.map(open => open.offered)).toEqual([false]);
+    expect(input.includes(tool) || input.includes(during.lost!)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    expect(await c.audits(next.id)).toHaveLength(0);
+    console.info("another person after a lost Runner", { lost: lost.id, next: next.id, reader: opens[0]!.offered, inHandoff: handoff.split(lost.id).length - 1 });
+  }, CASE_MS);
+
+  it.each([["checks the whole conversation after a second person joined it", false], ["checks the whole conversation for the person who joined it", true]] as const)("%s", async (_, joined) => {
+    const c = await company(), person = joined ? secondUser : firstUser;
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    await c.comment("Here is the inspection sheet.", secondUser);
+    const mixed = await c.ended(c.issueId, 2);
+    expect(mixed.responsibleUserId).toBe(secondUser.id);
+    expect(mixed.nativeSessionId).toBe(first.nativeSessionId);
+    await c.reset();
+    await c.comment("Look at the sheet.", person);
+    const current = await c.ended(c.issueId, 3);
+    expect(current.responsibleUserId).toBe(person.id);
+    await verifyRefused(c, current, [first, mixed]);
+  }, CASE_MS);
+
+  it("offers a person's own session when another person's run came before it", async () => {
+    const c = await company(), other = await c.firstTurn();
+    // This conversation is the second person's alone. Only the run before it was somebody else's.
+    await c.comment("CHOOSE-MARKERS for the second span.", secondUser);
+    const own = await c.ended(c.issueId, 2);
+    expect(own.responsibleUserId).toBe(secondUser.id);
+    expect(own.nativeSessionId).not.toBe(other.nativeSessionId);
+    expect(await c.backups(own.id)).toMatchObject([{ status: "current" }]);
+    await c.reset();
+    await c.comment("Check the third span.", secondUser);
+    const next = await c.ended(c.issueId, 3), { inputs } = await records(next.id);
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    console.info("own session after another person's", { other: other.id, own: own.id, next: next.id, namesOwn: inputs[0]!.raw!.includes(own.id),
+      namesOther: inputs[0]!.raw!.includes(other.id), sentence: inputs[0]!.raw!.includes(refusal) });
+    expect(inputs[0]!.raw!.includes(other.id)).toBe(false);
+    await verifyPages(c, own.id, next.id);
+  }, CASE_MS);
+
+  it.each([["goes on in a conversation that read nothing", false], ["starts a new conversation after the earlier session was read", true]] as const)(
+    "on a shared AI account another person's message %s", async (_, reads) => {
+      const c = await company("pi_rpc", false, false, true), first = reads ? await c.firstTurn() : undefined;
+      await c.comment(reads ? "Check the second span." : "CHOOSE-MARKERS for the first span.");
+      const before = await c.ended(c.issueId, reads ? 2 : 1);
+      if (first) await verifyPages(c, first.id, before.id);
+      await c.comment("What did you find?", secondUser);
+      const next = await c.ended(c.issueId, reads ? 3 : 2), { opens } = await records(next.id);
+      console.info("another person on a shared AI account", { reads, before: before.id, next: next.id, sameConversation: next.nativeSessionId === before.nativeSessionId,
+        opens: opens.map(open => [open.method, open.offered]) });
+      expect([before, next].map(run => run.responsibleUserId)).toEqual([firstUser.id, secondUser.id]);
+      expect(next.nativeSessionId === before.nativeSessionId).toBe(!reads);
+      if (first) await verifyRefused(c, next, [first, before]);
+      else expect(opens.map(open => [open.method, open.offered])).toEqual([["thread/resume", false]]);
+    }, CASE_MS);
+
+  it("resumes an unused offer on a shared account without the earlier run ID", async () => {
+    const c = await company("pi_rpc", false, false, true), first = await c.firstTurn();
+    await c.comment("LEAVE-UNREAD for now.");
+    const before = await c.ended(c.issueId, 2), offered = await records(before.id);
+    expect(before.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(offered.opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
+    expect(offered.requests).toHaveLength(0);
+    expect(await c.audits(before.id)).toHaveLength(0);
+
+    await c.comment("What did you find?", secondUser);
+    const next = await c.ended(c.issueId, 3), resumed = await records(next.id);
+    expect([before, next].map(run => run.responsibleUserId)).toEqual([firstUser.id, secondUser.id]);
+    expect(next.nativeSessionId).toBe(before.nativeSessionId);
+    expect(resumed.opens.map(row => [row.method, row.threadId, row.offered])).toEqual([["thread/resume", offered.opens[0]!.threadId, false]]);
+    expect(resumed.requests).toHaveLength(0);
+    expect(await c.audits(next.id)).toHaveLength(0);
+    expect(resumed.inputs).toHaveLength(1);
+    expect(resumed.inputs[0]!.raw!.includes(first.id)).toBe(false);
+    const restored = resumed.opens[0]!.restored!;
+    expect(restored.includes("LEAVE-UNREAD")).toBe(true);
+    expectHandoff(restored, [first.id]);
+    expectHandoff(offered.inputs[0]!.raw!, [first.id]);
+  }, CASE_MS);
+
+  it.each([
+    ["rechecks the person if a second person's comment joins before the first read", false],
+    ["refuses a mixed run even after the original person writes again", true],
+  ] as const)("%s", async (_, returns) => {
+    const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    const live = (await c.runs(c.issueId)).at(-1)!;
+    expect(live.responsibleUserId).toBe(firstUser.id);
+    expect(live.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: live.id });
+    await c.comment("Here is the inspection sheet.", secondUser);
+    await waitForCondition("the second person's accepted steer", async () =>
+      (await c.runs(c.issueId)).find(row => row.id === live.id)?.responsibleUserId === secondUser.id, STEP_MS);
+    if (returns) {
+      await c.comment("Please go on with the inspection.", firstUser);
+      await waitForCondition("the original person's accepted steer", async () =>
+        (await c.runs(c.issueId)).find(row => row.id === live.id)?.responsibleUserId === firstUser.id, STEP_MS);
+    }
+    await ask.remove();
+    const finished = await c.ended(c.issueId, 2), after = await records(finished.id);
+    expect(finished.id).toBe(live.id);
+    expect(finished.responsibleUserId).toBe(returns ? firstUser.id : secondUser.id);
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours", message: refusal }]);
+    expect(await c.audits(finished.id)).toHaveLength(0);
+    expectHandoff(after.inputs[0]!.raw!, [first.id]);
+  }, CASE_MS);
+
+  it("keeps a same-person legacy reference without a native record", async () => {
+    const c = await company("legacy"), first = await c.firstTurn();
+    await c.comment("Inspect the second span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    expectHandoff(after.inputs[0]!.raw!, [first.id], "Your previous session exists but cannot be opened because there is no native session record.");
+    expect(after.opens.map(row => row.offered)).toEqual([true]);
+    expect(after.reads.map(row => row.result.code)).toEqual(["no_backup"]);
+    expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it.each(["agent", "task", "generation"] as const)("no reader across a different %s", async boundary => {
+    const c = await company("pi_rpc", boundary === "generation");
+    const first = await c.firstTurn();
+    let target = c.issueId;
+    if (boundary === "agent") {
+      const other = await c.agent("Second worker");
+      await api("PATCH", "/issues/" + target, { assigneeAgentId: other, status: "todo" });
+    } else if (boundary === "task") {
+      target = (await api("POST", "/companies/" + c.companyId + "/issues", {
+        title: "Inspect another bridge", status: "todo", assigneeAgentId: c.agentId, workspaceSelection: { kind: "task_directory" },
+      })).id;
+    } else {
+      await c.comment("/new");
+      await c.ended(target, 2); // The reset command itself has no provider input.
+      await c.comment("Inspect a different span.");
+    }
+    const next = await c.ended(target, boundary === "task" ? 1 : boundary === "generation" ? 3 : 2);
+    if (boundary === "generation") expect(next.contextSnapshot?.conversationSessionGeneration).toBe(1);
+    if (boundary === "agent") expect(next.agentId).not.toBe(first.agentId);
+    if (boundary === "task") expect(next.issueId).not.toBe(first.issueId);
+    const seen = await records(next.id);
+    expect(seen.inputs).toHaveLength(1);
+    expect(seen.opens.map(item => item.offered)).toEqual([false]);
+    expect(seen.inputs[0]!.raw!.includes(first.id)).toBe(false);
+    expect(/previous session|read_previous_session/i.test(seen.inputs[0]!.raw!)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("withholds a registered value, keeping the adjacent clean message", async () => {
+    const c = await company(), first = await c.firstTurn();
+    const markers = (await records(first.id)).markers!;
+    // Register a synthetic marker only after it reached the original transcript. The next
+    // launch resolves the reference and populates the server's own output registry.
+    const secret = await api("POST", "/companies/" + c.companyId + "/secrets", { name: "Sample marker", key: "BRIDGE_MARKER", value: markers.first });
+    await api("PATCH", "/agents/" + c.agentId, { adapterConfig: { ...c.native("pi_rpc").adapterConfig, env: {
+      BRIDGE_MARKER: { type: "secret_ref", secretId: secret.id, version: "latest" },
+    } } });
+    await c.comment("Check the second span. TRY-SELECT");
+    const next = await c.ended(c.issueId, 2), { reads } = await records(next.id);
+    expect(JSON.stringify(reads).includes(markers.first!)).toBe(false);
+    expect(JSON.stringify(reads).includes(markers.second!)).toBe(true);
+    expect(reads.at(-1)!.result).toMatchObject({ error: { code: "invalid_tool_call", retryable: false } });
+    expect(await c.audits(next.id)).toHaveLength(reads.length - 1);
+    const events = await api("GET", "/heartbeat-runs/" + next.id + "/events?limit=500");
+    expect(JSON.stringify(events).includes(markers.first!)).toBe(false);
+    expect(JSON.stringify(events).includes(markers.second!)).toBe(true);
+  }, CASE_MS);
+
+  it.each([
+    ["damage", "verify_failed", "the backup failed verification"],
+    ["away", "storage_unavailable", "storage is unavailable or the read timed out"],
+    ["refuse", "no_backup", "there is no sealed backup"],
+  ] as const)("a store fault returns only the fixed refusal: %s", async (mode, code, why) => {
+    const c = await company();
+    if (mode === "refuse") fault = mode;
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const sealed = (await c.backups(first.id)).filter(row => row.status === "current");
+    expect(sealed).toHaveLength(mode === "refuse" ? 0 : 1);
+    await c.reset();
+    targetObject = sealed[0]?.id;
+    fault = mode === "refuse" ? undefined : mode;
+    await c.comment("Check the second span.");
+    const current = await c.ended(c.issueId, 2), after = await records(current.id);
+    expect(faultCount).toBeGreaterThan(0);
+    expect(after.opens.map(row => row.offered)).toEqual([true]);
+    const message = "Your previous session exists but cannot be opened because " + why + ".";
+    expectHandoff(after.inputs[0]!.raw!, [first.id], mode === "refuse" ? message : instruction);
+    // The person's own turn that could not be saved: the reason for the new conversation stands beside why the old one can't be opened.
+    expect(handoffOf(after.inputs[0]!.text!).includes(why)).toBe(mode === "refuse");
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
+    expect(await c.audits(current.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  // The store refuses the copy of the last turn. Why the next conversation is new may be said only where the earlier one may be named.
+  const why = "Why this conversation is new: the last turn of the one before could not be saved.";
+  const handoffOf = (text: string) => text.slice(0, text.indexOf("## Paperclip Wake Payload"));
+  async function unsavedTurn(c: Company) {
+    fault = "refuse";
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const run = await c.ended(c.issueId, 1);
+    fault = undefined;
+    expect(faultCount).toBeGreaterThan(0);
+    expect((await c.backups(run.id)).filter(row => row.status === "current")).toHaveLength(0);
+    return run;
+  }
+
+  it("a turn that could not be saved is no reason for another person's agent", async () => {
+    const c = await company(), first = await unsavedTurn(c);
+    await c.reset();
+    await c.comment("Check the second span.", secondUser);
+    const next = await c.ended(c.issueId, 2), text = (await records(next.id)).inputs[0]!.text!;
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    console.info("unsaved, another person", { next: next.id, why: handoffOf(text).includes(why), sentence: handoffOf(text).includes(refusal) });
+    expect(handoffOf(text).includes(why)).toBe(false);
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  /** The Runner stays for the next turn, so the next run of a new conversation waits until the last one is saved. The store
+   * refuses that, and the waiting run ends before it opens anything. Then the server starts it again by itself. */
+  async function waitedInVain(c: Company, ask: () => Promise<unknown>) {
+    const before = (await c.runs(c.issueId)).at(-1)!.id;
+    fault = "refuse";
+    await ask();
+    let waited: Run | undefined, wentOn: Run | undefined;
+    await waitForCondition("a run that only waited", async () => {
+      for (const run of await c.runs(c.issueId))
+        if (run.status === "failed" && (await c.events(run.id, "native.predecessor_wait_ended")).some(event => event.payload?.outcome === "not_saved")) waited = run;
+      // Or the waiting run itself goes on without that save, in a new conversation.
+      const last = (await c.runs(c.issueId)).at(-1)!;
+      if (!waited && last.id !== before && last.status === "succeeded" && (await records(last.id)).inputs.length > 0) waited = wentOn = last;
+      return !!waited;
+    }, STEP_MS);
+    fault = undefined;
+    if (!wentOn) expect((await records(waited!.id)).processes).toHaveLength(0);
+    const next = wentOn ?? await c.ended(c.issueId, (await c.runs(c.issueId)).findIndex(run => run.id === waited!.id) + 2), text = (await records(next.id)).inputs[0]!.text!;
+    console.info("after a run that only waited", { waited: waited!.id, next: next.id, samePerson: waited!.responsibleUserId === next.responsibleUserId,
+      why: handoffOf(text).includes(why), sentence: handoffOf(text).includes(refusal) });
+    expect(next.responsibleUserId).toBe(waited!.responsibleUserId);
+    expect(handoffOf(text).startsWith("## Fresh session handoff")).toBe(true);
+    expect(handoffOf(text).includes(why)).toBe(false);
+    return next;
+  }
+  /** This Runner outlives its turn. The next case gets a new server and a free port. */
+  async function endWarm() { await kill(); spawnSync("pkill", ["-KILL", "-f", join(root, "boxes")]); }
+
+  it("a run that only waited for another person's unsaved turn is no reason either", async () => {
+    const c = await company("pi_rpc", false, true);
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const next = await waitedInVain(c, async () => { await c.reset(); await c.comment("Check the second span.", secondUser); });
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    await verifyRefused(c, next, [first]);
+    await endWarm();
+  }, CASE_MS);
+
+  it("a turn that could not be saved is no reason in a chat that was started over", async () => {
+    const c = await company("pi_rpc", true, true);
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const next = await waitedInVain(c, async () => {
+      await c.comment("/new");
+      await c.ended(c.issueId, 2); // The reset command itself has no provider input.
+      // Something for the new conversation to be handed.
+      await api("PUT", "/issues/" + c.issueId + "/documents/spans", { title: "Spans", format: "markdown", body: "The bridge has three spans." });
+      await c.comment("Inspect a different span.");
+    });
+    const seen = await records(next.id), text = seen.inputs[0]!.text!;
+    expect(next.contextSnapshot?.conversationSessionGeneration).toBe(1);
+    expect(seen.opens.map(open => [open.method, open.offered])).toEqual([["thread/start", false]]);
+    expect(/previous session|read_previous_session/i.test(text) || text.includes(first.id)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    await endWarm();
+  }, CASE_MS);
+
+  it("reports the unsupported format of a sealed Codex turn", async () => {
+    const c = await company("codex"), first = await c.firstTurn();
+    expect(first.driverKind).toBe("codex_app_server");
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    expectHandoff(after.inputs[0]!.raw!, [first.id], "Your previous session exists but cannot be opened because its saved format is not supported.");
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "unsupported_format",
+      message: "Your previous session exists but cannot be opened because its saved format is not supported." }]);
+    expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("a run stopped before its provider opened is not a previous conversation", async () => {
+    const c = await company(), making = await gate("acquire");
+    await c.comment("Inspect the first span.");
+    await making.reached;
+    const stopped = (await c.runs(c.issueId))[0]!;
+    await api("POST", "/heartbeat-runs/" + stopped.id + "/cancel", {});
+    await making.remove();
+    await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[0]?.status === "cancelled", STEP_MS);
+    expect((await records(stopped.id)).processes).toHaveLength(0);
+    await c.comment("Inspect the next span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    expect(after.opens.map(row => row.offered)).toEqual([false]);
+    expect(after.inputs).toHaveLength(1);
+    const input = after.inputs[0]!.raw!;
+    expect(input.includes(stopped.id)).toBe(false);
+    expect(/previous session|read_previous_session/i.test(input)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+  }, CASE_MS);
+
+  it("a configuration change before launch keeps the offer on takeover", async () => {
+    await takeover(await company(), "pending", "alive", true);
+  }, CASE_MS);
+
+  it("a server frozen before the offer opens nothing after another one took the run", async () => {
+    const c = await company(), first = await c.firstTurn(), a = server!, look = await gate("look");
+    await c.comment("Inspect the second span.");
+    await look.reached; // The server has claimed the run and looks for the provider in its box.
+    const run = (await c.runs(c.issueId)).at(-1)!, claimed = await owner(c);
+    expect(run.id).not.toBe(first.id);
+    expect(claimed).toMatchObject({ runId: run.id, controllerPid: a.child.pid });
+    expect(run.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    a.child.kill("SIGSTOP");
+    await look.remove(); // The answer waits for the frozen server.
+    await start(anotherHost());
+    await waitForCondition("another server to claim the frozen owner's run", async () => {
+      const active = await owner(c);
+      return active.runId === run.id && active.controllerBootId !== claimed.controllerBootId && active.controllerGeneration > claimed.controllerGeneration;
+    }, 2 * STEP_MS);
+    const claimant = await owner(c);
+    a.child.kill("SIGCONT");
+    await a.exited; // It goes on, finds that its own lease is gone, and ends itself.
+    running.delete(a);
+    const finished = await c.ended(c.issueId, 2), seen = await records(run.id);
+    console.info("claim lost", { run: run.id, original: a.child.exitCode ?? a.child.signalCode, generation: (await owner(c)).controllerGeneration,
+      opens: seen.opens.length, reader: seen.opens[0]!.offered });
+    expect(finished.id).toBe(run.id);
+    expect((await owner(c)).controllerBootId).toBe(claimant.controllerBootId);
+    expect(seen.processes).toHaveLength(1);
+    expect(seen.opens).toHaveLength(1);
+    expect(seen.inputs).toHaveLength(1);
+    await kill(); // The next case gets a server of this host.
+  }, 2 * CASE_MS);
+
+  it("reads two pages of its own sealed session", async () => {
+    const c = await company(), first = await c.firstTurn();
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    console.info("control", { first: first.id, next: next.id, opens: after.opens.length, reader: after.opens[0]?.offered,
+      results: after.reads.map(item => item.result.code ?? item.result.nextOffset), audits: (await c.audits(next.id)).length });
+    await verifyPages(c, first.id, next.id);
+  }, CASE_MS);
+});
