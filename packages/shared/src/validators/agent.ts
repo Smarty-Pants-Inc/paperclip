@@ -152,6 +152,9 @@ export const createAgentHireSchema = createAgentSchema.omit({ setupId: true }).e
   // Agent-authored hires may explicitly request the caller's native runner
   // settings. The server consumes this intent; it is never an agent column.
   inheritRuntimeFrom: z.literal("caller").optional(),
+  // Ask that the hired agent start paused until an operator resumes it. The
+  // server consumes this intent; it is never an agent column.
+  startPaused: z.boolean().optional(),
 });
 
 export type CreateAgentHire = z.infer<typeof createAgentHireSchema>;
