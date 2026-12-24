@@ -6,6 +6,7 @@ import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js"
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
@@ -121,6 +122,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     // A released lease can still be selected for resume; only a retired one is final.
     const idleSource = !destroyed && !obsoleteStopped && !await settledRestoreHoldRetiresSource(db, lease);
     if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, { ...input, claimedByAnother })) return false;
+    // Fork: this run has decided to go on without these turns, and says so (last-saved-turn.fork.ts). Work of any other turn still counts.
+    const givenUp = (await readLastSavedTurnPin(db, input.currentRunId))?.missingRunIds ?? [];
     // Provider work recorded after the checkpoint means the destroyed sandbox
     // held newer state than this backup. Restoring would silently rewind it.
     const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
@@ -129,7 +132,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         eq(heartbeatRunEvents.companyId, input.companyId),
         eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-        ne(heartbeatRuns.id, input.currentRunId),
+        notInArray(heartbeatRuns.id, [input.currentRunId, ...givenUp]),
         inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
