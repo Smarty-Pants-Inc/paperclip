@@ -895,40 +895,37 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
 ]);
 
 
-function agentTraceRequest(agent: typeof agents.$inferSelect) {
-  if (parseObject(parseObject(agent.runtimeConfig).debug).providerTrace !== "raw") return null;
+function agentTraceRequest(agentId: string) {
   return {
-    providerTraceRequestedBy: `agent:${agent.id}:debug-setting`,
+    providerTraceRequestedBy: `agent:${agentId}:debug-setting`,
     providerTraceRequestSource: "agent_debug_setting",
   };
 }
 
-// Automatic successors can have a fresh context or a copy of the previous run's.
-// Resolve the receiving agent's setting at first claim. Leave ordinary wakes and
-// restarts of the same run alone. The setting governs only what it wrote itself: a
-// trace that a person asked for stays, in their name. Their request can join a waiting
-// message that the setting had marked, which leaves the setting's source beside their name.
-function traceContextAtClaim(run: HeartbeatRun, agent: typeof agents.$inferSelect, commentContext?: Record<string, unknown>) {
+// Only an automatic successor's first claim consults the agent. Build an expression
+// for the UPDATE, not a decision from the dispatcher's earlier copies of either row.
+// The comment claim supplies its locked context with the live comment ids rebuilt.
+function traceContextAtClaim(run: HeartbeatRun, commentContext?: Record<string, unknown>) {
   if (run.startedAt || run.invocationSource !== "automation" || run.triggerDetail !== "system" ||
       (!run.scheduledRetryReason && !(run.retryOfRunId && run.contextSnapshot?.retryReason))) return commentContext;
 
-  const request = run.companyId === agent.companyId && run.agentId === agent.id ? agentTraceRequest(agent) : null;
-  const context = commentContext ?? run.contextSnapshot;
-  const raw = parseObject(context?.debug).providerTrace === "raw";
-  if (raw && !(context?.providerTraceRequestSource === "agent_debug_setting" &&
-      /^agent:.+:debug-setting$/.test(String(context.providerTraceRequestedBy)))) return commentContext;
-  if (raw === Boolean(request) && context?.providerTraceRequestedBy === request?.providerTraceRequestedBy &&
-      context?.providerTraceRequestSource === request?.providerTraceRequestSource) return commentContext;
-
-  // Patch the current row, not the dispatcher's snapshot. The comment claim
-  // already holds the row lock and has rebuilt the comment ids.
-  const base = commentContext ? sql`${JSON.stringify(commentContext)}::jsonb` : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`;
-  if (!request) {
-    return sql`(${base} #- '{debug,providerTrace}') - 'providerTraceRequestSource' - 'providerTraceRequestedBy'`;
-  }
-  const debug = sql`${heartbeatRuns.contextSnapshot}->'debug'`;
-  return sql`${base} || ${JSON.stringify(request)}::jsonb || jsonb_build_object('debug',
-    (case when jsonb_typeof(${debug}) = 'object' then ${debug} else '{}'::jsonb end) || '{"providerTrace":"raw"}'::jsonb)`;
+  const base = commentContext ? sql`${JSON.stringify(commentContext)}::jsonb` : heartbeatRuns.contextSnapshot;
+  const request = agentTraceRequest(run.agentId);
+  return sql`(select case
+    when ${heartbeatRuns.startedAt} is not null then ctx
+    when ctx #>> '{debug,providerTrace}' = 'raw'
+      and ctx->>'providerTraceRequestSource' is distinct from 'agent_debug_setting' then ctx
+    when exists (
+      select 1 from ${agents}
+      where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId}
+        and ${agents.runtimeConfig} #>> '{debug,providerTrace}' = 'raw'
+    ) then coalesce(ctx, '{}'::jsonb) || ${JSON.stringify(request)}::jsonb || jsonb_build_object('debug',
+      (case when jsonb_typeof(ctx->'debug') = 'object' then ctx->'debug' else '{}'::jsonb end)
+        || '{"providerTrace":"raw"}'::jsonb)
+    when ctx->>'providerTraceRequestSource' = 'agent_debug_setting'
+      then (ctx #- '{debug,providerTrace}') - 'providerTraceRequestSource' - 'providerTraceRequestedBy'
+    else ctx end
+    from (values (${base})) as claim(ctx))`;
 }
 
 export function shouldRequireIssueCommentForWake(
@@ -2892,7 +2889,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
-                    contextSnapshot: traceContextAtClaim(lockedRun, agent),
+                    contextSnapshot: traceContextAtClaim(lockedRun),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -3002,8 +2999,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
-                    contextSnapshot: traceContextAtClaim(lockedRun, agent,
-                      withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds)),
+                    contextSnapshot: traceContextAtClaim(
+                      lockedRun,
+                      withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds),
+                    ),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -3091,7 +3090,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             const claimValues = {
               status: "running",
-              contextSnapshot: traceContextAtClaim(run, agent),
+              contextSnapshot: traceContextAtClaim(run),
               runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${ordinaryProfilePatchJson}::jsonb`,
               ...legacyControllerClaim(run.runtimeMode),
               responsibleUserId,
@@ -5123,11 +5122,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return priorReceipt.runId ? getRun(priorReceipt.runId) : null;
     }
 
-    const traceRequest = agentTraceRequest(agent);
+    const agentDebug = parseObject(parseObject(agent.runtimeConfig).debug);
     const runDebug = parseObject(enrichedContextSnapshot.debug);
-    if (traceRequest && runDebug.providerTrace !== "raw") {
+    if (agentDebug.providerTrace === "raw" && runDebug.providerTrace !== "raw") {
       enrichedContextSnapshot.debug = { ...runDebug, providerTrace: "raw" };
-      Object.assign(enrichedContextSnapshot, traceRequest);
+      Object.assign(enrichedContextSnapshot, agentTraceRequest(agent.id));
     }
 
     // Automatic signals are replaceable; user input and interaction delivery
