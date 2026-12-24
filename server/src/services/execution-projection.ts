@@ -23,6 +23,7 @@ import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../sta
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
+import { readPiGatewayModelMismatch } from "../adapters/pi-model-selection.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
@@ -124,6 +125,23 @@ type Recovery = Pick<
 type SetupExecutionProjection = ExecutionProjection & {
   /** Only failed setup of queued, never-started work; bounded public copy. */
   setupFailure?: Pick<ReturnType<typeof lifecycleSetupFailure>, "code" | "title">;
+};
+
+type SetupModelBlocker = {
+  agentId: string;
+  agentName: string;
+  model: string;
+  connectionId: string;
+  connectionName: string | null;
+};
+
+type SetupAgentProjection = {
+  id?: string;
+  lifecycleState: string;
+  lifecycleHolds: readonly string[];
+  retryRequired?: boolean;
+  failureCode?: string | null;
+  modelBlocker?: SetupModelBlocker;
 };
 
 /** Batched reads; list consumers do not perform per-task polling. */
@@ -379,6 +397,7 @@ export async function executionProjectionsForRuns(
           executionRunId: issues.executionRunId,
           status: issues.status,
           lastStatusDecisionId: issues.lastStatusDecisionId,
+          responsibleUserId: issues.responsibleUserId,
         })
         .from(issues)
         .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, combinedLookupIssueIds))))
@@ -483,7 +502,32 @@ export async function executionProjectionsForRuns(
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds, serverAtCapacity] = await Promise.all([
+  const issueByLookupId = new Map(lookedUpIssues.map((row) => [row.id, row]));
+  const agentByUnstartedId = new Map(unstartedAgentRows.map((agent) => [agent.id, agent]));
+  // Fork: a held run behind an unserved gateway model names the model, the connection and the fix.
+  const setupModelBlockerByRunPromise = (async () => {
+    const blockers = new Map<string, SetupModelBlocker>();
+    const candidates = unstartedQueuedRuns.flatMap((run) => {
+      const agent = agentByUnstartedId.get(run.agentId);
+      const setup = setupByAgent.get(run.agentId);
+      if (!agent || !setup || !setup.retryRequired || !isAgentAwaitingSetup(setup)) return [];
+      const issue = issueByLookupId.get(issueIdOf(run) ?? "");
+      return [{ run, agent, responsibleUserId: issue?.responsibleUserId ?? agent.createdByUserId ?? null }];
+    });
+    await Promise.all(candidates.map(async ({ run, agent, responsibleUserId }) => {
+      const mismatch = await readPiGatewayModelMismatch(db, agent, responsibleUserId).catch(() => null);
+      if (!mismatch) return;
+      blockers.set(run.id, {
+        agentId: agent.id,
+        agentName: agent.name,
+        model: mismatch.model,
+        connectionId: mismatch.connectionId,
+        connectionName: mismatch.connectionName,
+      });
+    }));
+    return blockers;
+  })();
+  const [agentQueueByRun, pendingPredecessorIds, serverAtCapacity, setupModelBlockerByRun] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -496,6 +540,7 @@ export async function executionProjectionsForRuns(
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
     unstartedQueuedRuns.length ? read(() => serverRunAtCapacity(db)) : Promise.resolve(false),
+    setupModelBlockerByRunPromise,
   ]);
   const reservedRunIds = serverAtCapacity
     ? await read(() => readReservedRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
@@ -543,7 +588,10 @@ export async function executionProjectionsForRuns(
         now,
         waitingByRun.get(run.id),
         settlingPredecessorKeys.has(run.id),
-        setupByAgent.get(run.agentId),
+        setupByAgent.get(run.agentId)
+          ? { ...setupByAgent.get(run.agentId)!, ...(setupModelBlockerByRun.has(run.id)
+            ? { modelBlocker: setupModelBlockerByRun.get(run.id) } : {}) }
+          : undefined,
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
@@ -574,7 +622,7 @@ export function projectExecution(
   now = new Date(),
   waitingForProvider?: WaitingExternalProvider,
   waitingForPredecessor = false,
-  setupAgent?: { lifecycleState: string; lifecycleHolds: readonly string[]; retryRequired?: boolean; failureCode?: string | null },
+  setupAgent?: SetupAgentProjection,
   responseWaitCurrent = false,
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
@@ -828,7 +876,10 @@ export function projectExecution(
     if (needsRepair) {
       const { code, title, nextAction } = lifecycleSetupFailure(setupAgent.failureCode);
       projection.setupFailure = { code, title };
-      projection.nextAction = nextAction;
+      const blocker = setupAgent.modelBlocker;
+      projection.nextAction = blocker
+        ? `${blocker.agentName} cannot start yet: the model ${blocker.model} is not offered by the connection "${blocker.connectionName ?? blocker.connectionId}". Move ${blocker.agentName} to a connection that serves the model, or change its model in Configuration: /agents/${blocker.agentId}.`
+        : nextAction;
     } else projection.nextAction = "This turn starts automatically after the agent finishes setup and verification.";
     return set("queued", needsRepair ? "Agent setup needs attention" : "Waiting for agent setup");
   }

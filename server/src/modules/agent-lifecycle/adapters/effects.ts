@@ -1,4 +1,4 @@
-import type { LifecycleFailure } from "../application/ports.js";
+import type { LifecycleAgent, LifecycleFailure } from "../application/ports.js";
 import type { Db } from "@paperclipai/db";
 import type { budgetPolicies } from "@paperclipai/db";
 import type { CreateAgentData, CreateAgentOptions, AgentConfigurationPatch, AgentConfigurationRecord, AgentHireRecord, UpdateAgentOptions } from "../../../lib/agent-records.js";
@@ -16,6 +16,9 @@ export interface LifecycleEffects {
   beforeStatusChange(db: Db, companyId: string, agentId: string, before: string, after: string): Promise<void>;
   beforeConnectionEligibilityRestore?(db: Db, companyId: string, agentId: string): Promise<void>;
   reportFailure(context: LifecycleFailure, error: unknown): void;
+  // Fork: durable activity row for a failed lifecycle verification (not in upstream).
+  /** One durable activity row for a failed lifecycle verification (or a deferral with retryRequired). */
+  recordLifecycleFailure?(db: Db, agent: LifecycleAgent, context: LifecycleFailure, error: unknown): Promise<void>;
   deleteDependencies(db: Db, companyId: string, agentId: string): Promise<void>;
   lockConfigurationInteractions(db: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions): Promise<UpdateAgentOptions | undefined>;
   prepareConfiguration(db: Db, current: AgentConfigurationRecord, data: AgentConfigurationPatch, options?: UpdateAgentOptions): Promise<AgentConfigurationPatch>;
