@@ -350,6 +350,11 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(short(second), Object.keys(short(second) ?? {}).join()).toBeNull();
     expect(second.turn!.message).toContain(`Paste ${count}: `);
     expect(await reasons(t, second)).toEqual(["too_large"]);
+    // What the long turn shortened follows whole. No message is lost by it.
+    const whole = new Set<number>(), look = (ran: Ran) => { for (let index = 1; index <= count; index++) if (ran.turn!.message.includes(`Paste ${index}: ${"q".repeat(size)}`)) whole.add(index); };
+    look(second);
+    for (let turn = 0; turn < 4 && whole.size < count; turn++) look(await say(t, "Go on."));
+    expect([...whole].sort()).toEqual(Array.from({ length: count }, (_, index) => index + 1));
   }, 120_000);
 
   // The mask leaves a protocol value such as a status as it is, or refuses the whole input. So a status that is a registered secret's value is not told in short.

@@ -173,7 +173,7 @@ export function nativeAssignmentDigestToRecord(input: {
 /** Fork: the statuses a run records beside that digest, under the same rule. */
 export function assignmentStatusesToRecord(input: {
   context: unknown;
-  statuses: AssignmentStatuses;
+  statuses: AssignmentStatuses | null;
   previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null;
 }) {
   if (!submitsNoTaskOpening(input.context)) return input.statuses;
@@ -199,16 +199,16 @@ export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyI
 export function previousNativeTurn(
   previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
   input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean;
-    /** Fork: this run's statuses, and who hears why there is no previous turn. */
-    statuses?: AssignmentStatuses; onRefused?: (reason: string) => void },
+    /** Fork: this run's statuses with the mask they passed, and who hears why there is no previous turn. */
+    statuses?: { now: AssignmentStatuses | null; mask: (text: string) => string }; onRefused?: (reason: string) => void },
 ) {
   const refused = (reason: string) => { input.onRefused?.(reason); return null; };
   const previousProfile = parseObject(previousNativeRun.runnerProfileJson);
   const recordedDigest = readNonEmptyString(previousProfile.nativeDeliveredAssignmentDigest);
   if (!input.previousSubmitted) return refused("previous_run_sent_no_turn");
   if (!recordedDigest) return refused("previous_run_recorded_no_assignment");
-  const statusChanges = recordedDigest === input.assignmentDigest || !input.statuses ? null
-    : statusChangesSince(previousProfile.nativeDeliveredAssignmentStatuses, input.statuses);
+  const statusChanges = recordedDigest === input.assignmentDigest || !input.statuses?.now ? null
+    : statusChangesSince(previousProfile.nativeDeliveredAssignmentStatuses, input.statuses.now, input.statuses.mask);
   if (recordedDigest !== input.assignmentDigest && !statusChanges) return refused("assignment_changed");
   try {
     const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
@@ -1315,10 +1315,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
               wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
-            // Fork: the same assignment without its statuses, so that a changed status can be told alone.
-            const briefStatuses = parseObject(context.paperclipTaskBriefStatuses), wakeIssue = parseObject(parseObject(maskedWake).issue);
-            const statuses = assignmentStatuses({ task: wakeIssue.status, parents: maskForProvider(briefStatuses.parents),
-              digest: nativeAssignmentDigest({ brief: nativeReviewRequest ? null : briefStatuses.sha256, sections: ownSections, wakeIssue: { ...wakeIssue, status: null },
+            // Fork: the same assignment without its statuses, so that a changed status can be told alone. The workspace's branch stands
+            // beside it: only the full framing names it, so a new branch with a new status takes that one.
+            const wakeNow = parseObject(maskedWake), wakeIssue = parseObject(wakeNow.issue), briefStatuses = parseObject(context.paperclipTaskBriefStatuses);
+            const mask = (text: string) => maskForProvider(text);
+            const statuses = assignmentStatuses({ task: wakeIssue.status, parents: briefStatuses.parents, mask,
+              digest: nativeAssignmentDigest({ brief: nativeReviewRequest ? null : briefStatuses.sha256, sections: JSON.stringify([ownSections,
+                parseObject(wakeNow.executionWorkspace).branchName ?? null]), wakeIssue: { ...wakeIssue, status: null },
                 wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes }) });
             let longWakeReason = nativeReviewRequest ? "review_request" : executionMode === "plan" ? "planning_turn" : "unknown";
             const built = buildNativeExecutionInput({
@@ -1339,7 +1342,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               resumedSession,
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
-                assignmentDigest, previousSubmitted: previousTurnSubmitted, statuses, onRefused: reason => { longWakeReason = reason; },
+                assignmentDigest, previousSubmitted: previousTurnSubmitted, statuses: { now: statuses, mask }, onRefused: reason => { longWakeReason = reason; },
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,

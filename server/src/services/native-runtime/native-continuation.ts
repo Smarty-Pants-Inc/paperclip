@@ -305,6 +305,9 @@ export function buildNativeContinuationPrompt(input: {
       ...(wake.reason === "issue_recovery_action_restored" ? { instruction: PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION } : {}),
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
+  // Fork: what only the full framing told before. Beside it nothing is cut or left out.
+  const tellsMore = !!agentInstructionsUpdate || Object.keys(input.statusChanges ?? {}).length > 0 || continues !== null || !!wake.issue?.descriptionTruncated
+    || wake.reason === "issue_recovery_action_restored" || wake.reason === "issue_blocker_stalled";
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return long("nothing_new");
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
@@ -321,16 +324,18 @@ export function buildNativeContinuationPrompt(input: {
   if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) {
     // Fork: what the full framing also says of the wake: the names, titles and statuses of the tasks that this one waits for,
     // and that the task is checked out already. Both give way in a turn that a long message fills: it comes whole without them.
+    // That holds for a turn with nothing but messages. One that names a change says all of it, or is the full framing.
     const said = render(events.messages, 0, {
       ...(wake.unresolvedBlockerSummaries.length ? { unresolvedBlockers: wake.unresolvedBlockerSummaries.map(paperclipBlockerLabel) } : {}),
       ...(wake.checkedOutByHarness && !externalChat ? { checkout: PAPERCLIP_HARNESS_CHECKOUT_LINE } : {}),
     });
-    return commandBytes(said) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES ? said : compact;
+    if (commandBytes(said) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return said;
+    return tellsMore ? long("too_large") : compact;
   }
   // Fork: when the conversation knows of everything else, the long form would only tell it the same history again, and
   // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
   // (an older server's receipt) takes the long form, once.
-  if (!delta.historyAccounted || externalChat) return long(externalChat ? "too_large" : "history_not_accounted");
+  if (!delta.historyAccounted || externalChat || tellsMore) return long(externalChat || tellsMore ? "too_large" : "history_not_accounted");
   const owedWhole = messagesOwedWhole(continuation!);
   return boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
     makesRoom: (message) => isPersonMessage(message) || !!continuation?.originCommentIds?.includes(message.id),

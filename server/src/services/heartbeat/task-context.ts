@@ -731,10 +731,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (taskBriefSha256) context.paperclipTaskBriefSha256 = taskBriefSha256;
   else delete context.paperclipTaskBriefSha256;
   // Fork: the same brief without the statuses of the tasks above, and those statuses beside it (assignment-statuses.fork.ts).
+  // As many of them as the brief names (task-markdown.ts). Each title counts by itself: in the brief's text, two of several lines can exchange one.
+  const namedAncestors = issueAncestors.slice(0, 6);
   if (taskBriefSha256) context.paperclipTaskBriefStatuses = {
-    sha256: briefSha256({ ancestors: issueAncestors.map(ancestor => ({ ...ancestor, status: null })) }),
-    // As many of them as the brief names (task-markdown.ts).
-    parents: issueAncestors.slice(0, 6).map(ancestor => ({ task: ancestor.identifier ?? ancestor.id, status: ancestor.status ?? null })) };
+    sha256: createHash("sha256").update(JSON.stringify([briefSha256({ ancestors: issueAncestors.map(ancestor => ({ ...ancestor, status: null })) }),
+      namedAncestors.map(ancestor => [ancestor.identifier ?? ancestor.id, ancestor.title, ancestor.priority])])).digest("hex"),
+    parents: namedAncestors.map(ancestor => ({ task: ancestor.identifier ?? ancestor.id, status: ancestor.status ?? null })) };
   else delete context.paperclipTaskBriefStatuses;
   if (taskMarkdownCompact && taskMarkdownCompact !== taskMarkdown) {
     context.paperclipTaskMarkdownCompact = taskMarkdownCompact;
