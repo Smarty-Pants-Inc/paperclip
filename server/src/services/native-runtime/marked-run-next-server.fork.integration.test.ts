@@ -246,9 +246,7 @@ describeEmbeddedPostgres("a run that may open one conversation only, and the nex
       const next = await nextServer(run, server, how, async () => { t.provider.answers = () => true; });
       await t.release("answer");
       await expect.poll(async () => { await next.ask({ pass: await due() }); return t.heard(WORDS); }, { timeout: 240_000, interval: 500 }).toBe(1);
-      await answered(next, (await t.runs()).length);
-      expect(await t.heard(WORDS)).toBe(1);
-      expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+      await wentOn(next, first, run);
     }, 600_000);
   }
 
