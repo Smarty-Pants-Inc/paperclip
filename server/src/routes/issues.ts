@@ -9648,7 +9648,7 @@ export function issueRoutes(
       limitBatch(() => documentsSvc.getIssueDocumentPayloads(companyId, readableIssues)),
       limitBatch(() => workProductsSvc.listForIssues(companyId, issueIds)),
       limitBatch(() => svc.listAttachmentsForIssues(companyId, issueIds)),
-      limitBatch(() => interactionsSvc.listForIssues(companyId, readableIssues)),
+      limitBatch(() => interactionsSvc.listForIssues(companyId, readableIssues, { withholdHeldAnswers: req.actor.type === "agent" })),
       limitBatch(() => resolveVisibleChannelPathsForIssues(req, companyId, readableIssues)),
     ]);
     let googleInteractionIds: Set<string> | null = null;
