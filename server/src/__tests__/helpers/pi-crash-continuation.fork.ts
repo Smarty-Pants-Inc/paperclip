@@ -26,8 +26,8 @@ type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset"
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
-export function piConversationFixture(externalRunner?: ExternalRunner) {
-  const fixture = nativeRestartFixture();
+/** `beforeFirstRun` is what the server of the test does at its start. */
+export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>, fixture = nativeRestartFixture()) {
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -283,6 +283,7 @@ child.on('exit', code => process.exit(code ?? 0));
       return drain();
     }
     const closed: string[] = [];
+    await beforeFirstRun?.(db, temporary.connectionString);
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,
