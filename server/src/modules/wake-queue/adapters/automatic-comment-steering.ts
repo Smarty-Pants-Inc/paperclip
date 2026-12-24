@@ -41,6 +41,8 @@ function steeringSqlState(error: unknown): string | undefined {
 function refusesOneMessage(error: unknown): boolean {
   // Only a failure the send path marked as BEFORE the provider took the message: after it, the message may have been delivered and the pass ends.
   if (!(error instanceof Error) || (error as { steeringPreSend?: unknown }).steeringPreSend !== true) return false;
+  // Fork: a sandbox that does not answer refuses every message, not this one. The next must not overtake it once the sandbox answers again.
+  if ((error as { endsSteeringPass?: unknown }).endsSteeringPass === true) return false;
   if (error instanceof NativeSessionSteeringError) return error.code === "steering_temporarily_unavailable" || error.code === "steering_unsupported";
   if (error instanceof QueuedCommentMutationError) return error.code === "queued_comment_stale_target" || error.code === "queued_comment_already_dispatching";
   return false;

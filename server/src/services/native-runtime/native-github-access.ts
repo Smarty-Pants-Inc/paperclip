@@ -36,6 +36,35 @@ const RECHECK_TIMEOUT_MS = 25_000;
 /** Fork: how long a run's start waits for the queue its session's last run left. A request in it is given up by then. */
 const QUEUE_CLEAR_MAX_MS = 35_000;
 
+/** Fork: the longest time a sandbox may give the same sign-in to a run's next commands, and how long taking it back may last. */
+const MAX_SIGN_IN_HOLD_MS = 30_000;
+const FORGET_TIMEOUT_MS = 5_000;
+const FORGET_ATTEMPTS = 3;
+const FORGET_RETRY_MS = 1_000;
+
+/** Fork: the sandbox did not confirm that it forgot a held sign-in. What was to follow must not go to that sandbox. */
+export class GitHubSignInNotForgotten extends Error {
+  constructor() {
+    super("The sandbox did not confirm that it forgot the GitHub sign-in it was given.");
+    this.name = "GitHubSignInNotForgotten";
+  }
+}
+
+/**
+ * Fork: PAPERCLIP_GITHUB_SIGN_IN_HOLD_MS. Off (0) unless set. Every `gh` command, and every `git` command that goes to
+ * GitHub, asks for a sign-in, and each question is several calls to the sandbox provider.
+ */
+export function gitHubSignInHoldMs(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = Number(env.PAPERCLIP_GITHUB_SIGN_IN_HOLD_MS?.trim() || 0);
+  return Number.isInteger(configured) && configured > 0 ? Math.min(configured, MAX_SIGN_IN_HOLD_MS) : 0;
+}
+
+/** Only an available sign-in that is the agent's own or the shared App's. Never a person's, never a refusal. */
+function mayBeHeld(result: unknown): boolean {
+  const { status, source } = (result ?? {}) as { status?: unknown; source?: unknown };
+  return status === "available" && source === "dedicated";
+}
+
 /** A process-lifetime transport, with authority only while its controller owns a run.
  * No run token or GitHub credential is stored in the provider's environment/files.
  * The resolver still checks the active run and current identity/grants per operation.
@@ -55,6 +84,8 @@ export async function createNativeGitHubAccess(input: {
    * no credential: a launcher is told to retry (503). A failed check ends as it
    * does when awaited: the launchers are published without a broker. */
   deferTransportCheck?: boolean;
+  /** Fork: how long the sandbox may give an available sign-in to the same run's next commands. 0: never. Default: the setting. */
+  signInHoldMs?: number;
 }, startBridge = startAdapterExecutionTargetPaperclipBridge, deps: {
   prepareLaunchers?: typeof prepareGitHubOperationLaunchers;
   runProcess?: typeof runAdapterExecutionTargetProcess;
@@ -93,6 +124,38 @@ export async function createNativeGitHubAccess(input: {
   };
   // What the run before left in the queue after its end was asked for that run's person. It is refused before the next run begins.
   let queueCleared: Promise<void> = Promise.resolve();
+  // Fork: see `forgetSignIns`. `mayHold` is true from the first sign-in handed out for holding until the sandbox has confirmed that
+  // it forgot. No time proves it: a sandbox that slept may have clocks that stood still. One asked for in an earlier round is not held.
+  const holdMs = input.signInHoldMs ?? gitHubSignInHoldMs();
+  let handedOut = 0, round = 0, mayHold = false;
+  let forgetting: { covers: number; done: Promise<void> } | undefined;
+  const forgetSignIns = (): Promise<void> => {
+    round += 1;
+    if (!mayHold) return Promise.resolve();
+    // One still under way was asked after everything handed out so far: it forgets that for this caller too.
+    if (forgetting?.covers === handedOut) return forgetting.done;
+    const covers = handedOut;
+    const done = (async () => {
+      const tries: Promise<void>[] = [];
+      for (let attempt = 1; !stopped; attempt += 1) {
+        const giveUp = new AbortController();
+        // A slow sandbox may confirm an earlier try while a later one is under way; each try covers the same sign-ins.
+        tries.push(bridge?.forgetHeldAnswers ? bridge.forgetHeldAnswers() : Promise.reject(new Error("no bridge")));
+        const confirmed = await Promise.race([Promise.any(tries).then(() => true, () => false),
+          delay(FORGET_TIMEOUT_MS, false, { signal: giveUp.signal, ref: false }).catch(() => false)]).finally(() => giveUp.abort());
+        if (confirmed) {
+          // One handed out in a later round is still held.
+          if (handedOut === covers) mayHold = false;
+          return;
+        }
+        if (attempt === FORGET_ATTEMPTS) break;
+        await delay(FORGET_RETRY_MS, undefined, { signal: stopWaits.signal, ref: false }).catch(() => undefined);
+      }
+      throw new GitHubSignInNotForgotten();
+    })().finally(() => { if (forgetting?.done === done) forgetting = undefined; });
+    forgetting = { covers, done };
+    return done;
+  };
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
@@ -133,6 +196,7 @@ export async function createNativeGitHubAccess(input: {
       return;
     }
     credentialRequests += 1; // Fork: see `activate`.
+    const askedInRound = round;
     try {
       // Bind at receipt; body/headers cannot select a run or responsible user.
       const requested = req.headers["x-paperclip-github-repository"];
@@ -145,6 +209,11 @@ export async function createNativeGitHubAccess(input: {
       if (active !== binding || stopped) {
         reply(403, { error: "GitHub run ended during credential acquisition" });
         return;
+      }
+      if (holdMs > 0 && bridge?.forgetHeldAnswers && askedInRound === round && mayBeHeld(result)) {
+        mayHold = true;
+        handedOut += 1;
+        res.setHeader("x-paperclip-bridge-reuse-ms", String(holdMs));
       }
       reply(200, result);
     } catch (error) {
@@ -266,17 +335,29 @@ export async function createNativeGitHubAccess(input: {
         const owner = { ...binding };
         active = owner;
         credentialRequests = 0;
-        if (paused) queueCleared = Promise.race([resume({ refuseQueued: true }),
-          delay(QUEUE_CLEAR_MAX_MS, undefined, { ref: false })]);
+        // Fork: this run may act for someone else, or with less access, than the one before.
+        const forgotten = forgetSignIns();
+        queueCleared = (paused ? Promise.race([resume({ refuseQueued: true }),
+          delay(QUEUE_CLEAR_MAX_MS, undefined, { ref: false })]) : Promise.resolve()).then(() => forgotten);
+        // The caller may end before it awaits either.
+        void queueCleared.catch(() => undefined);
+        void forgotten.catch(() => undefined);
         return () => {
           if (active !== owner) return;
           active = null;
+          round += 1; // Fork: a sign-in still being fetched for the ended run is not held.
           // Fork: each request of a `gh` or `git` command is several calls to the sandbox provider, so a script that asks in a loop shows here.
           if (credentialRequests > 0) logger.info({ runId: owner.runId, agentId: owner.agentId, credentialRequests }, "GitHub credentials that a run's commands asked for");
         };
       },
       /** Resolves when a request of the run just activated is served. Await it before that run's agent works. */
       get queueCleared() { return queueCleared; },
+      /**
+       * Fork: the sandbox gives no sign-in again that it got before this call. Await it before the agent reads a message
+       * that may come from someone else. One command in the sandbox, and none when no sign-in is held. Rejects with
+       * GitHubSignInNotForgotten when the sandbox does not confirm it: the message or the run must not go on there.
+       */
+      forgetSignIns,
       pause,
       resume,
       stop,

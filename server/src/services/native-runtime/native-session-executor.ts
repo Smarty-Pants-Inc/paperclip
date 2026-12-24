@@ -590,6 +590,8 @@ type ActiveNativeSession = {
   admissionAbort?: AbortController;
   cancellationSettled?: Promise<void>;
   restartDetach?: Promise<void>;
+  /** Fork: see `forgetSignIns` in native-github-access.ts. */
+  forgetGitHubSignIns?: () => Promise<void>;
 };
 
 const STALL_NOTICE_DENIED_ACTION = "The saved notification was withheld. Check access to its dependencies before requesting a new notification.";
@@ -2470,7 +2472,10 @@ export async function claimWarmNativeInstructionCopy(input: {
     } finally { entry.busy = false; }
   };
   try {
-    const preparationChanged = input.forceRetirement === true || isDifferentSandboxTarget(entry, input.target) || entry.observabilityCompatibilityKey !== input.observabilityCompatibilityKey || entry.githubAccess?.ready === false || entry.instructionWorkingCopy.preparationKey !== input.preparationKey;
+    // Fork: a sandbox that does not confirm that it forgot the held GitHub sign-in is not taken up again. Asked here too: once this run has
+    // taken the instruction copy over, a replacement ends the run.
+    const signInForgotten = await (entry.githubAccess?.forgetSignIns?.() ?? Promise.resolve()).then(() => true, () => false);
+    const preparationChanged = !signInForgotten || input.forceRetirement === true || isDifferentSandboxTarget(entry, input.target) || entry.observabilityCompatibilityKey !== input.observabilityCompatibilityKey || entry.githubAccess?.ready === false || entry.instructionWorkingCopy.preparationKey !== input.preparationKey;
     // The prior capability may close over an expired remote lease. Rebind
     // collection authority first; adoption itself grants no reuse permission.
     const adopted = await input.adopt(entry.instructionWorkingCopy.runId);
@@ -13847,6 +13852,8 @@ export async function steerNativeSession(input: {
     if (!turnId || (input.expectedTurnId && turnId !== input.expectedTurnId)) {
       throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
     }
+    // Fork: what the agent does after this message may be asked for by someone else, so its sandbox forgets the sign-in first.
+    await active.forgetGitHubSignIns?.();
     // A close can commit while either provider read is awaiting; never dispatch past it.
     await active.refreshHeldTurnWork?.();
     if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
@@ -17236,6 +17243,10 @@ async function executePaperclipNativeSessionAttempt(
     void prestartedWakePromise.catch(() => undefined);
   };
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
+    // Fork: this run may act for someone else. A sandbox that does not confirm that it forgot the GitHub sign-in of the run before is not
+    // taken up again: a new session continues the conversation.
+    const heldAccess = warmNativeSessions.get(warmSessionId)?.githubAccess;
+    const signInForgotten = await (heldAccess?.forgetSignIns?.() ?? Promise.resolve()).then(() => true, () => false);
     const entry = warmNativeSessions.get(warmSessionId);
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     let usedCachedEntryDescription = false;
@@ -17250,6 +17261,7 @@ async function executePaperclipNativeSessionAttempt(
       !canReuseNativeProcess(input, entry.processConfigDigest) ||
       Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input) ||
       entry.githubAccess?.ready === false ||
+      (!signInForgotten && entry.githubAccess === heldAccess) ||
       (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget))
     ) : true;
     const previousWarmApps = entry?.warmAttachState?.assignedMcpHandle.forInitialAuthority;
@@ -18893,7 +18905,11 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
-                  claim: { leaseOwner, generation: controllerGeneration } };
+                  claim: { leaseOwner, generation: controllerGeneration },
+                  forgetGitHubSignIns: async () => { await githubAccess?.forgetSignIns().catch(() => {
+                    throw Object.assign(new NativeSessionSteeringError("steering_temporarily_unavailable", "The sandbox did not confirm that it forgot the GitHub sign-in."),
+                      { endsSteeringPass: true });
+                  }); } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.
