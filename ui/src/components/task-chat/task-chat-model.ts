@@ -147,6 +147,8 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
+  /** Looks only: in a chat with an owner, the owner wrote it, whoever looks. Unset: isCurrentUser decides. Rights stay with isCurrentUser. */
+  ownSide?: boolean;
   actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
