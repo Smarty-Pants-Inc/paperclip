@@ -2591,6 +2591,63 @@ export function heartbeatService(
     let providerTraceFinalized = false;
     let readFailureReportSecrets: () => string[] = () => [];
     let identityRedactor = createAgentIdentityRedactor();
+    // A preparation that failed under a live remote re-attach claim never
+    // entered the executor, so nothing contacted or closed that run's
+    // Runner. Failing the run here keeps its sandbox with that Runner alive
+    // and unowned, and every later run on the sandbox is refused
+    // (runner_port_holder_owner_not_settled). Hand the same run back to
+    // restart recovery instead: only its own re-attach can continue or
+    // close that Runner. Bounded and recorded; past the bound, or after a
+    // Stop, the failure below applies exactly as before.
+    // Fork: one path for the inner catch and the outer one. A failure before the inner try (the execution
+    // configuration, for one) fails in the outer catch, and was never handed back there. Returns true when
+    // the run was handed back: the caller then neither fails it nor settles its claim.
+    const handBackFailedReattachPreparationOnce = async (err: unknown, issueId: string | null): Promise<boolean> => {
+      const reattachClaim = runOptions.nativeRestartRecovery;
+      if (reattachClaim?.kind !== "reattach_remote_runner" || legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return false;
+      const failure = describeReattachPreparationFailure(err,
+        failedPreparation && failedPreparation.error === err ? failedPreparation.step : undefined);
+      let handBackFailure: ReattachPreparationFailure | undefined;
+      const nextAttemptAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
+      const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
+        leaseOwner: reattachClaim.leaseOwner, controllerGeneration: reattachClaim.controllerGeneration,
+        providerAttempt: reattachClaim.providerAttempt, failure, nextAttemptAt }).catch(handBackError => {
+        handBackFailure = describeReattachPreparationFailure(handBackError, "hand_back");
+        return null;
+      });
+      if (handBack?.handedBack) {
+        reattachPreparationHandBackAt = nextAttemptAt;
+        nativeSessionResumeScheduled = true;
+        logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
+          nextAttemptAt: reattachPreparationHandBackAt.toISOString() },
+          "preparation failed under a live remote re-attach claim; the same run is handed back to restart recovery");
+        // The event, release and count have committed together. Publish
+        // only now; a failed transaction must never announce a hand-back.
+        try {
+          publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
+            payload: { runId: run.id, agentId: run.agentId, issueId: issueId ?? null,
+              seq: handBack.event.seq, eventType: handBack.event.eventType,
+              stream: handBack.event.stream, level: handBack.event.level, color: handBack.event.color,
+              message: handBack.event.message, payload: handBack.event.payload,
+              ...(handBack.event.payload?.prpEvent == null ? { transcriptBody: false } : {}),
+              currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
+        } catch { /* Notification remains best-effort; the run event is already durable. */ }
+        return true;
+      }
+      // Keep the preparation cause distinct from why hand-back was refused.
+      // A helper/write exception rolled back the release, count and warn
+      // event. Refusals use the existing best-effort failure event path.
+      const handBackReason = handBack?.reason ?? "hand_back_failed";
+      const handBackDetails = { handBackReason, ...(handBack ? { handBacks: handBack.count } : {}),
+        ...(handBackFailure ? { handBackFailure } : {}) };
+      logger.warn({ runId: run.id, ...handBackDetails, ...failure },
+        "failed re-attach preparation was not handed back; the run fails with its Runner unsettled");
+      await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "error",
+        message: "Preparation failed while re-attaching to this run's live Runner and the run was not handed back; it fails with that Runner unsettled",
+        payload: { retryReasonCode: "reattach_preparation_failed", handedBack: false, ...handBackDetails,
+          maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure } }).catch(() => undefined);
+      return false;
+    };
 
     try {
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -4986,58 +5043,7 @@ export function heartbeatService(
           return;
         }
         if (await leaveToNextController(err)) return;
-        // A preparation that failed under a live remote re-attach claim never
-        // entered the executor, so nothing contacted or closed that run's
-        // Runner. Failing the run here keeps its sandbox with that Runner alive
-        // and unowned, and every later run on the sandbox is refused
-        // (runner_port_holder_owner_not_settled). Hand the same run back to
-        // restart recovery instead: only its own re-attach can continue or
-        // close that Runner. Bounded and recorded; past the bound, or after a
-        // Stop, the failure below applies exactly as before.
-        const reattachClaim = runOptions.nativeRestartRecovery;
-        if (reattachClaim?.kind === "reattach_remote_runner" && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
-          const failure = describeReattachPreparationFailure(err,
-            failedPreparation && failedPreparation.error === err ? failedPreparation.step : undefined);
-          let handBackFailure: ReattachPreparationFailure | undefined;
-          const nextAttemptAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
-          const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
-            leaseOwner: reattachClaim.leaseOwner, controllerGeneration: reattachClaim.controllerGeneration,
-            providerAttempt: reattachClaim.providerAttempt, failure, nextAttemptAt }).catch(handBackError => {
-            handBackFailure = describeReattachPreparationFailure(handBackError, "hand_back");
-            return null;
-          });
-          if (handBack?.handedBack) {
-            reattachPreparationHandBackAt = nextAttemptAt;
-            nativeSessionResumeScheduled = true;
-            logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
-              nextAttemptAt: reattachPreparationHandBackAt.toISOString() },
-              "preparation failed under a live remote re-attach claim; the same run is handed back to restart recovery");
-            // The event, release and count have committed together. Publish
-            // only now; a failed transaction must never announce a hand-back.
-            try {
-              publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
-                payload: { runId: run.id, agentId: run.agentId, issueId: issueId ?? null,
-                  seq: handBack.event.seq, eventType: handBack.event.eventType,
-                  stream: handBack.event.stream, level: handBack.event.level, color: handBack.event.color,
-                  message: handBack.event.message, payload: handBack.event.payload,
-                  ...(handBack.event.payload?.prpEvent == null ? { transcriptBody: false } : {}),
-                  currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
-            } catch { /* Notification remains best-effort; the run event is already durable. */ }
-            return;
-          }
-          // Keep the preparation cause distinct from why hand-back was refused.
-          // A helper/write exception rolled back the release, count and warn
-          // event. Refusals use the existing best-effort failure event path.
-          const handBackReason = handBack?.reason ?? "hand_back_failed";
-          const handBackDetails = { handBackReason, ...(handBack ? { handBacks: handBack.count } : {}),
-            ...(handBackFailure ? { handBackFailure } : {}) };
-          logger.warn({ runId: run.id, ...handBackDetails, ...failure },
-            "failed re-attach preparation was not handed back; the run fails with its Runner unsettled");
-          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "error",
-            message: "Preparation failed while re-attaching to this run's live Runner and the run was not handed back; it fails with that Runner unsettled",
-            payload: { retryReasonCode: "reattach_preparation_failed", handedBack: false, ...handBackDetails,
-              maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure } }).catch(() => undefined);
-        }
+        if (await handBackFailedReattachPreparationOnce(err, issueId ?? null)) return;
         // An unretired predecessor on a reused sandbox: no provider work ran,
         // so the next attempt starts on a fresh sandbox restored from the save.
         const predecessorRetirementFallback = await preparePredecessorRetirementFallback(db, run, err).catch(error => {
@@ -5205,8 +5211,12 @@ export function heartbeatService(
           executionControl.controller.signal.aborted &&
           !(executionControl.controller.signal.reason instanceof LegacyControllerLeaseLostError) &&
           (await getRun(run.id).catch(() => null))?.status === "cancelled";
+        let handedBack = false;
         if (cancelledBeforeDispatch) {
           logger.info({ runId: run.id }, "run preparation stopped after cancellation");
+        } else if ((handedBack = await handBackFailedReattachPreparationOnce(outerErr,
+          readNonEmptyString(parseObject(run.contextSnapshot).issueId) ?? null))) {
+          // Handed back to restart recovery: the same run re-attaches; nothing here fails it.
         } else {
           await preserveNativeWorkspaceOnFailure({ error: outerErr });
           if (!resumeHandedBack && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
@@ -5225,8 +5235,8 @@ export function heartbeatService(
             "native run setup failure left to the owner that holds the run");
           }
         }
-        // A failed re-preparation must not keep its recovery claim open.
-        if (runOptions.nativeRestartRecovery && !legacyAdapterEntered && !nativeDispatchStarted)
+        // A failed re-preparation must not keep its recovery claim open (a hand-back already released it).
+        if (!handedBack && runOptions.nativeRestartRecovery && !legacyAdapterEntered && !nativeDispatchStarted)
           await settleFailedNativeRecoveryPreparation(db, { companyId: run.companyId, runId: run.id,
             claim: runOptions.nativeRestartRecovery }).catch(error =>
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
