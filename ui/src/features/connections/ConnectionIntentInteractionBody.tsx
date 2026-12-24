@@ -43,6 +43,7 @@ import {
   type ConnectionSetupCompletion,
   type ConnectionSetupFlowProps,
 } from "./ConnectionSetupFlow";
+import { StepHeader } from "./ConnectionSetupHeader";
 
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
@@ -474,9 +475,24 @@ export function ConnectionIntentInteractionBody({
     ? adoptionConnectionId ?? (selectedReady ? repair.connection.id : null)
     : null;
   const setupContent = setupQuery.isLoading || setupView.kind === "reconnecting" ? (
-                <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" /> Loading
-                  connection options…
+                <div className="max-w-5xl">
+                  {!isAi && !isEmail && !isChatHandoff ? (
+                    <StepHeader
+                      appIdentity={{
+                        name: interaction.payload.serviceName,
+                        logoUrl: interaction.payload.serviceLogoUrl ?? null,
+                        darkLogoUrl: interaction.payload.serviceDarkLogoUrl ?? null,
+                      }}
+                      step="key"
+                      activeIndex={0}
+                      labels={["Connect"]}
+                      onCancel={() => { closeSetup(); returnFocusToCard(); }}
+                    />
+                  ) : null}
+                  <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" /> Loading
+                    connection options…
+                  </div>
                 </div>
               ) : setupView.kind === "error" ? (
                 <div className="py-6">
@@ -648,7 +664,12 @@ export function ConnectionIntentInteractionBody({
                 </Button>
               </DialogTrigger>
               <DialogContent
-                className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl", ANALYTICS_MASK_CLASS)}
+                className={cn(
+                  // Anchor to the maximum dialog height, not the loading body's
+                  // height. A sign-in subtitle can also arrive with the options.
+                  "max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl md:top-(--sz-connection-dialog-inset) md:translate-y-0 [&_[data-setup-identity]]:items-start",
+                  ANALYTICS_MASK_CLASS,
+                )}
                 showCloseButton={false}
                 onCloseAutoFocus={(event) => {
                   event.preventDefault();

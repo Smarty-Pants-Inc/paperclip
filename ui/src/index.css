@@ -4049,6 +4049,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-80vh: 80vh; /* Extracted from ui/src/components/DocumentAnnotationPanel.tsx (max-h-[80vh]). */
   --sz-360px: 360px; /* Extracted from ui/src/components/DocumentAnnotationPanel.tsx (w-[360px]). */
   --sz-85vh: 85vh; /* Extracted from ui/src/components/DocumentDiffModal.tsx (max-h-[85vh]). */
+  --sz-connection-dialog-inset: calc((100vh - var(--sz-85vh)) / 2);
   --sz-6rem: 6rem; /* Extracted from ui/src/components/EntityRow.tsx (min-w-[6rem]). */
   --sz-1px: 1px; /* Extracted from ui/src/components/EntityRow.tsx (top-[1px]). */
   --sz-100px: 100px; /* Extracted from ui/src/components/ExecutionParticipantPicker.tsx (max-w-[100px]). */

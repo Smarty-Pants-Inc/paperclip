@@ -33,7 +33,7 @@ export function StepHeader({
   return (
     <div className="mb-6">
       <div className="flex items-start justify-between gap-4">
-        <div className="flex items-center gap-3">
+        <div data-setup-identity className="flex items-center gap-3">
           {appIdentity ? (
             <AppLogo name={appIdentity.name} logoUrl={appIdentity.logoUrl} darkLogoUrl={appIdentity.darkLogoUrl} size={44} />
           ) : null}
