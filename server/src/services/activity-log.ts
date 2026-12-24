@@ -7,7 +7,7 @@ import { retryTransientLockContention } from "./transient-lock-contention.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, is } from "drizzle-orm";
+import { and, eq, is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 
@@ -21,7 +21,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
 import { logger } from "../middleware/logger.js";
-import type { PluginEventBus } from "./plugin-event-bus.js";
+import { matchesPluginEventPattern, type PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
@@ -58,9 +58,99 @@ export function setPluginEventBus(bus: PluginEventBus): void {
   _pluginEventBus = bus;
 }
 
-function eventTypeForActivityAction(action: string): PluginEventType | null {
+export function eventTypeForActivityAction(action: string): PluginEventType | null {
   if (PLUGIN_EVENT_SET.has(action)) return action as PluginEventType;
   return ACTIVITY_ACTION_TO_PLUGIN_EVENT[action.replaceAll(".", "_")] ?? null;
+}
+
+/**
+ * Activity actions whose derived plugin event matches the subscription pattern:
+ * `direct` are exact PLUGIN_EVENT_TYPES actions, while `normalized` are
+ * ACTIVITY_ACTION_TO_PLUGIN_EVENT keys matched after dots become underscores.
+ */
+export function activityActionsMatchingPluginEventPattern(eventPattern: string): {
+  direct: string[];
+  normalized: string[];
+} {
+  const direct = PLUGIN_EVENT_TYPES.filter((eventType) =>
+    matchesPluginEventPattern(eventType, eventPattern));
+  const normalized = Object.entries(ACTIVITY_ACTION_TO_PLUGIN_EVENT)
+    .filter(([, eventType]) => matchesPluginEventPattern(eventType, eventPattern))
+    .map(([action]) => action);
+  return { direct, normalized };
+}
+
+/** Exact UTC text for a durable activity_log.id cursor key (created_at, id). */
+export function activityLogCursorCreatedAtSql() {
+  return sql<string>`to_char(${activityLog.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+
+export interface ActivityEventCursor {
+  createdAt: string;
+  id: string;
+}
+
+const ACTIVITY_EVENT_CURSOR = Symbol("paperclip.activityEventCursor");
+
+function attachActivityEventCursor(event: PluginEvent, cursor: ActivityEventCursor): PluginEvent {
+  Object.defineProperty(event, ACTIVITY_EVENT_CURSOR, {
+    value: cursor,
+    enumerable: false,
+    configurable: true,
+  });
+  return event;
+}
+
+export function activityEventCursorFor(event: PluginEvent): ActivityEventCursor | null {
+  const raw = (event as unknown as Record<symbol, unknown>)[ACTIVITY_EVENT_CURSOR];
+  if (!raw || typeof raw !== "object") return null;
+  const cursor = raw as Partial<ActivityEventCursor>;
+  return typeof cursor.createdAt === "string" && typeof cursor.id === "string"
+    ? { createdAt: cursor.createdAt, id: cursor.id }
+    : null;
+}
+
+export function compareActivityEventCursors(a: ActivityEventCursor, b: ActivityEventCursor): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  return 0;
+}
+
+export interface ActivityLogPluginEventRow {
+  id: string;
+  companyId: string;
+  actorType: string;
+  actorId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  agentId: string | null;
+  runId: string | null;
+  responsibleUserId: string | null;
+  details: Record<string, unknown> | null;
+  createdAtCursor: string;
+}
+
+export function buildPluginEventForActivityRow(row: ActivityLogPluginEventRow): PluginEvent | null {
+  const eventType = eventTypeForActivityAction(row.action);
+  if (!eventType) return null;
+  const event: PluginEvent = {
+    eventId: row.id,
+    eventType,
+    occurredAt: row.createdAtCursor,
+    actorId: row.actorId,
+    actorType: row.actorType as PluginEvent["actorType"],
+    entityId: row.entityId,
+    entityType: row.entityType,
+    companyId: row.companyId,
+    payload: {
+      ...(row.details ?? {}),
+      agentId: row.agentId ?? null,
+      runId: row.runId ?? null,
+      responsibleUserId: row.responsibleUserId ?? null,
+    },
+  };
+  return attachActivityEventCursor(event, { id: row.id, createdAt: row.createdAtCursor });
 }
 
 export function publishPluginDomainEvent(event: PluginEvent): void {
@@ -296,6 +386,7 @@ function buildActivityPublication(
   redactedDetails: Record<string, unknown> | null,
   responsibleUserId: string | null,
   activityId?: string,
+  activityCreatedAt?: string,
 ): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
@@ -311,22 +402,27 @@ function buildActivityPublication(
   };
   const pluginEventType = eventTypeForActivityAction(input.action);
   const pluginEvent: PluginEvent | null = pluginEventType
-    ? {
-        eventId: randomUUID(),
-        eventType: pluginEventType,
-        occurredAt: new Date().toISOString(),
-        actorId: input.actorId,
-        actorType: input.actorType,
-        entityId: input.entityId,
-        entityType: input.entityType,
-        companyId: input.companyId,
-        payload: {
-          ...redactedDetails,
-          agentId: input.agentId ?? null,
-          runId: input.runId ?? null,
-          responsibleUserId,
-        },
-      }
+    ? (() => {
+        const event: PluginEvent = {
+          eventId: activityId ?? randomUUID(),
+          eventType: pluginEventType,
+          occurredAt: activityCreatedAt ?? new Date().toISOString(),
+          actorId: input.actorId,
+          actorType: input.actorType,
+          entityId: input.entityId,
+          entityType: input.entityType,
+          companyId: input.companyId,
+          payload: {
+            ...redactedDetails,
+            agentId: input.agentId ?? null,
+            runId: input.runId ?? null,
+            responsibleUserId,
+          },
+        };
+        return activityId && activityCreatedAt
+          ? attachActivityEventCursor(event, { id: activityId, createdAt: activityCreatedAt })
+          : event;
+      })()
     : null;
   const publication: ActivityPublication = { companyId: input.companyId, payload, pluginEvent };
   if (activityId) publication.activityId = activityId;
@@ -383,7 +479,10 @@ export async function persistActivity(
     runner
       .insert(activityLog)
       .values(buildActivityLogRow(prepared, receipt))
-      .returning({ id: activityLog.id });
+      .returning({
+        id: activityLog.id,
+        createdAtCursor: activityLogCursorCreatedAtSql().as("created_at_cursor"),
+      });
   const insertIssueActivity = async (runner: Db) => {
     await notifyIssueActivitySideEffects(runner, input);
     return insert(runner);
@@ -399,7 +498,8 @@ export async function persistActivity(
       input,
       prepared.redactedDetails,
       prepared.responsibleUserId,
-      crossProcessWorkEnabled() ? activity?.id : undefined,
+      activity?.id,
+      activity?.createdAtCursor,
     ),
   };
 }
@@ -449,7 +549,10 @@ export async function logActivitiesBatch(
       .values(activityIds
         ? preparedRows.map((prepared, index) => buildActivityLogRow(prepared, { id: activityIds[index]! }))
         : preparedRows.map(prepared => buildActivityLogRow(prepared)))
-      .returning({ id: activityLog.id });
+      .returning({
+        id: activityLog.id,
+        createdAtCursor: activityLogCursorCreatedAtSql().as("created_at_cursor"),
+      });
   };
 
   const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
@@ -457,11 +560,15 @@ export async function logActivitiesBatch(
 
   let index = 0;
   for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
+    const inserted = insertedActivities[index];
+    const activityId = inserted?.id ?? activityIds?.[index];
+    index += 1;
     const publication = buildActivityPublication(
       input,
       redactedDetails,
       responsibleUserId,
-      activityIds?.[index++],
+      activityId,
+      inserted?.createdAtCursor,
     );
     if (postCommitPublications) {
       postCommitPublications.push(publication);

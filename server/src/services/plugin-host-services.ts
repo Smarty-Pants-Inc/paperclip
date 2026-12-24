@@ -83,7 +83,8 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
-import { logActivity } from "./activity-log.js";
+import { activityActionsMatchingPluginEventPattern, logActivity } from "./activity-log.js";
+import { createPluginActivityEventSubscription } from "./plugin-activity-event-replay.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -1789,6 +1790,31 @@ export function buildHostServices(
         await scopedBus.emit(params.name, params.companyId, params.payload);
       },
       async subscribe(params: { eventPattern: string; filter?: Record<string, unknown> | null }) {
+        const filter = (params.filter ?? null) as import("@paperclipai/plugin-sdk").EventFilter | null;
+        const activityActions = activityActionsMatchingPluginEventPattern(params.eventPattern);
+        if (activityActions.direct.length > 0 || activityActions.normalized.length > 0) {
+          const subscription = createPluginActivityEventSubscription({
+            db,
+            pluginId,
+            eventPattern: params.eventPattern,
+            filter,
+            notify: (event) => {
+              if (notifyWorker) {
+                notifyWorker("onEvent", { event });
+              }
+            },
+          });
+          const handler = async (event: import("@paperclipai/plugin-sdk").PluginEvent) => {
+            await subscription.deliverLive(event);
+          };
+          if (filter) {
+            scopedBus.subscribe(params.eventPattern as any, filter as any, handler);
+          } else {
+            scopedBus.subscribe(params.eventPattern as any, handler);
+          }
+          await subscription.replay();
+          return;
+        }
         const handler = async (event: import("@paperclipai/plugin-sdk").PluginEvent) => {
           if (notifyWorker) {
             notifyWorker("onEvent", { event });
