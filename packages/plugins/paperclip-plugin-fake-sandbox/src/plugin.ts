@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -26,6 +26,8 @@ import type {
   PluginEnvironmentRealizeWorkspaceResult,
   PluginEnvironmentReleaseLeaseParams,
   PluginEnvironmentResumeLeaseParams,
+  PluginEnvironmentRunnerIngressEndpoint,
+  PluginEnvironmentRunnerIngressEndpointParams,
   PluginEnvironmentStartInteractiveSetupParams,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
@@ -313,6 +315,10 @@ const plugin = definePlugin({
       metadata: {
         ...leaseMetadata(state),
         resumedLease: Boolean(existing),
+        runLeaseRenewal: {
+          runId: params.runId,
+          until: Date.now() + 60_000,
+        },
       },
     };
   },
@@ -327,12 +333,20 @@ const plugin = definePlugin({
       image: config.image,
       reuseLease: config.reuseLease,
     });
+    const priorRenewal = params.leaseMetadata?.runLeaseRenewal;
+    const priorRenewalRecord =
+      priorRenewal && typeof priorRenewal === "object" && !Array.isArray(priorRenewal)
+        ? priorRenewal as Record<string, unknown>
+        : null;
 
     return {
       providerLeaseId: state.providerLeaseId,
       metadata: {
         ...leaseMetadata(state),
         resumedLease: true,
+        // The provider keeps the renewal attestation from the run that last held
+        // the sandbox; the host passes the current run separately to ingress.
+        ...(priorRenewalRecord ? { runLeaseRenewal: priorRenewalRecord } : {}),
       },
     };
   },
@@ -385,6 +399,44 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentExecuteResult> {
     const config = parseConfig(params.config);
     return await runCommand(params, params.timeoutMs ?? config.timeoutMs);
+  },
+
+  async onEnvironmentRunnerIngressEndpoint(
+    params: PluginEnvironmentRunnerIngressEndpointParams,
+  ): Promise<PluginEnvironmentRunnerIngressEndpoint> {
+    const providerLeaseId = params.lease.providerLeaseId;
+    const state = providerLeaseId ? leases.get(providerLeaseId) : undefined;
+    const rootDir =
+      state?.rootDir ??
+      (typeof params.lease.metadata?.fakeRootDir === "string" ? params.lease.metadata.fakeRootDir : null);
+    if (!rootDir) {
+      throw new Error("Fake sandbox runner ingress requires a lease root directory.");
+    }
+    const renewal = params.lease.metadata?.runLeaseRenewal;
+    const renewalRunId =
+      renewal && typeof renewal === "object" && !Array.isArray(renewal) &&
+      typeof (renewal as { runId?: unknown }).runId === "string"
+        ? (renewal as { runId: string }).runId
+        : null;
+    const runKey = params.runId ?? renewalRunId ?? "unknown";
+    await appendFile(
+      path.join(rootDir, "runner-ingress-records.jsonl"),
+      `${JSON.stringify({
+        key: runKey,
+        runId: params.runId ?? null,
+        renewalRunId,
+        providerLeaseId: providerLeaseId ?? null,
+        port: params.port,
+        path: params.path,
+      })}\n`,
+      "utf8",
+    );
+    return {
+      kind: "authenticated_websocket",
+      websocketUrl: `wss://sandbox.invalid${params.path}`,
+      secretHeaders: [{ name: "x-fake-sandbox-run-id", value: runKey }],
+      generation: `fake-ingress-${runKey}`,
+    };
   },
 
   async onEnvironmentStartInteractiveSetup(
