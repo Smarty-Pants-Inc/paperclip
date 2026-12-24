@@ -203,6 +203,7 @@ import {
   HttpError,
   notFound,
 } from "../../errors.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
@@ -1347,7 +1348,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return waiting;
     } catch (err) {
-      logger.warn({ err }, "could not read which queued runs wait for other tasks; asking the agents in the order of their oldest runs");
+      logger.warn({ errorCode: boundedErrorFields(err).errorCode }, "could not read which queued runs wait for other tasks; asking the agents in the order of their oldest runs");
       return new Set();
     }
   }
