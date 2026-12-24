@@ -141,6 +141,8 @@
   "server/src/__tests__/resolved-no-provider-hold.fork.integration.test.ts",
   "server/src/services/heartbeat/recorded-continuation.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-during-slow-start-message.fork.integration.test.ts",
+  "server/src/services/native-runtime/stop-during-slow-start-message.part-2.fork.integration.test.ts",
+  "server/src/services/native-runtime/stop-during-slow-start-message.part-3.fork.integration.test.ts",
   "server/src/services/native-runtime/restart-start-hears-stop.pi.fork.integration.test.ts",
   "server/src/__tests__/environment-reattach-disk-restoring.fork.integration.test.ts",
   "server/src/services/native-runtime/expired-is-not-gone.fork.integration.test.ts",
