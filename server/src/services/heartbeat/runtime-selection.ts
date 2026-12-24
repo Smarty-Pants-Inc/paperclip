@@ -956,7 +956,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const savedSessionId = run.nativeSessionId ?? taskResumeSessionId;
     if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
       const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
-      await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
+      const { goOnFromEarlierSave } = await import("../native-runtime/earlier-save.fork.js");
+      const earlier = await goOnFromEarlierSave(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id });
+      if (!earlier) await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
         createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
     }
     const resumeStatePromise = loadResumeState();
