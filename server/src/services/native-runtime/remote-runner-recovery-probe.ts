@@ -1,3 +1,4 @@
+import { RunSandboxLeftError } from "../run-sandbox-use.fork.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
@@ -11,6 +12,8 @@ const sandboxStopConfirmed = (error: unknown) => (error as { sandboxStopConfirme
 
 export const REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS = 30_000;
 export const REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS = 180_000;
+/** What the process check answers when the Runner is gone. */
+const PROCESS_NOT_RUNNING = 45;
 
 export function isPluginRpcTimeout(error: unknown): boolean {
   let current: unknown = error;
@@ -57,6 +60,11 @@ export async function readRemoteRunnerRecoveryProbe(input: {
       if (!result.timedOut) return result;
       lastError = new RemoteRunnerRecoveryError({ stage: input.stage, reason: "probe_timeout" });
     } catch (error) {
+      if (error instanceof RunSandboxLeftError) {
+        // Fork: the server is stopping this sandbox and its Runner with it, and the lease proves that. Asking again cannot help.
+        if (input.stage !== "process_verification") throw error;
+        return { exitCode: PROCESS_NOT_RUNNING, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: null };
+      }
       if (input.readOnly && input.stall && isPluginRpcTimeout(error)) input.stall.observed = true;
       lastError = attachRemoteRunnerRecoveryDiagnostic(error, {
         stage: input.stage, reason: "probe_transport_failed",

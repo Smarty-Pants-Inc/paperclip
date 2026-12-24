@@ -1,11 +1,12 @@
 // Fork fixture: a provider that speaks the app-server protocol over stdio, without network, model or credentials.
-// Usage: node late-accounting.fork.mjs <state file> [finish] [late] [hold] [compacts] [foreign] [gate]. The words describe the first turn:
+// Usage: node late-accounting.fork.mjs <state file> [finish] [late] [hold] [compacts] [foreign] [gate] [mute]. The words describe the first turn:
 //   finish   it reports its result through paperclip_finish before it ends
 //   late     usage reports keep coming after its turn/completed: 300 at once, then one every 5 ms for 300 ms
 //   hold     it never ends while this process lives; the next process finds it interrupted
 //   compacts it compacts its context twice and tells each of them three times, once more after the next message
 //   foreign  right after its turn/completed another turn starts that nobody asked for
 //   gate     it ends only once the file "<state file>.go" is there
+//   mute     the second process never answers thread/resume
 // Every later turn reports a result and ends without late reports.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -142,6 +143,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (method === 'initialize') {
     send({ id, result: { user: { sessionId: 'late-session' } } });
   } else if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) {
+    if (method === 'thread/resume' && state.processes === 2 && first.has('mute')) return;
     if (method === 'thread/resume') {
       state.resumed += 1;
       save();
