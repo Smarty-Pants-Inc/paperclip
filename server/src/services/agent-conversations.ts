@@ -5,6 +5,7 @@ import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { savedDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
 import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -187,6 +188,12 @@ export async function prepareConversationTurn(
       return { context, reset: false, conversation: false };
     // Chat prepares before checkout. Check the automatic decision under this
     // same lock, before activating the chat or taking any of its saved input.
+    // Fork: do not activate a chat or take input over a later decision.
+    // Leave the status transition to the recorded run's versioned checkout.
+    const saved = savedDecision(run);
+    const recorded = saved?.kind === "recorded";
+    if (recorded && !await savedReceiptCurrent(tx as unknown as Db, issue, run.agentId, saved, run.id, true))
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
         issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
@@ -332,7 +339,7 @@ export async function prepareConversationTurn(
       .update(issues)
       .set({
         conversationState: "active",
-        status: "in_progress",
+        ...(recorded ? {} : { status: "in_progress" }),
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id));
