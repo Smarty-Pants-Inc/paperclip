@@ -2,7 +2,7 @@
 // the start after it. Real shell, real folder, the real commands; only the moment at which each one arrives is chosen here.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -70,6 +70,44 @@ describe("a late command of a fallen start", () => {
     expect([locks(), broker()]).toEqual([[], null]);
     await write(newer, "living");
     expect(broker()).toBe("living");
+  });
+
+  describe("a lock that its holder left behind", () => {
+    const lock = () => join(dirname(folder()), ".native-github-one-session.start.lock");
+    const leave = (files: Record<string, string>) => { mkdirSync(lock(), { recursive: true }); for (const [name, text] of Object.entries(files)) writeFileSync(join(lock(), name), `${text}\n`); };
+    const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const began = (pid: number) => readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[19]!;
+    const linuxIt = existsSync("/proc/sys/kernel/random/boot_id") ? it : it.skip;
+
+    linuxIt.each([
+      ["the machine has started anew since", () => `${randomUUID()} ${began(process.pid)}`],
+      ["the sandbox has started anew on the same machine since", () => `${boot()} 1`],
+    ] as const)("is taken when another program has its number now, because %s", async (_why, start) => {
+      leave({ start: start(), pid: String(process.pid) });
+      const asked = Date.now();
+      await write(newer, "living");
+      expect([broker(), locks(), Date.now() - asked < 10_000]).toEqual(["living", [], true]);
+    }, 60_000);
+
+    it("is taken when it names no holder and is older than a minute", async () => {
+      leave({});
+      const old = new Date(Date.now() - 150_000);
+      utimesSync(lock(), old, old);
+      const asked = Date.now();
+      await write(newer, "living");
+      expect([broker(), locks(), Date.now() - asked < 10_000]).toEqual(["living", [], true]);
+    }, 60_000);
+
+    linuxIt.each([["whose holder lives", () => ({ start: `${boot()} ${began(process.pid)}`, pid: String(process.pid) })], ["of a server of an older build whose holder lives", () => ({ pid: String(process.pid) })], ["that has just been made", () => ({})]] as const)("is waited for when it is one %s", async (_which, files) => {
+      leave(files());
+      let written = false;
+      const writing = write(newer, "living").then(() => { written = true; });
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+      expect([written, broker()]).toEqual([false, null]);
+      rmSync(lock(), { recursive: true });
+      await writing;
+      expect([broker(), locks()]).toEqual(["living", []]);
+    }, 60_000);
   });
 
   it("a start changes its own launchers as often as it likes", async () => {
