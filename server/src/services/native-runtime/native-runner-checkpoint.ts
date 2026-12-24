@@ -17,7 +17,7 @@ import {
 } from "./native-runner-checkpoint-crypto-pool.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
-import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
+import { runnerdStateAttachedWithoutTurn, runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -882,6 +882,14 @@ export async function nativeRunnerCheckpointRemoteBootstrapEvidence(
   if (runnerdStateIsIncompleteBootstrap(saved.state)) return { proof: "bootstrap_incomplete", runnerInstanceId: saved.runnerInstanceId };
   return runnerdStateHasNoProviderTurn(saved.state)
     ? { proof: "session_opened_without_turn", runnerInstanceId: saved.runnerInstanceId } : null;
+}
+
+/** Fork: the journal of a run whose Runner opened the saved session and then got no order but to end. */
+export async function nativeRunnerAttachedWithoutTurn(
+  db: Pick<Db, "select">, binding: Binding, expected: { runnerInstanceId: string; normalizedSessionId: string },
+): Promise<boolean> {
+  const saved = await readBootstrapControllerState(db, binding, expected.normalizedSessionId);
+  return saved !== null && saved.runnerInstanceId === expected.runnerInstanceId && runnerdStateAttachedWithoutTurn(saved.state);
 }
 
 export async function nativeRunnerCheckpointNeverOpened(
