@@ -4345,8 +4345,51 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     listTrustRules,
     revokeTrustRule,
     ensureNoDuplicatePolicyNameError: (error: unknown) => {
-      if (error instanceof Error && /duplicate key value/.test(error.message)) {
-        throw conflict("A tool policy with that name already exists");
+      const maybeRecord =
+        typeof error === "object" && error !== null
+          ? (error as Record<string, unknown>)
+          : null;
+      const cause = maybeRecord?.cause;
+      const maybeCause =
+        typeof cause === "object" && cause !== null
+          ? (cause as Record<string, unknown>)
+          : null;
+      const message = [
+        error instanceof Error ? error.message : String(error),
+        maybeRecord && typeof maybeRecord.detail === "string"
+          ? maybeRecord.detail
+          : null,
+        maybeCause instanceof Error ? maybeCause.message : null,
+        maybeCause && typeof maybeCause.detail === "string"
+          ? maybeCause.detail
+          : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const code =
+        maybeRecord && typeof maybeRecord.code === "string"
+          ? maybeRecord.code
+          : maybeCause && typeof maybeCause.code === "string"
+            ? maybeCause.code
+            : null;
+      const constraint =
+        maybeRecord && typeof maybeRecord.constraint === "string"
+          ? maybeRecord.constraint
+          : maybeRecord && typeof maybeRecord.constraint_name === "string"
+            ? maybeRecord.constraint_name
+            : maybeCause && typeof maybeCause.constraint === "string"
+              ? maybeCause.constraint
+              : maybeCause && typeof maybeCause.constraint_name === "string"
+                ? maybeCause.constraint_name
+                : null;
+      const isPolicyNameConflict =
+        constraint?.includes("tool_policies_company_name_uq") === true ||
+        /tool_policies_company_name_uq/.test(message) ||
+        ((code === "23505" || /duplicate key value/.test(message)) && !constraint);
+      if (isPolicyNameConflict) {
+        throw conflict("A tool policy with that name already exists", {
+          code: "tool_access_policy_name_conflict",
+        });
       }
       throw error;
     },
