@@ -3461,6 +3461,7 @@ export function heartbeatService(
             overrides: issueAssigneeOverrides?.adapterConfig ?? {},
             existingGrantId: typeof savedIdentity === "string" ? savedIdentity.split(":")[0] : undefined,
             requireExisting: Boolean(taskSession?.sessionDisplayId) && !assignedToAnother && !shouldResetTaskSessionForWake(context),
+            mayStartAnew: context.wakeReason === "issue_assigned",
             persisted: routerHasPersistedInput ? context.aiRouterSelection as AiConnectionRouterSelection | undefined : undefined,
           });
           aiBinding = selection.binding;

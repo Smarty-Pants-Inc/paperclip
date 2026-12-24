@@ -4,8 +4,9 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, plugins, projects, runIdentityContexts } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
+import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { environmentService } from "../services/environments.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
@@ -15,6 +16,7 @@ import { issueService } from "../services/issues.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { settleStartupStop } from "../services/person-stop-before-turn.js";
 import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -952,6 +954,38 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expectNewConversation(second, third, t.first);
     await expect.poll(() => plainReason(t, third.row.id), { timeout: 10_000 }).toBe("another person works on this task now");
   }, 180_000);
+
+  it.each([
+    ["an assignment begins a new conversation where the pool lacks its account", "assignment", false],
+    ["an assignment goes on where the pool has its account", "assignment", true],
+    ["a message still stops where the pool lacks its account", "message", false],
+  ] as const)("the agent moved to a pool of AI accounts: %s", async (_name, wake, held) => {
+    // The pool's plug-in proposes the first account it is offered.
+    const pluginWorkerManager = { isRunning: () => true, call: async (_plugin: string, _method: string, request: { candidates: { member: { id: string } }[] }) =>
+      ({ kind: "selected", memberId: request.candidates[0]!.member.id }) } as unknown as PluginWorkerManager;
+    const t = await seed({ bindAgent: false, pluginWorkerManager });
+    t.gate.accepts = true;
+    await instanceSettingsService(t.db).updateExperimental({ enableAiConnectionRouters: true });
+    const account = async (name: string) => ({ provider: "openai" as const, method: "api_key" as const, mode: "shared" as const,
+      ...await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared", name, apiKey: "test-only", agentIds: [], allAgents: true }, `test-only-${name}`) });
+    const [own, other] = [await account("First"), await account("Second")];
+    const profile = { provider: "codex" as const, model: "gpt-5.6-sol" };
+    const configure = (aiConnection: Record<string, unknown>) => agentService(t.db).update(t.agentId, { adapterConfig: { ...profile, lifecycleMode: "per_turn" }, runtimeConfig: { aiConnection } },
+      { recordRevision: { createdByUserId: t.owner, source: "patch" } });
+    await configure(own);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, null);
+    const pluginKey = `test.pool-${randomUUID()}`;
+    await t.db.insert(plugins).values({ id: randomUUID(), pluginKey, packageName: pluginKey, version: "0.1.0", status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "0.1.0",
+      displayName: "Pool", description: "Pool", author: "Tests", categories: ["connector"], capabilities: ["ai.connections.route"], aiConnectionRouter: { name: pluginKey, description: "Pool" }, entrypoints: { worker: "worker.js" } } });
+    const pool = await aiConnectionRouterService(t.db, pluginWorkerManager).save(pluginKey, { companyId: t.companyId, config: { name: pluginKey, enabled: true, mode: "round_robin", thresholdPercent: 90,
+      members: [other, ...(held ? [own] : [])].map(binding => ({ id: randomUUID(), binding, profile })) } }, t.owner);
+    await configure({ mode: "router", connectionId: pool.id });
+    const second = wake === "assignment" ? await giveBack(t, t.owner, "One more thing.") : (await t.message("One more thing.", t.owner))!;
+    if (wake === "message") expect(second.row).toMatchObject({ status: "failed", error: expect.stringContaining("Reset this task session") });
+    else if (held) expectSameConversation(first, second, null);
+    else expectNewConversation(first, second, null);
+  }, 120_000);
 
   it.each(["their Retry", "the next try after a wait"])("another person's assignment fails before its turn: %s never opens the first person's conversation", async next => {
     const t = await seedAccount(false);

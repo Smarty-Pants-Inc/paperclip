@@ -128,14 +128,14 @@ export function settingsChangeFixture() {
     return { factory, turns, programs, gate };
   }
 
-  async function seed(options: { warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string } = {}) {
+  async function seed(options: { warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string; pluginWorkerManager?: HeartbeatServiceOptions["pluginWorkerManager"] } = {}) {
     const { companyId, temporary } = fixture.current;
     const db = createDb(temporary.connectionString, { maxConnections: 6 });
     const envKey = options.envKey ?? ENV_KEY;
     const agentId = randomUUID(), issueId = randomUUID(), projectId = randomUUID(), owner = randomUUID();
     const fake = provider(db, envKey);
     registerAssignedMcpGateway(db, createTestToolGatewayService(db));
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: fake.factory });
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: fake.factory, pluginWorkerManager: options.pluginWorkerManager });
     cleanups.push(async () => {
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();
