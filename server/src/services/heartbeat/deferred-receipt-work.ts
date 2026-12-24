@@ -25,7 +25,11 @@ const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
  * carries their message, or one beside their saved request on the same task)
  * and for a wait on another gate than execution recovery. With it the task's
  * last runs: only this server knows whether it still works on an ended one, and
- * only a look at this machine whether its process still lives. */
+ * only a look at this machine whether its process still lives.
+ * Many writers of a hold, a lease or a completion record leave updated_at alone,
+ * and other code reads that time, so what was written counts here: every write of
+ * the last two, and a hold's content without the marks that a waiting hold's own
+ * checks renew. */
 type LastRun = [id: string, version: string | null, leased: boolean | null, pid: number | null, group: number | null];
 const heldStartState = (() => {
   const wake = agentWakeupRequests, task = sql`saved.task`;
@@ -34,6 +38,15 @@ const heldStartState = (() => {
     from (select ${wake.payload}::text as body, ${wake.payload}->>'issueId' as issue_id) payload`;
   const latest = (table: string, column: string, on: SQL) =>
     sql`(select max(t.${sql.identifier(column)}) from ${sql.identifier(table)} t where t.company_id = ${wake.companyId} and ${on})`;
+  const written = (table: string) => sql`(select md5(string_agg(t.xmin::text, ',' ORDER BY t.xmin::text)) from ${sql.identifier(table)} t
+        where t.company_id = ${wake.companyId} and t.issue_id = ${task})`;
+  // Named once here as well: each use of the evidence unpacks it.
+  const renewed = ["freshContinuationCheck,checks", "freshContinuationCheck,checkedAt", "freshContinuationCheck,nextCheckAt", "freshContinuationCheck,progressAt",
+    "retainedSourceFallbackCheck,checks", "retainedSourceFallbackCheck,checkedAt", "retainedSourceFallbackCheck,nextCheckAt", "systemRecoveryActiveAt",
+    "continuationDeliveryAttemptedAt", "continuationDeliveryRetryAt", "continuationDeliveryAgentWaits"];
+  const holds = sql`(select md5(string_agg(concat_ws('|', t.id, t.updated_at, t.status, t.outcome,
+          t.evidence ${sql.raw(renewed.map(path => `#- '{${path}}'`).join(" "))}), ',' ORDER BY t.id))
+        from issue_recovery_actions t where t.company_id = ${wake.companyId} and t.source_issue_id = ${task})`;
   const state = sql`(with saved as materialized (${saved}) select case when ${wake.requestedByActorType} in ('agent', 'system')
       and coalesce(${wake.idempotencyKey}, '') not like 'chat-inbound:%' and coalesce(${wake.reason}, '') <> 'task_retry'
       and coalesce(${wake.payload}->>'mutation', '') not in ('interaction', 'annotation_reaction')
@@ -47,12 +60,12 @@ const heldStartState = (() => {
         and c.author_user_id is not null and position(c.id::text in saved.body) > 0)
     then jsonb_build_array(concat_ws('|', md5(saved.body),
       (select i.xmin::text from ${issues} i where i.company_id = ${wake.companyId} and i.id = ${task}),
-      (select concat_ws(',', a.status, a.lifecycle_state, md5(a.runtime_config::text)) from ${agents} a where a.id = ${wake.agentId}),
+      (select concat_ws(',', a.status, a.lifecycle_state, md5(a.runtime_config::text)) from ${agents} a where a.company_id = ${wake.companyId} and a.id = ${wake.agentId}),
       (select co.status from ${companies} co where co.id = ${wake.companyId}),
-      ${latest("issue_recovery_actions", "updated_at", sql`t.source_issue_id = ${task}`)},
+      ${holds},
       ${latest("issue_comments", "created_at", sql`t.issue_id = ${task}`)},
-      ${latest("environment_leases", "updated_at", sql`t.issue_id = ${task}`)},
-      ${latest("native_run_finalizations", "updated_at", sql`t.issue_id = ${task}`)},
+      ${written("environment_leases")},
+      ${written("native_run_finalizations")},
       ${latest("issue_tree_holds", "updated_at", sql`true`)}),
       (select jsonb_agg(jsonb_build_array(r.id, r.version, r.leased, r.process_pid, r.process_group_id)) from (
         select t.id, case when t.finished_at is not null then t.xmin::text end as version, t.controller_lease_expires_at > now() as leased, t.process_pid, t.process_group_id
@@ -81,8 +94,9 @@ export function registerDeferredReceiptWork(
   }
   function register(kind: "deferred" | "task_chat" | "native") {
     const cursors = new Map<string, string>();
-    /** The tries in a row that changed nothing, by saved start; this process's own memory. */
+    /** The tries in a row that changed nothing, by company and saved start; this process's own memory. */
     const vain = new Map<string, { state: string; tries: number; until: number }>();
+    const memoryKey = (start: { companyId: string; id: string }) => `${start.companyId}:${start.id}`;
     let enabled = false;
     let dispatchNative: ReturnType<typeof owner.createNativeBatch>;
     const queue = kind === "deferred" ? DELIVERY_QUEUES.deferredExecutionReceipts
@@ -175,7 +189,7 @@ export function registerDeferredReceiptWork(
           const forced = kind === "deferred" && scope?.requestId === row.id;
           const gateCleared = forced && scope?.immediate === true;
           // Something named this start: it is tried at once, whatever came of the last tries.
-          if (forced) vain.delete(row.id);
+          if (forced) vain.delete(memoryKey(row));
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
           const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
@@ -207,7 +221,7 @@ export function registerDeferredReceiptWork(
             held: kind === "deferred" ? heldStartState : sql<null>`null`,
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
             eq(agentWakeupRequests.id, entry.id), kind === "native" ? nativeStatusWakeNotHeldByCompanyPauseSql : undefined));
-          if (!current || current.status !== "deferred_issue_execution") vain.delete(entry.id);
+          if (!current || current.status !== "deferred_issue_execution") vain.delete(memoryKey(entry));
           if (!current) return null;
           const chatRetryAt = kind === "deferred" && !entry.forced && current.status === "deferred_issue_execution"
             ? deferredChatWakeNextAttemptAt(current.payload) : null;
@@ -223,7 +237,7 @@ export function registerDeferredReceiptWork(
           const mayStillWork = ([id, version, , pid, group]: LastRun) => version !== null
             && (owner.worksOn?.(id) || pid !== null && processExists(pid) || group !== null && processExists(-group));
           state = current.held && !current.held[1]?.some(mayStillWork) ? JSON.stringify(current.held) : null;
-          const last = vain.get(entry.id);
+          const last = vain.get(memoryKey(entry));
           if (last && last.state === state && last.until > Date.now()) return { ...entry, dueAt: last.until, immediate: false };
         }
         const errors: unknown[] = [];
@@ -241,11 +255,11 @@ export function registerDeferredReceiptWork(
           catch (error) { failed(error); }
         }
         if (errors.length) throw new AggregateError(errors, `Deferred receipt ${entry.id} could not settle`);
-        if (state === null) vain.delete(entry.id);
+        if (state === null) vain.delete(memoryKey(entry));
         else {
-          const last = vain.get(entry.id), tries = last?.state === state ? last.tries + 1 : 1;
+          const last = vain.get(memoryKey(entry)), tries = last?.state === state ? last.tries + 1 : 1;
           if (vain.size >= 5_000) vain.clear();
-          vain.set(entry.id, { state, tries, until: tries < VAIN_TRIES ? 0
+          vain.set(memoryKey(entry), { state, tries, until: tries < VAIN_TRIES ? 0
             : Date.now() + VAIN_TRY_PAUSES_MS[Math.min(tries - VAIN_TRIES, VAIN_TRY_PAUSES_MS.length - 1)]! });
         }
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false, gateCleared: false };
