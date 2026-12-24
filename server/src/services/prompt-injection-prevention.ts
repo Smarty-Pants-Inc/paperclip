@@ -46,15 +46,16 @@ const BUDGET_LINE_LIMIT_MS = 5_000;
  * check per company and process wait on a pooled connection, not all of them. */
 const budgetLines = new Map<string, Promise<void>>();
 /** Runs `admit` when all earlier checks of the company have left the line. A
- * check that is still waiting at the limit gets `late`, and its place is then
- * skipped. An admission that has started always runs to its end. */
+ * check that is still waiting at the limit gets `late`; its place is then
+ * empty, so the line keeps nothing of that check. An admission that has
+ * started always runs to its end. */
 function inBudgetLine<T>(companyId: string, admit: () => Promise<T>, late: T): Promise<T> {
+  let waiting: (() => Promise<T>) | null = admit;
   return new Promise((resolve, reject) => {
-    let waiting = true;
-    const limit = setTimeout(() => { waiting = false; resolve(late); }, BUDGET_LINE_LIMIT_MS);
+    const limit = setTimeout(() => { waiting = null; resolve(late); }, BUDGET_LINE_LIMIT_MS);
     const place = (budgetLines.get(companyId) ?? Promise.resolve()).then(async () => {
       clearTimeout(limit);
-      if (waiting) await admit().then(resolve, reject);
+      if (waiting) await waiting().then(resolve, reject);
       if (budgetLines.get(companyId) === place) budgetLines.delete(companyId);
     });
     budgetLines.set(companyId, place);

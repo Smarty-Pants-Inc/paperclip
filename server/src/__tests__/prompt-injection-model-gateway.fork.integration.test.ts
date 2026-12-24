@@ -688,6 +688,7 @@ describe("prompt injection checks through a model gateway", () => {
   }, 30_000);
 
   it("lets the patterns decide after five seconds in line, but never ends an admission that has started", async () => {
+    const other = await reader();
     const { companyId, read } = await reader();
     await setBudget(companyId, "allow", 100);
     const inLine = budgetLine();
@@ -698,18 +699,22 @@ describe("prompt injection checks through a model gateway", () => {
         // The first one's admission has started: it waits in the database for all this time.
         reads = [read(FALSE_ALARM)];
         await waitForReservationQueue(turn, companyId, 1);
+        const started = performance.now();
         reads.push(read(FALSE_ALARM));
         await inLine(2);
-        await delay(2_500); // test-budget:allow-sleep: the third one joins later, so only the second one reaches its five seconds
+        expect(await inTime(reads[1]!)).toBe("withheld");
+        // A timer may fire a moment early, but not before its whole time in line.
+        expect(performance.now() - started).toBeGreaterThan(4_900);
+        // The third one comes behind the place that the second one has left. It still waits for the first:
+        // by the time that another company's whole check is done, no second one asks for the turn.
         reads.push(read(FALSE_ALARM));
         await inLine(3);
-        expect(await inTime(reads[1]!)).toBe("withheld");
-        // The third one still waits for the first.
-        await delay(100);
+        expect(await inTime(other.read(FALSE_ALARM))).toBe("read");
         await waitForReservationQueue(turn, companyId, 1);
       });
       expect(await Promise.all(reads)).toEqual(["read", "withheld", "read"]);
-      expect(await traces(companyId)).toEqual({ requests: 2, invocations: 2, holds: ["released", "released"], charges: [0, 0] });
+      // One of the three requests is the other company's.
+      expect(await traces(companyId)).toEqual({ requests: 3, invocations: 2, holds: ["released", "released"], charges: [0, 0] });
       const decided = await db.select({ metadata: toolCallEvents.metadata }).from(toolCallEvents).where(eq(toolCallEvents.companyId, companyId));
       expect(decided.filter(row => (row.metadata?.promptInjection as { fallbackReason?: string } | undefined)?.fallbackReason === "timeout")).toHaveLength(1);
       // It didn't count as a silent gateway.
