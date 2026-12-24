@@ -984,7 +984,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       let deferral: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          const retained = await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          if (!retained && cancelledRun.nativeIssueId) {
+            // An accepted result leaves its prepared files to the finalizer. Between tries it holds no
+            // execution lease, but stopping the sandbox now would make its next archive command fail.
+            // Finalization already wakes lease settlement on success or after the last failure.
+            const [saving] = await db.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations).where(and(
+              eq(nativeRunFinalizations.companyId, cancelledRun.companyId), eq(nativeRunFinalizations.runId, cancelledRun.id),
+              eq(nativeRunFinalizations.issueId, cancelledRun.nativeIssueId),
+              inArray(nativeRunFinalizations.phase, ["result_accepted", "workspace_finalizing", "retryable_failure"]),
+            ));
+            if (saving?.resultId) return;
+          }
           await settleStoppedSshWorkspace(db, cancelledRun, activeRunExecutions.has(input.runId));
           deferral = null;
           break;
