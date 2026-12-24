@@ -111,6 +111,7 @@ import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } fro
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
 import { liveHereOrElsewhere } from "./run-live-elsewhere.fork.js";
+import { waitingTryIsForAnotherPerson } from "./waiting-try-person.fork.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import {
   findPendingPluginTaskLeaseCleanup,
@@ -7308,9 +7309,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // post-commit reply hook cannot see the holder. Make that exact
             // retry due in the transaction that saves the deferred input.
             const holder = activeExecutionRun;
+            const anotherPersonsTry = await waitingTryIsForAnotherPerson(tx, { companyId: issue.companyId, issueId: issue.id,
+              run: holder, wakeContext: enrichedContextSnapshot });
             const recheckDeferredQuota = async () => {
-              if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
-                  holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
+              // Fork: a reply that is saved behind another person's try still rechecks its usage wait, as one that joins it does.
+              if (holder.status !== "scheduled_retry" || (!anotherPersonsTry && (holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
+                  holder.resultJson?.quotaInputHeld !== true)) || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
                   opts.requestedByActorType !== "user" || !opts.requestedByActorId) return;
               await releaseProviderLimitWaits(tx as unknown as Db, {
                 companyId: issue.companyId, agentId, runId: holder.id, reason: "user_reply",
@@ -7358,6 +7362,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               liveRunExecutions: pendingResumeHold ? { has: () => true }
                 : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
+              waitingTryIsForAnotherPerson: anotherPersonsTry, // Fork
               // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
               // comment joins only its own person's saved wake, never another person's.
               onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent)

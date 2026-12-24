@@ -3352,8 +3352,8 @@ export function heartbeatService(
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
-          // Fork: the same stopped-start limit governs an owner's reply or Retry.
-          if (retained.spentSignIn && !context.requireSameSession && !run.nativeSessionId) {
+          // Fork: the same stopped-start limit governs an owner's reply or Retry. Another person's message keeps the folder only.
+          if ((retained.spentSignIn || retained.anotherPerson) && !context.requireSameSession && !run.nativeSessionId) {
             delete context.preTurnRetrySession;
             context.forceFreshSession = true;
           }

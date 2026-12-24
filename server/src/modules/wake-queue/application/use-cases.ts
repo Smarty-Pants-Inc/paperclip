@@ -941,6 +941,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   wakeCommentId: string | null;
   /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
   onePersonAuthorId?: string | null;
+  /** Fork: the active run is a retry that waits to start, and works for somebody else than this message's author. */
+  waitingTryIsForAnotherPerson?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1012,14 +1014,15 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       readNonEmptyString(input.contextSnapshot.wakeCommentId) !== null &&
       activeRunContext.source === "issue.comment" &&
       readNonEmptyString(activeRunContext.interruptedRunId) !== null;
-    const sameWakeActor =
+    // Fork: a message that waits for a run of its own is saved like one behind a running run.
+    const sameWakeActor = input.waitingTryIsForAnotherPerson !== true && (
       (!input.durableReceipt && !userCommentBehindInterruptCommentWake) ||
       (await deps.reader.matchesActiveWakeActor({
         companyId: input.companyId,
         wakeupRequestId: availableActiveExecutionRun?.wakeupRequestId ?? null,
         requestedByActorType: input.requestedByActorType,
         requestedByActorId: input.requestedByActorId,
-      }));
+      })));
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
