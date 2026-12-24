@@ -14,7 +14,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
-const SOL = "gateway/gpt-6.1-sol", FABLE = "gateway/claude-fable-5-2", OPUS = "gateway/claude-opus-5-5", SONNET = "gateway/claude-sonnet-5-5";
+const SOL = "gateway/gpt-6.1-sol", FABLE = "gateway/claude-fable-5-2", OPUS = "gateway/claude-opus-5-5", ASTRA = "gateway/gpt-6.3-astra";
 type Who = "another agent" | "the task's own agent" | "a person";
 
 describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text was refused (fork)", () => {
@@ -262,21 +262,21 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
   });
 
   describe("the server had changed the model, and that one refused too", () => {
-    const LIST = [{ from: OPUS, to: SONNET }];
+    const LIST = [{ from: OPUS, to: ASTRA }];
     it("the choice of the server stands: the text would go to the same model again", async () => {
-      const t = await held(LIST, [OPUS, SONNET], OPUS);
-      expect(models(t)).toEqual([OPUS, OPUS, SONNET]);
+      const t = await held(LIST, [OPUS, ASTRA], OPUS);
+      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
       expect(await t.patch("another agent", { status: "todo" })).toMatchObject(REFUSED);
       await t.passes();
       expect(models(t)).toHaveLength(3);
     }, 180_000);
 
     it("the agent's settings name a third one, which ends that choice: To do starts the task there", async () => {
-      const t = await held(LIST, [OPUS, SONNET], OPUS);
+      const t = await held(LIST, [OPUS, ASTRA], OPUS);
       await t.saveSettings({ model: FABLE });
       expect(await t.patch("another agent", { status: "todo" })).toMatchObject({ status: 200 });
       await t.passes();
-      expect(models(t)).toEqual([OPUS, OPUS, SONNET, FABLE]);
+      expect(models(t)).toEqual([OPUS, OPUS, ASTRA, FABLE]);
     }, 180_000);
   });
 });

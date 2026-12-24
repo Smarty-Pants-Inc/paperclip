@@ -18,6 +18,7 @@ import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
 import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
+import { bookReading, readBeforeRemoval, storeCheckOf, uploadWithStoreSum } from "./native-harness-backup-store-check.fork.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -39,10 +40,15 @@ type Reference = NativeHarnessObjectReference;
 type Row = typeof nativeHarnessBackups.$inferSelect;
 type OfflineOwner = { kind: "offline_migration"; companyId: string; issueId: string; runId: string;
   writersStopped: true; terminalFailureOnly?: true };
+/** Fork: the record of a turn that broke off (broken-off-turn.fork.ts). It is never the copy a conversation goes on from. */
+export type BrokenOffTurnOwner = { kind: "broken_off_turn"; companyId: string; issueId: string; runId: string; whose: Record<string, unknown> };
 type InactiveSource = { root: string; manifestSha256: string; scopeDigest: string;
   normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
   eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.scopeDigest, binding.scopeDigest));
+
+/** Fork: whether this server keeps saves in an object store at all. */
+export const hasDurableNativeHarnessStorage = () => loadConfig().storageProvider === "s3";
 
 export function durableNativeHarnessStorage(): StorageService | null {
   if (loadConfig().storageProvider === "s3") return getStorageService();
@@ -58,7 +64,7 @@ export async function verifyRecoverableNativeHarnessBackup(input: {
   const storage = durableNativeHarnessStorage();
   if (!storage) return verifyNativeHarnessBackupStamp(stamp, input.providerLeaseId);
   const durable = await verifyDurableNativeHarnessBackup({ db: input.db, storage, companyId: input.companyId,
-    scopeDigest: stamp.sessionScopeSha256, manifestSha256: stamp.manifestSha256, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
+    scopeDigest: stamp.sessionScopeSha256, manifestSha256: stamp.manifestSha256, beforeRemoval: true, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
   return durable || process.env.PAPERCLIP_EPHEMERAL_SERVER !== "true" && verifyNativeHarnessBackupStamp(stamp, input.providerLeaseId);
 }
 async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal,
@@ -74,7 +80,7 @@ export async function nativeHarnessBackupOwner(db: Db, input: { companyId: strin
   if (!row || !row.leaseOwner && (row.phase !== "committed" || !row.resultId)) fail("owner_missing");
   return { ...input, authorityRunId: input.runId, leaseOwner: row!.leaseOwner, generation: row!.controllerGeneration } satisfies NativeRunnerCheckpointFenceOwner;
 }
-async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner,
+async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner | BrokenOffTurnOwner,
   inactiveSource?: InactiveSource, signal?: AbortSignal) {
   if (inactiveSource && "kind" in owner) fail("prestage_requires_runtime_owner");
   if ("kind" in owner && owner.kind === "settled_native_harness_backup") {
@@ -83,6 +89,15 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
   }
   if ("kind" in owner && owner.kind === "settled_controller_archive") {
     await (await import("./native-controller-archive-source.js")).assertSettledControllerArchiveSource(tx as unknown as Db, owner);
+    return;
+  }
+  if ("kind" in owner && owner.kind === "broken_off_turn") {
+    // Fork: the turn is over, nobody finishes it any more, and nobody has recorded it yet.
+    const [ended] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+      .where(and(eq(heartbeatRuns.id, owner.runId), eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.nativeIssueId, owner.issueId), isNotNull(heartbeatRuns.finishedAt),
+        inArray(heartbeatRuns.status, ["cancelled", "failed", "interrupted", "timed_out"]), sql`${nativeRunFinalizations.resultId} is null and ${nativeRunFinalizations.leaseOwner} is null`,
+        sql`not exists (select 1 from native_harness_backups saved where saved.company_id = ${owner.companyId}::uuid and saved.run_id = ${owner.runId}::uuid and saved.status in ('current', 'superseded', 'broken_off'))`));
+    if (!ended) fail("broken_off_turn_changed");
     return;
   }
   const checkpointOwner = "kind" in owner ? null : await lockNativeRunnerCheckpointOwner(tx, owner);
@@ -177,7 +192,7 @@ export async function assertNativeHarnessBackupOwner(db: Db, owner: NativeRunner
 }
 
 type PersistNativeHarnessBackupInput = {
-  db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner;
+  db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner | BrokenOffTurnOwner;
   scopeDigest: string; root: string; signal?: AbortSignal; maxArchiveBytes?: number;
   inactiveSource?: { normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
   providerArtifacts?: NativeProviderArtifactSource;
@@ -225,7 +240,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       key, iv, aad: aad(binding) }, input.signal);
     if (sealed.authTag?.length !== 16) fail("seal_invalid");
     const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
-    const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...(providerArtifacts ? { providerArtifacts } : {}),
+    const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...("kind" in input.owner && input.owner.kind === "broken_off_turn" ? { brokenOff: input.owner.whose } : {}), ...(providerArtifacts ? { providerArtifacts } : {}),
       objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn`,
       sha256: sealed.sha256, byteSize: sealed.byteSize,
       material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ schema: SCHEMA, ...binding,
@@ -238,12 +253,15 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
-    await input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
+    const upload = (storeSum: boolean) => input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
       originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted),
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
-      byteSize: ref.byteSize, sha256: ref.sha256, sourceFile: encrypted, signal: input.signal });
-    await receive(input.storage, ref, undefined, input.signal);
+      byteSize: ref.byteSize, sha256: ref.sha256, sourceFile: encrypted, storeSum, signal: input.signal });
+    // Fork: a run's own save may rest on the sum that the store made itself. A copy whose source can be removed next is fetched.
+    const storeCheck = "kind" in input.owner || inactiveSource ? (await upload(false), null)
+      : await storeCheckOf(input.storage, ref, await uploadWithStoreSum(upload), input.signal);
+    if (!storeCheck) await receive(input.storage, ref, undefined, input.signal);
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
@@ -254,6 +272,12 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
+      if ("kind" in input.owner && input.owner.kind === "broken_off_turn") {
+        // Fork: beside the saves, never in their place.
+        await fence(tx, input.owner, undefined, input.signal);
+        await tx.update(nativeHarnessBackups).set({ status: "broken_off", updatedAt: new Date() }).where(eq(nativeHarnessBackups.id, ref.id));
+        return;
+      }
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
           eq(nativeHarnessBackups.status, "current"), sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
@@ -270,9 +294,10 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
           return;
         }
       }
+      if (storeCheck) await bookReading(tx);
       await tx.update(nativeHarnessBackups).set({ status: "superseded", updatedAt: new Date() })
         .where(and(scope(ref), eq(nativeHarnessBackups.status, "current")));
-      await tx.update(nativeHarnessBackups).set({ status: "current", updatedAt: new Date() })
+      await tx.update(nativeHarnessBackups).set({ status: "current", updatedAt: new Date(), ...(storeCheck ? { reference: { ...ref, storeCheck } } : {}) })
         .where(and(eq(nativeHarnessBackups.id, ref.id), eq(nativeHarnessBackups.status, "pending")));
       if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup") {
         await logActivity(tx as unknown as Db, { companyId: input.owner.companyId, actorType: "system", actorId: "native-harness-preservation",
@@ -404,6 +429,8 @@ export interface NativeHarnessRestoreTimings {
 export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
+  /** Fork: an earlier save of the same conversation (earlier-save.fork.ts), not the current one. */
+  backupId?: string;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
   const progress: NativeHarnessRestoreProgress = { phase: "lookup", receivedBytes: 0, byteSize: null };
@@ -424,12 +451,13 @@ export async function restoreDurableNativeHarnessBackup(input: {
 
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; backupId?: string; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
 }): Promise<boolean> {
   const { progress } = input;
-  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  if (!row) return false;
+  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), input.backupId
+    ? and(eq(nativeHarnessBackups.id, input.backupId), eq(nativeHarnessBackups.status, "superseded")) : eq(nativeHarnessBackups.status, "current")));
+  if (!row) return input.backupId ? fail("earlier_save_missing") : false;
   const ref = reference(row);
   progress.byteSize = ref.byteSize;
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
@@ -497,12 +525,15 @@ async function restoreCurrentNativeHarnessBackup(input: {
 export async function verifyDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string; manifestSha256: string; backupId?: string;
   signal?: AbortSignal; downloadIdleTimeoutMs?: number;
+  /** Fork: the last other copy goes next. The save must open as well, and one such read of a version is enough. */
+  beforeRemoval?: true;
 }): Promise<boolean> {
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input),
     eq(nativeHarnessBackups.manifestSha256, input.manifestSha256), input.backupId ? eq(nativeHarnessBackups.id, input.backupId) : undefined,
     inArray(nativeHarnessBackups.status, ["current", "superseded"]))).limit(1);
   if (!row) return false;
-  await withDownloadProgressDeadline(input, (storage, signal) => receive(storage, reference(row), undefined, signal));
+  await withDownloadProgressDeadline(input, (storage, signal) => input.beforeRemoval
+    ? readBeforeRemoval(input.db, storage, reference(row), signal) : receive(storage, reference(row), undefined, signal));
   return true;
 }
 

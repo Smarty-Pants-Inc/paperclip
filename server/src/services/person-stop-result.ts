@@ -11,6 +11,19 @@ export function personStopOutcome(result: unknown): "confirmed" | "pending" | nu
   return Array.isArray(stop.pending) && stop.pending.length ? "pending" : null;
 }
 
+/** Fork: a person's own Stop stands on this run, and nothing says that it missed. A Pause writes the same mark beside its own; its work goes on at
+ * the Resume. The press of a server that doesn't have the run is an attempt, which can still be open. */
+export function personStopStands(result: unknown): boolean {
+  const marks = (result ?? {}) as { personStop?: { interrupt?: { state?: unknown } } } & Record<string, unknown>;
+  return personStopOutcome(result) === "confirmed" && marks.personStop?.interrupt?.state !== "no_turn"
+    && !marks.pauseTurnStop && !marks.treeHoldTurnStop && !marks.pauseStop;
+}
+
+/** Fork: that Stop, and its attempt isn't open any more. Nothing is ended for good on one that is. */
+export function personStoppedTurn(result: unknown): boolean {
+  return personStopStands(result) && (result as { personStop: { interrupt?: { state?: unknown } } }).personStop.interrupt?.state !== "pending";
+}
+
 /** Seam 0260 for a decision made once, at run end. A confirmed Stop holds it for good. While a press is still settling,
  * the decision is recorded as owed on the mark and held; the Stop route decides it again if that press found no turn. */
 export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; companyId: string }) {
