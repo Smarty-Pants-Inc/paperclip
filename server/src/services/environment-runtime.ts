@@ -17,7 +17,8 @@ import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { markThatCounts } from "./native-runtime/refused-save-box.fork.js";
 import {
   REUSABLE_SANDBOX_IDLE_RESUME_BUDGET_MS,
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -2614,7 +2615,7 @@ function createSandboxEnvironmentDriver(
           // A run that could not retire its predecessor's Runner on this
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
-          let unretiredOwner: { predecessorRunId: string | null } | null = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          let unretiredOwner: { predecessorRunId: string | null } | null = await markThatCounts(db, reusableLease);
           // Fork: the same without a word from its Runner: that session can be long gone when the next message comes.
           const unsavedRunId = input.adapterType === "paperclip_runner" ? await answerNeverGivenOut(db, reusableLease) : null;
           const stuckRunId = unretiredOwner ? null : unsavedRunId;

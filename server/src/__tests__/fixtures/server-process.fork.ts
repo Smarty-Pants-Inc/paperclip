@@ -6,8 +6,6 @@ import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { createQueuedCommentQueue } from "../../modules/wake-queue/index.js";
 import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
-import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
-import { deploymentNotifications } from "../../services/deployment-notifications.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
