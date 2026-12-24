@@ -1430,6 +1430,31 @@ it("waits for a fresh empty provider suffix after a confirmed drain receipt", as
   expect(commands).toHaveLength(2);
 });
 
+// Stops a live process and resolves once every thread has stopped: kill()
+// returns first, and a thread already inside a syscall finishes it.
+async function stopProcess(pid: number): Promise<() => void> {
+  process.kill(pid, "SIGSTOP");
+  const resume = () => process.kill(pid, "SIGCONT");
+  try {
+    while (!(await processStopped(pid))) await new Promise(resolve => setImmediate(resolve));
+  } catch (error) {
+    resume();
+    throw error;
+  }
+  return resume;
+}
+
+async function processStopped(pid: number): Promise<boolean> {
+  if (process.platform !== "linux")
+    return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("T");
+  const states = await Promise.all((await readdir(`/proc/${pid}/task`)).map(async task => {
+    // A thread that exited meanwhile writes nothing more.
+    const stat = await readFile(`/proc/${pid}/task/${task}/stat`, "utf8").catch(() => null);
+    return stat === null ? "T" : stat.charAt(stat.lastIndexOf(")") + 2);
+  }));
+  return states.every(state => state === "T" || state === "t");
+}
+
 it("refuses a reusable close checkpoint when the local provider snapshot is unreadable", async () => {
   const stateDirectory = await mkdtemp(
     join(tmpdir(), "runnerd-close-unreadable-"),
@@ -1455,8 +1480,17 @@ it("refuses a reusable close checkpoint when the local provider snapshot is unre
     );
     // A persistently unreadable store, not a transient partial read that the
     // still-running provider may legitimately replace with valid atomic state.
-    await rename(providerPath, `${providerPath}.preserved`);
-    await mkdir(providerPath);
+    // runnerd saves its state once more just after thread/start resolves; stop
+    // it so that save cannot land between this rename and mkdir.
+    const runnerPid = bundle.evidence().runnerPid;
+    if (runnerPid === null) throw new Error("runnerd has no pid");
+    const resumeRunner = await stopProcess(runnerPid);
+    try {
+      await rename(providerPath, `${providerPath}.preserved`);
+      await mkdir(providerPath);
+    } finally {
+      resumeRunner();
+    }
     await expect(bundle.transport.close()).rejects.toBeInstanceOf(
       NativeSessionCloseUnrecoverableError,
     );
