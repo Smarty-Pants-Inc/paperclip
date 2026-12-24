@@ -375,6 +375,27 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
     expect((await successors(f)).map(run => run.contextSnapshot?.wakeCommentIds)).toEqual(owner === "board" ? [] : [[id]]);
   }, 60_000);
 
+  it.each(["failure", "board"] as const)("a message that waited when the setup failed is heard, also when the block is noted on an older start's hold: %s", async owner => {
+    const f = await seed({ mode: "plain" });
+    const { id, source } = await duringSetup(f, "user");
+    const [blocked] = await db.update(issues).set({ status: "blocked", blockedTransitionAt: source.finishedAt })
+      .where(eq(issues.id, f.issueId)).returning();
+    const at = new Date(source.createdAt.getTime() - 60_000);
+    const [older] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native", status: "failed",
+      nativePhase: "terminal_failure", errorCode: "native_session_interrupted", contextSnapshot: { issueId: f.issueId }, createdAt: at, startedAt: at, finishedAt: at }).returning();
+    await db.insert(nativeRunFinalizations).values({ runId: older!.id, companyId: f.companyId, issueId: f.issueId, phase: "terminal_failure", failureCode: "native_session_interrupted", recoveryState: "blocked", createdAt: at, updatedAt: at });
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", status: "active", ownerType: "system", returnOwnerAgentId: f.agentId,
+      cause: "native_session_interrupted", fingerprint: `older:${older!.id}`, nextAction: "Resume.", createdAt: at, updatedAt: at,
+      evidence: { runId: older!.id, nativeFailureBlock: { runId: f.runId, statusVersion: blocked!.statusVersion }, freshContinuationCheck: { kind: "successor_exists", checks: 1, reason: null, checkedAt: at.getTime(), nextCheckAt: null } } });
+    // As the wake queue leaves it when only the older start's hold is open: the block is noted there and nowhere else.
+    expect(await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), sql`${issueRecoveryActions.evidence} ? 'nativeFailureBlock'`))).toHaveLength(1);
+    if (owner === "board") await request(app).patch("/api/issues/" + f.issueId).send({ status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Keep on hold." } }).expect(200);
+    await sweep();
+    expect((await successors(f)).filter(run => run.id !== older!.id).map(run => run.contextSnapshot?.wakeCommentIds)).toEqual(owner === "board" ? [] : [[id]]);
+    expect((await request(app).get("/api/issues/" + f.issueId).expect(200)).body.status).toBe(owner === "board" ? "blocked" : "todo");
+  }, 60_000);
+
   it("an older message alone cannot restart setup, but remains owed with a new request", async () => {
     const f = await seed({ mode: "plain" });
     const { id, source } = await duringSetup(f, "user");

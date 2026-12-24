@@ -1281,7 +1281,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: the end of the last task that this one waited for is new work. A failure that says something about that one run
   // only doesn't keep it from starting, and until then the task waits for those tasks, not for a person. A record that is
   // still open does, unless it only tells that this run stopped, or how the saving of its files ended.
-  const awaited = issue.status === "blocked" && !failureOwnsBlock(holds, issue, run) ? await awaitedTasks(tx, issue, run) : null;
+  // Fork: the note of this run's own block can stand on another run's hold: one that was still open on the task when this run fell.
+  const noted = issue.status === "blocked" ? (await tx.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`))).filter(hold => holdOwnsBlockedStatus(hold, issue, run)) : [];
+  const ownsBlock = issue.status === "blocked" && (failureOwnsBlock(holds, issue, run) || noted.length > 0);
+  const awaited = issue.status === "blocked" && !ownsBlock ? await awaitedTasks(tx, issue, run) : null;
   const newWork = awaited !== null && (awaited === "open" || awaited.finishedAt > run.createdAt) && isFailureOfOneRun(run.errorCode)
     && !holds.some(hold => {
       if (!["active", "escalated"].includes(hold.status)) return false;
@@ -1307,7 +1312,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const setupHold = run.runtimeMode === "native" && failedBeforeTurn(run) && owned.find(hold =>
     hold.cause === "native_continuation_requires_reconciliation" && hold.status === "resolved" && hold.outcome === "blocked"
     && hold.evidence.runId === run.id && object(hold.evidence.automaticRecovery).replay === "blocked");
-  const ownsBlock = issue.status === "blocked" && failureOwnsBlock(holds, issue, run);
   let verifiedWait = false;
   if (issue.status === "blocked") {
     const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
@@ -1356,7 +1360,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let personInput = false;
   // Only the failure's versioned receipt can excuse a Block after the message.
   // Legacy proximity to the failure also matches a person pressing Block.
-  const failureBlock = ownsBlock && holds.some(hold =>
+  const failureBlock = ownsBlock && [...holds, ...noted].some(hold =>
     [hold.evidence.nativeFailureBlock, hold.evidence.nativeBootstrapFailureBlock].some(block =>
       object(block).runId === run.id && object(block).statusVersion === issue.statusVersion));
   let newPersonInput = false;
