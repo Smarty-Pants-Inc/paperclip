@@ -8,6 +8,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { handedOnRunnerBox } from "../environment-lease-handoff.js";
+import { REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS as ONE_SERIES_MS } from "./remote-runner-recovery-probe.js";
 
 describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => {
   const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
@@ -19,7 +20,8 @@ describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => 
   // The provider's own words.
   const unconfirmed = "Boat command result_unconfirmed, evidence=unknown (possibly ran).", busy = "Boat API call failed (503) (service unavailable).";
   const says = (words: string, times = 200) => Array.from<Look>({ length: times }).fill({ says: words });
-  const seconds = (count: number) => () => new Promise(resolve => setTimeout(resolve, count * 1_000));
+  /** The two minutes after a break, and the time until the server asks again. */
+  const LONGEST_MS = 120_000 + 5_000;
   const others = process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true";
 
   async function startServer(shared = others) {
@@ -52,6 +54,9 @@ describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => 
     .where(and(eq(environmentLeases.companyId, t.companyId), eq(environmentLeases.heartbeatRunId, run))))[0]!;
   const otherTask = async (db: Pick<Db, "insert">) => (await db.insert(issues).values({ companyId: t.companyId, title: "Another task",
     status: "in_progress", priority: "medium", assigneeAgentId: t.agentId }).returning({ id: issues.id }))[0]!.id;
+  // Extra time would be a second series at the least, so one that gets none is asked about for less than two.
+  /** A whole series of looks had no answer, or one look more than there were bad answers for was asked. Or the run has been given up. */
+  const askedAgain = async (bad: number) => t.sight.looks() > bad || t.sight.askedFor() > ONE_SERIES_MS + 1_000 || (await newest()).status !== "running";
   /** The turn ends well, with each word once, and the next one knows them all. Nothing else was started meanwhile. */
   async function goesOn({ server, answer, runner }: Awaited<ReturnType<typeof atWork>>, earlier = 2) {
     const at = await newest();
@@ -65,60 +70,61 @@ describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => 
     expect(t.sight.runners()).toEqual([runner]);
   }
 
-  boxIt.each<{ why: string; time: number; answers: Look[]; shared?: boolean; earlier?: number }>([
-    // As it was on a real server: one look, and after its time the provider cannot say whether it ran.
-    { why: "one look has no answer", time: 45, answers: [{ says: unconfirmed, after: 35_000 }] },
-    { why: "one look has no answer, and the servers share their work", time: 45, answers: [{ says: unconfirmed, after: 35_000 }], shared: true },
-    { why: "the provider cannot say whether the look ran", time: 45, answers: says(unconfirmed) },
-    { why: "the home folder is not there yet", time: 3, answers: Array<Look>(3).fill("no home") },
-    { why: "the look hangs, as a read there does", time: 45, answers: Array<Look>(4).fill("hangs") },
-    { why: "the sandbox has no word about the look", time: 3, answers: Array<Look>(2).fill("lost") },
-    { why: "the provider is busy", time: 35, answers: says(busy) },
-    { why: "it is the first turn of the sandbox", time: 45, answers: says(unconfirmed), earlier: 0 },
-  ])("goes on with the turn when $why", async ({ time, answers, shared, earlier }) => {
+  boxIt.each<{ why: string; answers: Look[]; shared?: boolean; earlier?: number }>([
+    // As it was on a real server: one look, and the provider says only after a while that it can't tell whether it ran.
+    { why: "one look has no answer", answers: [{ says: unconfirmed, after: ONE_SERIES_MS + 5_000 }] },
+    { why: "one look has no answer, and the servers share their work", answers: [{ says: unconfirmed, after: ONE_SERIES_MS + 5_000 }], shared: true },
+    { why: "the provider cannot say whether the look ran", answers: says(unconfirmed) },
+    { why: "the home folder is not there yet", answers: Array<Look>(3).fill("no home") },
+    { why: "the look hangs, as a read there does", answers: Array<Look>(4).fill("hangs") },
+    { why: "the sandbox has no word about the look", answers: Array<Look>(2).fill("lost") },
+    { why: "the provider is busy", answers: says(busy) },
+    { why: "it is the first turn of the sandbox", answers: says(unconfirmed), earlier: 0 },
+  ])("goes on with the turn when $why", async ({ answers, shared, earlier }) => {
     const work = await atWork({ earlier, shared });
-    await t.sight.lose(seconds(time), answers);
-    await expect.poll(t.sight.looks, { timeout: 30_000 }).toBeGreaterThan(0);
+    t.sight.lose(answers);
+    await expect.poll(() => askedAgain(answers.length), { timeout: 150_000 }).toBe(true);
+    t.sight.restore();
     await goesOn(work, earlier);
-  }, 300_000);
+  }, 400_000);
 
   boxIt("goes on with the turn while another server looks after what is left behind", async () => {
     const work = await atWork({ shared: true }), other = await startServer(true);
-    await t.sight.lose(async () => {
-      const end = Date.now() + 45_000;
-      while (Date.now() < end) { await other.round(); await seconds(1)(); }
-    }, says(unconfirmed));
+    t.sight.lose(says(unconfirmed));
+    await expect.poll(async () => { await other.round(); return askedAgain(200); }, { timeout: 150_000, interval: 1_000 }).toBe(true);
+    t.sight.restore();
     await goesOn(work);
-  }, 300_000);
+  }, 400_000);
 
   boxIt.each([
     { what: "that the sandbox is gone", tells: "Boat API call failed (404)." },
     { what: "that it refuses the key", tells: "Boat API call failed (401)." },
     { what: "that the lease is not ours any more", tells: "Boat sandbox lease is no longer active." },
-  ])("does not wait when the provider says $what", async ({ tells }) => {
-    const { answer } = await atWork(), lost = Date.now();
-    void t.sight.lose(seconds(75), says(tells));
+  ])("gives no extra time when the provider says $what", async ({ tells }) => {
+    const { answer } = await atWork();
+    t.sight.lose(says(tells));
     expect(await answer).not.toMatchObject(succeeded);
-    expect(Date.now() - lost).toBeLessThan(70_000);
+    expect(t.sight.looks()).toBeGreaterThan(0);
+    expect(t.sight.askedFor()).toBeLessThan(2 * ONE_SERIES_MS);
   }, 300_000);
 
   boxIt.each([
     { gone: "ended", end: () => t.sight.endRunner() },
     { gone: "is gone with the machine's crash", end: () => t.sight.restart() },
-  ])("does not wait for a Runner that $gone", async ({ end }) => {
-    const { answer, runner } = await atWork(), lost = Date.now();
+  ])("gives no extra time to a Runner that $gone", async ({ end }) => {
+    const { answer, runner } = await atWork();
     end();
-    await expect.poll(async () => (await newest()).status !== "running" || t.sight.runners().some(other => other !== runner), { timeout: 60_000 }).toBe(true);
-    expect(Date.now() - lost).toBeLessThan(30_000);
+    await expect.poll(async () => (await newest()).status !== "running" || t.sight.runners().some(other => other !== runner), { timeout: 200_000 }).toBe(true);
+    expect(t.sight.askedFor()).toBeLessThan(2 * ONE_SERIES_MS);
     // The stand-in model does not take the cut turn up again: what the next Runner does with it is not asked here.
     void answer.catch(() => undefined);
   }, 300_000);
 
-  boxIt("does not wait for a sandbox that was stopped", async () => {
-    const { answer } = await atWork(), lost = Date.now();
+  boxIt("gives no extra time to a sandbox that was stopped", async () => {
+    const { answer } = await atWork();
     t.sight.stop();
     expect(await answer).not.toMatchObject(succeeded);
-    expect(Date.now() - lost).toBeLessThan(60_000);
+    expect(t.sight.askedFor()).toBeLessThan(2 * ONE_SERIES_MS);
   }, 300_000);
 
   boxIt.each([
@@ -127,18 +133,18 @@ describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => 
     const { answer } = await atWork({ shared }), lost = Date.now();
     t.sight.fallSilent(connections);
     expect(await answer).not.toMatchObject(succeeded);
-    const took = Date.now() - lost;
-    console.info(`a machine silent for good (connections ${connections}, shared ${shared}): the turn ended after ${Math.round(took / 1000)} s: ${(await newest()).error}`);
-    expect(took).toBeLessThan(300_000);
+    console.info(`a machine silent for good (connections ${connections}, shared ${shared}): the turn ended after ${Math.round((Date.now() - lost) / 1000)} s, asked for ${Math.round(t.sight.askedFor() / 1000)} s: ${(await newest()).error}`);
+    expect(t.sight.askedFor()).toBeGreaterThan(ONE_SERIES_MS);
+    expect(t.sight.askedFor()).toBeLessThan(LONGEST_MS);
   }, 480_000);
 
-  boxIt.each([{ shared: false }, { shared: true }])("does not make a person's Stop wait, and nothing comes back after it (shared work: $shared)", async ({ shared }) => {
-    const { server, answer } = await atWork({ shared }), away = t.sight.lose(seconds(20), says(busy));
-    await expect.poll(t.sight.looks, { timeout: 30_000 }).toBeGreaterThan(1);
-    const pressed = Date.now();
+  boxIt.each([{ shared: false }, { shared: true }])("does not make a person's Stop wait for the Runner, and nothing comes back after it (shared work: $shared)", async ({ shared }) => {
+    const { server, answer } = await atWork({ shared });
+    t.sight.lose(says(busy));
+    await expect.poll(t.sight.looks, { timeout: 60_000 }).toBeGreaterThan(1);
+    // Nobody has reached the Runner when the Stop is answered.
     expect(await server.stop()).toMatchObject({ status: "cancelled" });
-    expect(Date.now() - pressed).toBeLessThan(15_000);
-    await away;
+    t.sight.restore();
     expect(await answer).toMatchObject({ status: "cancelled" });
     expect((await newest()).status).toBe("cancelled");
   }, 300_000);
@@ -147,22 +153,23 @@ describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => 
     const { server, answer } = await atWork({ shared: true });
     t.sight.fallSilent("break");
     await expect.poll(t.sight.looks, { timeout: 60_000 }).toBeGreaterThan(1);
-    const pressed = Date.now();
     expect(await server.stop()).toMatchObject({ status: "cancelled" });
+    const pressed = Date.now();
     expect(await answer).toMatchObject({ status: "cancelled" });
-    const took = Date.now() - pressed;
-    console.info(`Stop on a silent machine: ended after ${Math.round(took / 1000)} s`);
-    expect(took).toBeLessThan(180_000);
+    console.info(`Stop on a silent machine: ended after ${Math.round((Date.now() - pressed) / 1000)} s`);
+    expect(t.sight.askedFor()).toBeLessThan(LONGEST_MS);
   }, 480_000);
 
   boxIt("does not let the Runner back when its sandbox went to another task meanwhile", async () => {
-    const { answer } = await atWork(), away = t.sight.lose(seconds(45), says(unconfirmed));
+    const { answer } = await atWork();
+    t.sight.lose(says(unconfirmed));
     const { id } = await leaseOf((await newest()).id);
     await t.db.update(environmentLeases).set({ issueId: await otherTask(t.db) }).where(and(eq(environmentLeases.companyId, t.companyId), eq(environmentLeases.id, id)));
-    await away;
+    await expect.poll(() => askedAgain(200), { timeout: 150_000 }).toBe(true);
+    t.sight.restore();
     await t.sight.endWords();
     expect(await answer).not.toMatchObject(succeeded);
-  }, 300_000);
+  }, 400_000);
 
   // The rows are the product's own, of a third turn at work. One of them changes at a time, and nothing of it stays.
   boxIt("follows a lease that was handed on only while every row says it is the same conversation's Runner at work", async () => {

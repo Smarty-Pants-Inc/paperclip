@@ -295,7 +295,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
-      return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: HOME } } : { providerLeaseId: null, metadata: { expired: true } };
+      // As the real providers do it: the folder that was asked for, when one was.
+      return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: params.requestedCwd ?? HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {

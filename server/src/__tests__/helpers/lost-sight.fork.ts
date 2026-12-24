@@ -86,8 +86,10 @@ export type Look = "lost" | "hangs" | "no home" | { says: string; after?: number
 type Box = { pid: number; outside(path: string): string; run(request: object): Promise<unknown> };
 
 export function lostSight(boxes: Map<string, Box>, shared: string, home: string) {
-  let looks = 0, answers: Look[] = [];
+  let asked: number[] = [], answers: Look[] = [];
   const asleep = new Set<string>(), silent = new Set<string>();
+  /** The server asks whether the Runner's process lives. */
+  const note = (params: any) => { if (params.args?.[2] === "paperclip-runner-monitor") asked.push(Date.now()); };
   const stopped = () => new Error("Boat box is stopped; resume it through Paperclip");
   return {
     /** The provider's answer where it is another one than usual. */
@@ -97,7 +99,7 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
       if (silent.has(id)) {
         // The provider still lists the sandbox. Nothing in it answers, and it cannot be stopped.
         if (method === "environmentInspectLease") return { state: "active", providerLeaseId: id };
-        if (method === "environmentExecute") looks += Number(params.args?.[2] === "paperclip-runner-monitor");
+        if (method === "environmentExecute") note(params);
         throw new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
       }
       if (asleep.has(id)) {
@@ -109,11 +111,12 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
           asleep.delete(id); broken.delete(box.pid);
           return undefined;
         }
+        if (method === "environmentExecute") note(params);
         if (method !== "environmentDestroyLease" && method !== "environmentReleaseLease") throw stopped();
         return undefined;
       }
       if (method !== "environmentExecute" || params.args?.[2] !== "paperclip-runner-monitor") return undefined;
-      looks++;
+      note(params);
       const look = answers.shift();
       if (look === "lost") return { exitCode: null, signal: null, timedOut: false, stdout: "", stderr: "Boat lost the command when the sandbox stopped or restarted; its result is unknown." };
       if (typeof look === "object") {
@@ -130,18 +133,19 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
       return box.run({ command: "sh", args: ["-c", 'cd -- "$0" || exit $?; exec "$@"', away(params.cwd ?? home), params.command, ...params.args.map(away)],
         cwd: "/", timeoutMs: params.timeoutMs, env: { PATH: process.env.PATH, HOME: home } });
     },
-    /** For a while the way to the Runner is gone, and the server's looks at its process get such answers. */
-    async lose(during: () => Promise<unknown>, given: Look[] = []) {
+    /** The way to the Runner is gone, and the server's looks at its process get such answers. The way stays gone until `restore`. */
+    lose(given: Look[] = []) {
       answers = [...given];
-      looks = 0;
+      asked = [];
       for (const { pid } of boxes.values()) breakWay(pid);
-      await during();
-      for (const { pid } of boxes.values()) broken.delete(pid);
     },
-    looks: () => looks,
+    restore: () => { for (const { pid } of boxes.values()) broken.delete(pid); },
+    /** How often the server has asked since then, and how long after its first question the latest one came. */
+    looks: () => asked.length,
+    askedFor: () => asked.length ? asked.at(-1)! - asked[0]! : 0,
     /** The machine falls silent for good. Its connections stay as they are, or they break. */
     fallSilent(connections: "stay" | "break") {
-      looks = 0;
+      asked = [];
       for (const [id, { pid }] of boxes) {
         silent.add(id);
         signalAll(processes(pid), "SIGSTOP");
@@ -149,13 +153,15 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
       }
     },
     /** The Runner alone ends. What it had started may live on. */
-    endRunner: () => { for (const { pid } of boxes.values()) while (signalAll(processes(pid, true), "SIGKILL")); },
+    endRunner: () => { asked = []; for (const { pid } of boxes.values()) while (signalAll(processes(pid, true), "SIGKILL")); },
     /** The provider stops the sandbox. */
     stop() {
+      asked = [];
       for (const [id, { pid }] of boxes) { asleep.add(id); signalAll(processes(pid), "SIGSTOP"); breakWay(pid); }
     },
     /** The machine crashes and is up again at once: nothing of before is alive, and the boot is another. */
     restart() {
+      asked = [];
       for (const box of boxes.values()) {
         while (signalAll(processes(box.pid), "SIGKILL"));
         writeFileSync(bootFile(box.outside(home)), `${randomUUID()}\n`);
