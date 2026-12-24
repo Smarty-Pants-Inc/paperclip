@@ -27,12 +27,15 @@ import {
   type BlockerIssue,
   type BlockerRun,
 } from "./execution-blocker-queries.js";
-import { and, not, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
-import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
+import { heldRetryOffersRetry, loadLatestAttemptRunIdsForIssues, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
+import { failedOnlyOnControllerLease } from "./continuation-cause.js";
+import { heldExecutionWhere } from "./fresh-continuation-eligibility.js";
+import { retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
@@ -556,12 +559,56 @@ function recoveryGeneration(evidence: Record<string, unknown>): { generationId: 
   return typeof generationId === "string" && generationId ? { generationId } : {};
 }
 
+/** The click can hand off to the reconciler. A completed file copy alone says
+ * nothing about which conversation that wake will use. Read, never admit, here. */
+async function recoveredRetriesKeepingSession(db: Db, companyId: string, issueIds: string[], waits: ReadonlyMap<string, string>) {
+  const kept = new Set<string>();
+  if (!issueIds.length) return kept;
+  // A click clears the person-owned backoff and can make a held task eligible
+  // immediately. Check the hold itself, not just continuations already pending.
+  const [latest, routes] = await Promise.all([
+    loadLatestAttemptRunIdsForIssues(db, companyId, issueIds),
+    db.select({ issueId: issues.id, agentId: agents.id, adapterType: agents.adapterType,
+      owner: issueRecoveryActions.returnOwnerAgentId, evidence: issueRecoveryActions.evidence })
+      .from(issues)
+      .innerJoin(agents, and(eq(agents.companyId, issues.companyId), eq(agents.id, issues.assigneeAgentId)))
+      .leftJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, issues.companyId),
+        eq(issueRecoveryActions.sourceIssueId, issues.id), or(heldExecutionWhere(), and(
+          eq(issueRecoveryActions.status, "resolved"), sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`))))
+      .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, issueIds))),
+  ]);
+  const ambiguous = new Set<string>();
+  const seen = new Set<string>();
+  for (const { issueId } of routes) {
+    if (seen.has(issueId)) ambiguous.add(issueId);
+    seen.add(issueId);
+  }
+  for (const { issueId, agentId, adapterType, owner, evidence } of routes) {
+    const sourceRunId = latest.get(issueId);
+    if (!sourceRunId || ambiguous.has(issueId)) continue;
+    if (evidence) {
+      // execution.reconciled has no taskRetryRequestId. Only the reconciler's
+      // own recorded keep for this run counts; an unrecorded decision is fresh.
+      const decision = evidence.executionReconciliation as { runId?: unknown } | undefined;
+      const recorded = evidence.freshContinuation as { sourceRunId?: unknown; schema?: unknown } | undefined;
+      if (owner !== agentId || decision?.runId !== sourceRunId || recorded?.sourceRunId !== sourceRunId
+          || evidence.continuationDelivery !== "pending") continue;
+      const { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession } = await import("./fresh-continuation-fallback.js");
+      if (recorded.schema === FRESH_CONTINUATION_SCHEMA && freshContinuationKeepsSession(evidence)) kept.add(issueId);
+    } else if (waits.get(issueId) !== "execution_recovery" &&
+        await retryKeepsSession(db, { companyId, issueId, agentId, adapterType, sourceRunId })) {
+      kept.add(issueId);
+    }
+  }
+  return kept;
+}
+
 function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
   workspaceRecoveryState: ExecutionBlocker["workspaceRecovery"]; canReconstructWorkspace: boolean;
   reconstructionPending: boolean; savedMessageCount: number; eligibleContinuation: boolean;
-  recoveredFailure: boolean; canRetry: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
+  recoveredFailure: boolean; canRetry: boolean; keepsSession: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
 }): ExecutionBlocker {
   const {
     action, restoreHold, conversation, run, runId, withoutWorkspace, workspaceRepairRequired,
@@ -578,7 +625,7 @@ function projectExecutionBlocker(input: {
       : run?.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run?.error);
   const retryOffered = canRetry && (!chatBinding || recoveredFailure) && heldRetryOffersRetry(heldRefusal);
   const recoveryState = workspaceRecoveryState?.status === "recovered"
-    ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
+    ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered, input.keepsSession) }
     : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
       ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
         ? { ...recoveryStop(heldRecoveryStopAt(action.evidence)), ...recoveryGeneration(action.evidence) } : {}) };
@@ -1034,6 +1081,14 @@ export async function listExecutionBlockersForIssues(
     }
   }
 
+  // No session lookup for file-only restores. A pre-turn controller loss can
+  // preserve the previous session without binding one to the failed attempt.
+  const keptSessions = await recoveredRetriesKeepingSession(db, companyId, issueContexts.flatMap(ctx =>
+    ctx.workspaceRecoveryState?.status === "recovered" && ctx.run && retryableRunIds.has(ctx.run.id)
+      && (ctx.run.nativeSessionId || ctx.action.evidence.continuationDelivery === "pending"
+        || (ctx.run.runtimeMode === "native" && failedOnlyOnControllerLease(ctx.run)))
+      && !chatBindingByIssue.has(ctx.issueId) && !heldIssueIds.has(ctx.issueId)
+      && heldRetryOffersRetry(heldRefusalByIssue.get(ctx.issueId)) ? [ctx.issueId] : []), heldRefusalByIssue);
   for (const ctx of issueContexts) {
     const workspaceRepairRequired = Boolean(ctx.restoreHold && !ctx.withoutWorkspace && (!ctx.run || !verifiedRepairRunIds.has(ctx.run.id)));
     const leaseCandidate = ctx.exportSource && ctx.run ? exportLeasesById.get(ctx.exportSource.leaseId) : undefined;
@@ -1060,7 +1115,7 @@ export async function listExecutionBlockersForIssues(
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired,
       workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace,
       reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
-      eligibleContinuation, recoveredFailure,
+      eligibleContinuation, recoveredFailure, keepsSession: keptSessions.has(ctx.issueId),
       canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
     }));
   }

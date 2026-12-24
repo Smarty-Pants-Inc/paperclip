@@ -72,6 +72,7 @@
     "tests/e2e/project-pinning.spec.ts": 7000,
     "tests/e2e/project-repositories.spec.ts": 20950,
     "tests/e2e/railway-catalog.spec.ts": 7400,
+    "tests/e2e/recovery-retry-wording.fork.spec.ts": 5100,
     "tests/e2e/runner-e2e-dashboard.spec.ts": 3492,
     "tests/e2e/runner-task-creation.spec.ts": 46950,
     "tests/e2e/sidebar-takeover.spec.ts": 18450,

@@ -4,7 +4,9 @@ import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issue
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { seedRecoveredTask } from "../__tests__/helpers/recovered-task-retry.fork.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { NATIVE_SANDBOX_DISK_FULL_ACTION } from "./native-runtime/native-sandbox-disk-full.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, createSystemRecovery, readSystemRecovery, systemRecoverySchema } from "./system-recovery-state.js";
@@ -79,6 +81,47 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
     const blocker = await blockerOf(await held("failed", "Saving the agent's files failed. Retry to try again."));
     expect(blocker.canRetry).toBe(true);
     expect(blocker.nextAction).toMatch(/^Saving the agent's files failed\. Retry to try again\. A person can use Retry/);
+  });
+
+  it.each([
+    { status: "failed", checkpoint: false, heldForRecovery: true },
+    { status: "failed", checkpoint: true, heldForRecovery: true },
+    { status: "failed", checkpoint: true, heldForRecovery: false },
+    { status: "timed_out", checkpoint: true, heldForRecovery: false },
+  ] as const)("explains recovered Retry ($status, Pi checkpoint: $checkpoint, system hold: $heldForRecovery)", async ({ status, checkpoint, heldForRecovery }) => {
+    const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID();
+    const adapterType = "paperclip_runner";
+    await db.insert(companies).values({ id: companyId, name: "Recovery", issuePrefix: companyId.slice(0, 8) });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Writer", adapterType });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review recovered work" });
+    const sourceRunId = await seedRecoveredTask(db.$client, { companyId, issueId, agentId, status, checkpoint, heldForRecovery });
+    const directKeep = await retryKeepsSession(db, { companyId, issueId, agentId, adapterType, sourceRunId });
+    expect(directKeep).toBe(status === "failed" && checkpoint);
+    // A personal Retry can keep the checkpoint, but a system continuation may still start fresh.
+    const message = directKeep && !heldForRecovery
+      ? "Saved work recovered. Retry continues the conversation from your saved files."
+      : "Saved work recovered. Retry starts a new conversation from your saved files; earlier messages stay visible.";
+    expect(await blockerOf({ companyId, issueId })).toMatchObject({ canRetry: true, nextAction: message,
+      workspaceRecovery: { status: "recovered", message } });
+
+    if (directKeep && !heldForRecovery) {
+      // A recorded continuation, not the click, owns the next run. Even a valid
+      // Pi checkpoint cannot withdraw the reconciler's fresh-session request.
+      const evidence = { continuationDelivery: "pending", executionReconciliation: { runId: sourceRunId },
+        freshContinuation: { schema: "paperclip.fresh-continuation.v1", sourceRunId, recordedAt: new Date().toISOString() } };
+      const [pending] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+        kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "system", returnOwnerAgentId: agentId,
+        cause: "fresh_continuation", fingerprint: `fresh:${sourceRunId}`, nextAction: "Continuing", evidence }).returning();
+      expect((await blockerOf({ companyId, issueId })).nextAction).toContain("Retry starts a new conversation");
+      await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
+        freshContinuation: { ...evidence.freshContinuation, session: "kept" } } }).where(eq(issueRecoveryActions.id, pending!.id));
+      expect((await blockerOf({ companyId, issueId })).nextAction).toBe(message);
+    }
+
+    // A quarantined run cannot be retried, even when it has the right checkpoint.
+    await db.update(heartbeatRuns).set({ errorCode: "native_session_cleanup_quarantined" }).where(eq(heartbeatRuns.id, sourceRunId));
+    expect(await blockerOf({ companyId, issueId })).toMatchObject({ canRetry: false, nextAction: "Saved work recovered.",
+      workspaceRecovery: { status: "recovered", message: "Saved work recovered." } });
   });
 
   it("keeps the outcome of a blocked saved-work recovery that offers no Retry", async () => {
