@@ -9,8 +9,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+  executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { CONTINUED_FROM_LAST_SAVE_NOTICE, readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -18,9 +18,12 @@ import { admitExplicitNativeContinuation } from "../explicit-native-continuation
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { preparePredecessorRetirementFallback, releaseUnchangedFallbackWorkspace } from "../heartbeat/predecessor-retirement-fallback.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { getStorageService } from "../../storage/index.js";
 import { proveRemoteWorkspaceUnchanged, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-proof.js";
-import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
+import { sayWhatFilesTheTurnHas } from "../last-save-notice.fork.js";
+import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { rearmExhaustedStopProof } from "../workspace-recovery-stop-proof.js";
 import * as failedWorkspaceRecovery from "./native-failed-workspace-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 
@@ -89,6 +92,18 @@ describe("a fresh continuation never hands on a failed native writer's workspace
       run: run!, lease: lease! };
   }
   type Writer = Awaited<ReturnType<typeof resumedWriter>>;
+
+  /** The task's last save, as an earlier turn left it: its record and its object in the store. */
+  async function storeLastSave(f: Writer) {
+    const objectKey = `${f.companyId}/workspace-snapshots/${f.workspaceId}/${f.snapshotId}/archive`;
+    const [operation] = await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.workspaceId, issueId: f.issueId,
+      phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date() }).returning();
+    await db.insert(executionWorkspaceSnapshots).values({ id: f.snapshotId, companyId: f.companyId, executionWorkspaceId: f.workspaceId,
+      sourceRunId: f.predecessorRunId, sourceOperationId: operation!.id, generation: 1, epoch: EPOCH - 1, status: "committed", objectKey,
+      sha256: "c".repeat(64), byteSize: 100, key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+    await getStorageService().putFile({ companyId: f.companyId, namespace: "workspace-snapshots", originalFilename: null, objectKey,
+      contentType: "application/octet-stream", body: Buffer.alloc(100) });
+  }
 
   /** A read-only session holds the run's coordinator row FOR KEY SHARE (it writes nothing), as on the test server. */
   async function withCoordinatorRowHeld<T>(f: Writer, during: () => Promise<T>): Promise<T> {
@@ -221,17 +236,22 @@ describe("a fresh continuation never hands on a failed native writer's workspace
       const admitted = await admitExplicitNativeContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
         actorType: "user", actorId, reason: "task_retry", commentId: null, successorRunId: randomUUID(),
         taskRetryRequestId: retry.requestId!, dryRun: true, onBlocked: reason => { blocked.push(reason); } });
-      return { mode: admitted?.readiness?.mode ?? null, blocked };
+      return { admitted: Boolean(admitted), mode: admitted?.readiness?.mode ?? null, blocked };
     };
 
-    expect(await admit()).toEqual({ mode: null, blocked: ["workspace_repair_required"] });
+    expect(await admit()).toEqual({ admitted: false, mode: null, blocked: ["workspace_repair_required"] });
     expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
 
-    // Control: once the capture is exhausted (its own window), the Retry may still start fresh, as it does today.
+    // Once nothing saves them any more, the Retry goes on in the task's own folder from its last save, not in another, empty one.
+    // Asking for that changes nothing yet: the files are still the failed run's.
     await db.update(issueRecoveryActions).set({ evidence: { ...save!.evidence, systemRecovery: failSystemRecovery(
       readSystemRecovery(save!.evidence)!, new SystemRecoveryFailure("historical_source_missing", "use_alternative_strategy")) } })
       .where(eq(issueRecoveryActions.id, save!.id));
-    expect((await admit()).mode).toBe("fresh_isolated_workspace");
+    // Its last save must be in the store for that. Without it the folder cannot be had again: a new one then.
+    expect(await admit()).toEqual({ admitted: true, mode: "fresh_isolated_workspace", blocked: [] });
+    await storeLastSave(f);
+    expect(await admit()).toEqual({ admitted: true, mode: null, blocked: [] });
+    expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
   });
 
   it("when the failure path could not end the coordinator either, no continuation hands the files on, before or after its bound", async () => {
@@ -255,5 +275,40 @@ describe("a fresh continuation never hands on a failed native writer's workspace
     expect(await holdsOf(f, "native-workspace")).toEqual([expect.objectContaining({ ownerType: "system" })]);
     expect(await decide(31)).toMatchObject({ kind: "exact_recovery_pending", reason: "saved_work_recovery_running" });
     expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
+  });
+
+  it.each([["had begun a turn", [CONTINUED_FROM_LAST_SAVE_NOTICE]], ["had sent a turn that was cut before its first word", [CONTINUED_FROM_LAST_SAVE_NOTICE]], ["had not", []]] as const)(
+    "when the stop stays unproven, the continuation waits for one round of the capture, not for the next: a run that %s", async (turn, notices) => {
+    const f = await resumedWriter(20_000);
+    await failWithoutInlineSave(f);
+    await release(f);
+    await preservationPass();
+    if (turn === "had begun a turn") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 2,
+      eventType: "turn.accepted", payload: { prpEvent: { turnId: "turn-1" } } });
+    if (turn.startsWith("had sent")) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 2, eventType: "turn.submitted" });
+    const at = (minutes: number) => f.finishedAt.getTime() + minutes * 60_000;
+    const decide = (minutes: number) => ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "recovery_refused", now: new Date(at(minutes)) });
+    const save = async () => (await holdsOf(f, "native-workspace"))[0]!;
+    const waiting = { kind: "exact_recovery_pending", reason: "saved_work_recovery_running" };
+    expect(await decide(1)).toMatchObject(waiting);
+    // Every try of the first round finds the stop unproven, each when its wait is over.
+    let state = readSystemRecovery((await save()).evidence)!, now = at(1);
+    for (; state.state !== "exhausted"; now = state.nextAttemptAt ?? now)
+      state = failSystemRecovery(reserveSystemRecoveryAttempt(state, now)!, new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), { now });
+    expect(state.attempts).toBe(6);
+    await db.update(issueRecoveryActions).set({ evidence: { ...(await save()).evidence, systemRecovery: state } }).where(eq(issueRecoveryActions.id, (await save()).id));
+    // The worker begins again before the task looks. That round would need as long again.
+    expect(await rearmExhaustedStopProof(db, { ...f, actionId: (await save()).id }, state, now + 1_000)).toBe(true);
+    expect((await save()).evidence).toMatchObject({ systemRecovery: { state: "scheduled" }, stopProofRecovery: { rearms: 1 } });
+
+    expect(await decide((now - f.finishedAt.getTime()) / 60_000 + 1)).toMatchObject({ kind: "continued", isolation: "remote_epoch" });
+    const { authority, abandoned } = await authorityOf(f);
+    expect(authority, "from the last save").toMatchObject({ epoch: EPOCH + 1, snapshotId: f.snapshotId, writerRunId: null });
+    expect(abandoned, "the old sandbox is known, with its files").toEqual([expect.objectContaining({ runId: f.runId })]);
+    expect(await save(), "no later round is left to save them").toMatchObject({ status: "resolved" });
+    const said = async () => (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).map(comment => comment.body);
+    expect(await said(), "not before the next start has the folder").toEqual([]);
+    for (let n = 0; n < 2; n++) await sayWhatFilesTheTurnHas(db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, workspaceId: f.workspaceId });
+    expect(await said(), "once").toEqual(notices);
   });
 });

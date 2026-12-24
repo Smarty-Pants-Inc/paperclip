@@ -94,8 +94,9 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
       sql`${workspaceOperations.metadata}->>'leaseId' = ${lease.id}`,
       sql`${workspaceOperations.metadata}->>'providerLeaseId' = ${lease.providerLeaseId}`)).limit(1);
     if (!unchanged && !saved) continue;
-    // No unsaved writer or pending native export may remain on the allocation.
-    if (await nativeWorkspaceExportPendingForLease(db, lease)) continue;
+    // No unsaved writer or pending native export may remain on the allocation. Fork: a proved unchanged release can leave a look at
+    // the folder owed. That forbids the box's removal, not its return: the next run in it looks.
+    if (await nativeWorkspaceExportPendingForLease(db, lease, unchanged ? { destructive: false } : {})) continue;
     // A single verified owner chain: any other live owner keeps the hold.
     const history = await db.select().from(environmentLeases).where(and(ne(environmentLeases.id, lease.id),
       eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));

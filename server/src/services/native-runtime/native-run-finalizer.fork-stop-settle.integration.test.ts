@@ -25,6 +25,7 @@ import {
   CONTROL_PLANE_CONFORMANCE_TERMINAL,
 } from "../../vendor/paperclip-runner/testing.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { seedInterruptedTurn } from "../../__tests__/helpers/stalled-turn-replay.js";
 import { attentionService } from "../attention.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
@@ -55,7 +56,7 @@ describe("Native finalization after Stop or a dependency change", () => {
   });
 
   async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean;
-    board?: { answer: string; blocked: boolean } } = {}) {
+    board?: { answer: string; blocked: boolean; interrupt?: "fallback" | "agent" } } = {}) {
     seq += 1;
     const issueId = randomUUID(), contractId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: `Finalize saved result ${seq}`, status: "in_progress",
@@ -97,8 +98,10 @@ describe("Native finalization after Stop or a dependency change", () => {
         expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual([blocker!.id]);
       }
     }
+    const fallback = options.board?.interrupt ? await seedInterruptedTurn(db, { companyId, runId, agentId }) : null;
     await port.completeRun({
-      result: options.board ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+      result: options.board?.interrupt === "fallback" ? fallback!("phase6-v1", "objective")
+        : options.board ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         summary: options.board.answer, continuation: { kind: "response_wake", summary: "Wait for reply", idempotencyKey: `answer-${seq}` },
       } : options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false, criteria: [],
@@ -139,6 +142,19 @@ describe("Native finalization after Stop or a dependency change", () => {
   const issueRow = (issueId: string) => db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
   const runCount = (issueId: string) => db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))).then(rows => rows[0]!.count);
+
+  it.each([
+    ["fallback", false, "live_continuation_registered"], ["fallback", true, "live_continuation_registered"],
+    ["agent", false, "board_response_waiting"], ["agent", true, "board_response_wait_superseded"],
+  ] as const)("reconciles a stalled Board turn: %s response wake, newer input: %s", async (interrupt, newer, reason) => {
+    const { runId, issueId } = await seedAcceptedRun({ board: { interrupt, blocked: false,
+      answer: "Is the report complete?" } });
+    if (newer) await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Check April too." });
+    await reconcileNativeFinalizations(db, [runId]);
+    const decisions = await db.select({ reason: statusDecisions.reasonCode }).from(statusDecisions)
+      .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId), eq(statusDecisions.runId, runId)));
+    expect(decisions).toEqual([{ reason }]);
+  });
 
   it.each([false, true])("delivers the Board answer exactly once after set_dependencies (blocked: %s)", async blocked => {
     const answer = "The report is ready. Would you like a copy?";

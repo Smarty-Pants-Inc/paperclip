@@ -13,19 +13,31 @@ export type Controller = {
   wake(): Promise<Run>;
   /** The task's owner says it, or this other person. */
   say(words: string, by?: string): Promise<Run>;
+  /** People write in the app, one right after the other. */
+  sayAll(messages: { words: string; by: string }[]): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
   /** The person's Stop of the run at work. */
   stop(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
+  /** Everything that the server does by itself, once. */
+  pass(): Promise<string[]>;
+  /** Starts all of the server's own passes, as its start does. Returns their names. */
+  work(): Promise<string[]>;
   /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
   serve(): Promise<string>;
   /** The person's own Reset of the saved conversation. */
   reset(): Promise<void>;
+  /** The task gets a Telegram chat of its own, where this account writes, or somebody without one. */
+  openChat(sender: string | null): Promise<void>;
+  /** The person writes in that chat. */
+  write(words: string): Promise<Run>;
+  /** Somebody presses the task's Retry, as the board's own route does. */
+  pressRetry(by: string): Promise<Run>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
-type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
+type Port = { connected?: boolean; send?(message: Message, sent?: (error: Error | null) => void): unknown; on(event: "message", listener: (message: any) => void): unknown };
 
 /** Calls in both directions between the two processes. */
 export function channel(port: Port, handle: (name: string, args: any[]) => Promise<unknown>) {
@@ -34,7 +46,8 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
     if (message.name) {
       const answer = await handle(message.name, message.args).then(result => ({ result }),
         error => ({ error: redactSensitiveText(error instanceof Error ? error.message : String(error)) }));
-      port.send!({ id: message.id, args: [], ...answer });
+      // A test can end a server in the middle of its work. Nobody hears the answer then.
+      if (port.connected) port.send!({ id: message.id, args: [], ...answer }, () => undefined);
       return;
     }
     const { resolve, reject } = asked.get(message.id)!;
@@ -68,6 +81,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
     }) } as unknown as PluginWorkerManager;
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
+  let chat: Awaited<ReturnType<typeof import("./sandbox-chat.fork.js").sandboxChat>> | undefined;
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
@@ -75,23 +89,27 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       eq(heartbeatRuns.agentId, agentId))).orderBy(asc(heartbeatRuns.createdAt))).at(-1)!;
     return { id, status, errorCode };
   };
+  const said = async (messages: { words: string; by: string }[]) => {
+    // The person's words reopen the finished task, as the board's own route does.
+    await db.update(issues).set({ status: "in_progress", completedAt: null })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    for (const { words, by } of messages) {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: by, body: words }).returning();
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: by, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    }
+    return settled();
+  };
   return {
     async wake() {
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
         contextSnapshot: { issueId, taskId: issueId } });
       return settled();
     },
-    async say(words, by) {
-      const author = by ?? owner;
-      // The person's words reopen the finished task, as the board's own route does.
-      await db.update(issues).set({ status: "in_progress", completedAt: null })
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: author, body: words }).returning();
-      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: author, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
-      return settled();
-    },
+    say: (words, by) => said([{ words, by: by ?? owner }]),
+    sayAll: messages => said(messages),
     async retry() {
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
@@ -107,6 +125,65 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
     },
     reset: async () => { await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }); },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
+    async work() {
+      const { createDeliveryWorkCoordinator } = await import("../../services/delivery-work-coordinator.js");
+      const { registerOwnershipReconciliationWork } = await import("../../services/native-runtime/native-finalization-reconciler.js");
+      const can = () => true, done: string[] = [];
+      const { crossProcessWorkEnabled, startCrossProcessWork } = await import("../../services/cross-process-work.js");
+      // As app.ts makes it: then a queue also hears what another server wrote.
+      const work = createDeliveryWorkCoordinator({ owner: db as object, enabled: true, crossProcessQueues: crossProcessWorkEnabled(), canRun: can, onError: (error: unknown, queue: unknown) =>
+        console.log("work", String(queue), String(error).slice(0, 160)) } as never);
+      // As the server's own start does it: across processes only a server that is written down may take a run.
+      const { registerControllerInstanceDb, registerControllerInstanceLeaseWork } = await import("../../services/controller-instance-lease.js");
+      if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await (await import("@paperclipai/db")).provisionProcessWorkClaims(db);
+      registerControllerInstanceDb(db);
+      await registerControllerInstanceLeaseWork(db, work).ready;
+      if (crossProcessWorkEnabled()) {
+        const { createRunStartHandover, registerRunStartHandover } = await import("../../services/run-start-handover.js");
+        const starts = createRunStartHandover({ db, coordinator: work, crossProcessWork: true, canDispatch: can });
+        registerRunStartHandover(starts);
+        await starts.ready; await starts.begin();
+        // A server that starts beside one that has just ended is let in a moment later.
+        for (let tries = 0; !starts.isReady() && tries < 100; tries++) await new Promise(resolve => setTimeout(resolve, 100));
+        if (!starts.isReady()) throw new Error("This server may not take runs");
+        // What another server writes down is heard here.
+        const { registerNativeCommandTopics } = await import("../../services/native-runtime/native-command-delivery.js");
+        registerNativeCommandTopics(db);
+        await startCrossProcessWork(db, process.env.DATABASE_URL!);
+      }
+      // The worker that carries out a written-down Stop, as index.ts registers it. Without it nobody delivers one.
+      const { registerNativeCancellationDelivery } = await import("../../services/native-runtime/native-cancellation-delivery.js");
+      await registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready;
+      // What a stopped run left of its files is taken in by any server, also when the one that ran it is gone.
+      const { registerWorkspaceRecoveryWork } = await import("../../services/workspace-recovery-work.js");
+      const { environmentRuntimeService } = await import("../../services/environment-runtime.js");
+      await registerWorkspaceRecoveryWork(db, work, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments, can).ready;
+      const all = heartbeat as unknown as Record<string, (...args: unknown[]) => { ready?: Promise<unknown> }>;
+      const early = all.registerQueuedRunDispatchWork!(work, can);
+      done.push("registerQueuedRunDispatchWork");
+      for (const name of Object.keys(all).filter(name => /^register[A-Za-z]+Work$/.test(name) && !done.includes(name))) {
+        try {
+          const started = name === "registerRunDispatchWork" ? all[name]!(work, can, early) : name === "registerProviderLimitResumeWork" ? all[name]!(work, can, () => undefined) : all[name]!(work, can);
+          void Promise.resolve(started?.ready).catch(error => console.log("pass", name, String(error).slice(0, 160)));
+          done.push(name);
+        } catch (error) { console.log("not started", name, String(error).slice(0, 160)); }
+      }
+      void Promise.resolve(registerOwnershipReconciliationWork(db as never, work as never, can, { enabled: async () => true } as never).ready).catch(() => undefined);
+      return done;
+    },
+    async pass() {
+      const { deliverReconciledExecutions, settleUnrecoverableExecutions } = await import("../../services/execution-recovery-resolution.js");
+      const { reconcileRetainedWorkspaces } = await import("../../services/workspace-recovery.js"), { environmentRuntimeService } = await import("../../services/environment-runtime.js");
+      const failed: string[] = [];
+      for (const [name, step] of Object.entries({
+        reap: () => heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 }), boxes: () => heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }),
+        files: async () => Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments) ?? []),
+        settle: () => settleUnrecoverableExecutions(db, new Date()), deliver: () => deliverReconciledExecutions(db, heartbeat.wakeup),
+        retries: () => heartbeat.promoteDueScheduledRetries(), queue: () => heartbeat.resumeQueuedRuns() })) {
+        await Promise.race([Promise.resolve().then(step as () => Promise<unknown>), new Promise((_, no) => setTimeout(() => no(new Error("30 s")), 30_000))]).catch((error: Error) => { failed.push(`${name}: ${error.message.slice(0, 120)}`); });
+      }
+      return failed;
+    },
     async serve() {
       const [{ default: express }, { agentRoutes }, { issueRoutes }, { errorHandler }, { getStorageService }] = await Promise.all([
         import("express"), import("../../routes/agents.js"), import("../../routes/issues.js"), import("../../middleware/error-handler.js"),
@@ -114,7 +191,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
-        req.actor = { type: "board", userId: owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never;
+        // Signed in as the owner, unless a test says who else asks.
+        const byAgent = req.header("x-test-agent"), byPerson = req.header("x-test-user");
+        req.actor = (byAgent ? { type: "agent", agentId: byAgent, companyId, runId: req.header("x-test-run"), source: "agent_key" }
+          : { type: "board", userId: byPerson ?? owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] }) as never;
         next();
       });
       app.use("/api", agentRoutes(db, { pluginWorkerManager }), issueRoutes(db, getStorageService(), { pluginWorkerManager }));
@@ -122,6 +202,26 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const server = createServer(app);
       await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
       return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    },
+    async openChat(sender) {
+      chat = await (await import("./sandbox-chat.fork.js")).sandboxChat(db, { wakeup: heartbeat.wakeup, cancelRun: heartbeat.cancelRun } as never, ids, sender);
+    },
+    async write(words) {
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      await chat!.write(words);
+      return settled();
+    },
+    async pressRetry(by) {
+      const { requestTaskRetry, reconcileTaskChatRetryReceipts } = await import("../../services/task-retry.js");
+      const receipt = await requestTaskRetry({ db, companyId, issueId, observedRunId: (await settled()).id, idempotencyKey: randomUUID(),
+        actorId: by, actorSource: "session", prepareChatRetry: chat?.service.prepareFailedChatRunRetry });
+      const action = "chatActionId" in receipt ? receipt.chatActionId : undefined;
+      const waiting = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
+      if (waiting) await heartbeat.retryScheduledRetryNow({ issueId, actor: { actorType: "user", actorId: by } });
+      if (action) await chat!.service.processFailedChatRunRetry(action); else await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+      const run = await settled();
+      if (action) await reconcileTaskChatRetryReceipts(db);
+      return run;
     },
   };
 }

@@ -1,5 +1,6 @@
 import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -99,6 +100,7 @@ import {
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
 import { finishedCallsOfRefusedTurns } from "../native-runtime/native-provider-failure-evidence.js";
+import { filesNotBroughtOver } from "../last-save-notice.fork.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -865,6 +867,9 @@ export interface WakeupOptions {
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
+  /** Asked again under the task's lock, for a saved request. If it no longer
+   * holds, nothing is written and the request stays saved. */
+  stillAdmissible?: (tx: Db) => Promise<boolean>;
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;
@@ -873,6 +878,8 @@ export interface WakeupOptions {
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
+    /** Fork: skip when the task has any run newer than this one. */
+    noRunAfterRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;
@@ -2044,6 +2051,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeFreshSession(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
@@ -3162,6 +3170,7 @@ export async function buildPaperclipWakePayload(input: {
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
+    filesNotBroughtOver: issueId ? await filesNotBroughtOver(input.db, { companyId: input.companyId, issueId, context: input.contextSnapshot }) : null,
     // Fork: after refused turns, the calls they had finished.
     finishedCalls: issueId && input.agentId
       ? await finishedCallsOfRefusedTurns(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,

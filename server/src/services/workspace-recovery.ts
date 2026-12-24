@@ -1,3 +1,4 @@
+import { currentControllerProcess } from "./controller-process-identity.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
@@ -27,6 +28,8 @@ import { resolveEnvironmentExecutionTarget } from "./environment-execution-targe
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { confirmSandboxRecoveryRestart, hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, settleAbsentSandbox, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { requestSandboxAbsenceProof } from "./sandbox-absence-proof.js";
+import { judgeSandboxAbsence, listedSandbox, takeBackDestroyedReceipt } from "./lost-sandbox.fork.js";
+import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { TRANSIENT_WORKSPACE_PREPARATION_CODES } from "./failed-preparation-retry.js";
@@ -42,6 +45,7 @@ import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
+import { saveCountsWithStopOwed } from "./stop-owed-after-save.fork.js";
 import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
@@ -56,6 +60,7 @@ const sandboxDiskFull = /No space left on device|Disk quota exceeded/i;
 export const SANDBOX_DISK_FULL_RECOVERY_CAUSE = { label: "sandbox_disk_full", code: "ENOSPC", status: null } as const;
 export const GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE = { label: "git_operation_in_progress", code: null, status: null } as const;
 export const UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE = { label: "unsupported_git_setting", code: null, status: null } as const;
+export const UNREADABLE_FILE_RECOVERY_CAUSE = { label: "unreadable_file", code: null, status: null } as const;
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
 type StopEvidenceSource = Omit<Source, "actionId"> & { actionId?: string };
@@ -289,17 +294,37 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
     };
     let observing = Promise.resolve();
     let cacheReclaimUnconfirmed = false;
+    /** Fork: the sandbox that the provider says no longer exists. */
+    let absent: { environment: Environment; lease: EnvironmentLease } | null = null;
     const observer = setInterval(() => { observing = observing.then(observeActive).catch(() => undefined); }, 15_000);
     try {
       await observeActive();
       const inspected = await inspectWorkspaceRecoverySource(db, input);
       let sourceUnavailable = false;
+      // Fork: the claim on the sandbox names this server. When it ends in the middle, the next server sees that the holder is gone
+      // (settleEnvironmentTeardownClaim) and does not wait for the claim's fifteen minutes.
+      const claimHolder = { ...await currentControllerProcess(), attemptId: ownership.token };
       for (const source of inspected.sources) {
-        const { lease, environment, remoteCwd } = source;
+        const { environment, remoteCwd } = source;
+        let { lease } = source;
+        /** Fork: a provider also says "destroyed" of a sandbox that it can't find, and with a wrong key it finds none. Where its list can be
+         * asked, that word is no more than an answer to a resume: `judgeSandboxAbsence` decides. Null: the list has the sandbox. */
+        const destroyed = async (gone: typeof lease) => {
+          const asked = { environmentRuntime: input.environmentRuntime, environment: environment as unknown as Environment, lease: gone as EnvironmentLease };
+          const listed = await listedSandbox(asked, gone.providerLeaseId!);
+          if (listed === "never asked") return true;
+          if (listed === "active" || listed === "stopped") return false;
+          absent = asked;
+          throw new RetainedSandboxAbsentError();
+        };
         if (hasRemoteTerminationReceipt(lease)
           && (lease.metadata?.remoteExecutionTermination as Record<string, unknown> | undefined)?.state === "destroyed") {
-          sourceUnavailable = true;
-          continue;
+          const back = await destroyed(lease) ? null : await takeBackDestroyedReceipt(db, lease);
+          if (!back) {
+            sourceUnavailable = true;
+            continue;
+          }
+          lease = back;
         }
         if (lease.provider === "daytona" && lease.providerLeaseId) {
           const absence = await requestSandboxAbsenceProof({ companyId: input.companyId, issueId: input.issueId, runId: input.runId, leaseId: lease.id,
@@ -334,7 +359,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             if (!prepared) return null;
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
               ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
+                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder })}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -350,6 +375,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           // The provider confirmed the sandbox is gone: its files cannot be read.
           if ((settled.metadata?.remoteExecutionTermination as Record<string, unknown> | undefined)?.state === "destroyed") {
+            // Fork: the list still has it. The next try takes this receipt back.
+            if (!await destroyed(settled)) throw new SystemRecoveryFailure("provider_unavailable", "retry_transient");
             sourceUnavailable = true;
             continue;
           }
@@ -369,7 +396,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
           const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder,
           })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
           return claimed;
         });
@@ -379,10 +406,11 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{pendingCleanupLeaseExpiresAtMs}', ${JSON.stringify(Date.now() + 15 * 60_000)}::jsonb)` })
             .where(and(eq(environmentLeases.id, lease.id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${ownership.token}`));
         }).catch(() => undefined); }, 30_000);
-        let stopSettled = false;
+        let stopSettled = false, stopLeftToCleanup = false;
         try {
           const opened = await input.environmentRuntime.resumeWorkspaceRecoveryLease({ source: input,
             leaseId: cleanupLease.id, environmentId: environment.id, ownership }).catch(error => {
+              if (error instanceof RetainedSandboxAbsentError) absent = { environment: environment as unknown as Environment, lease: cleanupLease as EnvironmentLease };
               throw sandboxDiskFull.test((error as Error | undefined)?.message ?? "")
                 ? new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy") : error;
             });
@@ -404,6 +432,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
           let operationId: string;
+          let savedVersion: { workspaceId: string; snapshotId: string } | null = null; // Fork
           if (source.remoteReference && source.remoteWorkspace) {
             const [workspace] = await db.select().from(executionWorkspaces).where(and(
               eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, source.remoteWorkspace.id),
@@ -460,6 +489,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
                 storage: "remote_workspace", epoch: source.remoteReference.epoch,
               } }).returning({ id: workspaceOperations.id }))[0]!;
             operationId = operation.id;
+            savedVersion = { workspaceId: workspace.id, snapshotId: saved.snapshotId };
           } else if (reference) {
             const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
             if (!copied) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
@@ -485,14 +515,20 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
+          // Fork: the files are saved. A second stop that the provider does not confirm stays owed; it does not take them back.
+          const stopOwed = async () => savedVersion !== null && await saveCountsWithStopOwed(db, { companyId: input.companyId, issueId: input.issueId,
+            agentId: inspected.run.agentId, leaseId: lease.id, ...savedVersion });
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
-            lease: cleanupLease as EnvironmentLease });
+            lease: cleanupLease as EnvironmentLease }).catch(async error => { if (!await stopOwed()) throw error; });
           const settled = await settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token, receipt });
           stopSettled = Boolean(settled && hasRemoteTerminationReceipt(settled));
-          if (!stopSettled) throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
+          if (!stopSettled && !await stopOwed()) throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
+          stopLeftToCleanup = !stopSettled;
+          if (!stopSettled) logger.warn({ runId: input.runId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId },
+            "Files saved; the provider has not confirmed the second stop of their sandbox yet, and the clean-up asks again");
         } finally {
           clearInterval(keepalive); await renewal;
-          if (!stopSettled) {
+          if (!stopSettled && !stopLeftToCleanup) {
             // A lost resume/export reply retains the same stop-only obligation.
             // The maintenance worker must never turn it into destructive cleanup.
             try {
@@ -507,6 +543,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           }
         }
       }
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupController'` }).where(and(
+        eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId),
+        sql`${environmentLeases.metadata}->'pendingCleanupController'->>'attemptId' = ${ownership.token}`,
+        sql`${environmentLeases.metadata}->'pendingCleanupInFlight' = 'false'::jsonb`));
       await ownership.assertHeld();
       if (sourceUnavailable) throw new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy");
       const next = { ...current!, revision: current!.revision + 1, phase: "reconcile_effects" as const,
@@ -546,8 +586,16 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const gitOperationInProgress = saveRestCause === "git_operation_in_progress";
       // The same files refuse the same Git setting on every try: rest at once and name it.
       const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
-      const failure = error instanceof SystemRecoveryFailure ? error
-        : diskFull || gitOperationInProgress || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
+      // So does a file whose rights keep the save from reading it.
+      const unreadableFile = saveRestCause === "unreadable_file";
+      // Asked while the claim still holds. If the questions themselves fail, the answer counts as any other passing fault.
+      const gone = absent as { environment: Environment; lease: EnvironmentLease } | null;
+      const absence = gone && await judgeSandboxAbsence(db, { ...input, ...gone, tried: current!.failure }).catch(askError => {
+        logger.warn({ err: askError, runId: input.runId }, "Could not judge a provider's answer that a sandbox no longer exists");
+        return null;
+      });
+      const failure = absence ? absence.failure : error instanceof SystemRecoveryFailure ? error
+        : diskFull || gitOperationInProgress || gitObjectMissing || gitSettingRefusal || unreadableFile ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
         : classifyWorkspaceRestoreFailure(error) === "restore_invalid_metadata"
           ? new SystemRecoveryFailure("snapshot_verification_failed", "service_required")
         : classification.code === "workspace_sync_out_unsafe_archive"
@@ -562,13 +610,15 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const generic = !(error instanceof SystemRecoveryFailure) && failure.retryClass === "retry_transient"
         && (failure.code === "provider_unavailable" || failure.code === "export_interrupted");
       const databaseTransient = generic && transientDatabaseFailure(error);
-      const cause = databaseTransient ? { label: "database_transient", code: null, status: null }
+      const cause = absence ? absence.cause : databaseTransient ? { label: "database_transient", code: null, status: null }
         : diskFull
         ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE }
         : gitOperationInProgress
           ? { ...GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE }
         : gitSettingRefusal
           ? { ...UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE }
+        : unreadableFile
+          ? { ...UNREADABLE_FILE_RECOVERY_CAUSE }
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
@@ -577,6 +627,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),
         ...(cause ? { cause } : {}),
         ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
+        ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;

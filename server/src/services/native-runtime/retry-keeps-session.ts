@@ -1,6 +1,9 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
-  statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, chatExternalPrincipals, chatMessageLinks, heartbeatRunEvents, heartbeatRuns, issueComments,
+  issueThreadInteractions, nativeHarnessBackups, runIdentityContexts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
@@ -58,11 +61,85 @@ async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$infe
   return parent?.context != null && !keptSessionOnRetry(parent.context);
 }
 
+const DISPATCHED = "native-status-wake-dispatch:";
+/** The run that the server's own continuation goes on from, by the decision that asked for it. */
+async function continuedRunId(tx: Db, run: { companyId: string; agentId: string }, dispatchedBy: string | null, issueId: string): Promise<string | null> {
+  if (!dispatchedBy?.startsWith(DISPATCHED)) return null;
+  const [parent] = await tx.select({ id: statusDecisions.runId }).from(agentWakeupRequests).innerJoin(statusDecisions, and(
+    eq(statusDecisions.companyId, run.companyId), eq(statusDecisions.issueId, issueId),
+    sql`${statusDecisions.id}::text = ${agentWakeupRequests.payload}->>'nativeDecisionId'`)).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+    sql`${agentWakeupRequests.id}::text = ${dispatchedBy.slice(DISPATCHED.length)}`)).limit(1);
+  return parent?.id ?? null;
+}
+
+/** Whether the run took in words of somebody else: in its opening, or as a message or a card's answer that reached it while it worked. */
+async function heardAnother(tx: Db, run: { id: string; companyId: string; contextSnapshot: Record<string, unknown> | null }, issueId: string, person: string) {
+  const context = run.contextSnapshot;
+  const opening = [context?.wakeCommentId, context?.commentId, ...queuedCommentIdsFromRunContext(context),
+    context?.interactionId, ...(Array.isArray(context?.interactionIds) ? context.interactionIds : [])].filter((id): id is string => typeof id === "string");
+  const reached = await tx.select({ id: runIdentityContexts.messageId }).from(runIdentityContexts).where(and(
+    eq(runIdentityContexts.companyId, run.companyId), eq(runIdentityContexts.runId, run.id), ne(runIdentityContexts.status, "rejected")));
+  const ids = [...new Set([...opening, ...reached.flatMap(({ id }) => id ?? [])])].filter(isUuidLike);
+  if (!ids.length) return false;
+  // Words of a sender without an account here have no user as their author, only their link to the chat.
+  const [other] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
+    eq(issueComments.issueId, issueId), inArray(issueComments.id, ids), sql`${issueComments.authorUserId} is distinct from ${person}`,
+    or(eq(issueComments.authorType, "user"), sql`exists (select 1 from ${chatMessageLinks} where ${chatMessageLinks.companyId} = ${run.companyId}
+      and ${chatMessageLinks.commentId} = ${issueComments.id} and ${chatMessageLinks.direction} = 'inbound')`))).limit(1);
+  if (other) return true;
+  // Fork: the answer to a card is its person's words too, and its id is the card's, not a comment's.
+  const [card] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+    inArray(issueThreadInteractions.id, ids), ne(issueThreadInteractions.resolvedByUserId, person))).limit(1);
+  return card !== undefined;
+}
+
+export type ChatRetryPerson = "no_chat" | "same" | "another" | "unproven";
+const CHAT_RETRY_CHAIN = 32;
+
+/** Ours. Whether the person who pressed Retry in a task with an outside chat is proven to be the one who started the failed
+ * run. Only then may the Retry go on in the conversation (doc/connections/GITHUB.md). Any other task has no such question.
+ * The proof is the wakes and the messages that the run took in: every person among them is this one. A run of the server's
+ * own is followed back to the run it went on from. A run's responsible user is no proof: for a sender without
+ * an account here it is the task's own responsible user. */
+export async function chatRetryPerson(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
+  person: string }): Promise<ChatRetryPerson> {
+  const { companyId, issueId, agentId, person } = input;
+  const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
+    eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId))).limit(1);
+  if (!connected) return "no_chat";
+  const seen = new Set<string>();
+  for (let runId: string | null = input.sourceRunId; runId && !seen.has(runId) && seen.size < CHAT_RETRY_CHAIN;) {
+    seen.add(runId);
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      retryOfRunId: heartbeatRuns.retryOfRunId, wakeupRequestId: heartbeatRuns.wakeupRequestId, contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.id, runId), eq(boundRunIssueIdSql(), issueId)));
+    if (!run?.wakeupRequestId) return "unproven";
+    const wakes = await tx.select({ id: agentWakeupRequests.id, type: agentWakeupRequests.requestedByActorType,
+      actor: agentWakeupRequests.requestedByActorId,
+      // A sender without an account here: the wake names the sender in the chat, not a user.
+      sender: sql<boolean>`exists (select 1 from ${chatExternalPrincipals} where ${chatExternalPrincipals.companyId} = ${companyId}
+        and ${chatExternalPrincipals.id}::text = ${agentWakeupRequests.requestedByActorId})` })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+        or(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+          sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${run.wakeupRequestId}`)));
+    if (wakes.some(wake => wake.sender || (wake.type === "user" && wake.actor !== person)) || await heardAnother(tx, run, issueId, person)) return "another";
+    const own = wakes.find(wake => wake.id === run.wakeupRequestId);
+    if (own?.type === "user") return "same";
+    if (own?.type !== "system") return "unproven";
+    runId = run.retryOfRunId ?? await continuedRunId(tx, run, own.actor, issueId);
+  }
+  return "unproven";
+}
+
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
  * (a person's click, or the sweeper pressing it under a board user's Retry grant).
  * True only when the stopped run is the assignee's failed Pi run of this task, its own checkpoint names its own
  * session, the task's saved session pointer was written by that run and names that same session, no exact resume of
- * it was refused, the task has no external chat, and no earlier resume of that session failed too (one resume per
+ * it was refused, an external chat's Retry comes from the person who started that run, and no earlier resume of that session failed too (one resume per
  * failed chain, unless that resume was the automatic continuation and it ended by process loss). An empty or
  * older pointer, or a session already refused as unusable, leaves Retry stock.
  * It only withdraws the Retry's own fresh request: stock preparation (workspace, configuration, credential identity,
@@ -71,7 +148,9 @@ export async function retryKeepsSession(tx: Db, input: RetrySource): Promise<boo
   return await retrySessionDecision(tx, input) === true;
 }
 
-type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string };
+type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
+  /** From `chatRetryPerson`, under the same lock. */
+  chatPerson?: ChatRetryPerson };
 
 /** Only the crash disposition worker waits for publication. An ordinary Retry still needs a positive proof now. */
 export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
@@ -99,9 +178,9 @@ export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<
   if (keptSessionOnRetry(source.contextSnapshot)) return false;
   if (await isFailedTurnContinuationRun(tx, source, input.issueId)
       && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
-  // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
+  // A task bound to an external chat continues another person's Retry in a fresh session as that person, never
   // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.
-  const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
+  const [connected] = input.chatPerson === "same" ? [] : await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
     eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId))).limit(1);
   if (connected) return false;
   const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
