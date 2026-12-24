@@ -54,9 +54,10 @@ import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart } from "./runn
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { leavesSandboxStateBehind } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
+import { earlierSaveOfRun, lostSaveBehindRun, startsInSandboxOfLastSave } from "./earlier-save.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -136,7 +137,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
-import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave, saveIsGone, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -5034,6 +5035,7 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   execution: NativeExecutionInput;
   allowVerifiedBackup: boolean;
   retainedWarmOwnerRunId?: string;
+  start?: UnreadStart;
 }): Promise<"suspended" | "not_suspended" | "indeterminate"> {
   const direct = runnerdAuthorityLifecycle(input.root, input.identity);
   if (direct !== "absent") return direct;
@@ -5047,7 +5049,7 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   // Keep local suspension evidence, but the exact warm owner needs no download.
   // The caller still checks that owner against the prior run and session scope.
   const backup = input.retainedWarmOwnerRunId === input.identity.runId
-    ? await verifyNativeHarnessBackupStreamed(copy) : await savedHarnessBackup(copy);
+    ? await verifyNativeHarnessBackupStreamed(copy) : await savedHarnessBackup({ ...copy, start: input.start });
   if (!backup) return "indeterminate";
   const backupLifecycle = runnerdAuthorityLifecycle(
     backup.root,
@@ -7691,6 +7693,7 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
   allowVerifiedBackup: boolean;
   retainedWarmOwnerRunId?: string;
   loadPriorRun?: TerminalPriorRunLoader;
+  start?: UnreadStart;
 }): Promise<PriorRunnerdStateVerification> {
   const loadPriorRun = input.loadPriorRun ?? createTerminalPriorRunLoader(input.db);
   let priorRun: VerifiedTerminalPriorRun | null;
@@ -9374,6 +9377,8 @@ async function migrateRunnerdStateRoot(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
+  /** Fork: this start has claimed its run already. */
+  claimed?: { leaseOwner: string; attempt: number };
   pluginCheckpointUnavailableConfirmed?: boolean;
   skipWarmRestore?: boolean;
   pluginCheckpointRecoveryAttempted?: boolean;
@@ -9611,6 +9616,7 @@ async function migrateRunnerdStateRoot(input: {
           identity,
           execution: input.execution,
           allowVerifiedBackup: input.allowVerifiedBackup,
+          start: input,
         }) === "indeterminate"
       ) {
         if (input.restartRecovery?.kind !== "reattach_existing_runner") {
@@ -9627,6 +9633,7 @@ async function migrateRunnerdStateRoot(input: {
         allowVerifiedBackup: input.allowVerifiedBackup,
         retainedWarmOwnerRunId: input.retainedWarmOwnerRunId,
         loadPriorRun,
+        start: input,
       });
       // Name the failed retirement proof: the shared error otherwise hides
       // which of several independent fences held the follow-up.
@@ -11367,7 +11374,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
   })) return;
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
-  if ((await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted") return;
+  if (await leavesSandboxStateBehind(input.db, input.execution.binding.runId)) return;
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
@@ -12274,7 +12281,7 @@ async function restoreInterruptedStartHarness(input: {
 }
 
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string,
-  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart = {}) {
+  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart & { runnerExecutionTarget?: AdapterExecutionTarget | null } = {}) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
   // Stop or lease loss during startup aborts this source, including before this
@@ -12285,12 +12292,32 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const stop = completed ? undefined : startupSignal;
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
-    backupRoot: harnessBackupRoot(root), signal: stop,
+    backupId: await earlierSaveOfRun(db, execution.binding), backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
     onRestored: timings => logger.info({ runId: execution.binding.runId, provider: execution.provider.kind, ...timings },
       "Native harness backup downloaded") }).catch(async (error: unknown) => {
-    throw stop?.aborted ? error : await unreadSaveError(db, storage, execution.binding, start, error);
+    if (stop?.aborted) throw error;
+    const sandbox = saveIsGone(error) ? await stateInSandboxOfLostSave(db, execution, start.runnerExecutionTarget) : undefined;
+    if (sandbox !== "opens") throw await unreadSaveError(db, storage, execution.binding, start, error, sandbox);
+    logger.error({ err: error, ...execution.binding }, "A saved conversation is missing or damaged in the file storage; the task goes on in its sandbox, which holds the same state");
   });
+}
+
+/** Fork: the last save is lost, and this start got the very sandbox that it came from (earlier-save.fork.ts). Whether the conversation opens from there. */
+async function stateInSandboxOfLostSave(db: Db, execution: NativeExecutionInput, target: AdapterExecutionTarget | null | undefined): Promise<"opens" | { failed: string } | "unclear" | undefined> {
+  const id = target?.kind === "remote" && target.transport === "sandbox" && target.sandboxLeaseAcquisition?.outcome === "resumed" ? target.sandboxLeaseAcquisition.providerLeaseId : null;
+  if (!id || target?.kind !== "remote" || target.transport !== "sandbox" || await earlierSaveOfRun(db, execution.binding) || !await startsInSandboxOfLastSave(db, execution.binding, id)) return undefined;
+  if (!target.runner) return "unclear";
+  const directory = remoteRunnerStateDirectory(target.remoteCwd, nativeSessionKey(execution));
+  const read = await target.runner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000, args: ["-c",
+    'if test ! -f "$1" || test ! -f "$2"; then echo absent; exit 0; fi; set -e; base64 < "$1" | tr -d "\\n"; echo; base64 < "$2" | tr -d "\\n"; echo',
+    "paperclip-runner-lost-save", posix.join(directory, "runner-state.json"), posix.join(directory, runnerProviderStateFilename(execution))] }).catch(() => null);
+  if (!read || read.exitCode !== 0 || read.timedOut) return "unclear";
+  try {
+    const [runner, providerState] = read.stdout.trim().split("\n").map(line => record(JSON.parse(Buffer.from(line, "base64").toString("utf8"))));
+    if (runner?.normalizedSessionId === nativeSessionKey(execution) && providerSessionIdentityIsPresent(remoteResumeProviderSessionIdentity({ execution, providerState: providerState! }))) return "opens";
+  } catch { /* Nothing that can be read as a state. */ }
+  return { failed: id };
 }
 
 async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecutionInput,
@@ -12533,13 +12560,14 @@ const isDamagedNativeHarnessBackup = (error: unknown): boolean => error instance
 
 /** Fork: the verified copy on this server's disk. A start takes it for the stored one by its manifest alone, but one of its files can be
  * damaged or gone, after a full disk for example. Then the stored one is fetched in its place, once: the next check finds it whole. */
-async function savedHarnessBackup(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string }): Promise<VerifiedHarnessBackup | null> {
-  const { db, ...copy } = input;
+async function savedHarnessBackup(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string; /** Whose lease this start is under. */ start?: UnreadStart }): Promise<VerifiedHarnessBackup | null> {
+  const { db, start, ...copy } = input;
   const backup = await verifyNativeHarnessBackupStreamed(input);
   if (backup || !compatibleNativeHarnessBackupManifests(copy).length || !durableNativeHarnessStorage()) return backup;
   logger.warn({ runId: input.execution.binding.runId }, "A file of the server's own copy of the saved conversation is damaged or missing; fetching the stored copy");
   try {
-    await restoreDurableHarnessForExecution(db, input.execution, input.root, { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, replaceLocal: true });
+    await restoreDurableHarnessForExecution(db, input.execution, input.root, { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, replaceLocal: true },
+      { leaseOwner: start?.leaseOwner, claimed: start?.claimed, restartRecovery: start?.restartRecovery });
   } catch (error) {
     // A save that was given up for good ends this start: the next one begins a new conversation (unread-saved-conversation.fork.ts).
     if (isLostSave(error) || !isDamagedNativeHarnessBackup(error)) throw error;
@@ -16292,7 +16320,7 @@ async function executePaperclipNativeSessionAttempt(
       }
       await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
         checkpointedAt: async () => {
-          const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
+          const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId, start: input });
           return backup && runnerdAuthorityLifecycle(backup.root, identity) === "suspended" ? new Date(backup.manifest.completedAt) : null;
         } });
       await logPostTerminalEvents(root, input.onLog);
@@ -16879,6 +16907,7 @@ async function executePaperclipNativeSessionAttempt(
       restartRecovery: input.restartRecovery,
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
+      claimed: { leaseOwner, attempt },
       pluginCheckpointUnavailableConfirmed,
       convertedRetiredRunner,
       onUnsentAttachProven,
@@ -26737,7 +26766,7 @@ async function createRunnerdBackendWithinSessionClaim(
    */
   const putCrashedSessionAside = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteSessionRoot
-      || (await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox !== "restarted") return false;
+      || !await leavesSandboxStateBehind(input.db, input.execution.binding.runId)) return false;
     const aside = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
       'set -eu; if test -e "$2" || test -L "$2"; then exit 0; fi; if test ! -e "$1" && test ! -L "$1"; then mkdir -p -- "$2"; echo moved; exit 0; fi; if test ! -d "$1" || test -L "$1"; then exit 1; fi; mv -- "$1" "$2"; echo moved',
       "paperclip-runner-crashed-session", remoteSessionRoot, `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`],
@@ -27091,14 +27120,17 @@ async function createRunnerdBackendWithinSessionClaim(
   // root has none then, and the save must not be older than that one.
   let committedRotationRoot: string | undefined;
   const retiredSourceBackupAuthorized = async (): Promise<boolean> => {
-    const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
+    const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId, start: input });
     const sessionId = nativeSessionKey(input.execution);
     if (!backup || !sessionId) return false;
     retiredSourceBackup = backup;
+    const lost = await lostSaveBehindRun(input.db, input.execution.binding);
+    if (lost === null) return false;
+    if (lost?.kept) return true;
     return retiredSourceAuthorizesNativeBackupRestore(input.db, {
       companyId: input.execution.binding.companyId, currentRunId: input.execution.binding.runId,
-      normalizedSessionId: sessionId, manifest: backup.manifest,
-      manifestSha256: nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
+      normalizedSessionId: sessionId, manifest: lost ? { ...backup.manifest, sourceProviderLeaseId: lost.sourceProviderLeaseId } : backup.manifest,
+      manifestSha256: lost ? lost.manifestSha256 : nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
       targetProviderLeaseId: sandboxLeaseAcquisition?.providerLeaseId ?? null,
     });
   };
@@ -27112,6 +27144,7 @@ async function createRunnerdBackendWithinSessionClaim(
       root,
       execution: input.execution,
       runnerInstanceId: input.runnerInstanceId,
+      start: input,
     });
     if (!backup) throw new Error("runner_harness_backup_unavailable");
     const cursorConflict = nativeHarnessBackupCursorConflict(committedRotationRoot
@@ -28210,7 +28243,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
           // the settled state away with it, and this run's Runner found none.
           const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
-            && (await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted";
+            && await leavesSandboxStateBehind(input.db, input.execution.binding.runId);
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,

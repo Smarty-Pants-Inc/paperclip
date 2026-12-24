@@ -92,7 +92,7 @@ import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "..
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
-import { isLostSave, isUnreadSave, savedConversationRetry } from "../native-runtime/unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave, savedConversationRetry, unreadSaveActionOf, unreadSaveNotTriedAgain } from "../native-runtime/unread-saved-conversation.fork.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -2324,7 +2324,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
           // Fork: a start that couldn't read its saved conversation has already settled its coordinator (unread-saved-conversation.fork.ts).
           && (nativeTerminalFailureCode === null || isUnreadSave(err))
-          ? await scheduleBoundedRetryForRun(livenessRun, agent, isUnreadSave(err) ? await savedConversationRetry(livenessRun) : STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
+          ? await scheduleBoundedRetryForRun(livenessRun, agent, isUnreadSave(err) ? await savedConversationRetry(livenessRun, err) : STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
             return null;
           })
@@ -2538,7 +2538,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   async function settleStorageWaitMessage(run: typeof heartbeatRuns.$inferSelect,
     wait: { outcome: string } | null | undefined, cause: unknown) {
     if (run.errorCode !== STORAGE_UNAVAILABLE_CODE || wait?.outcome === "scheduled") return;
-    const error = wait?.outcome === "retry_exhausted" ? STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE : storageUnavailableHeldMessage(cause);
+    // Fork: a saved conversation that no start could read has words of its own, the ones on the task's card. The storage itself may be sound.
+    const unread = wait?.outcome === "retry_exhausted" && isUnreadSave(cause) ? await unreadSaveActionOf(db, run) : null;
+    if (wait?.outcome !== "retry_exhausted" && isUnreadSave(cause)) await unreadSaveNotTriedAgain(db, run)
+      .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to record that an unread save is not tried again"));
+    const error = unread ?? (wait?.outcome === "retry_exhausted" ? STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE : storageUnavailableHeldMessage(cause));
     await db.update(heartbeatRuns).set({ error, updatedAt: new Date() })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.errorCode, STORAGE_UNAVAILABLE_CODE)))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to record why no storage wait follows"));
