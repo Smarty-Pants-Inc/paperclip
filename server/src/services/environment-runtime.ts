@@ -2679,7 +2679,12 @@ function createSandboxEnvironmentDriver(
               ? await reusableSandboxBackupState(db, reusableLease, unretiredOwner?.predecessorRunId) : "current";
             // The deadline can pass during the resume call. Revalidate the
             // workspace before replacing and never destroy the unsaved disk.
-            if (backup === "unsaved_owner" && await planForOwner(confirmedAbsent) === "keep") {
+            if (backup === "unread") {
+              // Fork: the start goes on into a new sandbox, reads the save there itself and waits for it. This one can hold the only copy,
+              // also when its provider calls it expired: some say that of a sandbox that is still there.
+              replacementPlan = "keep";
+              replacementReason = "resume_failed";
+            } else if (backup === "unsaved_owner" && await planForOwner(confirmedAbsent) === "keep") {
               replacementPlan = "keep";
               replacementReason = "resume_failed";
               replacingUnretiredOwner = true;

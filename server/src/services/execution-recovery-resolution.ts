@@ -42,6 +42,7 @@ import { listIssueDependencyReadinessMap } from "./issues.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { SAVED_CONVERSATION_UNREAD_ACTION } from "./native-runtime/unread-saved-conversation.fork.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
@@ -1358,7 +1359,8 @@ export async function settleUnrecoverableExecutions(
             freshLimitReached = true;
           }
         }
-        const note = executionRecoverySettlementNote({ current, cause: action.cause,
+        const note = current && coordinator?.failureDetail?.savedConversationUnread ? SAVED_CONVERSATION_UNREAD_ACTION
+          : executionRecoverySettlementNote({ current, cause: action.cause,
           workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
