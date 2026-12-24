@@ -5,7 +5,7 @@ import { nativeCancelledTerminalCondition } from "./native-runtime/native-accept
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -25,6 +25,7 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
@@ -1200,9 +1201,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let ownsBlock = false;
   if (issue.status === "blocked") {
     ownsBlock = failureOwnsBlock(holds, issue, run);
-    if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
-    const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
-    if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+    const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
+    // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
+    // is nobody's decision against going on: it ends when those tasks are done.
+    // A block that somebody decided on after this run was asked for is the newer word, whatever the tasks do.
+    if (!ownsBlock && (!readiness?.blockerIssueIds.length || await blockedSinceRun(tx, issue, run)
+      || (readiness.isDependencyReady && !await finishedSinceBlocked(tx, issue, readiness.blockerIssueIds))))
+      return { kind: "person_owned", reason: "blocked_by_another_decision" };
+    if (readiness?.isDependencyReady === false) return { kind: "dependency_wait" };
+    ownsBlock = true;
   }
 
   // Saved user input (a message or a Retry the person pressed) continues the
@@ -1682,6 +1689,49 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${input.runId}`),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
+}
+
+/** Fork: one of the tasks that this one waited for was finished after it became Blocked. */
+async function finishedSinceBlocked(tx: Db, issue: typeof issues.$inferSelect, blockerIssueIds: string[]): Promise<boolean> {
+  if (!issue.blockedTransitionAt) return false;
+  const [finished] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
+    inArray(issues.id, blockerIssueIds), gt(issues.completedAt, issue.blockedTransitionAt))).limit(1);
+  return finished !== undefined;
+}
+
+/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or said what else
+ * it waits for and that still stands. The status and the time of the block can both be unchanged by that. */
+async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const names = sql<boolean>`coalesce(jsonb_typeof(${activityLog.details}->'blockedByIssueIds') = 'array'
+    and ${activityLog.details}->'blockedByIssueIds' <> '[]'::jsonb, false)`;
+  const action = sql`jsonb_typeof(${activityLog.details}->'unblockDescriptor') in ('object', 'boolean')`;
+  const sinceRun = and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issue.id), gt(activityLog.createdAt, run.createdAt));
+  // The other tasks can't bring that action about, also when somebody names them again beside it.
+  if (issue.unblockDescriptor) {
+    const [entered] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(sinceRun, action,
+      inArray(activityLog.action, ["kept_task_blocked", "issue.updated"]), or(eq(activityLog.actorType, "user"),
+        and(eq(activityLog.actorType, "agent"), sql`${activityLog.agentId} is distinct from ${issue.assigneeAgentId}`)))).limit(1);
+    if (entered) return true;
+  }
+  const blocks = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId, names }).from(activityLog).where(and(
+    sinceRun, or(and(eq(activityLog.action, "kept_task_blocked"), sql`(${action}) is not true`),
+      and(eq(activityLog.action, "issue.updated"), blockedStatusDetailsSql(activityLog.details))),
+    or(inArray(activityLog.actorType, ["user", "agent"]), names))).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(20);
+  // The agent's own Blocked is the wait it goes on from, as in every other wake for a finished task.
+  const decided = blocks.find(block => block.names || block.actorType === "user" || block.agentId !== issue.assigneeAgentId);
+  if (decided) return !decided.names;
+  return !blocks.length && issue.blockedTransitionAt !== null && issue.blockedTransitionAt > run.createdAt;
+}
+
+/** Fork: the last task that this one waited for is done. A failed run whose continuation waited for it goes on now, not at
+ * the next hourly check. */
+export async function continueAfterFinishedDependencies(tx: Db, input: { companyId: string; issueId: string }, now = new Date()): Promise<void> {
+  const due = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+    '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'dependency_wait'`)).returning({ id: issueRecoveryActions.id });
+  if (due.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
 }
 
 /** A person's saved message is not paced by the hourly back-off. Bring the
