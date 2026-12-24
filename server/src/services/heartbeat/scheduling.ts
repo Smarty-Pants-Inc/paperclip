@@ -42,6 +42,7 @@ import { RECOVERY_ORIGIN_KINDS } from "../recovery/index.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../recovery/review-path-recovery.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
+import { closedPlace } from "../new-private-root.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   normalizeIssueExecutionPolicy,
@@ -764,13 +765,16 @@ export function createHeartbeatScheduling(
       : {};
 
     if (clearReason) {
+      // A closed project takes no recovery task, so the owner is woken on the task itself.
+      const closed = recoveryPolicy === "create_recovery_issue"
+        && await closedPlace(db, claimed.companyId, { taskIds: [claimed.id] });
       return clearIssueMonitorAndRecover({
         claimed,
         policy,
         scheduledAtIso,
         nextAttemptCount,
         clearReason,
-        recoveryPolicy,
+        recoveryPolicy: closed ? "wake_owner" : recoveryPolicy,
         monitor,
         now: input.now,
         actorType: input.actorType,
