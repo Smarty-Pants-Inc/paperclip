@@ -300,6 +300,8 @@ export function nativeHarnessBackupExpirationService(
   let evidenceDueAt = 0;
   let passDueAt = Number.POSITIVE_INFINITY;
   let checkpointCursor: string | null = null;
+  // Fork: sessions this pass found holding an archive-backed retirement; each is counted once and left whole.
+  const proofSessions = new Set<string>();
   let durableBackupCursor: string | null = null;
   let checkpointsEnumerated = false;
 
@@ -354,12 +356,38 @@ export function nativeHarnessBackupExpirationService(
     durableBackupCursor = null;
   }
 
+  // Fork: a session with an archive-backed retirement (written by a later build) is never expired here.
+  // A legacy retirement can name only part of today's session. Include both
+  // families, even headers outside this page or ineligible for expiration.
+  async function sessionHasProof(
+    candidate: { companyId: string; agentId: string; sessionId: string | null },
+    runIds: string[],
+    tx?: Tx,
+  ) {
+    const proof = sql<boolean>`${nativeRunnerCheckpoints.material} ? 'archives'`;
+    const headers = (tx ?? db).select({ proof }).from(nativeRunnerCheckpoints)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunnerCheckpoints.runId))
+      .where(and(
+        eq(nativeRunnerCheckpoints.companyId, candidate.companyId),
+        eq(heartbeatRuns.companyId, candidate.companyId),
+        or(inArray(heartbeatRuns.id, runIds), and(eq(heartbeatRuns.agentId, candidate.agentId),
+          eq(heartbeatRuns.nativeSessionId, candidate.sessionId!))),
+        sql`${nativeRunnerCheckpoints.part} = 'header'`,
+        tx ? undefined : proof,
+      ));
+    if (!tx) return (await headers.limit(1)).length > 0;
+    // Lock every header in run order, not just ones already holding proofs.
+    const locked = await headers.orderBy(asc(nativeRunnerCheckpoints.runId)).for("update", { of: nativeRunnerCheckpoints });
+    return locked.some(header => header.proof);
+  }
+
   async function expireCheckpoints(options: {
     closedBefore: Date; dryRun: boolean; maxEntries: number; maxRemovals: number; shouldContinue: () => boolean;
   }, result: NativeHarnessBackupExpirationResult) {
     // The partial header index enumerates retained checkpoints without reading
     // event payloads or scanning runs that have no checkpoint left to expire.
-    const candidates = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, sessionId: heartbeatRuns.nativeSessionId,
+    const candidates = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId,
       retirement: sql<Record<string, unknown> | null>`case when ${nativeRunnerCheckpoints.material}->>'schema' like 'paperclip.native-runner-checkpoint-retirement.%' then ${nativeRunnerCheckpoints.material} else null end` })
       .from(nativeRunnerCheckpoints)
       .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, nativeRunnerCheckpoints.runId))
@@ -387,12 +415,24 @@ export function nativeHarnessBackupExpirationService(
       processed++;
       checkpointCursor = candidate.runId;
       if (!candidate.sessionId) continue; // Unknown identity is never expiration evidence.
-      const assessment = assessments.get(candidate.runId);
-      if (assessment && (assessment.reason || assessment.resumable
-        || assessment.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS)) continue;
+      // Fork: skip the whole session, before any artifact release, header write or delete.
+      const sessionKey = `${candidate.companyId}:${candidate.agentId}:${candidate.sessionId}`;
+      if (proofSessions.has(sessionKey)) continue;
+      const skipProofSession = () => {
+        proofSessions.add(sessionKey);
+        result.skipped.proof_keyed_session = (result.skipped.proof_keyed_session ?? 0) + 1;
+        return false as const;
+      };
       try {
         const previousRetirement = readNativeCheckpointRetirement(candidate.retirement, candidate);
         if (previousRetirement && previousRetirement.sessionId !== candidate.sessionId) throw new Error("native_runner_checkpoint_retirement_invalid");
+        if (previousRetirement?.archives || await sessionHasProof(candidate, previousRetirement?.runIds ?? [])) {
+          skipProofSession();
+          continue;
+        }
+        const assessment = assessments.get(candidate.runId);
+        if (assessment && (assessment.reason || assessment.resumable
+          || assessment.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS)) continue;
         const retirement = previousRetirement ?? await db.transaction(async tx => {
           const blocker = await sessionRetentionBlocker(tx, {
             scopeDigest: null, checkpoint: true, closedBefore: options.closedBefore,
@@ -405,6 +445,8 @@ export function nativeHarnessBackupExpirationService(
               sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${candidate.sessionId}`),
           )).limit(1);
           if (resume) return false;
+          // Fork: asked again under the headers' locks, before the old headers are replaced.
+          if (await sessionHasProof(candidate, blocker.runIds, tx)) return skipProofSession();
           result.checkpointCandidates++;
           if (options.dryRun) return false;
           // Serialize with checkpoint writers and retire every old authority for
@@ -431,10 +473,13 @@ export function nativeHarnessBackupExpirationService(
           if (storage) for (const runId of retirement.runIds) await releaseExpiredNativeProviderArtifactRun({ db, storage,
             companyId: retirement.companyId, runId, signal: AbortSignal.timeout(60_000) });
           expired = !options.dryRun && await db.transaction(async tx => {
+            // Fork: and again under the locks before the rows are deleted.
+            if (await sessionHasProof(candidate, retirement.runIds, tx)) return skipProofSession();
             const [header] = await tx.select().from(nativeRunnerCheckpoints).where(and(
               eq(nativeRunnerCheckpoints.companyId, retirement.companyId), eq(nativeRunnerCheckpoints.runId, candidate.runId),
               eq(nativeRunnerCheckpoints.part, "header"))).for("update");
             const current = header && readNativeCheckpointRetirement(header.material, candidate);
+            if (current?.archives) return skipProofSession();
             if (!current || current.retiredAt !== retirement.retiredAt || current.agentId !== retirement.agentId
               || current.sessionId !== retirement.sessionId || current.runIds.join(",") !== retirement.runIds.join(",")) return false;
             const rows = await tx.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, retirement.companyId),
@@ -449,6 +494,7 @@ export function nativeHarnessBackupExpirationService(
       }
     }
     checkpointCursor = null;
+    proofSessions.clear();
   }
 
   async function settleLeftovers(backupRoot: string) {
@@ -845,7 +891,10 @@ export function nativeHarnessBackupExpirationService(
             if (retryFailedPage) failedPass();
             retryFailedPage = false;
           }
-          if (result.checked || result.checkpointCandidates || result.failed) logger.info(result, "startup native checkpoint expiration");
+          // Fork: a pass that only left archive-backed sessions alone is still logged.
+          if (result.checked || result.checkpointCandidates || result.skipped.proof_keyed_session || result.failed) {
+            logger.info(result, "startup native checkpoint expiration");
+          }
         } catch (err) {
           // Candidate-query failures need the same finite startup budget as
           // per-row failures; the shared coordinator otherwise retries forever.
