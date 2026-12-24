@@ -944,6 +944,13 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
   return { continuationPending: record.isolation === "fresh_isolated_workspace" && record.delivery === "pending" };
 }
 
+/** Fork: a Stop first writes who pressed and that a stop is asked for, and its cancellation a moment later. The run can fall in between. */
+function stopAskedFor(result: Record<string, unknown>): boolean {
+  return ["user", "board", "agent"].includes(String(result.cancelledByActorType))
+    && (["requested", "acknowledged"].includes(String(object(result.executionCancellation).state))
+      || typeof object(result.startupCancellation).requestedAt === "string");
+}
+
 /**
  * Returns the person-owned or stop reason when an unfinished source run must
  * not be automatically continued, or `null` when automatic continuation is permitted.
@@ -956,6 +963,7 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || stopAskedFor(object(run.resultJson))
     || object(run.resultJson).operatorInterrupted === true
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may
