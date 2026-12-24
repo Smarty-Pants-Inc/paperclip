@@ -48,16 +48,18 @@ describe.skipIf(!support.supported)("progress for outside chats", () => {
   /** How many statements the work sends, and how many of them are the search for progress. */
   async function sent(work: () => Promise<unknown>) {
     let all = 0, searches = 0;
+    const texts: string[] = [];
     const lifecycle = channel("paperclip.postgres.query.v1");
     const listen = (message: unknown) => {
       const { query, state } = message as { query: { strings: string[] }; state: string };
       if (state !== "executing") return;
       all += 1;
+      texts.push(query.strings.join(""));
       if (query.strings.join("").includes("safe_native_progress_latest_event")) searches += 1;
     };
     lifecycle.subscribe(listen);
     try { await work(); } finally { lifecycle.unsubscribe(listen); }
-    return { all, searches };
+    return { all, searches, texts };
   }
 
   it("asks once, not two hundred times, for a company without a chat service", async () => {
@@ -65,9 +67,12 @@ describe.skipIf(!support.supported)("progress for outside chats", () => {
     await runAtWork(chat);
     await withoutService(chat);
     const work = nativeChatProgressWork(db);
-    const { all, searches } = await sent(async () => { for (let hint = 0; hint < 200; hint++) expect(await work.check(entry(chat))).toBeNull(); });
+    const { all, searches, texts } = await sent(async () => { for (let hint = 0; hint < 200; hint++) expect(await work.check(entry(chat))).toBeNull(); });
     console.info(`[two hundred hints] ${all} statements, ${searches} searches`);
     expect({ all, searches }).toEqual({ all: 1, searches: 0 });
+    // An index on open conversations serves a kept plan only when their states are part of the text.
+    expect(texts[0]).toContain("in ('active', 'waiting')");
+    expect(texts[0]).toContain("<> 'archived'");
   });
 
   /** A GitHub entry with a configuration tells its chats itself. */

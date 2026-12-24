@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, ne, or } from "drizzle-orm";
+import { and, eq, exists, or, sql } from "drizzle-orm";
 import { chatConversations, chatEndpoints, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -19,11 +19,12 @@ export function nativeChatProgressWork(db: Db) {
   async function hasService(companyId: string): Promise<boolean> {
     const known = services.get(companyId);
     if (known && known.until > Date.now()) return known.any;
+    // The states stand in the text, as in the search: with values PostgreSQL can't use an index on them for a plan it keeps.
     const rows = await db.select({ id: chatEndpoints.id }).from(chatEndpoints)
-      .where(and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.publicationMode, "automatic"), allowsAutomaticRunPublication(),
-        or(ne(chatEndpoints.status, "archived"), exists(db.select({ id: chatConversations.id }).from(chatConversations).where(and(
+      .where(and(eq(chatEndpoints.companyId, companyId), sql`${chatEndpoints.publicationMode} = 'automatic'`, allowsAutomaticRunPublication(),
+        or(sql`${chatEndpoints.status} <> 'archived'`, exists(db.select({ id: chatConversations.id }).from(chatConversations).where(and(
           eq(chatConversations.companyId, companyId), eq(chatConversations.endpointId, chatEndpoints.id),
-          inArray(chatConversations.state, ["active", "waiting"]))))))).limit(1);
+          sql`${chatConversations.state} in ('active', 'waiting')`)))))).limit(1);
     services.set(companyId, { any: rows.length > 0, until: Date.now() + SERVICE_MEMORY_MS });
     return rows.length > 0;
   }
