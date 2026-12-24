@@ -1,8 +1,9 @@
-import { and, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, not, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
+import { cameAfter, lastStartedAt } from "./native-run-order.fork.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { hasNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
@@ -104,10 +105,11 @@ async function settledPredecessorWithRunnerIdentity(tx: Pick<Db, "select">, run:
     .from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
     eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), ne(heartbeatRuns.id, run.id),
-    lt(heartbeatRuns.createdAt, run.createdAt), inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
+    // Fork: the order of the starts, not of creation: a waiting run can take over what a later-made one left.
+    not(cameAfter(run.id)), inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
     run.processPid === null ? isNull(heartbeatRuns.processPid) : eq(heartbeatRuns.processPid, run.processPid),
     run.processGroupId === null ? isNull(heartbeatRuns.processGroupId) : eq(heartbeatRuns.processGroupId, run.processGroupId),
-  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  )).orderBy(desc(lastStartedAt())).limit(1);
   return predecessor && sameTime(predecessor.processStartedAt, run.processStartedAt) ? predecessor : null;
 }
 
