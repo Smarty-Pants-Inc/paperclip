@@ -9,6 +9,7 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { conversationRecoveryActionPredicate } from "./conversation-continuation.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
+import { supersededAfterSavePredicate } from "./native-runtime/saved-work-under-way.fork.js";
 import { pinnedColumn } from "./prepared-pins.js";
 
 const restoreHoldCausesSql = sql.join(
@@ -75,6 +76,7 @@ export function unreconciledNativeExportRowCandidateSql() {
         sql`${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction'->>'schema' = 'paperclip.workspace-reconstruction.v1'`,
         sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
       ),
+      supersededAfterSavePredicate(),
     ),
   )!;
 }

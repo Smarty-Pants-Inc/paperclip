@@ -3,7 +3,7 @@ import { notifyNativeResponsePresentation } from "./native-response-presentation
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
@@ -11,6 +11,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { issueReadSqlCondition } from "./authorization.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
+import { savedWorkUnderWayPredicate } from "./native-runtime/saved-work-under-way.fork.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
@@ -96,6 +97,19 @@ export async function releaseHeldChatCompletionReports(db: Db, input: { companyI
     // The delivery worker is signalled only from inside the transaction that made the work due.
     if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   });
+}
+
+/** Fork: the wake was refused by the hold of a run whose files, or whose own saved result, are still being worked on. That
+ * wait ends by itself, so it is no failed try of this report. Every other refusal counts: a hold that waits for a person has
+ * no end of its own, and its own recovery reads `complete` too. */
+async function refusedForFileRecovery(db: Connection, companyId: string, wakes: (typeof agentWakeupRequests.$inferSelect)[]) {
+  const holds = wakes.flatMap(wake => {
+    const id = (wake.payload?.executionWait as { recoveryActionId?: unknown } | undefined)?.recoveryActionId;
+    return wake.reason === "execution_reconciliation_required" && typeof id === "string" ? [id] : [];
+  });
+  return holds.length > 0 && (await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, holds),
+    savedWorkUnderWayPredicate())).limit(1)).length > 0;
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -602,10 +616,13 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       if (wakes.length) {
         // Terminal receipts must advance the key; reusing them collides forever.
         const dailyCap = wakes.some(w => w.reason?.startsWith("heartbeat.daily_"));
+        const heldForFiles = await refusedForFileRecovery(db, claimed.companyId, wakes);
+        // The next wake takes the same number: this one gives its key back.
+        if (heldForFiles) await db.update(agentWakeupRequests).set({ idempotencyKey: null }).where(inArray(agentWakeupRequests.id, wakes.map(w => w.id)));
         const next = new Date(Date.now() + LEASE_MS);
         if (dailyCap) next.setUTCHours(24, 0, 0, 0);
-        await db.update(deliveries).set({ attempts: claimed.attempts + 1, targetRunId: null,
-          status: !dailyCap && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+        await db.update(deliveries).set({ attempts: claimed.attempts + (heldForFiles ? 0 : 1), targetRunId: null,
+          status: !dailyCap && !heldForFiles && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
           nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
           .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
         return;

@@ -12,7 +12,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
-import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
+import { completeAndResumePreservedResult, resumePreservedResultFinalization, startResumedResult } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
 import { isReadOnlyCaptureTimeout, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
@@ -511,7 +511,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       if (sourceUnavailable) throw new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy");
       const next = { ...current!, revision: current!.revision + 1, phase: "reconcile_effects" as const,
         state: "complete" as const, nextAttemptAt: null };
-      const activity = await db.transaction(async tx => {
+      const activity = await completeAndResumePreservedResult(db, input, async tx => {
         await notifyNativeResultCommit(tx, input);
         await notifyNativeWorkspaceFinalization(tx, input);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
@@ -599,6 +599,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
     retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
   if (owned.acquired && owned.value) {
+    await startResumedResult(db, input.companyId, input.runId);
     // Retry renews only the newest hold. An older export hold may already have
     // been checked before this save. Settle it against the committed receipt
     // without another save or another pass through the recovery queue.

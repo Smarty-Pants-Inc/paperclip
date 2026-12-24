@@ -1,6 +1,6 @@
 import { notifyNativeFinalizationWork } from "./native-finalization-notifications.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
-import { and, desc, eq, gte, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { preservedResultHasStop } from "./native-runtime/preserved-native-result-finalization.js";
@@ -126,35 +126,82 @@ const PRESERVED_RESULT_LOCK_ATTEMPTS = 10;
 const PRESERVED_RESULT_LOCK_DELAY_MS = 100;
 
 async function attemptPreservedResultFinalization(db: Db, companyId: string, runId: string, wait: boolean): Promise<boolean | "busy"> {
-  const resumed = await db.transaction(async tx => {
-    const found = await readPreservedResult(tx as unknown as Db, companyId, runId, wait ? "wait" : "nowait");
-    if (!found) return null;
-    const { coordinator, issue, run, result, recovery, intent, generationId } = found;
-    await notifyNativeFinalizationWork(tx, { companyId, runId });
-    await tx.update(nativeRunFinalizations).set({
-      phase: coordinator.assessmentId ? "arbitrating" : "workspace_finalizing",
-      nextAttemptAt: new Date(), failureCode: null, failureDetail: null, updatedAt: new Date(),
-      recoveryHistory: [...coordinator.recoveryHistory, {
-        kind: "preserved_result_finalization", generationId,
-        preservationGenerationId: recovery.generationId,
-        resultId: result.id, previousFailureCode: coordinator.failureCode,
-        previousFailureDetail: coordinator.failureDetail, at: new Date().toISOString(),
-      }],
-    }).where(eq(nativeRunFinalizations.runId, runId));
-    if (intent) await tx.update(agentWakeupRequests).set({
-      status: "coalesced", runId, finishedAt: new Date(), updatedAt: new Date(),
-      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"finalize_result"'::jsonb)`,
-    }).where(eq(agentWakeupRequests.id, intent.id));
-    return persistActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "task-recovery",
-      action: "issue.saved_result_finalization_resumed", entityType: "issue", entityId: issue.id, runId: run.id,
-      details: { resultId: result.id, preservationGenerationId: recovery.generationId,
-        ...(intent ? { requestId: intent.id, strategy: "finalize_result" } : {}) } });
-  }).catch(error => {
+  const resumed = await db.transaction(tx => resumeInTransaction(tx as unknown as Db, companyId, runId, wait ? "wait" : "nowait")).catch(error => {
     if (isLockNotAvailable(error)) return "busy" as const;
     throw error;
   });
   if (resumed === "busy") return "busy";
   if (!resumed) return false;
-  try { publishActivity(resumed.publication); } catch { logger.warn({ runId }, "Saved result activity delivery deferred"); }
+  publishResumed(resumed, runId);
   return true;
+}
+
+function publishResumed(resumed: Resumed, runId: string) {
+  try { publishActivity(resumed.publication); } catch { logger.warn({ runId }, "Saved result activity delivery deferred"); }
+}
+
+type Resumed = Awaited<ReturnType<typeof persistActivity>>;
+
+/** Fork: how long the finalizer leaves a result to the recovery that applied it. That recovery still owns the run when it
+ * commits, and lets the finalizer start as soon as it doesn't (startResumedResult). This is for a server that stops first. */
+const RESUMED_RESULT_START_MS = 60_000;
+
+/** Fork: ends a run's saved-work recovery (`complete`) and applies the run's saved result in one transaction. No wake can be
+ * admitted between the two, and a server that stops there leaves neither or both. The task is locked first, as wake admission
+ * does; then this waits for the coordinator, and a busy run gives everything back and is tried again, as in
+ * resumePreservedResultFinalization. */
+export async function completeAndResumePreservedResult<T>(db: Db, input: { companyId: string; issueId: string; runId: string },
+  complete: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    const wait = attempt >= PRESERVED_RESULT_LOCK_ATTEMPTS;
+    const ended = await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+      const completed = await complete(tx);
+      return { completed, resumed: await resumeInTransaction(tx as unknown as Db, input.companyId, input.runId, wait ? "wait" : "nowait",
+        new Date(Date.now() + RESUMED_RESULT_START_MS)) };
+    }).catch(error => {
+      if (!wait && isLockNotAvailable(error)) return "busy" as const;
+      throw error;
+    });
+    if (ended !== "busy") {
+      if (ended.resumed) publishResumed(ended.resumed, input.runId);
+      return ended.completed;
+    }
+    await new Promise(resolve => setTimeout(resolve, PRESERVED_RESULT_LOCK_DELAY_MS));
+  }
+}
+
+/** The recovery no longer owns the run: the finalizer of the result it applied starts now. */
+export async function startResumedResult(db: Db, companyId: string, runId: string) {
+  await db.transaction(async tx => {
+    await notifyNativeFinalizationWork(tx, { companyId, runId });
+    await tx.update(nativeRunFinalizations).set({ nextAttemptAt: new Date() }).where(and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, runId), inArray(nativeRunFinalizations.phase, ["workspace_finalizing", "arbitrating"]),
+      isNull(nativeRunFinalizations.leaseOwner)));
+  });
+}
+
+async function resumeInTransaction(tx: Db, companyId: string, runId: string, lock: Lock, startAt = new Date()): Promise<Resumed | null> {
+  const found = await readPreservedResult(tx, companyId, runId, lock);
+  if (!found) return null;
+  const { coordinator, issue, run, result, recovery, intent, generationId } = found;
+  await notifyNativeFinalizationWork(tx, { companyId, runId });
+  await tx.update(nativeRunFinalizations).set({
+    phase: coordinator.assessmentId ? "arbitrating" : "workspace_finalizing",
+    nextAttemptAt: startAt, failureCode: null, failureDetail: null, updatedAt: new Date(),
+    recoveryHistory: [...coordinator.recoveryHistory, {
+      kind: "preserved_result_finalization", generationId,
+      preservationGenerationId: recovery.generationId,
+      resultId: result.id, previousFailureCode: coordinator.failureCode,
+      previousFailureDetail: coordinator.failureDetail, at: new Date().toISOString(),
+    }],
+  }).where(eq(nativeRunFinalizations.runId, runId));
+  if (intent) await tx.update(agentWakeupRequests).set({
+    status: "coalesced", runId, finishedAt: new Date(), updatedAt: new Date(),
+    payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"finalize_result"'::jsonb)`,
+  }).where(eq(agentWakeupRequests.id, intent.id));
+  return persistActivity(tx, { companyId, actorType: "system", actorId: "task-recovery",
+    action: "issue.saved_result_finalization_resumed", entityType: "issue", entityId: issue.id, runId: run.id,
+    details: { resultId: result.id, preservationGenerationId: recovery.generationId,
+      ...(intent ? { requestId: intent.id, strategy: "finalize_result" } : {}) } });
 }
