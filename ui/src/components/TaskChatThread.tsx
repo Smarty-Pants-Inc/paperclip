@@ -3805,7 +3805,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const returned = (meta?.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
         if (source.status === "cancelled" && meta?.startedAt && openingIds?.size && Array.isArray(returned) &&
             !meta.firstTurnCommentIds?.length && !meta.workPreview?.length &&
-            entries.every(entry => !entry.steeringEvent && (entry.kind === "system" || entry.kind === "stderr"))) {
+            entries.every(entry => !entry.steeringEvent && (entry.kind === "system" || entry.kind === "stderr" || entry.kind === "stdout"))) {
           const returnedIds = new Set(returned);
           if ([...openingIds].every(id => returnedIds.has(id))) continue;
         }
@@ -4203,21 +4203,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // A saved reply seals its turn at once: the run's later finish
           // (post-answer saving) neither delays nor changes its "Worked for".
           const sealedByReply = useFinalRunClock && savedSealMs !== undefined;
-          const runStartMs = finalRunClock?.startedAtMs ?? startedAtMs;
-          const durationMs = replyEndMs !== undefined && replyEndMs > 0
-            ? sealedByReply
-              ? runStartMs > 0 ? Math.max(0, replyEndMs - runStartMs) : undefined
-              : finalRunClock?.finishedAtMs != null
-                ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
-                : startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
-            : undefined;
+          // A reply that did not succeed counts as it does once its transcript is read: from its send to the Stop or end.
+          const unsuccessful = failed && sourceIsPaperclipRunner && startedAtMs > 0;
+          const sinceMs = (unsuccessful ? answerClocksByRun.get(source.id)?.[0]?.startedAtMs : finalRunClock?.startedAtMs) ?? startedAtMs;
+          const untilMs = (unsuccessful && personStopped && personStopPressedAtMs(meta)) || (!sealedByReply && finalRunClock?.finishedAtMs) || replyEndMs;
+          // Before the end is saved, such a row has no number: 0 stops the summary guessing one from the setup log.
+          const durationMs = replyEndMs !== undefined && replyEndMs > 0 && sinceMs > 0 ? Math.max(0, untilMs! - sinceMs) : failed ? 0 : undefined;
           const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, 0) : `${source.id}:turn`;
           // Keep the response shell and its MCP views even when activity is
           // unavailable. The run's own clocks, not the marker, end the footer.
           if (sourceIsPaperclipRunner && sourcePresentationIsStopMarker) runnerSegmentsById.set(turnId, {
             runId: source.id, turnId, items: [], finalResponse: sourcePresentationItem, savedFinalIsStopMarker: true,
-            status: source.status, startedAtMs: startedAtMs > 0 ? startedAtMs : null,
-            finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
+            status: source.status, startedAtMs: sinceMs > 0 ? sinceMs : null, finishedAtMs: untilMs! > 0 ? untilMs : null,
           });
           turnMergeMetaById.set(turnId, {
             chainId: runChainIdsById.get(source.id)?.[0] ?? source.id,

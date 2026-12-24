@@ -96,6 +96,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { flushSync } from "react-dom";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
   Link,
@@ -6462,7 +6463,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        // In the same paint that empties the box: a later commit left the message nowhere for a frame.
+        flushSync(() => setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]));
       }
       if (previousIssue) {
         queryClient.setQueryData(
