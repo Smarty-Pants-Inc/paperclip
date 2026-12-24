@@ -10,6 +10,9 @@ import { buildNativeSessionHandoff } from "./native-session-handoff.js";
 
 const messagesOf = (context: Record<string, unknown> | null) => context ? [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])]
   .filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+/** The cards whose answers a run brought. */
+const cardsOf = (context: Record<string, unknown> | null) => context ? [...new Set([context.interactionId, ...(Array.isArray(context.interactionIds) ? context.interactionIds : [])])]
+  .filter((id): id is string => typeof id === "string" && id.length > 0) : [];
 const replayThrough = (context: Record<string, unknown>) => typeof context.conversationReplayThroughCommentId === "string" && context.conversationReplayThroughCommentId
   ? context.conversationReplayThroughCommentId : context.interactionKind ? null : deriveCommentId(context, null);
 
@@ -30,6 +33,7 @@ export async function missingTurnsHandoff(db: Db, runId: string): Promise<string
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: replayThrough(run.context ?? {}),
     missing: { runIds: pin.missingRunIds, commentIds: missing.flatMap(turn => messagesOf(turn.context)),
+      cardIds: missing.flatMap(turn => cardsOf(turn.context)), ownCardIds: cardsOf(run.context),
       since: new Date(Math.min(...missing.map(turn => turn.createdAt.getTime()))) } }) : null;
   if (run?.issueId) {
     const { tellPersonOfMissingTurns } = await import("./last-saved-turn.fork.js");
