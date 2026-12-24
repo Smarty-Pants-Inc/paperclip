@@ -1,9 +1,10 @@
 import { Router, type Request } from "express";
-import { eq, type SQL } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService, ownerPrimaryAccess, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { beforeChatChange, credentialMayAnswer, messageCredentialOf } from "../services/message-credential.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { hasCompanyAccess } from "./authz.js";
 
@@ -202,6 +203,30 @@ export function primaryConversationWriteGate(db: Db) {
         && await ownerPrimaryAccess(db, req.actor, issue.companyId)) return next();
     // Peer messaging does not grant PATCH, file, document or hold changes.
     await assertMayWriteConversation(db, req, issue, req.method === "POST" && /^\/comments\/?$/i.test(req.path));
+    next();
+  });
+  // Fork: after the gate, for every write there but a message that is sent (it carries its own sender's mark): when a sign-in
+  // that may not answer for the person makes it, no message that is in the chat by then counts as the person's own any more.
+  router.use("/issues/:id", async (req, _res, next) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method) || READ_OR_OWN_STATE_PATHS.test(req.path)
+      || (req.method === "POST" && /^\/comments\/?$/i.test(req.path))
+      || req.actor.type !== "board" || credentialMayAnswer(messageCredentialOf(req.actor))) return next();
+    const chat = await gatedIssueByReference(db, req.params.id as string);
+    if (chat?.conversationUserId && hasCompanyAccess(req, chat.companyId)) await beforeChatChange(db, req.actor, chat);
+    next();
+  });
+  // Fork: and for every write on a run of the chat. A Stop can take back what waits there, and the answer to a question that
+  // the agent asks goes straight into its turn.
+  router.use("/heartbeat-runs/:runId", async (req, _res, next) => {
+    const runId = req.params.runId as string;
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method) || req.actor.type !== "board"
+      || credentialMayAnswer(messageCredentialOf(req.actor)) || !isUuidLike(runId)) return next();
+    const [run] = await db.select({ companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
+      contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId.toLowerCase()), inArray(heartbeatRuns.companyId, req.actor.companyIds ?? [])));
+    const chat = run && hasCompanyAccess(req, run.companyId)
+      ? await gatedIssueById(db, run.nativeIssueId ?? run.issueId ?? run.contextIssueId ?? "") : null;
+    if (chat?.conversationUserId && chat.companyId === run!.companyId) await beforeChatChange(db, req.actor, chat);
     next();
   });
   return router;

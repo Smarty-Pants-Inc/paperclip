@@ -138,6 +138,8 @@ export interface CodexAppServerTransport {
   /** Provider process identity to retain in the durable session checkpoint. */
   processEvidence?(): PersistedHarnessProcessIdentity | undefined;
   beginRunAttachment?(input: { runId: string }): boolean;
+  /** The runner probes again on a warm attachment without reopening the driver. */
+  goalProbeFailedOnAttach?(runId: string): boolean;
   attachRun?(input: {
     runId: string;
     turnId: string;

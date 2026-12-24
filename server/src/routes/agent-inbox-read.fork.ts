@@ -30,7 +30,7 @@ export function isAgentsResponsibleUser(req: Request, userId: string): boolean {
 /** Resolves when the calling agent may read `targetUserId`'s inbox view; otherwise writes the denial row and throws a 403. */
 export async function authorizeAgentInboxRead(
   db: Db, access: AccessDecider, req: Request, companyId: string, targetUserId: string,
-): Promise<void> {
+): Promise<string> {
   const reader = getActorInfo(req);
   const recordDenial = async (reason: string) => {
     // Some refusals precede authorization. Never publish request text as a member identity.
@@ -73,10 +73,12 @@ export async function authorizeAgentInboxRead(
     scope: { userId: targetUserId },
   });
   if (!decision.allowed) await refuse(decision.reason, decision.explanation, authorizationDeniedDetails(decision));
+  return decision.reason;
 }
 
 /** One inbox.read_by_agent row: whose inbox, read by which agent in which run, and how many items; no contents. */
-export async function recordAgentInboxRead(db: Db, req: Request, companyId: string, targetUserId: string, itemCount: number): Promise<void> {
+export async function recordAgentInboxRead(db: Db, req: Request, companyId: string, targetUserId: string, itemCount: number,
+  reason?: string): Promise<void> {
   const reader = getActorInfo(req);
   await logActivity(db, {
     companyId,
@@ -88,6 +90,7 @@ export async function recordAgentInboxRead(db: Db, req: Request, companyId: stri
     action: "inbox.read_by_agent",
     entityType: "user",
     entityId: targetUserId,
-    details: { itemCount },
+    // Which right allowed it: a grant (its own reason), or the person's own switch in their chat turn (allow_owner_switch).
+    details: { itemCount, ...(reason ? { reason } : {}) },
   });
 }

@@ -9,6 +9,7 @@ import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
 import { admitPersonStop, answerPersonStop } from "./native-runtime/native-person-stop-delivery.js";
+import { beforeTurnStops } from "./message-credential.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 
@@ -22,6 +23,7 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   const [row] = await db.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
     .where(eq(heartbeatRuns.id, runId));
+  if (row) await beforeTurnStops(db, row.run.companyId, [runId]);
   if (!row || !isLivePiRun(row.run) || row.agent.lifecycleState !== "pausing") return false;
   // pauseCause survives Resume removing the holds while the pause is stopping.
   // Current holds also fence a budget/company hold added after that snapshot.
@@ -44,6 +46,7 @@ function isLivePiRun(run: typeof heartbeatRuns.$inferSelect) {
  */
 export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | null, holdId: string): Promise<boolean> {
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  if (run) await beforeTurnStops(db, run.companyId, [run.id]);
   if (!run || !isLivePiRun(run) || !await readActiveNativeTurn(db, run.companyId, run.id)) return false;
   // Resume restarts the work this pause interrupted (issue-tree-resume.ts). The run ends through its
   // result, not cancelled, so it names the hold that stopped its turn. A cancelled run ignores the mark.
