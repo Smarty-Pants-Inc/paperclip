@@ -53,6 +53,7 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
+import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { runStopPresentationJson } from "../run-cancellation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
@@ -970,6 +971,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // hold's owner (the fresh-continuation fallback, same per-task cap). The
     // sweep reports it and repairs only blocks that have no hold at all, so
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
+      // A writer hold that refuses a start is released only by the locked
+      // released-writer path: it fences the ended writer, resolves the hold
+      // and delivers one wake after commit. Never resolve the hold here while
+      // the writer still owns the workspace epoch.
+      if (facts.workspaceWriterRefused) {
+        const released = await continueTasksAfterWorkspaceWriterReleased(
+          db,
+          deps.enqueueWakeup as unknown as Parameters<typeof continueTasksAfterWorkspaceWriterReleased>[1],
+          { companyId: issue.companyId, issueId: issue.id },
+        );
+        if (released.continued.includes(issue.id)) return { verdict, outcome: "repaired", retryAt: null };
+      }
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
       const pace = behindRefusedRun && !await personInputWaits(issue) ? pacing.reserve(at) : null;
       if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };

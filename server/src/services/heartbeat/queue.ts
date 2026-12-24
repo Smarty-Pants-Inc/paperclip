@@ -6087,6 +6087,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (previousRetry) return { kind: "replayed" as const, run: previousRetry };
           }
 
+          // A pending recovery wake is delivered by more than one pass (the
+          // assigned-work sweep, the company recovery pass, and a drain whose
+          // caller lost the settlement race). They all converge on this issue
+          // lock, so the first admitted wake's run is the action's delivery:
+          // replay it instead of queueing a second continuation behind it.
+          const recoveryActionWakeId = reason === "issue_recovery_action_restored"
+            && enrichedContextSnapshot.source === "issue.recovery_action_resolution"
+            && payload?.mutation === "recovery_action_resolution"
+            ? readNonEmptyString(payload?.recoveryActionId) ?? readNonEmptyString(enrichedContextSnapshot.recoveryActionId)
+            : null;
+          if (recoveryActionWakeId) {
+            const [existingRecoveryWake] = await tx.select({ runId: agentWakeupRequests.runId })
+              .from(agentWakeupRequests).where(and(
+                eq(agentWakeupRequests.companyId, issue.companyId),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${recoveryActionWakeId}`,
+                isNotNull(agentWakeupRequests.runId),
+              )).orderBy(desc(agentWakeupRequests.createdAt)).limit(1);
+            if (existingRecoveryWake?.runId) {
+              const existingRecoveryRun = await tx.select().from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId),
+                eq(heartbeatRuns.id, existingRecoveryWake.runId),
+              )).limit(1).then(rows => rows[0] ?? null);
+              if (existingRecoveryRun) return { kind: "replayed" as const, run: existingRecoveryRun };
+            }
+          }
+
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;

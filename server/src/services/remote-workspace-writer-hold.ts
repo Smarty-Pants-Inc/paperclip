@@ -216,6 +216,8 @@ export async function releaseSupersededRemoteWorkspaceWriter(tx: WriterHoldTx, i
   authority: RemoteWorkspaceAuthority;
   callerRunId?: string | null;
   wakeWaiters?: boolean;
+  /** A validated successor for a caller-owned follow-up (for example a retry whose predecessor is the writer). */
+  successorRunIds?: readonly string[];
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -265,7 +267,10 @@ export async function releaseSupersededRemoteWorkspaceWriter(tx: WriterHoldTx, i
       sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${writer.id}`)));
   if (writerHasBlockingHold(actions, writer.id)) return null;
 
-  const successorIds = collectDurableSuccessorIds(writer.id, coordinator?.failureDetail, actions);
+  const successorIds = [...new Set([
+    ...collectDurableSuccessorIds(writer.id, coordinator?.failureDetail, actions),
+    ...(input.successorRunIds ?? []).filter(successorId => successorId !== writer.id),
+  ])];
   if (successorIds.length === 0) return null;
 
   const successorRows = await db.select({
