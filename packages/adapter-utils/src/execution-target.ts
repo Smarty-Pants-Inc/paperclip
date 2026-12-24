@@ -2387,7 +2387,9 @@ export async function prepareGitHubOperationLaunchers(input: {
         private: program === "broker.json",
       })),
       ensureDirectories: [configDirectory], action: "stage GitHub operation launchers",
-      timeoutMs: githubPreparationTimeoutMs(remote, 15_000), shellCommand: adapterExecutionTargetShellCommand(remote),
+      // Fork: a sandbox that just woke up can answer after 15 seconds, and a lost
+      // staging ends the run. This is the bridge's own limit for one control command.
+      timeoutMs: githubPreparationTimeoutMs(remote, 30_000), shellCommand: adapterExecutionTargetShellCommand(remote),
     });
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
