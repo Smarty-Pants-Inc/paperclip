@@ -98,7 +98,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { hasQueuedInteractionResponse, isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -8649,6 +8649,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 })
                 .where(eq(agentWakeupRequests.id, candidate.id));
             }
+          });
+          recovered += 1;
+          continue;
+        }
+        // A person's saved answer to this agent's question already continues the task: its own wake runs the
+        // agent next. A separate status continuation would take the task first, see the answered card and answer
+        // it, and the answer's wake would then answer it a second time.
+        if (candidate.reason === "issue_status_changed" && !nativeReview
+          && await hasQueuedInteractionResponse(db, candidate.companyId, issueId, candidate.agentId)) {
+          await db.transaction(async tx => {
+            await notifyDeferredExecutionWork(tx, { companyId: candidate.companyId });
+            await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(),
+              error: "A queued answer to the agent's question continues the task", updatedAt: new Date() })
+              .where(eq(agentWakeupRequests.id, candidate.id));
           });
           recovered += 1;
           continue;
