@@ -28,6 +28,16 @@ export interface CodexCommittedOutput {
   ordinal: number;
 }
 
+export interface CodexRepeatedMessages { count: number; firstAt: string; lastAt: string }
+
+/** The count a Runner event carries beside its payload; nothing when it is missing or malformed. */
+export function repeatedMessagesOf(event: Record<string, unknown>): CodexRepeatedMessages | undefined {
+  const { count, firstAt, lastAt } = ((event.debug as Record<string, unknown> | undefined)?.repeated ?? {}) as Record<string, unknown>;
+  const time = (value: unknown): value is string => typeof value === "string" && value.length <= 40 && !Number.isNaN(Date.parse(value));
+  return Number.isSafeInteger(count) && (count as number) > 0 && time(firstAt) && time(lastAt)
+    ? { count: count as number, firstAt, lastAt } : undefined;
+}
+
 /**
  * One Runner event as delivered to the driver. Every notification and request
  * rehydrated from that event shares this object, and each canonical event the
@@ -37,6 +47,8 @@ export interface CodexCommittedOutput {
 export interface CodexRunnerDelivery {
   sourceEventId: string;
   sourceSeq: number;
+  /** The equal messages before it that the Runner left out, as the event's `debug.repeated` counts them. */
+  repeated?: CodexRepeatedMessages;
   /**
    * Delivered again after a reattach: the canonical events the transcript
    * already holds for it. Mapping it again emits only the others.
@@ -125,6 +137,10 @@ export interface CodexAppServerTransport {
    * diagnostic context; transports must not forward it to the provider.
    */
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void>;
+  /** Fork: resolves once a provider start under way can be ended without harm: its Runner hears the word, or the start is over. */
+  startCanBeEnded?(): Promise<void>;
+  /** Fork: after close: the next Runner can open the conversation from what this one left. */
+  leftConversationSettled?(): boolean;
   /** After close: the runner settled and its process exit was observed. */
   runnerExitConfirmed?(): boolean;
   /** Return the confirmed released source, or false when active use was not released. */
