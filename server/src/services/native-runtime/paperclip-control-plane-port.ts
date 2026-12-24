@@ -62,7 +62,7 @@ import {
   extractRunPlatformDiagnosticsFromEvent,
   recordRunPlatformDiagnostics,
 } from "../run-platform-diagnostics.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
+import { nativeFreshSessionMarker } from "./continued-session.js";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 
@@ -417,6 +417,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       || identity.agentId !== this.#binding.agentId
       || identity.sessionId !== run.nativeSessionId
     ) throw new Error("native_session_checkpoint_invalid");
+    // A live driver snapshot need not repeat the controller's recovery policy.
+    // Reapply the restriction only to this receiver, including a checkpoint
+    // written before restart. The executor still checks the writer and thread.
+    const pin = record(run.contextSnapshot?.preTurnRetrySession);
+    if (pin.receivingRunId === run.id && pin.sessionId === identity.sessionId && snapshot.providerRecoveryPolicy == null) {
+      snapshot.providerRecoveryPolicy = "same_session_only";
+    }
     return structuredClone(snapshot as PersistedNativeSession);
   }
 
@@ -750,7 +757,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
               companyId: issue.companyId, issueId: issue.id, authorType: "system",
               authorAgentId: null, authorUserId: null, createdByRunId: null,
               conversationSessionGeneration: issue.conversationSessionGeneration,
-              body: NATIVE_FRESH_SESSION_MARKER,
+              body: nativeFreshSessionMarker(run.id, context),
               presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
               metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections: [] }, createdAt: markerAt,
             });

@@ -21,17 +21,24 @@ export async function withHumanDirectedWork(
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION ends a malformed retry cycle without a cap; LIMIT 1 keeps each retry link a primary-key lookup.
-  const runIssueId = textAsUuid(sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`);
+  // Fork: a run's saved context can be megabytes. Read its task id once: OFFSET 0 keeps the read from being
+  // inlined into the comparison, which a generic plan may repeat for every task the agent holds.
   const wakeIssueId = sql`coalesce(w.payload->>'issueId', w.payload->>'taskId',
     w.payload->'_paperclipWakeContext'->>'issueId', w.payload->'_paperclipWakeContext'->>'taskId')`;
   const [issue] = await db.execute<{ id: string }>(sql`
-    WITH RECURSIVE current_task AS (
-      SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
+    WITH RECURSIVE current_run AS MATERIALIZED (
+      SELECT r.id AS run_id, r.company_id, r.agent_id, ${textAsUuid(sql`run_snapshot.task_id`)} AS task_id
       FROM heartbeat_runs r
-      JOIN issues i ON i.id = ${runIssueId}
-        AND i.company_id = r.company_id AND i.assignee_agent_id = r.agent_id
+      CROSS JOIN LATERAL (
+        SELECT coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') AS task_id OFFSET 0
+      ) run_snapshot
       WHERE r.id = ${input.runId}::uuid AND r.company_id = ${input.companyId}::uuid
         AND r.agent_id = ${input.agentId}::uuid AND r.status = 'running'
+    ), current_task AS MATERIALIZED (
+      SELECT i.id, i.conversation_agent_id, i.conversation_user_id, cr.run_id
+      FROM current_run cr
+      JOIN issues i ON i.id = cr.task_id
+        AND i.company_id = cr.company_id AND i.assignee_agent_id = cr.agent_id
     ), task_runs AS (
       SELECT r.id, r.retry_of_run_id
       FROM heartbeat_runs r JOIN current_task t ON t.run_id = r.id

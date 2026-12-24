@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -11,6 +11,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { ownerWaitLine } from "./owner-wait-line.fork.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 
 type ProviderTransport = ReturnType<NonNullable<NonNullable<Parameters<typeof import("../../vendor/paperclip-runner/index.js").createNativeSessionBackend>[1]>["codexTransportFactory"]>>;
@@ -335,5 +336,47 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     } finally {
       await owner.release();
     }
+  }, 45_000);
+
+  // The other server cannot save, or does not answer, and the message waits for minutes. The person must read so.
+  it("says once that the turn waits for the last one's save, not at every re-check, and that it could not be saved at the bound", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-LINE", 900_000);
+    const { waiting } = owner, { db } = waiting, silentOwner = randomUUID();
+    const afterMs = ownerWaitLine.afterMs;
+    ownerWaitLine.afterMs = 400;
+    const states = async () => (await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, waiting.successorRunId), eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(heartbeatRunEvents.seq))
+      .map(event => event.payload?.state);
+    const quiet = () => new Promise(resolve => setTimeout(resolve, 900));
+    // Each re-check claims the run anew and carries the wait forward.
+    const recheck = async (waitedMs: number) => {
+      await db.update(nativeRunFinalizations).set({ phase: "observed", failureCode: null }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+      await waiting.waitedSince(silentOwner, waitedMs);
+    };
+    try {
+      await waiting.waitOnOwner(silentOwner);
+      expect(await states(), "a short wait is not worth a word").toEqual([]);
+      await vi.waitFor(async () => expect(await states()).toEqual(["saving_last_turn"]), { timeout: 5_000, interval: 50 });
+      for (const waitedMs of [6_000, 12_000]) { await recheck(waitedMs); await waiting.waitOnOwner(silentOwner); }
+      await quiet();
+      expect(await states(), "not at every re-check").toEqual(["saving_last_turn"]);
+      await recheck(11 * 60_000);
+      await expect(waiting.waitOnOwner(silentOwner)).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+      expect(await states()).toEqual(["saving_last_turn", "save_not_finished"]);
+    } finally { ownerWaitLine.afterMs = afterMs; await owner.release(); }
+  }, 45_000);
+
+  it("says nothing about a wait that was over within five seconds", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-SHORT", 900_000);
+    const { waiting } = owner, { db } = waiting;
+    const afterMs = ownerWaitLine.afterMs;
+    ownerWaitLine.afterMs = 400;
+    try {
+      await waiting.waitOnOwner(randomUUID());
+      await db.update(nativeRunFinalizations).set({ phase: "observed", failureCode: null }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+      await new Promise(resolve => setTimeout(resolve, 900));
+      expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, waiting.successorRunId),
+        eq(heartbeatRunEvents.eventType, "native.runner_connection")))).toEqual([]);
+    } finally { ownerWaitLine.afterMs = afterMs; await owner.release(); }
   }, 45_000);
 });

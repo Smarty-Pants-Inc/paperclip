@@ -1,6 +1,7 @@
 import { ISSUE_RUN_PREVIEW_LIMIT, queryWorkPreviewsForRuns, type WorkMark } from "./heartbeat/run-work-preview.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isReadableEventHint } from "./public-mcp/event-hints.js";
 import { skillAccessService } from "./skill-access.js";
 import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
 import {
@@ -539,6 +540,7 @@ export function activityService(db: Db) {
       const {
         _resultBundle,
         _ctxBundle,
+        _automaticSuccessorRunId: _asr,
         _driverKind: _dk,
         _executionControlDeadlineAt: _ecda,
         _lastOutputAt: _loa,
@@ -996,7 +998,8 @@ export function activityService(db: Db) {
     },
 
     create: (data: typeof activityLog.$inferInsert) => db.transaction(async tx => {
-      if (data.entityType === "issue") await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${data.entityId}`);
+      const hint = `task:${data.entityId}`; // Fork: the caller chooses the id; see isReadableEventHint.
+      if (data.entityType === "issue" && isReadableEventHint(hint)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, hint);
       const [row] = await tx.insert(activityLog).values(data).returning();
       return row;
     }),

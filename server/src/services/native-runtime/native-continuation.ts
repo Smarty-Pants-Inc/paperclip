@@ -15,7 +15,7 @@ export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
-  issue: { title: string; description: string | null };
+  issue: { title: string; description: string | null; notice?: string | null };
   /** The brief the session last received; null when unknown (its last run submitted none), so the turn carries it. */
   previousIssue: { title: string; description: string | null } | null;
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
@@ -98,8 +98,14 @@ export function buildNativeContinuationPrompt(input: {
   // only this turn's connection notices, never the standing instructions.
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
   const held = rawWake.tasksHeldByOtherRuns;
+  // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
+  // full framing would give the session its whole history, messages it has already answered among them.
+  const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
   const events = {
+    ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+    ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
+    ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
     ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
       : held === null ? { tasksHeldByOtherRuns: { state: "cleared" } } : {}),

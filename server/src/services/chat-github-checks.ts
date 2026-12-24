@@ -58,6 +58,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    // The label rules say which pull requests this bot reviews at all. One
+    // outside them gets no check, which GitHub would show as not passing,
+    // whichever reason refused it: an earlier rule can give the reason.
+    if (!admitted && (policy.requiredLabels.some(label => !event.labels.includes(label)) ||
+      policy.excludedLabels.some(label => event.labels.includes(label)))) return;
     // GitHub does not merge a draft, and marking it ready sends a new event
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;
@@ -305,7 +310,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
-          const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
+          // Fork: a missing successor must not inherit the five-minute head backoff.
+          const unchangedPolls = !currentState.retryDecisionPending && fresh.status === "received" && fresh.result?.state === state
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
@@ -320,6 +326,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
+                  ...(currentState.retryDecisionPending ? { retryDecisionPending: true } : {}),
                   retryAt: new Date(Date.now() + Math.min(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS, GITHUB_REVIEW_CHECK_HEAD_POLL_MS * 2 ** unchangedPolls)).toISOString(),
                 },
                 updatedAt: new Date(),
