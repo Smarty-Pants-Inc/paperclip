@@ -16,6 +16,9 @@ exhausted generation that already requires an alternative strategy and has no
 fresh attempt. The click binds to that generation and continues without
 repeating the failed step. A Retry never silently drops the agent's work:
 
+- If the run ended because the store doesn't have the task's saved files, a
+  Retry looks for them again. Only a Retry with `withoutSavedFiles`, from a
+  person's own session, goes on without them.
 - If the task's own local workspace (a git worktree or isolated directory) is
   safe to reuse, the Retry continues there with a fresh session. Uncommitted
   files, Git history and the task branch stay in place. Reuse requires the same

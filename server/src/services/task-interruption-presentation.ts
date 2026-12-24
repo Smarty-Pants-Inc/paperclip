@@ -1,3 +1,4 @@
+import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
@@ -403,6 +404,10 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
+  // Fork: its saved files are missing. The task says so, and what each way on costs.
+  const missing = presentation?.state === "failed" && input.run?.status === "failed" ? savedFilesMissing(input.run.error) : null;
+  if (missing) presentation = { ...presentation!, savedFilesMissing: { ...missing,
+    ...(lookedForSaveAgain(input.run!.error) && input.run!.finishedAt ? { lookedAgainAt: input.run!.finishedAt.toISOString() } : {}) } };
   // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
@@ -1436,6 +1441,7 @@ export async function taskInterruptionPresentations(
             delete presentation.retryAction;
             delete presentation.unansweredCommentId;
             delete presentation.failure;
+            delete presentation.savedFilesMissing;
             if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
               presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
           }
