@@ -8,11 +8,13 @@ import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
 import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED } from "../../../services/native-runtime/native-tool-call-limit.js"; // Fork: see its use.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
+import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
@@ -1392,6 +1394,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // Fork: a continuation withdrawn for waiting input before its turn is no incident. The input's own run goes on (cap-start.fork.ts).
+  if (run.errorCode === CAP_START_REFUSED && issue.status === "in_progress" && run.resultJson?.firstTurnDispatchCommitted !== true) return false;
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
@@ -2046,7 +2050,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (input.resumeStrandedQueue && (!run.finishedAt || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status))) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        const contextIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const contextIssueId = input.resumeStrandedQueue
+          ? boundRunIssueId(run)
+          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
 
         // Ordinary stranded recovery cannot drain behind a terminal failure.
         // New messages cannot change that verdict: a resolved hold has its own
@@ -2258,8 +2264,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           settledHoldWakeIds?.length ? sql`(${heartbeatRuns.status} = 'cancelled'
             and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb
             and ${inArray(heartbeatRuns.wakeupRequestId, settledHoldWakeIds)}) is not true` : undefined,
-          or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),
+          eq(boundRunIssueIdSql(), issueRow.id),
           or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
             input.resumeStrandedQueue ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
               SELECT source.created_at, source.id FROM heartbeat_runs source

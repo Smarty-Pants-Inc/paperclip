@@ -71,7 +71,9 @@ export type AdmitReplacementRunnerLaunchInput = {
   configurationFence: NonNullable<DispatchResolvedInteractionInput<unknown>["configurationFence"]>;
 };
 
-export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string };
+export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string;
+  /** Fork: the run gave way to waiting input before its turn. That is an intended end, not a failed launch. */
+  withdrawn?: boolean };
 
 export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }

@@ -267,6 +267,7 @@ import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
 import { hasStoppedCommentDraft } from "@/lib/composer-draft";
+import { keptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -1381,6 +1382,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [queuedEdit, setQueuedEdit] = useState<{
     commentId: string;
     body: string;
+    original?: string;
     revision: string;
     stale?: boolean;
   } | null>(null);
@@ -1399,6 +1401,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [queuedMessageQueue],
   );
+
+  // Fork: an edit that was open when the page was reloaded or left opens again with its text.
+  const keptEditAsked = useRef(false);
+  useEffect(() => {
+    if (keptEditAsked.current || queuedEdit || !draftKey || !onEditQueuedComment) return;
+    const kept = keptQueuedEdit(draftKey, queuedMessageQueue, (id) => commentsById.get(id));
+    if (kept === undefined) return;
+    keptEditAsked.current = true;
+    if (kept) setQueuedEdit(kept);
+  }, [queuedEdit, draftKey, onEditQueuedComment, queuedMessageQueue, commentsById]);
 
   const saveQueuedEdit = useCallback(
     async (commentId: string, body: string) => {
@@ -2383,7 +2395,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         placedWorkRunIds.has(run.id) || (!read && !inspectedRunIds.has(run.id)) ||
         terminalFullRunIds?.has(run.id) || !marks?.some(mark => mark.kind === "reasoning") ||
         transcriptByRun.get(run.id)?.some(entry => entry.kind === "thinking" && entry.text.trim())) return [];
-    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read } }] as const];
+    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read, startedAt: run.createdAt ? toMs(run.createdAt) : 0 } }] as const];
   })), [runs, companyId, reasoningViewerId, linkedRunMetaById, compactNativeRunIds, deferredTranscriptRunIds,
     fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun]);
 
@@ -4534,8 +4546,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
           // A steering anchor puts an accepted response wake here too. With no saved reply and no
-          // authored final, its whole-run answer below must still render (#26319).
-          if (saved || final || !sourceAcceptedResponseWake) {
+          // authored final in any slot, its whole-run answer below must still render (#26319).
+          if (saved || final || !sourceAcceptedResponseWake || authoredFinalTexts.size > 0) {
             const nativeItemId = final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved?.id ?? "")?.itemId;
             return saved ? { ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
               atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;

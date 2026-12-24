@@ -6,6 +6,7 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
+import { readIssueReopenResumeEvidence } from "./issue-reopen-resume-evidence.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -258,6 +259,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
+import { assertAgentDeletesNoTaskRecord } from "./task-record-delete.fork.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
 import {
@@ -4501,6 +4503,8 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  reason?: string | null;
+  status?: string | null;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
@@ -4520,6 +4524,7 @@ export type PreloadedBlockerAttentionFacts = {
   activeWakes?: readonly {
     companyId: string;
     status: string;
+    reason?: string | null;
     runId: string | null;
     payloadIssueId?: string | null;
     recoveryActionId?: string | null;
@@ -5824,7 +5829,7 @@ async function readIssueBlockerAttentionBatch(
             if (!liveBlockerWake(row, preloadedLiveRunIdSet)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
-            return [{ issueId: payloadIssueId }];
+            return [{ issueId: payloadIssueId, reason: row.reason ?? null, status: row.status }];
           }),
         )
       : (async () => {
@@ -5836,6 +5841,8 @@ async function readIssueBlockerAttentionBatch(
                   issueId: sql<
                     string | null
                   >`${agentWakeupRequests.payload} ->> 'issueId'`,
+                  reason: agentWakeupRequests.reason,
+                  status: agentWakeupRequests.status,
                 })
                 .from(agentWakeupRequests)
                 .leftJoin(
@@ -6036,7 +6043,20 @@ async function readIssueBlockerAttentionBatch(
     if (issueId) activeIssueIds.add(issueId);
   }
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (!row.issueId) continue;
+    const node = evidenceNodes.get(row.issueId);
+    const terminalStatus =
+      node?.status === "done" || node?.status === "cancelled";
+    // A queued status-change wake for a terminal dependency is a leftover of
+    // the transition, not active work on that dependency.
+    if (
+      terminalStatus &&
+      row.status === "queued" &&
+      row.reason === "issue_status_changed"
+    ) {
+      continue;
+    }
+    activeIssueIds.add(row.issueId);
   }
   for (const row of explicitInteractionRows) {
     const interactionHost = evidenceNodes.get(row.issueId);
@@ -9818,23 +9838,24 @@ export function issueService(db: Db) {
   }
 
   async function addStopRelayCommentIfNeeded(
-    child: typeof issues.$inferSelect,
+    child: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier">,
     dbOrTx: any = db,
+    refusal?: { episode: string; band: number; attempt: number },
   ) {
-    if (
-      !child.parentId ||
-      (child.status !== "blocked" && child.status !== "cancelled")
-    )
-      return null;
+    if (!child.parentId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
-    const relayKey = `issue-stop-relay:${child.id}:${child.status}`;
+    const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}` : child.status;
+    const relayKey = `issue-stop-relay:${child.id}:${episode}`;
     await dbOrTx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${relayKey}, 0))`,
     );
 
     const childIdentifier = child.identifier?.trim() || child.id;
     const childPrefix = childIdentifier.split("-")[0] || "PAP";
-    const body = `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) transitioned to \`${child.status}\`.`;
+    // The child may be a low-trust worker. Neither a report nor an error is safe to quote here.
+    const event = refusal ? `could not continue automatically (attempt ${refusal.attempt}, band ${refusal.band})`
+      : `transitioned to \`${child.status}\``;
+    const body = `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) ${event}.`;
     const existingRelay = await dbOrTx
       .select({ id: issueComments.id })
       .from(issueComments)
@@ -9843,7 +9864,8 @@ export function issueService(db: Db) {
           eq(issueComments.companyId, child.companyId),
           eq(issueComments.issueId, child.parentId),
           eq(issueComments.authorType, "system"),
-          eq(issueComments.body, body),
+          // Older stop comments predate the stored key.
+          or(eq(issueComments.clientRequestId, relayKey), refusal ? undefined : eq(issueComments.body, body)),
         ),
       )
       .limit(1)
@@ -9874,12 +9896,13 @@ export function issueService(db: Db) {
           }>,
         ) => rows[0] ?? null,
       );
-    if (!parent) return null;
+    if (!parent || (refusal && (!parent.assigneeAgentId || ["done", "cancelled"].includes(parent.status)))) return null;
 
     const [comment] = await insertIssueComment(dbOrTx, {
       companyId: child.companyId,
       issueId: parent.id,
       authorType: "system",
+      clientRequestId: relayKey,
       body,
     });
     await dbOrTx
@@ -9887,7 +9910,7 @@ export function issueService(db: Db) {
       .set({ updatedAt: new Date() })
       .where(eq(issues.id, parent.id));
 
-    return { comment, parent };
+    return { comment, parent, relayKey };
   }
 
   async function archiveInbox(
@@ -14483,6 +14506,33 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        const reopenResumeEvidence = readIssueReopenResumeEvidence(updated.id);
+        if (
+          reopenResumeEvidence &&
+          updated.status === "todo" &&
+          receiptExisting.status === reopenResumeEvidence.reopenedFrom &&
+          receiptExisting.status !== updated.status
+        ) {
+          await logActivity(tx as unknown as Db, {
+            companyId: updated.companyId,
+            actorType: reopenResumeEvidence.actorType,
+            actorId: reopenResumeEvidence.actorId,
+            agentId: reopenResumeEvidence.agentId ?? null,
+            runId: reopenResumeEvidence.runId ?? null,
+            agentApiKeyId: reopenResumeEvidence.agentApiKeyId ?? null,
+            action: "issue.reopened_for_resume",
+            entityType: "issue",
+            entityId: updated.id,
+            details: {
+              status: "todo",
+              reopenedFrom: reopenResumeEvidence.reopenedFrom,
+              resumeIntent: true,
+              followUpRequested: true,
+              source: "comment",
+              identifier: updated.identifier ?? null,
+            },
+          }, activityPublications);
+        }
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
         // Fork: a replaced title is withdrawn too.
         if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
@@ -14974,6 +15024,7 @@ export function issueService(db: Db) {
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
           operation: "edit", issueId: id, lock: true });
+        if (task && actorAgentId) await assertAgentDeletesNoTaskRecord(tx, { id, companyId: task.companyId });
         const attachmentAssetIds = await tx
           .select({ assetId: issueAttachments.assetId })
           .from(issueAttachments)
