@@ -63,6 +63,7 @@ import {
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
 } from "../acknowledged-native-stop.js";
+import { rebuildStoppedRunLog, savedStopMessageMayStart, waitForStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
   environmentLeaseReleased,
@@ -1353,6 +1354,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       run.errorCode === "github_review_superseded" && !run.resultJson?.cancelledByActorType && !run.resultJson?.cancelledByUserId;
     // Fork: a person's comment follows the newest review, also when it was saved before that review's request.
     const ordered = newestReviewFirst ? [...pending.filter(chatWake).reverse(), ...pending.filter(wake => !chatWake(wake))] : pending;
+    // The save no longer keeps any of these messages: each names what it waits on now, before the first one starts.
+    const stopMessages = new Map<string, SavedStopMessage>();
+    for (const wake of ordered) {
+      const message = await savedStopMessage(run.companyId, issueId, wake);
+      if (!message) continue;
+      stopMessages.set(wake.id, message);
+      await recordWaitForStart(wake, message.holdId);
+    }
     for (const wake of ordered) {
       if (chatWake(wake)) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
@@ -1390,6 +1399,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         fromAgent = !author?.id && Boolean(author?.agentId);
         requestedByActorId = author?.id ?? author?.agentId ?? null;
       }
+      const stopMessage = stopMessages.get(wake.id);
       // Fork: this message waited for a start that fell or that somebody else stopped (native-runtime/crash-start-returned.fork.ts).
       const returned = !stopMessage && await returnedMessageMayStart(db, run, issueId, wake);
       // It goes on in the saved conversation when the fallen start left that as it was. Else the first one opens a new conversation, and another
@@ -1401,8 +1411,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // A start that fell before its turn in another way can still name the save: then admission goes on from it.
         : { ...context, previousRunId: run.id, ...(await preTurnRetrySession(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id }) ? {} : { forceFreshSession: true }) };
       // Fork: a Stop holds back only the words of the person who pressed it.
+      const ownStop = !stopMessage && (legacyContinuation || stoppedNativeContinuation) && !returned && commentId && requestedByActorId && isUserCommentContinuationReason(reason)
         ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId, queuedCommentIdsFromWakePayload(payload)) : null;
       if (ownStop === "held") continue;
+      if (stopMessage) {
+        // Admission decides again under its own lock and lifts the hold's block there; nothing is written here.
+        // A later run that owns the task takes its saved messages itself.
+        if (ownerLive || activeRunExecutions.has(run.id)) break;
+        if (!stopMessage.start || !commentId || !requestedByActorId) continue;
+      } else if (reviewEnded) {
         // Fork: nobody stopped this task, so a comment from before the system's Stop is still input. No hold is left that
         // could admit it, so it starts here. A later run of the task (the review admitted above) starts it when it ends.
         const [later] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
@@ -1467,6 +1484,25 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+  }
+
+  /** Nothing calls the recovery callback again for certain once a hold is settled. So the message's wait says once that
+   * it only waits for its start, and the periodic pass over resolved holds sends it when this callback does not start
+   * it. A Pause keeps its own wait: its Resume sends the message. */
+  async function recordWaitForStart(wake: typeof agentWakeupRequests.$inferSelect, holdId: string) {
+    const wait = parseObject(parseObject(wake.payload).executionWait);
+    if (wait.trigger === "pause_lifted" || (wait.awaitsStart === true && wait.recoveryActionId === holdId)) return;
+    await writeDeferredExecutionWait(db, { companyId: wake.companyId, requestId: wake.id }, waitForStart(holdId));
+  }
+
+  /** Whether a message saved behind a stopped run's workspace hold may start, once that run's log could be made final. */
+  async function savedStopMessage(companyId: string, issueId: string, wake: typeof agentWakeupRequests.$inferSelect) {
+    const decide = () => db.transaction(tx => savedStopMessageMayStart(tx as unknown as Db, { companyId, issueId, wake }));
+    const message = await decide();
+    // Also when something else refuses the message first, such as a person's block: that can end later, without this callback.
+    if (!message || message.start) return message;
+    await rebuildStoppedRunLog(db, companyId, message.stoppedRunId);
+    return decide();
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored

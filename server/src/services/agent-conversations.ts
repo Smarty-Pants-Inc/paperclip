@@ -5,9 +5,9 @@ import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
-import { savedDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
 import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
+import { savedDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -190,14 +190,19 @@ export async function prepareConversationTurn(
     // same lock, before activating the chat or taking any of its saved input.
     // Fork: do not activate a chat or take input over a later decision.
     // Leave the status transition to the recorded run's versioned checkout.
-    const saved = savedDecision(run);
-    const recorded = saved?.kind === "recorded";
-    if (recorded && !await savedReceiptCurrent(tx as unknown as Db, issue, run.agentId, saved, run.id, true))
-      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
         issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
       throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
+    }
+    // A saved request's decision, too: a person's change since admission wins, and this turn must not write over it.
+    const decision = savedDecision(run);
+    const saved = decision?.kind === "dependency" ? null : decision;
+    const recorded = saved?.kind === "recorded";
+    if (saved && !await savedReceiptCurrent(tx as unknown as Db, issue, run.agentId, saved, run.id, true)) {
+      // A recorded recovery is used up when it no longer holds. A person's saved request is handed back.
+      if (recorded) throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
+      return { context, reset: false, conversation: true, superseded: true };
     }
     let generation = issue.conversationSessionGeneration;
     if (
@@ -335,14 +340,21 @@ export async function prepareConversationTurn(
     await notifyStatusCardIssueChange(tx, issue.companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-    await tx
+    const [activated] = await tx
       .update(issues)
       .set({
         conversationState: "active",
         ...(recorded ? {} : { status: "in_progress" }),
+        // The turn ends a block, and its text goes with it, also one that an earlier turn left on an open chat. Otherwise the
+        // next block by a stopped run's hold would read as somebody's own, and nothing would lift it for a saved message.
+        unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null,
         updatedAt: new Date(),
       })
-      .where(eq(issues.id, issue.id));
+      .where(eq(issues.id, issue.id))
+      .returning({ statusVersion: issues.statusVersion });
+    // This step is the run's own and has no checkout. Move the run's decision with it, or every later check, and a
+    // hand-back, would take it for a person's change.
+    if (saved && !recorded) context.savedPersonDecision = { ...saved, status: "in_progress", statusVersion: activated!.statusVersion };
     const taken = await takeParked({ ...context, conversationSessionGeneration: generation });
     if (taken) for (const key of Object.keys(context)) if (!Object.hasOwn(taken, key)) delete context[key];
     const next = {
