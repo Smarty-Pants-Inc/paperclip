@@ -26,6 +26,7 @@ import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../
 import { resolveManagedInstructionsRoot } from "../../services/agent-instructions.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
+import { crossProcessServer } from "./cross-process-server.fork.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
 
 const sha = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -433,6 +434,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
   registerAssignedMcpGateway(db, createToolGatewayService(db));
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
+  const endServer = await crossProcessServer(db, temporary.connectionString, heartbeat);
 
   const others: ChildProcess[] = [];
   /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
@@ -525,6 +527,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       }
       await heartbeat.drainActiveRunExecutions();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
+      await endServer();
       for (const box of boxes.values()) await box.stop();
       https.globalAgent.destroy(); https.globalAgent = agent; setDefaultCACertificates(authorities);
       for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
