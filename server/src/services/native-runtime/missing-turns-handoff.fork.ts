@@ -1,11 +1,13 @@
 // Fork: a conversation goes on without its last turns (last-saved-turn.fork.ts). The task still has what was said in them, and the
 // person reads it there. A new conversation gets such history handed over; one that goes on does not, and in a chat nothing else
 // names it. So the first turn after going back gets exactly that part, with the same masking, trust and limits.
-import { and, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, lt } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { lastSavedTurnNotice, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
+import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
 
 const messagesOf = (context: Record<string, unknown> | null) => context ? [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])]
   .filter((id): id is string => typeof id === "string" && id.length > 0) : [];
@@ -17,11 +19,31 @@ const replayThrough = async (context: Record<string, unknown>) => typeof context
   ? context.conversationReplayThroughCommentId : context.interactionKind ? null : (await import("../../modules/run-dispatch/index.js")).deriveCommentId(context, null);
 
 /**
+ * The run that went back: this one, or the start right before it that a person's Stop ended (`stoppedStartDidNothing`), before anybody was told.
+ * The conversation goes on from what that start opened, so the same turns are missing.
+ */
+async function wentBack(db: Db, runId: string): Promise<string> {
+  for (let id = runId, tries = 0; tries < NATIVE_RESUME_CANDIDATE_WINDOW; tries++) {
+    if (await readLastSavedTurnPin(db, id)) return id;
+    const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
+      normalizedSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+    if (!run?.issueId || !run.normalizedSessionId) break;
+    const { companyId, agentId, issueId, normalizedSessionId } = run;
+    const [before] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), lt(heartbeatRuns.createdAt, run.createdAt)))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    if (before?.status !== "cancelled" || !await stoppedStartDidNothing(db, { companyId, agentId, issueId, normalizedSessionId, runId: before.id })) break;
+    id = before.id;
+  }
+  return runId;
+}
+
+/**
  * What the agent reads before it goes on: which turns it does not remember, and what was said in them. Asked for right before the
  * first turn, in the conversation that was chosen: only now is it certain that it opened. So the person is told now as well.
  */
 export async function missingTurnsHandoff(db: Db, runId: string): Promise<string | null> {
-  const pin = await readLastSavedTurnPin(db, runId);
+  const from = await wentBack(db, runId), pin = await readLastSavedTurnPin(db, from);
   if (!pin) return null;
   const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
     context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -39,5 +61,5 @@ export async function missingTurnsHandoff(db: Db, runId: string): Promise<string
     const { tellPersonOfMissingTurns } = await import("./last-saved-turn.fork.js");
     await tellPersonOfMissingTurns(db, { companyId: run.companyId, issueId: run.issueId, runId }, pin);
   }
-  return [await lastSavedTurnNotice(db, runId), said].filter(Boolean).join("\n\n");
+  return [await lastSavedTurnNotice(db, from), said].filter(Boolean).join("\n\n");
 }

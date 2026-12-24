@@ -3723,9 +3723,10 @@ export function heartbeatService(
         ...identityRedactor.protectedValues,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
+      let freshByServer = false;
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
-        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        task: { context, freshByServer, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
         session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
@@ -3886,6 +3887,22 @@ export function heartbeatService(
             Object.assign(context, { forceFreshSession: true, unsavedOwnerHandoffRunId });
             preparedSession = await prepareSession();
           }
+        }
+      }
+      // Fork: the run before was a start that a person's Stop ended. The conversation goes on only from a sandbox that shows it whole.
+      const openedSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+      if (acquired && issueId && openedSessionId && !run.nativeSessionId && !context.requireSameSession && !context.forceFreshSession) {
+        const { sandboxKeptConversation } = await import("./native-runtime/stopped-start-sandbox.fork.js");
+        if (await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,
+          createdAt: run.createdAt, target: preparedWorkspace.executionTarget, signal: executionControl.controller.signal }).catch(err => {
+          executionControl.controller.signal.throwIfAborted();
+          logger.warn({ err, runId: run.id }, "could not tell whether the sandbox kept the conversation behind a stopped start");
+          return null;
+        }) === false) {
+          delete context.preTurnRetrySession;
+          freshByServer = true;
+          freshAskedFor(context);
+          preparedSession = await prepareSession();
         }
       }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;

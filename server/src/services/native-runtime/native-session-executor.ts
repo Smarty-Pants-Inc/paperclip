@@ -48,8 +48,9 @@ import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
+import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart } from "./runner-authority-collision.fork.js";
+import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
@@ -147,7 +148,7 @@ import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
-import { coldAdmissionTimeoutMs, nativeRunAttachReservedBytes } from "../../vendor/paperclip-runner/index.js";
+import { coldAdmissionTimeoutMs, nativeRunAttachReservedBytes, savedProviderIsStopped } from "../../vendor/paperclip-runner/index.js";
 import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from "@paperclipai/adapter-utils/agent-observability";
 import { museRunnerBroker } from "../muse-runner-broker.js";
 import { assertExternalNativeRunAuthority } from "./external-native-authority.js";
@@ -318,6 +319,7 @@ import {
   NativeRunnerClosedBeforeAttachmentError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionCloseUnrecoverableError,
+  ProviderStartStoppedError,
   NativeSessionProtocolIntegrityError,
   completeRetainedNativeSessionCleanup,
   completeTerminatedLocalNativeSessionCleanup,
@@ -699,6 +701,10 @@ type NativeSessionStartup = {
   /** Restart recovery reattaches a provider that may already have worked. */
   providerWorkMayPrecede?: boolean;
   executionContext?: NativeExecutionContext;
+  /** Fork (pi_rpc): a person's Stop ends a provider start of this run that is still under way. */
+  startStop?: AbortController;
+  /** Fork: the start was handed to the driver with `startStop`. A Stop before that ends a run whose provider was never asked. */
+  startHandedToDriver?: true;
   settled: Promise<void>;
   settle: () => void;
   /** Fork: the GitHub bridge this run uses now, and how the run ended for good, whatever its execution still waits for. */
@@ -706,6 +712,24 @@ type NativeSessionStartup = {
   githubEnded?: "stopped" | "lost";
 };
 const nativeSessionStartups = new Map<string, NativeSessionStartup>();
+
+/** Fork: 'bootstrap_incomplete' is the restart that proved that no provider worked in this run yet. After every other one it
+ * may have: a Stop then goes through its session. */
+const providerWorkMayPrecede = (provider: string, restart: { kind: string } | null | undefined) =>
+  Boolean(restart) && !(provider === "pi_rpc" && restart?.kind === "bootstrap_incomplete");
+
+/** Fork: Pi's start waits for a sandbox's disk that is still coming back, but only where a person's Stop reaches that start. A run that a
+ * restart took up again can get a new Runner: that start then counts as the run's first, but a provider may have worked in the run (`workMayPrecede`). */
+export const piStartWaitsForDisk = (target: AdapterExecutionTarget | null | undefined, restart: { kind: string } | null | undefined, workMayPrecede?: boolean) =>
+  target?.kind === "remote" && target.transport === "sandbox" && target.sandboxLeaseAcquisition?.diskRestoring === true
+    && workMayPrecede !== true && !providerWorkMayPrecede("pi_rpc", restart);
+
+/** Fork: the signal with which a person's Stop ends this run's provider start, taken when the start goes to the driver. */
+function handStartToDriver(runId: string): AbortSignal | undefined {
+  const startup = nativeSessionStartups.get(runId);
+  if (startup?.startStop) startup.startHandedToDriver = true;
+  return startup?.startStop?.signal;
+}
 
 /**
  * Fork: a run that ends takes its GitHub bridge's asking with it, at once: each call wakes the sandbox and undoes its
@@ -5636,7 +5660,8 @@ export async function verifyStoppedNativeSessionForContinuation(
     if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(snapshot.control.schema)) ||
         snapshot.runner.schema !== RUNNERD_STATE_SCHEMA ||
         snapshot.provider.schema !== (execution.provider.kind === "codex" ? "paperclip.runner.codex-provider-state.v1" : ACPX_PROVIDER_STATE_SCHEMA) ||
-        !["turn_active", "prepared", "suspended", "session_open"].includes(String(snapshot.provider.lifecycle)) ||
+        (!["turn_active", "prepared", "suspended", "session_open"].includes(String(snapshot.provider.lifecycle))
+          && !savedProviderIsStopped(snapshot.provider)) || // Fork
         !failedStartupRetired(snapshot.provider.startupAttempt)) return null;
     const pending = JSON.stringify([snapshot.runner.outbox, snapshot.provider.pendingEvents, snapshot.provider.queuedEvents]);
     if (/session\.(started|resumed|reconciled)/.test(pending)) return null;
@@ -7130,7 +7155,7 @@ async function assertCleanupActivationCommitted(
     snapshot.fingerprint !== marker.settledFingerprint ||
     snapshot.runner.runId !== marker.runId ||
     snapshot.runner.lifecycle !== "suspended" ||
-    snapshot.provider.lifecycle !== "prepared" ||
+    !savedProviderIsStopped(snapshot.provider) || // Fork
     !Array.isArray(snapshot.control.committedEvents)
   )
     throw new NativeSessionCleanupQuarantinedError();
@@ -11154,8 +11179,11 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal" || retained.admittedBy === "stopped_turn";
-    state = await readRemoteRunnerState({ runner: target.runner,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    const stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution));
+    state = await readRemoteRunnerState({ runner: target.runner, stateDirectory });
+    // Fork: a start that a person's Stop ended can have written its own state there since.
+    if (state.runId !== prior.runId) state = await stateBeforeStoppedStart({ runner: target.runner, stateDirectory, prior: prior as unknown as DurableRecoveryIdentity,
+      live: state, current: { db: input.db, execution: input.execution } }) ?? state;
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
@@ -11673,9 +11701,10 @@ export function providerSessionIdentityFromDurableProviderState(input: {
             : "opencode_server";
       if (
         state.schema !== CODEX_PROVIDER_STATE_SCHEMA ||
-        !["prepared", "session_open", "provider_exited"].includes(
+        // Fork: the Runner itself refuses a conversation it does not open again, by a name that gets the task a new one.
+        (!["prepared", "session_open", "provider_exited"].includes(
           String(state.lifecycle),
-        ) ||
+        ) && !savedProviderIsStopped(state)) ||
         !nonEmptyString(state.threadId) ||
         (state.providerSessionId !== null &&
           state.providerSessionId !== undefined &&
@@ -14436,6 +14465,9 @@ async function performNativeCancellation(
     startup.stopRequested = true;
     startup.providerPackSourceAbort.abort(new NativeCancellationPendingRecoveryError());
     startup.executionContext?.abort(new Error("native_session_cancelled"));
+    // Fork: Pi's start can wait minutes for the sandbox's disk. One that reattaches a provider that may have worked is
+    // cancelled through its session, as before.
+    if (startup.providerWorkMayPrecede !== true) startup.startStop?.abort(new ProviderStartStoppedError());
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
   const execution = retiredRunnerExit ? undefined : nativeSessionStartups.get(runId);
@@ -14895,8 +14927,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   const startup: NativeSessionStartup = {
     providerPackSourceAbort: new AbortController(),
     bootstrapDiscoveryAbort: new AbortController(),
+    startStop: input.execution.provider.kind === "pi_rpc" ? new AbortController() : undefined,
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
-    providerWorkMayPrecede: Boolean(input.restartRecovery),
+    providerWorkMayPrecede: providerWorkMayPrecede(input.execution.provider.kind, input.restartRecovery),
     settled: new Promise<void>(resolve => { settle = resolve; }),
     settle: () => settle(),
     promise: new Promise<ActiveNativeSession | null>(resolve => { resolveStartup = resolve; }),
@@ -15108,8 +15141,15 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
     }
-    if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && startup.executionContext?.signal.reason instanceof Error &&
-        startup.executionContext.signal.reason.message === "native_session_cancelled") {
+    if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && (startup.startStop?.signal.aborted ||
+        startup.executionContext?.signal.reason instanceof Error && startup.executionContext.signal.reason.message === "native_session_cancelled")) {
+      // Fork: the Stop ended Pi's start before there was a session, so no turn of this run was ever sent. Without the driver's word
+      // that the Runner left its state in order, the next message must not open the conversation from it.
+      const stopped: unknown = startup.startStop?.signal.reason;
+      if (stopped instanceof ProviderStartStoppedError && stopped.conversationSettled && startup.startHandedToDriver && startup.sessionPublished !== true) {
+        // Without the note the next message begins a new conversation; the Stop itself stands.
+        await recordStartEndedByStop(input.db, input.execution.binding).catch(noteError => logger.warn({ err: noteError, runId }, "a Stop that ended the provider's start was not noted"));
+      }
       throw new NativeCancellationPendingRecoveryError();
     }
     const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
@@ -18581,6 +18621,7 @@ async function executePaperclipNativeSessionAttempt(
               ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
               : runnerExecution,
             startup: executionContext && (!usesPluginTask || executionContext.pluginSupported) ? executionContext : undefined,
+            stopStart: handStartToDriver(input.execution.binding.runId), // Fork
             remoteCleanupScope: remoteCleanupLease ? remoteLeaseCleanupScope(remoteCleanupLease) : undefined,
             retainedRunnerReattachment: input.restartRecovery?.kind === "reattach_remote_runner"
               && input.restartRecovery.runId === input.execution.binding.runId,
@@ -22866,7 +22907,7 @@ export async function registeredPendingPiAttach(plane: DurablePrpControlPlane, b
     receipt.commandType === "run.attach" && receipt.status === "pending" && runnerdStateHasNoTurnCommand(record(state));
 }
 
-function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: string) {
+export function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: string) {
   return posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
     createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
 }
@@ -27188,6 +27229,15 @@ async function createRunnerdBackendWithinSessionClaim(
           + "no Runner for its unsent attachment.\n")).catch(() => undefined);
         return;
       }
+      // Fork: a person's Stop ended this start before there was a session, so it did nothing. When the turn before it is saved, that save
+      // stays the newest one: a save of this start would not fit that turn's journal, and the conversation would be lost with the sandbox.
+      const startup = nativeSessionStartups.get(runCtx.execution.binding.runId);
+      if (keepsSavedIdleTurn && settlement === "settled" && startup?.startStop?.signal.aborted && startup.sessionPublished !== true
+        && await turnBeforeIsSaved(input.db, { ...runCtx.execution.binding, normalizedSessionId: nativeSessionKey(runCtx.execution) })) {
+        await Promise.resolve(runCtx.onLog?.("stdout", "[paperclip-runner] Kept the save of the last turn: this start was stopped before "
+          + "its session opened.\n")).catch(() => undefined);
+        return;
+      }
       // The recovered predecessor received no turn. Keep its verified save current rather than
       // repeat a failing archive after switching the on-box journals to suspended. The next backend
       // resumes in place and must prove the complete history before it can replace this save.
@@ -28322,6 +28372,8 @@ async function createRunnerdBackendWithinSessionClaim(
           piProxyPath: posix.join(activeRemoteProviderPackRoot, "dist/cli/pi-rpc-command.sh"),
           // Fork (pi_rpc): a conversation that moved to a successor pack starts that pack's driver, when this runnerd can.
           runnerTakesPiDriverCommand: () => remoteNativeArtifacts?.takesPiDriverCommand() === true,
+          sandboxDiskRestoring: () => piStartWaitsForDisk(remoteTarget, input.restartRecovery,
+            nativeSessionStartups.get(input.execution.binding.runId)?.providerWorkMayPrecede),
           piResourcesDirectory: posix.join(activeRemoteProviderPackRoot, expectedProviderPackManifest.payload.pi_rpc.resources.path),
         } : {}),
         ...(openCodeLaunchArtifacts ? {
@@ -28471,11 +28523,13 @@ async function createRunnerdBackendWithinSessionClaim(
             runnerStateDirectory: remoteStateDirectory,
             readRunnerState:
               remoteStateDirectory && remoteCommandRunner
-                ? () =>
-                    readRemoteRunnerState({
-                      runner: remoteCommandRunner,
-                      stateDirectory: remoteStateDirectory,
-                    })
+                ? async () => {
+                    const state = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });
+                    // Fork: this server's journal can still be that of the run before a start that a person's Stop ended elsewhere.
+                    const prior = state.runId === input.execution.binding.runId ? null : readRunnerdDurableIdentity(root);
+                    return prior && prior.runId !== state.runId ? await stateBeforeStoppedStart({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory,
+                      prior: prior as unknown as DurableRecoveryIdentity, live: state, current: { db: input.db, execution: input.execution } }) ?? state : state;
+                  }
                 : undefined,
             prepareExternalRunnerState,
             archiveExternalRunnerState,

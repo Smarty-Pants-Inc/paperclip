@@ -450,6 +450,8 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Fork: runs that the caller has proved to have left the conversation as they found it. */
+  passOver?: string[];
 };
 
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
@@ -468,7 +470,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
     return saved?.id === back.savedRunId ? saved : null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {

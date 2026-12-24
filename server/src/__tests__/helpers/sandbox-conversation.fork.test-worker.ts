@@ -126,6 +126,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       // The worker that carries out a written-down Stop, as index.ts registers it. Without it nobody delivers one.
       const { registerNativeCancellationDelivery } = await import("../../services/native-runtime/native-cancellation-delivery.js");
       await registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready;
+      // What a stopped run left of its files is taken in by any server, also when the one that ran it is gone.
+      const { registerWorkspaceRecoveryWork } = await import("../../services/workspace-recovery-work.js");
+      const { environmentRuntimeService } = await import("../../services/environment-runtime.js");
+      await registerWorkspaceRecoveryWork(db, work, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments, can).ready;
       const all = heartbeat as unknown as Record<string, (...args: unknown[]) => { ready?: Promise<unknown> }>;
       const early = all.registerQueuedRunDispatchWork!(work, can);
       done.push("registerQueuedRunDispatchWork");

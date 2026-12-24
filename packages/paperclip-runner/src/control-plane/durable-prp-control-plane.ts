@@ -350,6 +350,7 @@ interface PendingChallenge {
   serverNonce: string;
   selectedVersion: number;
   warmTransitionVersion?: 1;
+  startStopVersion?: 1; // Fork: the Runner's hello names it, see endRunningStart.
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
@@ -3412,6 +3413,7 @@ class AuthorityConnection {
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
   warmTransitionVersion: 1 | null = null;
+  startStopVersion: 1 | null = null; // Fork: this Runner takes a start_stop.
   identity: DurableRecoveryIdentity | null = null;
   replayOnly = false;
   readonly deliveredAtAttach = new Set<string>();
@@ -4448,6 +4450,12 @@ export class DurablePrpControlPlane {
     return [...this.#connections].filter(
       (connection) => connection.secureChannel !== null,
     ).length;
+  }
+
+  /** Fork: whether the Runner that is connected now hears a Stop while it starts a provider; null while none is connected. */
+  runnerHearsStopDuringStart(): boolean | null {
+    const connected = [...this.#connections].filter(connection => connection.secureChannel !== null);
+    return connected.length === 0 ? null : connected.every(connection => connection.startStopVersion === 1);
   }
 
   /**
@@ -5866,6 +5874,7 @@ export class DurablePrpControlPlane {
       ...(payload.warmTransitionVersion === 1
         ? { warmTransitionVersion: 1 as const }
         : {}),
+      ...(payload.startStopVersion === 1 ? { startStopVersion: 1 as const } : {}),
       ...(typeof payload.warmTransitionId === "string"
         ? { warmTransitionId: payload.warmTransitionId }
         : {}),
@@ -6059,6 +6068,7 @@ export class DurablePrpControlPlane {
     connection.lease = lease;
     connection.identity = structuredClone(requestedIdentity);
     connection.warmTransitionVersion = pending.warmTransitionVersion ?? null;
+    connection.startStopVersion = pending.startStopVersion ?? null;
     connection.activationReceipt =
       this.#store.state.warmTransition?.phase === "activated"
         ? structuredClone(this.#store.state.warmTransition.receipt)
@@ -6170,6 +6180,41 @@ export class DurablePrpControlPlane {
             : {}),
       },
     }, false, () => { connection.authStage = "welcome_sent"; });
+    this.#sendStartStop(connection); // Fork: a start that was to end before this Runner signed in, or signed in again.
+  }
+
+  /** Fork: the command whose provider start is to end. Kept for a Runner that signs in later. */
+  #startStopCommandId: string | null = null;
+
+  /**
+   * Fork: ends the provider start of the cold `run.attach` or `session.open`, or of the `runner.drain` with which a relaunched
+   * Runner opens the conversation again, that is not answered yet. The Runner gets one
+   * command at a time, so nothing queued behind that command can reach it before the start is over. This message names
+   * the command and asks for nothing else: the Runner stops the provider and answers the command as failed, or the start
+   * was faster and the answer is on its way. What is queued behind it follows as always. False when no such command is
+   * open. A Runner that does not name `startStopVersion` in its hello is not told, and its start ends by its own limit.
+   */
+  endRunningStart(): boolean {
+    const commandId = this.runningStartCommandId();
+    if (commandId === null) return false;
+    this.#startStopCommandId = commandId;
+    for (const connection of this.#connections) this.#sendStartStop(connection);
+    return true;
+  }
+
+  /** Fork: the command that starts the provider and has no answer yet; null when there is none. */
+  runningStartCommandId(): string | null {
+    const [command] = this.#nextPendingCommand();
+    const starts = command?.type === "run.attach" || command?.type === "session.open"
+      || command?.type === "runner.drain" && command.payload.providerStartWaitMs !== undefined;
+    return command && starts && command.payload.paperclipNextAuthority === undefined ? command.commandId : null;
+  }
+
+  #sendStartStop(connection: AuthorityConnection): void {
+    const commandId = this.#startStopCommandId;
+    if (commandId === null || connection.secureChannel === null || connection.replayOnly || connection.startStopVersion !== 1
+      || this.#nextPendingCommand()[0]?.commandId !== commandId) return;
+    this.#sendJson(connection, this.#controlEnvelope(connection, `start_stop_${commandId}`, "start_stop", { commandId }), true);
   }
 
   #wireCommand(

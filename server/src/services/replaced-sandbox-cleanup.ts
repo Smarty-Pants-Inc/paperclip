@@ -3,7 +3,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBack
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY } from "./remote-workspace-abandoned-files-hold.js";
 import { lockLeaseAllocation } from "./environment-lease-handoff.js";
-import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
+import { nativeRunNeverLaunchedRunner, runLeftNoTurnInSandbox } from "./environment-lease-release-deferral.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { readNativeHarnessBackupStamp, runOfSaveOnThisServer, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
@@ -114,7 +114,7 @@ async function runsThatHeldSandbox(db: Db, lease: Pick<typeof environmentLeases.
 /** The start of the last native run that started a runner in this sandbox. A run that never did has no work in it, but the runs before it can. */
 export async function lastRunnerStartInSandbox(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<Date | null> {
   for (const run of await runsThatHeldSandbox(db, lease)) {
-    if (run.runtimeMode === "native" && run.startedAt && !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return run.startedAt;
+    if (run.runtimeMode === "native" && run.startedAt && !(await runLeftNoTurnInSandbox(db, run.id, lease.companyId))) return run.startedAt;
   }
   return null;
 }
@@ -137,7 +137,7 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;
-    if (run.runtimeMode !== "native" || !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return true;
+    if (run.runtimeMode !== "native" || !(await runLeftNoTurnInSandbox(db, run.id, lease.companyId))) return true;
   }
   // The start that gave the sandbox up asked more than this: what it kept is never destroyed later.
   if (await turnsInSandbox(db, lease) === "only here") return true;
