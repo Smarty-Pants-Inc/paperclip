@@ -10,6 +10,21 @@ import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 type DeferralCondition = { recoveryActionId: string | null; reason: string; message: string };
 type ReceiptSeed = WakeReceiptSeed & Partial<DurableWakeAdmissionReceipt>;
 
+// A stage handoff (review, approval or changes requested) is durable work for
+// the named participant, not a replaceable automatic signal. If a recovery
+// hold blocks it, it must stay saved as a deferred wake so the hold's release
+// can start it once.
+const EXECUTION_STAGE_WAKE_REASONS = new Set([
+  "execution_review_requested",
+  "execution_approval_requested",
+  "execution_changes_requested",
+]);
+
+function isExecutionStageWake(request: ReceiptSeed, contextSnapshot: Record<string, unknown>) {
+  const wakeReason = readNonEmptyString(contextSnapshot.wakeReason) ?? readNonEmptyString(request.reason);
+  return wakeReason !== null && EXECUTION_STAGE_WAKE_REASONS.has(wakeReason);
+}
+
 export type WakeRecoveryDeferralStore<Publication> = {
   updateWait(input: { requestId: string; agentId: string; condition: DeferralCondition; publications: Publication[] }): Promise<boolean>;
   insertDeferred(request: ReceiptSeed): Promise<void>;
@@ -41,7 +56,8 @@ export function createWakeRecoveryDeferral<Publication>(
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
     if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
-      readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
+      readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId) ||
+      isExecutionStageWake(request, contextSnapshot)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({
         ...request,

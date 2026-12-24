@@ -2260,8 +2260,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             and ${inArray(heartbeatRuns.wakeupRequestId, settledHoldWakeIds)}) is not true` : undefined,
           or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),
+          // A settled hold's release promotes only the wakes that waited behind that hold. A later finished
+          // run already released its own queue; it does not own these wakes, but a live run still owns the
+          // task's next turn.
           or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-            input.resumeStrandedQueue ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
+            input.resumeStrandedQueue && !settledHoldRelease ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
               SELECT source.created_at, source.id FROM heartbeat_runs source
               WHERE source.company_id = ${input.companyId} AND source.id = ${run.id})` : undefined),
         )).limit(1);
@@ -2333,7 +2336,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const recoveryOnly = Boolean(executionBlocker &&
           executionBlocker.cause === "execution_owner_active" && executionBlocker.runId === run.id &&
           runSnapshot.conversationContinuation && ["failed", "timed_out", "interrupted"].includes(run.status));
-        if (executionBlocker && !recoveryOnly) {
+        // The settled hold's own no-replay record can stay effective for its run while the wakes that
+        // waited behind the hold are owed their turn now that it settled.
+        const settledHoldBlocker = settledHoldRelease && executionBlocker?.recoveryActionId === input.settledRecoveryHoldId;
+        if (executionBlocker && !recoveryOnly && !settledHoldBlocker) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
