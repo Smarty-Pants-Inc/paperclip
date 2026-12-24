@@ -279,6 +279,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     answers: (providerLeaseId: string) => boolean;
     /** A destroy only stops the box and says so, as Boat's plug-in does. */
     destroyOnlyStops?: boolean;
+    /** True: the provider answers a destroy with an error, and the box runs on. */
+    destroyRefused?: () => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
@@ -379,6 +381,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
     if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentDestroyLease" && provider.destroyRefused?.()) {
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "destroy refused" });
+    }
     if (method === "environmentStopLease" || method === "environmentDestroyLease" && provider.destroyOnlyStops) {
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
