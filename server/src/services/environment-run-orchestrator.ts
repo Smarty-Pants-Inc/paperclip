@@ -2,6 +2,7 @@ import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
+import type { ConversationFolder } from "./kept-workspace-folder.fork.js";
 /**
  * Centralized environment run orchestrator.
  *
@@ -874,6 +875,8 @@ export function environmentRunOrchestrator(
     runnerTaskProjectIds?: readonly string[];
     preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
     deferInitialSave?: boolean;
+    /** Fork: the folder of the saved conversation this start goes on in. */
+    conversationFolder?: ConversationFolder | null;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
     /**
@@ -927,6 +930,7 @@ export function environmentRunOrchestrator(
         db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
         deferInitialSave: input.deferInitialSave,
+        conversationFolder: input.conversationFolder,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,

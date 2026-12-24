@@ -4,6 +4,7 @@ import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, typ
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
+import { retryContinuesFromLastSave } from "./last-save-notice.fork.js";
 import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
@@ -60,8 +61,10 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   // A resolved action can still owe a file save. Check that obligation at
   // write time: a final disposition need not change the recovery revision.
   const exhausted = next.state === "exhausted";
-  // Fork: the six attempts can expire before the system's stop checks are spent.
-  const evidence = exhausted ? await loadActionEvidence(db, source) : null;
+  // Binding a Retry to an already exhausted generation holds the task lock. Keep its
+  // recorded notice; admission checks the store separately before taking that lock.
+  const lastSave = exhausted && previous.state !== "exhausted" ? await retryContinuesFromLastSave(db, source, next) : {};
+  const evidence = exhausted ? { ...await loadActionEvidence(db, source), ...lastSave } : null;
   const handoff = exhausted ? exhaustedSystemRecoveryAction(next, evidence) : null;
   const compatibility = {
     schema: "paperclip.workspace-recovery.v1", runId: source.runId, status,
@@ -78,7 +81,7 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           ? sql`jsonb_build_object('intentId', ${issueRecoveryActions.evidence}#>'{systemRecovery,intentId}')`
           : sql`'{}'::jsonb`},
         'workspaceRecovery', ${JSON.stringify(compatibility)}::jsonb || jsonb_build_object('requestIds',
-          coalesce(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}', '[]'::jsonb)))`,
+          coalesce(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}', '[]'::jsonb))) || ${JSON.stringify(lastSave)}::jsonb`,
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
       // Retry may still bind intent to an already completed snapshot.
@@ -96,12 +99,13 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
   state: SystemRecoveryState) {
   if (state.state !== "exhausted") return false;
   // Fork: a later pass during a lease or backoff must not undo system ownership.
-  const evidence = await loadActionEvidence(db, source);
+  const lastSave = await retryContinuesFromLastSave(db, source, state);
+  const evidence = { ...await loadActionEvidence(db, source), ...lastSave };
   if (stopProofRearmPending(state, evidence)) return false;
   const handoff = exhaustedSystemRecoveryAction(state, evidence);
   const [updated] = await db.update(issueRecoveryActions).set({
     ownerType: "board", ownerAgentId: null, ownerUserId: null, nextAction: handoff,
-    evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(handoff)}::jsonb)`,
+    evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(handoff)}::jsonb) || ${JSON.stringify(lastSave)}::jsonb`,
     updatedAt: new Date(),
   }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
     eq(issueRecoveryActions.sourceIssueId, source.issueId), eq(issueRecoveryActions.ownerType, "system"),
