@@ -1,4 +1,5 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { isWorkspacePreparationWait } from "../pre-dispatch-execution-evidence.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
@@ -1291,7 +1292,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            // Fork: a run that found the task's folder held never started. Without a next try the person's message would end with it.
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            || (retryReason === WORKSPACE_BUSY_RETRY_REASON && isWorkspacePreparationWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,
