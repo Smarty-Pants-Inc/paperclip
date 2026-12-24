@@ -15,6 +15,13 @@ import { applyOwnershipReportBackstops } from "./native-runtime/native-finalizat
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 
+const refusedVersion = vi.hoisted(() => ({ issueId: "" }));
+vi.mock("./claude-code-version-failure.js", async original => {
+  const actual = await original<typeof import("./claude-code-version-failure.js")>();
+  return { ...actual, readTaskClaudeCodeRetryBlock: async (...input: Parameters<typeof actual.readTaskClaudeCodeRetryBlock>) =>
+    input[1].id === refusedVersion.issueId ? "This model requires a newer version." : actual.readTaskClaudeCodeRetryBlock(...input) };
+});
+
 // Fork: a person's message right after a Stop wakes the agent in one transaction that locks the task and then the stopped
 // run. A write that settles that run locks them the other way round, for example the insert of a workspace operation,
 // whose foreign keys lock the run and then the task. PostgreSQL ends one of the two. The message must be heard anyway.
@@ -195,8 +202,10 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     }
   }, 60_000);
 
-  it("is found by the next server's pass when the server closes under the wake", async () => {
+  it.each(["todo", "blocked"])("is found by the next server's pass when the server closes under the wake and the task is %s", async status => {
     const f = await stoppedRun(), commentId = await comment(f);
+    // The end of the stopped run can block the task after the message has moved it on.
+    await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
     const closing = new Proxy(db, { get(target, property, receiver) {
       if (property !== "transaction") return Reflect.get(target, property, receiver);
       return (...args: Parameters<typeof db.transaction>) => target.transaction(async tx => {
@@ -214,6 +223,24 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     }
     expect(await heard(f, commentId)).toBe(1);
     expect(await saved(f)).toEqual([]);
+  }, 60_000);
+
+  it.each(["was heard already", "waits for the stopped sandbox", "is kept without a wake on purpose"])("is left alone on a blocked task when it %s", async why => {
+    const f = await stoppedRun(), commentId = await comment(f);
+    if (why === "waits for the stopped sandbox") await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null, metadata: {} })
+      .where(eq(environmentLeases.companyId, f.companyId));
+    if (why === "is kept without a wake on purpose") refusedVersion.issueId = f.issueId;
+    else await wake(f, commentId);
+    const runs = why === "was heard already" ? 1 : 0, waits = why === "waits for the stopped sandbox" ? ["remote_cleanup"] : [];
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(0), finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    for (let pass = 1; pass <= 3; pass++) {
+      const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), now: new Date(Date.now() + pass * 31_000) });
+      await applyOwnershipReportBackstops(db, report);
+      await sweep(f);
+      expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: runs, saved: waits });
+    }
   }, 60_000);
 
   it("is never heard twice when the wake was saved and only its answer got lost", async () => {
