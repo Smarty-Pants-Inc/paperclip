@@ -142,6 +142,7 @@ fn build_metadata() -> serde_json::Value {
     });
     if cfg!(unix) {
         metadata["privateHostControlVersion"] = json!(1);
+        metadata["runtimeSkillPackagesVersion"] = json!(1);
     }
     metadata
 }
@@ -677,6 +678,13 @@ fn run(args: &[String]) -> Result<(), LocalRunnerError> {
     }
     if args.first().map(String::as_str) == Some("--build-metadata") {
         println!("{}", metadata_with_provider_packs(args)?);
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if args == ["runtime-skill-packages"] {
+        let response = paperclip_runner_core::runtime_skills::deliver(io::stdin().lock())
+            .map_err(|_| LocalRunnerError::invalid("runner_skill_delivery_failed"))?;
+        println!("{response}");
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--source-reconcile") {

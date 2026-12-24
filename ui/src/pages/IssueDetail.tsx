@@ -117,7 +117,7 @@ import {
 } from "@/hooks/useSharedPolling";
 import { api, ApiError } from "../api/client";
 import { pluginsApi } from "../api/plugins";
-import { issuesApi, type QueuedInterruptWitness } from "../api/issues";
+import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
@@ -1541,6 +1541,7 @@ type IssueDetailChatTabProps = {
   composerPause?: TaskComposerPause | null;
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
+  composerAvailabilityPending?: boolean;
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1707,6 +1708,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerPause,
   composerPausePending = false,
   composerAvailability,
+  composerAvailabilityPending = false,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -1888,7 +1890,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     !issueId.startsWith("chat:") &&
     Boolean(issueAssigneeAgentId || hasActiveQueuedCommentNeed) &&
     (!conversationMode || hasActiveQueuedCommentNeed || secondaryQueriesReady);
-  const { data: authoritativeQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt } = useQuery({
+  const { data: readQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt } = useQuery({
     queryKey: queryKeys.issues.queuedComments(issueId),
     queryFn: async () =>
       normalizeIssueQueuedCommentQueue(
@@ -1898,6 +1900,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: queuedCommentQueueEnabled,
   });
   useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.queuedComments(issueId), queuedCommentQueueEnabled);
+  // Fork: the queue as the person just ordered it, then as the server answered. A read that began before the move still
+  // has the revision the move started from; it does not put the messages back.
+  const [movedQueue, setMovedQueue] = useState<{ from: string; queue: IssueQueuedCommentQueue } | null>(null);
+  const authoritativeQueuedCommentQueue = movedQueue && readQueuedCommentQueue?.revision === movedQueue.from ? movedQueue.queue : readQueuedCommentQueue;
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -2087,6 +2093,28 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return discarded;
   }, [localDiscards, resolvedActivity, companyId, issueId]);
   const resolvedLinkedRuns = linkedRuns ?? [];
+  // A visible reply need not wait for request-comment metadata, even if its
+  // run is still live. An unanswered message needs that read for its status row.
+  const newestRequestCommentHasVisibleReply = useMemo(() => {
+    if (!conversationMode || historyExpanded || requestCommentIds.length === 0) return false;
+    const newestPersonComment = comments.reduce<IssueDetailComment | null>((latest, comment) => {
+      if (comment.authorType !== "user" || comment.deletedAt || !isUuidLike(comment.id)) return latest;
+      const at = new Date(comment.createdAt).getTime();
+      const latestAt = latest ? new Date(latest.createdAt).getTime() : Number.NaN;
+      return !latest || at > latestAt || (at === latestAt && comment.id > latest.id) ? comment : latest;
+    }, null);
+    if (!newestPersonComment) return false;
+    // Only a run that this message started answers it. A late answer of the previous turn is newer than a
+    // message that still waits its turn; there, as for a run not read yet, the runs read decides.
+    const answeringRuns = new Map(resolvedLinkedRuns.filter(run => [
+      ...(run.wakeCommentIds ?? []), run.wakeCommentId, run.contextCommentId, ...(run.firstTurnCommentIds ?? []),
+    ].includes(newestPersonComment.id)).map(run => [run.runId, run]));
+    return comments.some(comment => {
+      if (comment.authorType !== "agent" || comment.deletedAt || comment.presentation?.kind === "system_notice") return false;
+      const runId = comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId;
+      return !!runId && answeringRuns.has(runId) && hasVisibleRunAnswer([comment], runId, answeringRuns.get(runId)?.resultJson);
+    });
+  }, [comments, conversationMode, historyExpanded, requestCommentIds.length, resolvedLinkedRuns]);
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
   }, [issueId, issueQueryRef, activityPending, linkedRunsPending, runtimeSelectionKnown]);
@@ -2769,7 +2797,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   if (paintedComments.current.issueId !== issueId) paintedComments.current = { issueId, rows: [] };
   // Keep transport entries for auto-steer, without letting either child infer
   // placement from clientStatus. Only this owner retains committed thread rows.
-  const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds } = useMemo(() => {
+  const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingInLogCommentIds } = useMemo(() => {
     // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
@@ -2794,11 +2822,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    const cardAnswerIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
+    // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
+    const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
     const hiddenQueuedCommentIds = new Set<string>();
+    const waitingInLogCommentIds = new Set<string>();
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
@@ -2844,12 +2876,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);
-      if (inThread || pendingPlacement || heldForResume) hiddenQueuedCommentIds.add(comment.id);
+      // Fork: in a chat, a person's message stands in the log from the moment it is sent, whatever its delivery waits for.
+      // The queue still delivers it; it has no second place on the page. The answer to a card stands there as its own bubble:
+      // the queue's copy of it is the text for the agent.
+      const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
+        waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
+      if (waitsInLog) waitingInLogCommentIds.add(comment.id);
+      if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
       if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined,
-        ...(steering ? { deliveryPreview: "steer" as const } : {}) } : comment];
+        ...(steering ? { deliveryPreview: "steer" as const } : {}) }
+        : waitsInLog && !comment.id.startsWith("optimistic-") ? { ...comment, clientStatus: undefined, queueState: undefined, queueReason: undefined } : comment];
       const placement = sent ? localInterruptPlacements.get(comment.id) : undefined;
       const receipt = comment.steeredIntoRunId ? undefined : steerReceipts.get(comment.id);
       return [{ ...comment,
@@ -2874,7 +2913,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         entries: effectiveQueuedCommentQueue.pendingQueue.entries.filter(keepEntry),
       } : null,
     } : null;
-    return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
+    return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingInLogCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
     classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
@@ -2958,14 +2997,30 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         let nextPosition = 0;
         const fullOrder = serverEntries.map(entry =>
           hidden(entry.comment.id) ? entry.comment.id : orderedCommentIds[nextPosition++]!);
-        storeQueuedCommentQueue(
+        // Fork: a chat's messages stand in the conversation, so they change places at once, as a dragged row does.
+        if (conversationMode && authoritativeQueuedCommentQueue?.queueId === queueId) {
+          // The list that also names the messages behind a /new keeps those where they are.
+          const waiting = authoritativeQueuedCommentQueue.waitingCommentIds;
+          const moved = fullOrder.filter(id => waiting?.includes(id));
+          let place = 0;
+          setMovedQueue({ from: revision, queue: {
+            ...authoritativeQueuedCommentQueue, entries: fullOrder.flatMap((id, position) => {
+              const entry = serverEntries.find(({ comment }) => comment.id === id);
+              return entry ? [{ ...entry, position }] : [];
+            }),
+            ...(waiting ? { waitingCommentIds: waiting.map(id => moved.includes(id) ? moved[place++]! : id) } : {}),
+          } });
+        }
+        const queue = storeQueuedCommentQueue(
           await issuesApi.reorderQueuedComments(issueId, {
             orderedCommentIds: fullOrder,
             queueId,
             revision,
           }),
         );
+        if (conversationMode) setMovedQueue({ from: revision, queue });
       } catch (error) {
+        setMovedQueue(null);
         await refreshQueueAfterConflict(error);
       }
     },
@@ -2974,6 +3029,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       effectiveQueuedCommentQueue,
       startingCommentIds,
       issueId,
+      conversationMode,
       refreshQueueAfterConflict,
       storeQueuedCommentQueue,
     ],
@@ -3054,10 +3110,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
+  const serverQueueOrder = useMemo(() => authoritativeQueuedCommentQueue?.waitingCommentIds ??
+    [...(authoritativeQueuedCommentQueue?.entries ?? [])].sort((a, b) => a.position - b.position).map(entry => entry.comment.id),
+  [authoritativeQueuedCommentQueue]);
   const interruptQueuedComments = useCallback(
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
       const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
         ? effectiveQueuedCommentQueue.entries.map((entry) => entry.comment)
+          // Fork: a chat delivers the one message named here; the others keep waiting, with their Edit and Delete.
+          .filter((comment) => !conversationMode || !expected || comment.id === expected.target.commentId)
         : commentsWithRunMeta.filter(
             (comment) => comment.queueState === "queued" && comment.queueTargetRunId === runId,
           );
@@ -3065,7 +3126,21 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
       try {
-        const updatedQueue = expected ? await onInterruptQueued(runId, expected) : await onInterruptQueued(runId);
+        // Fork: after Stop the end of the stopped run changes the queue's revision under the button, so the queue is read as
+        // it is now. The person pressed on one message, as they saw it: it must still be the next one, with the words that
+        // stood on the page, and nothing running. Never send the one behind it, nor other words. An edit after this read
+        // changes the revision the request carries, and the server refuses it.
+        const current = conversationMode && expected && runId === null ? await issuesApi.getQueuedComments(issueId) : null;
+        const next = current?.entries[0]?.comment;
+        const witness = current && next?.id === expected!.target.commentId ? queuedInterruptWitness(current, next.id) : expected;
+        const shown = commentsForThread.find(comment => comment.id === expected?.target.commentId);
+        if (current && (witness === expected || next?.body !== shown?.body || witness!.target.revision !== expected!.target.revision ||
+          current.targetRunId)) {
+          storeQueuedCommentQueue(current);
+          await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+          throw Object.assign(new Error("The waiting message changed."), { body: { code: "queued_comment_revision_conflict" } });
+        }
+        const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
         setLocalInterruptPlacements((current) => {
           const next = new Map(current);
@@ -3108,6 +3183,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       storeQueuedCommentQueue,
       refreshQueueAfterConflict,
       classicTaskInterfaceEnabled,
+      conversationMode,
+      commentsForThread,
+      issueId,
+      queryClient,
     ],
   );
 
@@ -3304,7 +3383,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (includeCommentRuns && !conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
-              (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
+              // An answered turn can skip the runs read, but its dock still needs
+              // the initial send-permission result or it moves the reply after paint.
+              (conversationMode && requestCommentIds.length > 0 && (newestRequestCommentHasVisibleReply
+                ? canReadConversationDetails && composerAvailabilityPending
+                : requestRuns.isPending)) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
@@ -3427,7 +3510,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
-            hiddenQueuedCommentIds={hiddenQueuedCommentIds}
+            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds} serverQueueOrder={serverQueueOrder}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
             onEditQueuedComment={editQueuedComment}
@@ -10511,6 +10594,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
+                  composerAvailabilityPending={availability.isLoading && !availability.failureCount && !availability.errorUpdateCount}
                   composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat

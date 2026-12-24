@@ -671,11 +671,14 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
     // Fork: a refused read can precede registration. The stopped lease
     // proves the old box is not a writer; it grants no right to reuse it.
     if (!retired) {
-      if (source.journal || source.phase !== "terminal_failure" || source.errorCode !== "native_session_interrupted" ||
-          source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false) return false;
+      // Setup that failed before any Runner existed has only its box to prove stopped.
+      // That box may be this one again: the folder decides below.
+      const setup = source.mode === "legacy" && !pin.refused;
+      if (!setup && (source.journal || source.phase !== "terminal_failure" || source.errorCode !== "native_session_interrupted" ||
+          source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false)) return false;
       const [old, other] = await tx.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, previous))).limit(2);
-      if (!old || other || old.issueId !== issueId || old.providerLeaseId === lease.providerLeaseId || !hasRemoteTerminationReceipt(old)) return false;
+      if (!old || other || old.issueId !== issueId || (!setup && old.providerLeaseId === lease.providerLeaseId) || !hasRemoteTerminationReceipt(old)) return false;
     } else if (retired.length !== 1) return false;
     const writer = await preTurnRetrySession(tx, binding, true);
     if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;
@@ -685,18 +688,21 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
       root: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,workingDirectory}'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
         eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, writer.lastRunId)));
-    if (prior?.folder && prior.folder !== writer.lastRunId && lease.executionWorkspaceId && prior.folder !== lease.executionWorkspaceId) return "moved";
-    if (prior?.root?.startsWith("/") && assignedRoot?.startsWith("/") && prior.root !== assignedRoot) return "moved";
-    if (!retired || source.person !== run.responsibleUserId || retired[0]!.providerLeaseId === lease.providerLeaseId) return false;
-    const [saved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous),
-      sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'
-        and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${retired[0]!.id}`));
-    if (!saved) return false;
+    const moved = Boolean(prior?.folder && prior.folder !== writer.lastRunId && lease.executionWorkspaceId && prior.folder !== lease.executionWorkspaceId)
+      || Boolean(prior?.root?.startsWith("/") && assignedRoot?.startsWith("/") && prior.root !== assignedRoot);
+    if (!moved) {
+      if (!retired || source.person !== run.responsibleUserId || retired[0]!.providerLeaseId === lease.providerLeaseId) return false;
+      const [saved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous),
+        sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'
+          and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${retired[0]!.id}`));
+      if (!saved) return false;
+    }
+    // Without the writer's own copy its last turn is lost. The new conversation has to say so, moved or not.
     const [copy] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),
       eq(nativeHarnessBackups.runId, source.inherited ?? writer.lastRunId), eq(nativeHarnessBackups.status, "current")));
-    return !copy && "missing";
+    return copy ? moved && "moved" : "missing";
   });
 }
 
