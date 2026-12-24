@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, issues, type Db, type heartbeatRuns } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 
 /** Saved with a person's block, in the same transaction (issues.ts `update`), and tied to that block by its time. */
@@ -37,18 +37,44 @@ export async function personBlockedTaskDuringRun(
 
 type BlockedIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt">;
 
-/** When a person said the Blocked that stands now, or null: nobody did, a later block took its place, or the person named the tasks to
- * wait for, and then their end decides. */
-export async function standingPersonBlock(db: Pick<Db, "select">, issue: BlockedIssue): Promise<Date | null> {
+/** The person's last word on the block that stands now, or null: nobody said one, or a later block took its place. */
+export async function lastWordOnBlock(db: Pick<Db, "select">, issue: BlockedIssue): Promise<{ saidAt: Date; awaitsTasks: boolean } | null> {
   if (issue.status !== "blocked") return null;
   // Said under the task's lock. The row's own time is the start of the save, which can be older than a run that the save waited for.
   const saidAt = sql<string>`coalesce(${activityLog.details}->>'saidAt', ${activityLog.details}->>'blockedAt')`;
   const [mark] = await db.select({ saidAt, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId),
     eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), eq(activityLog.action, PERSON_BLOCKED_ACTION)))
     .orderBy(desc(saidAt)).limit(1);
-  if (!mark || mark.details?.awaitsTasks === true) return null;
+  if (!mark) return null;
   const block = mark.details?.blockedAt ?? mark.details?.standingBlockAt ?? null;
-  return block === (issue.blockedTransitionAt?.toISOString() ?? null) ? new Date(mark.saidAt) : null;
+  return block === (issue.blockedTransitionAt?.toISOString() ?? null)
+    ? { saidAt: new Date(mark.saidAt), awaitsTasks: mark.details?.awaitsTasks === true } : null;
+}
+
+/** When a person said the Blocked that stands now, or null: nobody did, a later block took its place, or the person named the tasks to
+ * wait for, and then their end decides. */
+export async function standingPersonBlock(db: Pick<Db, "select">, issue: BlockedIssue): Promise<Date | null> {
+  const word = await lastWordOnBlock(db, issue);
+  return word && !word.awaitsTasks ? word.saidAt : null;
+}
+
+/** What the page says about a message that such a block holds. */
+export const PERSON_BLOCK_WAIT = { reason: "task_blocked", message: "Your message waits: the task is set to Blocked." };
+/** The same for a message on a task that the person who pressed Stop then moved to the backlog. */
+export const PERSON_BACKLOG_WAIT = { reason: PERSON_BLOCK_WAIT.reason, message: "Your message waits: the task is in the backlog." };
+
+/** An automatic start may not take a task out of the backlog, or override a person's later Blocked.
+ * A server block or a message written after the block still goes through ordinary admission. */
+export async function messageWaitForPersonDecision(db: Pick<Db, "select">, task: { companyId: string; issueId: string }, at: Date) {
+  const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status, blockedTransitionAt: issues.blockedTransitionAt })
+    .from(issues).where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.issueId)));
+  if (issue?.status === "backlog") return PERSON_BACKLOG_WAIT;
+  const saidAt = issue ? await standingPersonBlock(db, issue) : null;
+  return saidAt !== null && saidAt > at ? PERSON_BLOCK_WAIT : null;
+}
+
+export async function personBlockedSince(db: Pick<Db, "select">, task: { companyId: string; issueId: string }, at: Date): Promise<boolean> {
+  return await messageWaitForPersonDecision(db, task, at) === PERSON_BLOCK_WAIT;
 }
 
 /**

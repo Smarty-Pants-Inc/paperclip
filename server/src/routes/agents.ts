@@ -14,6 +14,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
+import { personStopsHeldHere } from "../services/native-runtime/native-person-stop-delivery.js";
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
@@ -8362,9 +8363,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertRunReadAllowed(req, res, existing))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
-    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
+    // The mark keeps the first press. Keep each effective local press beside it, in the same form as a routed Stop.
+    const recordPress = (target: "turn" | "hold" | "startup" | "finalization") => sql`jsonb_build_object('personStopPresses',
+      coalesce(${heartbeatRuns.resultJson}->'personStopPresses', '[]'::jsonb) || ${JSON.stringify([{ pressId: randomUUID(),
+        userId: req.actor.userId ?? null, requestId: requestId ?? null, pressedAt, target, attemptId: null }])}::jsonb)`;
+    if (personStopHolds.has(runId)) {
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${recordPress("hold")}` })
+        .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
+          sql`${heartbeatRuns.resultJson}->'personStopHeld' is not null`));
+      res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return;
+    }
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
     // finishes through the ordinary door and keeps its session, runner and machine.
     const provider = asRecord(asRecord(asRecord(existing.runnerProfileJson)?.nativeExecutionInput)?.provider);
@@ -8406,8 +8416,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
           sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
-      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
-        const confirmed = settlement === "confirmed" || settlement === "accepted_result";
+      const settle = async (settlement: "turn" | "hold" | "startup" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
+        const confirmed = settlement !== "missed" && settlement !== "release";
         // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.
         const afterResult = settlement === "accepted_result"
           ? sql` || case when ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}' = ${pressedAt} then '{"afterResult":true}'::jsonb else '{}'::jsonb end` : sql``;
@@ -8418,10 +8428,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
-          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')${afterResult})`
+          // An earlier confirmation cleared every pending claim. A later effective press still counts; a miss changes nothing.
+          const ownClaim = sql`${pendingOf} ? ${claimId}`;
+          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
+              ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')${afterResult}) || ${recordPress(settlement === "accepted_result" ? "finalization" : settlement)}`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
-            .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
+            .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId), confirmed
+              ? sql`(${ownClaim} or (${heartbeatRuns.resultJson}->'personStop' is not null and ${heartbeatRuns.resultJson}#>'{personStop,pending}' is null))`
+              : ownClaim)).returning();
           if (owed?.deferred && released) replay = released;
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
             .onConflictDoNothing({ target: personStopReceipts.runId });
@@ -8451,14 +8466,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
       const landed = typeof outcome === "object" && outcome !== null;
-      if (landed) { await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages")); await settle("confirmed"); }
+      if (landed) { await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages")); await settle("turn"); }
       const hasTurn = async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]))).limit(1)).length > 0;
       if (outcome === "no_turn" && !finishing?.resultId && !await hasTurn()) {
         // Before the first provider turn, Stop returns the prompt instead of delivering it.
         const stoppedBeforeTurn = await settleStartupStop();
         if (stoppedBeforeTurn) {
           await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages"));
-          await settle("confirmed");
+          await settle("startup");
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
@@ -8474,9 +8489,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
           if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
           res.json(await runRedactions.redactForRun(ended.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(ended)), getActorInfo(req).actorId)); return; }
-        await settle("confirmed");
+        await settle("hold");
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId));
-        if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
+        if (personStopHolds.has(runId)) return; personStopHolds.add(runId); personStopsHeldHere.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
         void (async () => { for (;;) {
             const current = await heartbeat.getRun(runId);
             if (current?.status === "running" && current.runtimeMode === "native" && asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind !== "pi_rpc") { why = "non_pi"; await cancelStoppedRun(); return; }

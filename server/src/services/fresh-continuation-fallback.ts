@@ -996,6 +996,13 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
   return { continuationPending: record.isolation === "fresh_isolated_workspace" && record.delivery === "pending" };
 }
 
+/** Fork: a Stop first writes who pressed and that a stop is asked for, and its cancellation a moment later. The run can fall in between. */
+function stopAskedFor(result: Record<string, unknown>): boolean {
+  return ["user", "board", "agent"].includes(String(result.cancelledByActorType))
+    && (["requested", "acknowledged"].includes(String(object(result.executionCancellation).state))
+      || typeof object(result.startupCancellation).requestedAt === "string");
+}
+
 /**
  * Returns the person-owned or stop reason when an unfinished source run must
  * not be automatically continued, or `null` when automatic continuation is permitted.
@@ -1008,6 +1015,7 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || stopAskedFor(object(run.resultJson))
     || object(run.resultJson).operatorInterrupted === true
     // Fork: a Stop that ended the turn only, and the run fell after it.
     || personStoppedTurn(run.resultJson)
@@ -1782,7 +1790,9 @@ export async function settleStoppedFilesHold(db: Db, scope: { companyId: string;
   const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
     eq(issueRecoveryActions.fingerprint, `native-workspace:${scope.runId}`), eq(issueRecoveryActions.status, "resolved"),
-    eq(issueRecoveryActions.outcome, "blocked"))).limit(1);
+    eq(issueRecoveryActions.outcome, "blocked"),
+    // Asked first: most stopped runs have no save that was given up, and need no lock on their task here.
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`)).limit(1);
   return hold ? settleHoldIntoAbandonedEpochContinuation(db, { ...scope, actionId: hold.id }) : false;
 }
 

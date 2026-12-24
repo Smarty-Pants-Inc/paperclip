@@ -4,11 +4,14 @@
 // Real queue, routes, workers, executor, Runner and store. The provider of the sandbox and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { afterEach, expect } from "vitest";
-import { agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
+import { afterEach, expect, it } from "vitest";
+import { agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
+import { personStoppedTurn } from "../person-stop-result.js";
+import { requestedRunCancellation } from "../run-cancellation.js";
 
+const PRESS = { requestedAt: "2026-12-24T12:00:00.000Z", userId: "person" };
 const SETTINGS = ["PAPERCLIP_CROSS_PROCESS_WORK", "PAPERCLIP_SERVER_ROLE", "HEARTBEAT_SCHEDULER_ENABLED", "TEST_CONFIRMED_STOP_ENDS_WITHIN_MS", "PAPERCLIP_AGENT_CHAT_STEERING"] as const;
 
 describeEmbeddedPostgres("a turn that never ends after the provider confirmed a person's Stop", () => {
@@ -21,15 +24,33 @@ describeEmbeddedPostgres("a turn that never ends after the provider confirmed a 
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  const post = async (url: string, body: unknown) => {
-    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const post = async (url: string, body: unknown, method = "POST") => {
+    const response = await fetch(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
+
+  it.each([
+    ["a confirmed Stop", { personStop: PRESS }, true], ["a Stop that is still being answered", { personStop: { ...PRESS, pending: ["press"] } }, false],
+    ["messages of an earlier Stop that came back", { personStop: { ...PRESS, pending: [], returned: ["message"] } }, false],
+    ["a Pause of the agent", { personStop: PRESS, pauseTurnStop: { requestedAt: PRESS.requestedAt } }, false],
+    ["a Pause of the task", { personStop: PRESS, treeHoldTurnStop: { holdId: "hold" } }, false], ["a Pause of the company", { personStop: PRESS, pauseStop: { holds: ["company_paused"] } }, false],
+    ["a Runner that didn't answer", { stopReason: "failed" }, false], ["no record", null, false],
+  ])("counts as a turn that a person stopped, or not: %s", (_name, result, stopped) => { expect(personStoppedTurn(result)).toBe(stopped); });
+
+  it("cancels the run as of the Stop, and any other run as of now", () => {
+    const from = Date.now(), time = (result: Record<string, unknown>) => Date.parse(requestedRunCancellation({ cancelledByActorType: "user", ...result }, "Cancelled by a user").recordedAt);
+    expect(time({ turnStoppedAt: PRESS.requestedAt })).toBe(Date.parse(PRESS.requestedAt));
+    for (const result of [{}, { turnStoppedAt: "no time" }, { turnStoppedAt: new Date(from + 3_600_000).toISOString() }]) expect(time(result)).toBeGreaterThanOrEqual(from);
+  });
 
   boxIt.each([
     ["one server, the person writes later", false, false, "later"], ["several servers, pressed on another one, the person writes at once", true, true, "at once"],
     ["several servers, pressed on the one that has the run, the person writes later", true, false, "later"], ["one server, somebody else's message has waited", false, false, "somebody else, before"],
-  ] as const)("ends its run without going on, and answers what waits: %s", async (_name, several, elsewhere, says) => {
+    ["one server, somebody else's message has waited, and the person then sets the task to blocked", false, false, "somebody else, before", "blocked"],
+    ["one server, somebody else's message has waited, and the person then moves the task to the backlog", false, false, "somebody else, before", "backlog"],
+    ["several servers, pressed on another one, somebody else's message has waited, and the person then sets the task to blocked", true, true, "somebody else, before", "blocked"],
+    ["several servers, pressed on another one, somebody else's message has waited, and the person then moves the task to the backlog", true, true, "somebody else, before", "backlog"],
+  ] as [string, boolean, boolean, "later" | "at once" | "somebody else, before", ("blocked" | "backlog")?][])("ends its run without going on, and answers what waits: %s", async (_name, several, elsewhere, says, decides) => {
     Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: String(several), PAPERCLIP_SERVER_ROLE: several ? "controller" : "all", HEARTBEAT_SCHEDULER_ENABLED: "true", TEST_CONFIRMED_STOP_ENDS_WITHIN_MS: "20000" });
     const other = says === "somebody else, before", words = other ? "And what about May?" : "Check April too.", colleague = randomUUID();
     // Otherwise what somebody else writes goes straight into the running turn, and nothing waits.
@@ -70,22 +91,43 @@ describeEmbeddedPostgres("a turn that never ends after the provider confirmed a 
         eq(agentWakeupRequests.status, "deferred_issue_execution")))).length;
       await write();
       await waitForCondition("somebody else's message to wait", async () => await waiting() === 1, 30_000);
-      for (let n = 0; n < 5; n++) await pass();
+      // Not where the person decides: the first look at the message is then the one after the run's end.
+      if (!decides) for (let n = 0; n < 5; n++) await pass();
       expect(await waiting(), "it still waits when Stop is pressed").toBe(1);
     }
     // Confirmed, not cancelled: the turn is only waited for.
     expect(await post(`${server}/api/heartbeat-runs/${stoppedRun}/cancel`, {})).toMatchObject({ status: 200, body: { status: "running" } });
+    const decide = async (body: unknown) => expect((await post(`${server}/api/issues/${issueId}`, body, "PATCH")).status).toBe(200);
+    if (decides) await decide(decides === "blocked" ? { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the figures." } } : { status: "backlog" });
     const pressedAt = Date.now(), over = async () => (await runs())[1]!.status !== "running";
     if (says === "at once") await write();
     while (Date.now() - pressedAt < 200_000 && !await over()) await pass();
     expect(await over(), await seen()).toBe(true);
     expect((await runs())[1], await seen()).toMatchObject({ id: stoppedRun, status: "cancelled", resultJson: { cancelledByActorType: "user" } });
+    // As of the press, not of its confirmation: what was written in between came after the Stop.
+    const { personStop, turnStoppedAt } = (await runs())[1]!.resultJson as { personStop: { requestedAt: string }; turnStoppedAt: string };
+    expect(turnStoppedAt).toBe(personStop.requestedAt);
     if (says === "later") {
       // Nobody writes: nothing goes on by itself. A next try would come 30 seconds later.
       for (const endedAt = Date.now(); Date.now() - endedAt < 45_000;) await pass();
       expect(await t.heard(), `the stopped turn is not taken up again: ${await seen()}`).toHaveLength(2);
       expect(await runs(), await seen()).toHaveLength(2);
       await write();
+    }
+    if (decides) {
+      // Nothing starts on a task that the person has set aside. The message stays saved, and goes on when the task is open again.
+      // The look at it comes only when the files of the stopped run are saved, some two minutes later.
+      const why = async () => (await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, colleague),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(({ payload }) => (payload?.executionWait as { message?: string } | undefined)?.message);
+      const words = decides === "blocked" ? "Your message waits: the task is set to Blocked." : "Your message waits: the task is in the backlog.";
+      for (const endedAt = Date.now(); Date.now() - endedAt < 240_000 && !(await why()).includes(words) && (await runs()).length === 2;) await pass();
+      for (let n = 0; n < 10; n++) await pass();
+      expect(await t.heard(), await seen()).toHaveLength(2);
+      expect(await why()).toEqual([words]);
+      expect(await runs(), await seen()).toHaveLength(2);
+      const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+      expect(task!.status).toBe(decides);
+      await decide({ status: "in_progress" });
     }
     const saidAt = Date.now(), answered = async () => { const last = (await runs()).at(-1)!; return last.id !== stoppedRun && last.status === "succeeded"; };
     while (Date.now() - saidAt < 200_000 && !await answered()) await pass();

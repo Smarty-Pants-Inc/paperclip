@@ -1,13 +1,15 @@
 import { and, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
+import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
+import { stoppedTurnNeverEnded } from "./native-runtime/ended-turn-unsaved.fork.js";
 import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-delivery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
@@ -147,9 +149,11 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     )).limit(1);
     if (veto) return false;
   }
-  // Fork: an answer that waited for the server's own start after a crash is held back by its own person's Stop of that start, and by nobody else's.
-  const by = typeof wake.payload?.crashStartReturned === "string" ? wake.person : undefined;
-  if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId, by)) return false;
+  // A refusal while a stopped turn's sandbox is being put away can give the message a named wait.
+  // Its author's own Stop still decides, just as on the first try and for a message returned after a crash.
+  const by = typeof wake.payload?.crashStartReturned === "string" || (decision.kind === "comment" && decision.sourceRunId &&
+    await stoppedTurnNeverEnded(tx, { companyId: task.companyId, runId: decision.sourceRunId })) ? wake.person : undefined;
+  if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId, by, queuedCommentIdsFromWakePayload(wake.payload))) return false;
   if (decision.kind === "dependency" || decision.kind === "recorded") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
@@ -246,6 +250,16 @@ export function noBlockedDecisionSql(input: { companyId: SQLWrapper | string; is
     and (coalesce(decided.evidence->>'runId', decided.evidence->>'sourceRunId') = ${input.runId} or decided.resolved_at >= ${input.messageAt}))`;
 }
 
+/** Both the immediate look and the pass leave the message to a later run that did work.
+ * Use the indexed column first and read the large context only where that column is absent. */
+export function noNewerTaskRunSql(source: SQLWrapper, issueId: SQLWrapper) {
+  const later = sql`newer.company_id = ${source}.company_id and newer.created_at >= ${source}.created_at
+    and (newer.created_at, newer.id) > (${source}.created_at, ${source}.id) and not ${endedBeforeStartingWorkSql("newer")}`;
+  return sql`not exists (select 1 from heartbeat_runs newer where ${later} and newer.native_issue_id = ${issueId})
+    and not exists (select 1 from heartbeat_runs newer where ${later} and newer.native_issue_id is null
+      and newer.context_snapshot->>'issueId' = ${issueId}::text)`;
+}
+
 /** Fork: this run's hold ended with its work restored, so a message that waited behind the run may start by itself: it came after its
  * author's own Stop, if they pressed one, and nobody has decided "blocked". The Stop is read here: the run that the caller holds can be a shortened row without it. */
 export async function messageMayFollowSettledHold(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "resultJson">,
@@ -259,6 +273,8 @@ export async function messageMayFollowSettledHold(db: Db, run: Pick<typeof heart
     .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${run.id}`,
       eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+      sql`${issueRecoveryActions.evidence}->'freshContinuation' is null and ${issueRecoveryActions.evidence}->>'coalescedIntoRecoveryActionId' is null`,
+      noNewerTaskRunSql(heartbeatRuns, issueRecoveryActions.sourceIssueId),
       noBlockedDecisionSql({ companyId: run.companyId, issueId, runId: run.id, messageAt: issueComments.createdAt }))).limit(1);
   const pressedAt = found ? personStopPressedAt({ id: run.id, resultJson: found.stop }, found.author) : null;
   return Boolean(found && (pressedAt === null || found.at.getTime() > pressedAt)) && !await stoppersWordsAmong(db, run, issueId, found!.author, commentIds);
