@@ -69,7 +69,42 @@ describe("task entries in the company activity feed", () => {
     }
     expect(await notes(other.headers, `entityType=issue&entityId=${closed.id}`)).toEqual([]);
     expect(await notes(assignee.headers, `entityType=issue&entityId=${closed.id}`)).toEqual([closed.id]);
-    // A page smaller than the log is filled with what the reader may see, not cut by what it may not.
-    expect(await notes(other.headers, "entityType=issue&limit=2")).toHaveLength(2);
+    // A page smaller than the log is filled with what the reader may see, not cut by what it may not: the newest note is
+    // on the closed task, and three more that this agent cannot see lie between its two.
+    await call(owner, "POST", `/companies/${companyId}/activity`, { actorId: "person", action: "note.kept", entityType: "issue", entityId: closed.id });
+    expect(await notes(other.headers, "entityType=issue&limit=2")).toEqual([open.id, open.id]);
+  }, 90_000);
+
+  it("keeps the feeds of two companies apart, also when an entry names the other company's task", async () => {
+    type Side = { companyId: string; owner: Record<string, string>; agent: Record<string, string>; taskId: string };
+    const companies: Side[] = [];
+    for (const name of ["First", "Second"]) {
+      const { companyId } = await server.fixture();
+      const owner = await member(companyId, "owner");
+      const agent = await call(owner, "POST", `/companies/${companyId}/agents`, { name, role: "engineer", adapterType: "process", adapterConfig: { command: "true" } });
+      const key = await call(owner, "POST", `/agents/${agent.id}/keys`, { name: "feed" });
+      const task = await call(owner, "POST", `/companies/${companyId}/issues`, { title: `${name} task`, status: "backlog" });
+      companies.push({ companyId, owner, agent: { authorization: `Bearer ${key.token}` }, taskId: task.id });
+    }
+    const [first, second] = companies as [Side, Side];
+    // Each company's log holds a note on its own task, then one that names the other company's task.
+    for (const [own, foreign] of [[first, second], [second, first]] as const) {
+      for (const entityId of [own.taskId, foreign.taskId]) {
+        await call(own.owner, "POST", `/companies/${own.companyId}/activity`, { actorId: "person", action: "note.kept", entityType: "issue", entityId });
+      }
+    }
+    for (const [own, foreign] of [[first, second], [second, first]] as const) {
+      for (const headers of [own.owner, own.agent]) {
+        for (const query of ["", "limit=500", "entityType=issue", "entityType=issue&limit=1", `entityType=issue&entityId=${foreign.taskId}`]) {
+          const rows = await call(headers, "GET", `/companies/${own.companyId}/activity?${query}`) as Array<{ companyId: string; action: string; entityId: string }>;
+          expect(rows.filter((row) => row.companyId !== own.companyId), query).toEqual([]);
+          expect(rows.filter((row) => row.action === "note.kept").map((row) => row.entityId), query)
+            .toEqual(query.includes("entityId") ? [] : [own.taskId]);
+        }
+        const refused = await fetch(`${server.apiUrl}/api/companies/${foreign.companyId}/activity?entityType=issue`, { headers });
+        expect(refused.status).toBe(403);
+        expect(await refused.text()).not.toContain(foreign.taskId);
+      }
+    }
   }, 90_000);
 });
