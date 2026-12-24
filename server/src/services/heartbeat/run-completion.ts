@@ -1,3 +1,4 @@
+import type { WaiterEnd } from "../native-runtime/native-controller-recovery.js";
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
@@ -112,7 +113,7 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -210,6 +211,14 @@ function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | 
   return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
 }
 
+// The outer setup handler already settles a thrown execute failure. Keep the original
+// diagnosis, sealed log and excerpt fence if the status transaction itself rolled back.
+class WaiterWriteFailure extends Error {
+  constructor(readonly original: unknown, readonly patch: Partial<typeof heartbeatRuns.$inferInsert>, readonly writeCondition?: SQL) {
+    super("Could not commit the waiting run's failure");
+  }
+}
+
 interface RunCompletionSession {
   runtimeForAdapter: { sessionId: string | null; sessionDisplayId: string | null };
   previousSessionParams: Record<string, unknown> | null;
@@ -244,6 +253,12 @@ export interface CompleteHeartbeatRunInput extends RunCompletionInput {
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }
 
+/** The text of a failure as a run may show it: secrets and names masked, and no SQL statement. */
+export function maskedFailureText(err: unknown, redact: (text: string) => string): string {
+  return withoutSqlStatementText(redact(err instanceof Error ? err.message : "Unknown adapter failure"),
+    failureCauseFromError(err, providerFailureFromError(err)));
+}
+
 export interface FailHeartbeatRunInput extends RunCompletionInput {
   configFreshnessResultMetadata?: Record<string, unknown>;
   runId: string;
@@ -267,6 +282,8 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   predecessorRetirementFallback?: PredecessorRetirementFallback | null;
   /** Settle the possible native Retry renewal after this executor's lease cleanup. */
   deferRetirementRetry?: (finish: (cleanupSettled: boolean) => Promise<void>) => void;
+  /** Fork: the run only waited for another server's session. Its status write also frees the task and hands its messages back. */
+  waiterEnd?: WaiterEnd;
 }
 
 export interface FailHeartbeatRunSetupInput {
@@ -282,6 +299,8 @@ export interface FailHeartbeatRunSetupInput {
   readFailureReportSecrets: () => string[];
   /** Fail only while no controller holds an unexpired native claim: a run another controller took over is left to it. */
   onlyWhileNativeLeaseLapsed?: true;
+  /** See FailHeartbeatRunInput.waiterEnd. */
+  waiterEnd?: WaiterEnd;
 }
 
 /**
@@ -2002,8 +2021,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // stays generic (adapter_failed) so existing retry paths still apply;
     // failureCause records the SQLSTATE.
     const accountingContention = isAccountingContentionError(err);
-    const thrownMessage = accountingContention ? ACCOUNTING_CONTENTION_MESSAGE : withoutSqlStatementText(
-      redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
+    const thrownMessage = accountingContention ? ACCOUNTING_CONTENTION_MESSAGE : maskedFailureText(err, redactFailureText);
     const workspaceValidationFailure = findWorkspaceValidationFailure(err);
     const configurationIncompleteFailure =
       findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
@@ -2207,8 +2225,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       : undefined;
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () =>
-      setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, failedRunWriteOptions),
-    );
+      setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions,
+        input.waiterEnd ? { ...failedRunWriteOptions, waiterEnd: input.waiterEnd } : failedRunWriteOptions),
+    ).catch(error => {
+      if (!input.waiterEnd || stoppedDuringFailure) throw error;
+      logger.warn({ runId }, "waiting run status write failed; leaving its fenced end to setup settlement");
+      throw new WaiterWriteFailure(err, failedRunPatch, writeCondition);
+    });
+    if (input.waiterEnd && !failedRunWrite.updated) return;
+    const endedWaiter = input.waiterEnd?.ended === true;
     if (
       !failedRunWrite.updated &&
       !(
@@ -2226,7 +2251,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       return;
     }
 
-    let failedRun = failedRunWrite.run;
+    let failedRun = endedWaiter ? await getRun(run.id) ?? failedRunWrite.run : failedRunWrite.run;
     let settledStagedAttachmentCoordinator = false;
     if (
       stagedAttachmentRefusal &&
@@ -2315,13 +2340,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
-        const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE && nativeTerminalFailureCode === null
+        // Fork: a message that went back in line starts the next run. A retry beside it would answer it twice.
+        const messageStartsNextRun = endedWaiter && input.waiterEnd!.handedBack;
+        const storageWait = messageStartsNextRun ? null : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE && nativeTerminalFailureCode === null
           ? await scheduleBoundedRetryForRun(livenessRun, agent, STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
             return null;
           })
           : null;
-        const runnerRevisionWait = storageWait !== null ? null
+        const runnerRevisionWait = storageWait !== null || messageStartsNextRun ? null
           : livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
             && (nativeTerminalFailureCode === null || nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE)
             ? await scheduleBoundedRetryForRun(livenessRun, agent, RUNNER_REVISION_MISMATCH_RETRY).catch((retryError) => {
@@ -2331,7 +2358,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : null;
         runnerRevisionWaitOutcome = runnerRevisionWait?.outcome;
         reportRunnerRevisionDecision(runnerRevisionWait?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
-        const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null ? null
+        const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null || messageStartsNextRun ? null
           : livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)
             && (nativeTerminalFailureCode === null || WORKSPACE_STORAGE_RETRY_CODES.has(nativeTerminalFailureCode))
             ? await (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
@@ -2346,7 +2373,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE &&
           workspaceStorageWait?.outcome === "scheduled";
         const releaseClaim = async (nativeRetry?: { outcome: string } | null, retirementDecided = false) =>{
-          await releaseIssueExecutionAndPromote(livenessRun, {
+          // Fork: the end of a run that only waited has freed the task and woken what waits behind it.
+          if (!endedWaiter) await releaseIssueExecutionAndPromote(livenessRun, {
             // Native recovery owns the original heartbeat run through
             // exhaustion. A terminal coordinator must not spawn a generic
             // retryOfRunId chain for the same provider work.
@@ -2359,7 +2387,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           await handleIssueReviewPathDisposition(livenessRun);
         };
         const defer = input.deferRetirementRetry;
-        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
+        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null || messageStartsNextRun ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback,
               defer && await isNativeRetirementRetryCandidate(db, livenessRun, predecessorRetirementFallback).catch(error => {
@@ -2380,7 +2408,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
           && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
-          && nativePreDispatchRetry === null
+          && nativePreDispatchRetry === null && !messageStartsNextRun
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
             livenessRun,
@@ -2544,7 +2572,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   }
 
   async function failRunSetup(input: FailHeartbeatRunSetupInput) {
-    const { run, runId, outerErr, signal, providerDispatchStarted, nativeDispatchMayHaveStarted, identityRedactor, readFailureReportSecrets } = input;
+    const { run, runId, signal, providerDispatchStarted, nativeDispatchMayHaveStarted, identityRedactor, readFailureReportSecrets } = input;
+    const prior = input.outerErr instanceof WaiterWriteFailure ? input.outerErr : null;
+    const outerErr = prior ? prior.original : input.outerErr;
     // The lease watchdog stopped preparation because this host no longer owns
     // the run. That is host infrastructure, not a defect in the agent or setup.
     // A post-dispatch error can also land here (for example a failed usage
@@ -2680,7 +2710,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // run retryable: every host repeats that rejection until its owner acts.
     const ownedAiSelectionRejection = isOwnedAiConnectionSelectionRejection(
       configurationIncompleteSetupFailure?.resultJson.configurationIncomplete);
-    const setupFailureErrorCode =
+    const setupFailureErrorCode = prior?.patch.errorCode ??
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (outerErr instanceof NativeTurnPromptExceedsCommandBoundError ? outerErr.code : null) ??
@@ -2818,7 +2848,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(!providerDispatchStarted && !signal.aborted
         ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null),
     };
-    const setupFailureWrite = await writeSetupFailure(runId, () => setRunStatusIfRunning(runId, "failed", {
+    const setupFailurePatch = {
       error: message,
       errorCode: setupFailureErrorCode,
       finishedAt: new Date(),
@@ -2837,7 +2867,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : setupFailureResultJson
           ? { resultJson: setupFailureResultJson }
           : {}),
-    }, { error: outerErr, phase: "setup", secretValues: readFailureReportSecrets(),
+    };
+    const setupFailureReport: Parameters<typeof setRunStatusIfRunning>[3] = { error: outerErr, phase: "setup", secretValues: readFailureReportSecrets(),
       // The Sentry report waits for the bounded retry decision below.
       ...(reviewedChatBindingNotReady ? { reviewedChatRetry: "pending" as const } : {}),
       ...(sandboxResumeOutage ? { sandboxResumeRetry: "pending" as const } : {}),
@@ -2846,8 +2877,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(projectAuthCheckRetry ? { projectAuthCheckRetry: "pending" as const } : {}),
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
-    }, { setupFailure: true, deferLiveStatusBroadcast: true,
-      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }));
+    };
+    // A waiting run's write asks at each try whether the run is still its own. After the last try its claim stays for recovery.
+    const setupFailureWrite = await writeSetupFailure(runId, () => setRunStatusIfRunning(runId, "failed", prior?.patch ?? setupFailurePatch, setupFailureReport, {
+      setupFailure: true, deferLiveStatusBroadcast: true,
+      ...(input.waiterEnd ? { waiterEnd: input.waiterEnd, writeCondition: prior?.writeCondition } : {}),
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}),
+    }));
+    if (input.waiterEnd && !setupFailureWrite.updated) return;
+    const endedWaiter = input.waiterEnd?.ended === true, messageStartsNextRun = input.waiterEnd?.handedBack === true;
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
@@ -2931,7 +2969,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           );
         }
         if (livenessRun.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE) {
-          const retry = remoteWorkspaceRestoreFailure?.retryable
+          const retry = remoteWorkspaceRestoreFailure?.retryable && !messageStartsNextRun
             ? await scheduleBoundedRetryForRun(livenessRun, failedAgent).catch((retryError) => {
               logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a retry after a remote workspace restore failure");
               return null;
@@ -2943,7 +2981,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
           }
-        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
+        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED && !messageStartsNextRun) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
@@ -2976,7 +3014,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       if (broadcastSetupRun) {
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }
-      await releaseIssueExecutionAndPromote(livenessRun, {
+      if (!endedWaiter) await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,

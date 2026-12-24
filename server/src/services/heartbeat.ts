@@ -32,7 +32,8 @@ import { repairLostNativeReviews } from "./recovery/pending-native-review-recove
 import { registerQueuedRunDispatchWork, registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
-import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
+import { redactCurrentUserText } from "../log-redaction.js";
+import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, runOnlyWaited, waiterEnd, type WaiterEnd, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
@@ -94,7 +95,7 @@ import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./native
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
-import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { createHeartbeatRunCompletion, maskedFailureText } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
@@ -2519,17 +2520,24 @@ export function heartbeatService(
     let requiredWorkspaceRestoreEvidence: Record<string, unknown> | null = null;
     let providerResourceDispositionForRun:
       ProviderResourceDisposition | undefined;
+    // Fork: set when this attempt ends a run that has only waited for another server's session.
+    let endingWaiter: WaiterEnd | undefined;
+    let handBackLog: Parameters<typeof executeHeartbeatRuntime>[1]["output"]["handBackLog"];
+    const waiterScope = { companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner };
     const preserveNativeWorkspaceOnFailure = async (preparationFailure?: { error: unknown }) => {
       const failureRun = await getRun(run.id);
       if (failureRun?.runtimeMode === "native"
         && (parseObject(failureRun.runnerProfileJson?.nativeWorkspaceSync).state === "prepared"
           || parseObject(failureRun.runnerProfileJson?.remoteWorkspace).state === "prepared")) {
         if (!nativeRunHasNoWorkspaceAccess(failureRun)) providerResourceDispositionForRun = "stop_and_retain";
+        // Fork: a run that only waited keeps its box for the conversation. It changed no file, so no broken folder is recorded.
+        if (endingWaiter) return true;
         // Workspace preservation ends an owned retry. Give an unstarted session its bounded
         // preparation retry first; checkpoint resumes still use the original failure path.
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
+          if (outcome === "ends") { endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: true }); return true; }
           if (outcome === "handed_back" || outcome === "not_owned") {
             nativeOwnershipHeld = true;
             return false;
@@ -2563,12 +2571,15 @@ export function heartbeatService(
       awaitingPredecessorRetirement = Boolean(instructionWorkingCopy?.nativeInstructionReservation);
       const nextAttemptAt = new Date(Date.now()
         + (awaitingPredecessorRetirement ? RESUME_PREPARATION_RETIREMENT_BOUND_MS : RESUME_PREPARATION_RETRY_MS));
+      await handBackLog?.save(); // Fork: another server may take the run once it is handed back.
+      const userRedaction = await getCurrentUserRedactionOptions();
+      const failureText = maskedFailureText(failureError, text => redactCurrentUserText(identityRedactor.redact(text), userRedaction)).slice(0, 2_000);
       const handBack = await handBackFailedResumePreparation({ db, companyId: run.companyId, runId: run.id,
-        ...claim, failure, nextAttemptAt }).catch(handBackError => {
+        ...claim, failure, nextAttemptAt, failureText }).catch(handBackError => {
         logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
         return null;
       });
-      if (handBack?.outcome === "preserve_workspace") return handBack.outcome;
+      if (handBack?.outcome === "ends" || handBack?.outcome === "preserve_workspace") return handBack.outcome;
       if (handBack?.outcome === "handed_back") {
         nativeSessionResumeScheduled = true;
         // Due when the hand-back made it due: never past the bound of an owner wait the retry carries.
@@ -2584,6 +2595,7 @@ export function heartbeatService(
               currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
         } catch { /* Notification remains best-effort; the run event is already durable. */ }
         resumeHandedBack = true;
+        await handBackLog?.retire();
         if (!awaitingPredecessorRetirement) scheduleNativeSessionResumeDispatch(run.id, dueAt);
         return "handed_back";
       }
@@ -4389,6 +4401,12 @@ export function heartbeatService(
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
         signal: executionControl.controller.signal,
       });
+      handBackLog = {
+        save: () => runOutput.saveBeforeHandBack(runLogStore)
+          .catch(() => { logger.warn({ runId }, "failed to save the run log before hand-back; continuing recovery"); }),
+        retire: () => runOutput.closeDeferredAttempt(runLogStore, true)
+          .catch(() => { logger.warn({ runId }, "failed to give up the run log after hand-back"); }),
+      };
       const goalCheckpointSession: {
         current: {
           params: Record<string, unknown>;
@@ -4760,6 +4778,7 @@ export function heartbeatService(
             appendIdentityRedactedLog,
             onLog,
             onPersistedNativeLog,
+            handBackLog,
             onAdapterEvent,
             onAdapterEventBatch,
             onSpanEvent,
@@ -4855,10 +4874,13 @@ export function heartbeatService(
             (err instanceof StaleExecutionContinuationError && err.code === "continuation_provider_changed")) throw err;
         await persistUsageCaptureFailure?.();
         if (err instanceof AgentDirectoryPreparationDeferral) {
-          await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
+          // Fork: this can be the end of a run that only waited. Then its failure closes the log, with size and digest.
+          if (runOptions.nativeResumeClaim) await handBackLog.save();
+          else await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
             logger.warn({ runId }, "failed to finalize run log before deferring preparation");
           });
         }
+        let timedOut = err instanceof NativeWarmOwnerHandoverTimeoutError;
         let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
         try {
           agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
@@ -4872,10 +4894,17 @@ export function heartbeatService(
           // The owner wait this attempt carried passed its bound while its files were busy: the run ends there, as
           // the owner wait itself ends it (session kept), instead of being deferred again.
           if (!(boundEnd instanceof NativeWarmOwnerHandoverTimeoutError)) throw boundEnd;
-          err = boundEnd;
+          timedOut = true;
+          // Fork: a run that only waited names what kept it from its turn, the busy files.
+          if (!await runOnlyWaited(db, waiterScope)) err = boundEnd;
           agentDirectoryDeferral = "refused";
         }
+        // Fork: an owner wait past its deadline, or a busy claim out of tries. This claim is not handed back; the run ends below.
+        if ((err instanceof NativeWarmOwnerHandoverTimeoutError || agentDirectoryDeferral === "refused") && await runOnlyWaited(db, waiterScope))
+          endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: agentDirectoryDeferral === "refused", timedOut });
         if (agentDirectoryDeferral === "deferred") {
+          // Fork: the next attempt writes the log on. This one gives its writer up.
+          if (runOptions.nativeResumeClaim) await handBackLog.retire();
           nativeSessionResumeScheduled = true;
           return;
         }
@@ -5129,10 +5158,13 @@ export function heartbeatService(
           nativeLeaseOwner: runOptions.nativeLeaseOwner,
           nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
-          deferRetirementRetry: finish => { retirementRetry.finish = finish; },
+          deferRetirementRetry: finish => { retirementRetry.finish = finish; }, waiterEnd: endingWaiter,
         });
         // The failed run's workspace could not be proven unchanged: keep it as today.
-        if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
+        // Fork: so is that of a run that did not end as one that only waited after all (a Stop came first).
+        const ordinaryEnd = endingWaiter?.committed && !endingWaiter.ended;
+        if (ordinaryEnd) endingWaiter = undefined;
+        if (failed?.preserveFailedWorkspace || ordinaryEnd) await preserveNativeWorkspaceOnFailure();
       }
     } catch (outerErr) {
       if (outerErr instanceof ConfigurationSupersededFailure) {
@@ -5271,8 +5303,9 @@ export function heartbeatService(
               ...(configurationSupersessionClaimReleased ? { onlyWhileNativeLeaseLapsed: true as const } : {}),
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
-              identityRedactor, readFailureReportSecrets,
+              identityRedactor, readFailureReportSecrets, waiterEnd: endingWaiter,
             });
+            if (endingWaiter?.committed && !endingWaiter.ended) { endingWaiter = undefined; await preserveNativeWorkspaceOnFailure(); } // Fork: as above.
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
           } else {
             logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
@@ -5288,6 +5321,9 @@ export function heartbeatService(
       }
     } finally {
       endMaskedTexts(startExcerpts, run.id);
+      // No committed write: never force an end, settle the trace or release another controller's resources in teardown.
+      const detachedWaiter = endingWaiter && !endingWaiter.committed;
+      if (detachedWaiter) nativeSessionResumeScheduled = true;
       let legacyCleanupSettled = false;
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;
@@ -5315,7 +5351,7 @@ export function heartbeatService(
           retirementCleanupFailed = true;
           logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed");
         });
-        latestRun = await getRun(run.id).catch(() => null);
+        if (!detachedWaiter) latestRun = await getRun(run.id).catch(() => null);
         if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
@@ -5594,7 +5630,7 @@ export function heartbeatService(
           eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
           inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"])));
 
-        latestRun = await getRun(run.id).catch(() => null);
+        if (!detachedWaiter) latestRun = await getRun(run.id).catch(() => null);
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && !isNativeRunnerOwnershipHeld(latestRun)) {
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured",
             payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),

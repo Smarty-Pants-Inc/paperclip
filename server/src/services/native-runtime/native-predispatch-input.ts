@@ -19,6 +19,7 @@ import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
 import { findHeartbeatRunCompletionComment, resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
+import { handedBackDecision, sayReplacementFailed } from "./refused-waiter-handback.js";
 import { readBoundBoardFinal } from "./native-board-response-wait.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -459,6 +460,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const remaining = comments.filter(comment => !owned.has(comment.id) && !delivered.has(comment.id));
     if (!remaining.length) return;
     // One receipt per author, in a single transaction. The first keeps the run's replay key.
+    if (!pauseStopped && row.run.wakeupRequestId && handedBackDecision(row.run.wakeupRequestId, wake?.payload))
+      await sayReplacementFailed(tx, scope.companyId, issue.id);
     const authors = stopper ? [...new Set(remaining.map(comment => comment.author))] : [row.run.responsibleUserId];
     for (const [index, author] of authors.entries()) {
       const batch = remaining.filter(comment => !stopper || comment.author === author);
