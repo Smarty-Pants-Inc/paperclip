@@ -68,6 +68,8 @@ export type UpsertIssueRecoveryActionInput = {
   // one. The new failure then gets a distinct recovery identity and a fresh
   // operator notice, and the prior identity stays as a resolved record.
   supersedeOnIdentityChange?: boolean;
+  /** Fork: the active action that this one replaces in the same way, whatever its identity. */
+  supersedes?: string;
   // When true, an existing active action is returned unchanged. A concurrent
   // writer that wins the insert keeps its owner, cause, and evidence.
   createOnly?: boolean;
@@ -475,7 +477,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
       // prior identity. Resolve the prior action and insert a new one, so the
       // operator gets a new notice for the new failure.
       if (
-        input.supersedeOnIdentityChange &&
+        input.supersedes === existing.id || input.supersedeOnIdentityChange &&
         (existing.cause !== input.cause || existing.fingerprint !== input.fingerprint)
       ) {
         return supersedePriorAndInsert(input, existing.id, ownerType, ownerUserId, now, retryCount);

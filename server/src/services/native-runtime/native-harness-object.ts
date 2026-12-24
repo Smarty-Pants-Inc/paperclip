@@ -52,10 +52,11 @@ export async function digest(file: string, signal?: AbortSignal) {
  * Take one GET response: stream it to a 0600 `wx` file (or count it), and
  * require the exact ciphertext size and SHA-256 of the reference.
  */
-export async function receiveObject(object: GetObjectResult, ref: Reference, target?: string, signal?: AbortSignal) {
+export async function receiveObject(object: GetObjectResult, ref: Reference, target?: string, signal?: AbortSignal,
+  onBytes?: (byteSize: number) => void) {
   const hash = createHash("sha256"); let byteSize = 0;
   const observed = new Transform({ transform(bytes, _encoding, callback) {
-    hash.update(bytes); byteSize += bytes.length;
+    hash.update(bytes); byteSize += bytes.length; onBytes?.(byteSize);
     callback(byteSize > ref.byteSize ? new Error("native_harness_storage_size_mismatch") : null, bytes);
   } });
   try {

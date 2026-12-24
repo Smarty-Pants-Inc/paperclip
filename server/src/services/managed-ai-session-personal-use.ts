@@ -175,7 +175,7 @@ export async function stampReadTrackedRun(db: Db, input: { companyId: string; ru
  * before its prompt is built. The PR body lists each field, its source and why.
  */
 export const TASK_OWN_WAKE_FIELDS = new Set([
-  "reason", "addressedInteraction", "nativeStatusRetry", "runnerLost", "attachmentOmissions", "externalChatProvider",
+  "reason", "addressedInteraction", "nativeStatusRetry", "runnerLost", "filesNotBroughtOver", "attachmentOmissions", "externalChatProvider",
   "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "dispositionRepair",
   "livenessContinuation", "interactionKind", "interactionStatus", "interactionId", "sourceRunId",
   "externalChatQuestionResponse", "externalInteractionContinuation", "checkboxSelection", "checkedOutByHarness",

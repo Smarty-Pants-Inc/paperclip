@@ -80,10 +80,6 @@ function uncleanedEnvironmentLeaseCondition() {
         AND ${environmentLeases.cleanupStatus} = 'success'), false)))`;
 }
 
-/**
- * Batched cleanup-pending check for predecessor runs in one company. Preserves the
- * `hasPendingRunCleanup` predicate in one fixed-arity SQL pass without `SELECT *`.
- */
 /** A native run whose turn or workspace is still being finished, on the run row that the query reads. */
 function nativeTurnPendingSql(companyId: string, except: SQL = sql``): SQL {
   return sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
@@ -103,6 +99,10 @@ export async function nativeTurnEnded(db: Pick<Db, "execute">, companyId: string
   return rows[0]?.ended === true;
 }
 
+/**
+ * Batched cleanup-pending check for predecessor runs in one company. Preserves the
+ * `hasPendingRunCleanup` predicate in one fixed-arity SQL pass without `SELECT *`.
+ */
 export async function pendingRunCleanupRunIds(
   db: Db, companyId: string, runIds: readonly string[],
   options?: { ignoreHeldReusableLease?: boolean },
@@ -671,17 +671,18 @@ export async function listExecutionBlockersForIssues(
   const result = new Map<string, ExecutionBlocker | null>(uniqueIds.map((id) => [id, null]));
   if (!uniqueIds.length) return result;
 
-  const loadCandidateRecoveryActions = (restoreOnly: boolean) => {
-    if (uniqueIds.length === 1) {
-      return candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
+  let anyActivePauseHold = false;
+  const loadCandidateRecoveryActions = async (restoreOnly: boolean): Promise<BlockerAction[]> => {
+    const rows = uniqueIds.length === 1
+      ? await candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
         companyId,
         issueId: uniqueIds[0]!,
+      })
+      : await candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
+        companyId,
+        issueIds: uniqueIds,
       });
-    }
-    return candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
-      companyId,
-      issueIds: uniqueIds,
-    });
+    return rows.map(({ anyActivePauseHold: active, ...action }) => { anyActivePauseHold = active; return action; });
   };
   const loadIssues = (ids: readonly string[]) => {
     const missing = ids.filter((id) => { const l = options?.lockedIssues?.get(id); return !(l && l.id === id && l.companyId === companyId); });
@@ -1032,7 +1033,7 @@ export async function listExecutionBlockersForIssues(
       : [],
     canRetryStoppedRunIds(db, companyId, [...retryableRunCandidatesMap.values()]),
     heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
-    issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds),
+    issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds, { anyActivePauseHold }),
   ]);
 
   const exportLeasesById = new Map(exportLeaseRows.map((lease) => [lease.id, lease]));

@@ -40,10 +40,12 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
+import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
   PluginRunnerTaskCleanupPendingError,
+  pluginRunnerTaskCleanupError,
 } from "./plugin-runner-task-cleanup-pending-error.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
@@ -2324,7 +2326,8 @@ function createSandboxEnvironmentDriver(
                 pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
               }
               if (!pinnedSnapshotId) {
-                throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+                throw Object.assign(new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`),
+                  { code: "sandbox_snapshot_qualification_required" });
               }
             }
           }
@@ -2644,6 +2647,13 @@ function createSandboxEnvironmentDriver(
               });
             }
             replacingUnretiredOwner = !!unretiredOwner;
+            replacementReason = "resume_failed";
+          }
+          // Fork: this start does without the conversation that could not be opened. The files are saved; the sandbox is kept.
+          if (!providerLease && replacementReason !== "resume_failed" && await goesOnWithoutConversation(db, input) && await reusableSandboxReplacementPlan({
+            db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId, executionWorkspaceId: input.executionWorkspaceId,
+            adapterType: input.adapterType, cause: null, unretiredOwnerRunId: unretiredOwner?.predecessorRunId }) === "keep") {
+            replacementPlan = "keep";
             replacementReason = "resume_failed";
           }
           if (!providerLease && replacementReason !== "resume_failed") {
@@ -4551,14 +4561,11 @@ function createPluginEnvironmentDriver(
           reason: pendingCleanup[0]!.failureReason ?? "pending_cleanup",
         }) as Record<string, unknown>;
         const reason = typeof diagnostic.reason === "string" ? diagnostic.reason : "pending_cleanup";
-        const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
-        if (isRetryablePluginTaskCleanupReason(reason)) {
-          throw new PluginRunnerTaskCleanupPendingError({
-            message,
-            cleanupDiagnostic: diagnostic,
-          });
-        }
-        throw Object.assign(new Error(message), { cleanupDiagnostic: diagnostic });
+        throw pluginRunnerTaskCleanupError({
+          message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+          reason,
+          cleanupDiagnostic: diagnostic,
+        });
       }
       const candidates = warm || perTurnHarness
         ? rawCandidates.filter((lease) => lease.status === "retained" && lease.metadata?.pluginId === plugin.id)

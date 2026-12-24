@@ -25,6 +25,12 @@ export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
 
+/** Fork: once starts could not open the save, the next Retry goes on without it (`saveNextRetryLeaves`). Said before the person presses.
+ * A message still tries them, which is no use when they are damaged. */
+export const remoteWorkspaceLeavesSaveNextAction = (savedAt: Date, canOpen: boolean) => `The files saved on ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium",
+  timeStyle: "short", hourCycle: "h23", timeZone: "UTC" }).format(savedAt)} UTC could not be put back into a sandbox, so no agent work started. `
+  + `Press Retry to continue without them, in a new conversation${canOpen ? ", or send a message to try them again" : ""}. That save is kept.`;
+
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
 
@@ -586,6 +592,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
+  /** Fork: in place of the usual sentence for this failure. */
+  nextAction?: string | null;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
   sourceRun: {
     id: string;
@@ -598,13 +606,15 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  // Fork: words of its own are always about a saved workspace that could not be put back, whatever ended the last start.
+  const knownNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""] ?? (input.nextAction ? WORKSPACE_SCAN_NOTICES.remote_workspace_restore_failed : undefined);
+  const scanNotice = knownNotice && input.nextAction ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
-  const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
+  const connectionFailure = failure && !input.nextAction && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
   const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),

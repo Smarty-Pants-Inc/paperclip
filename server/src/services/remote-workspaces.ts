@@ -68,6 +68,8 @@ export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type Remot
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
 export { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceWriterById } from "./remote-workspace-unchanged-release.js";
+import type { SeenSave } from "./fresh-workspace-continuation.js";
+import { folderHoldsAbandonedFiles, type ConversationFolder } from "./kept-workspace-folder.fork.js";
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata" | "sourceIssueId" | "projectId" | "projectWorkspaceId">;
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -254,10 +256,10 @@ export class RemoteWorkspaceWriterActiveError extends HttpError {
   }
 }
 
-async function retryRuleAnswer(tx: Transaction, input: { companyId: string; issueId: string; agentId: string; runId: string }, sourceRunId: string) {
+async function retryRuleAnswer(tx: Transaction, input: { companyId: string; issueId: string; agentId: string; runId: string }, rule: { sourceRunId: string; seen: SeenSave | null }) {
   const { savedRemoteWorkspaceForRetry } = await import("./fresh-workspace-continuation.js");
   return savedRemoteWorkspaceForRetry(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
-    runId: input.runId, sourceRunId });
+    runId: input.runId, sourceRunId: rule.sourceRunId, seen: rule.seen });
 }
 
 const retryWorkspaceChanged = (workspaceId: string) => conflict("The task's saved workspace changed while this Retry was starting. "
@@ -270,8 +272,9 @@ export async function reserveRemoteWorkspace(input: {
   mode?: string;
   fresh?: { attemptId: string; previousWorkspaceId: string | null; expectedBindingRevision: number };
   recoverySourceRunIds?: string[];
-  /** What `savedRemoteWorkspaceForRetry` told this Retry before the reservation. It is asked again under the locks held here. */
-  retryRule?: { answer: "stay" | "leave"; sourceRunId: string };
+  /** What `savedRemoteWorkspaceForRetry` told this Retry before the reservation. It is asked again under the locks held here,
+   * with the store's answer from before them. */
+  retryRule?: { answer: "stay" | "leave"; sourceRunId: string; seen: SeenSave | null };
   /** Leave issues.executionWorkspaceId untouched for detached review runs. */
   bindIssueWorkspace?: boolean;
 }) {
@@ -298,7 +301,7 @@ export async function reserveRemoteWorkspace(input: {
     if (input.fresh && bindIssueWorkspace && issue.executionWorkspaceId && issue.executionWorkspaceId !== selected) {
       const previous = await currentWorkspace(tx, input.companyId, issue.executionWorkspaceId);
       // The task's own save can finish after this Retry was told to start afresh. Then nothing is left behind: it is refused.
-      const rule = input.retryRule ? await retryRuleAnswer(tx, input, input.retryRule.sourceRunId) : null;
+      const rule = input.retryRule ? await retryRuleAnswer(tx, input, input.retryRule) : null;
       if (rule && rule.answer !== "leave") throw retryWorkspaceChanged(previous.id);
       const prior = readRemoteWorkspaceAuthority(previous.metadata);
       const recipe = prior && !prior.snapshotId ? initialRecipe(previous) : null;
@@ -375,7 +378,7 @@ export async function reserveRemoteWorkspace(input: {
       if (hold.kind === "held") throw new RemoteWorkspaceWriterActiveError(existing.id, hold.writer);
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
       if (input.retryRule?.answer === "stay") {
-        const rule = await retryRuleAnswer(tx, input, input.retryRule.sourceRunId);
+        const rule = await retryRuleAnswer(tx, input, input.retryRule);
         if (rule?.answer !== "stay" || rule.workspace.id !== existing.id) throw retryWorkspaceChanged(existing.id);
       }
       if (authority.writerRunId === input.runId) return existing;
@@ -635,6 +638,8 @@ export async function prepareRemoteWorkspace(input: {
   deferInitialSave?: boolean;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
   buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
+  /** Fork: the saved conversation this start goes on in, and the folder name it belongs to. */
+  conversationFolder?: ConversationFolder | null;
 }) {
   const target = requireRemoteWorkspaceTarget(input.target);
   const initial = readRemoteWorkspaceAuthority(input.workspace.metadata);
@@ -665,8 +670,18 @@ export async function prepareRemoteWorkspace(input: {
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
-  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
-    publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  // Fork: the folder's name belongs to the conversation (kept-workspace-folder.fork.ts). In a sandbox that holds given-up
+  // files under that name it is never used again: this restore could replace them (`isRetiredOwnAllocation`).
+  const keptName = sameAllocation || migration ? null : input.conversationFolder?.directory ?? publishedWorkspaceDirectory(input.workspace, initial);
+  const nameRefused = keptName !== null && folderHoldsAbandonedFiles(input.workspace.metadata, input.lease.providerLeaseId, keptName);
+  // Fork: a woken sandbox can name the folder it last worked in as its own directory. A folder inside that one would sit among
+  // another conversation's files, under a path that no other sandbox has.
+  const home = target.remoteCwd.split("/.paperclip-workspaces/")[0]!;
+  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(home, ".paperclip-workspaces",
+    (nameRefused ? null : keptName) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  if (input.conversationFolder) logger.info({ runId: input.runId, workspaceId: input.workspace.id, epoch: initial.epoch,
+    sessionId: input.conversationFolder.sessionId, folder: sameAllocation ? "same" : migration ? "migrated" : keptName && !nameRefused ? "same_name" : "new",
+    reason: nameRefused ? "sandbox_holds_given_up_files" : input.conversationFolder.reason }, "Folder of a saved conversation");
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
@@ -728,7 +743,7 @@ export async function prepareRemoteWorkspace(input: {
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
-        if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"), initial.snapshotId);
         // Server /tmp exhaustion during snapshot download is not a storage provider outage
         // and retrying into the same full /tmp will fail again.
         if (step === "snapshot_download" && isLocalDiskFullError(error)) {
@@ -736,6 +751,7 @@ export async function prepareRemoteWorkspace(input: {
             step,
             false,
             Object.assign(new Error("remote_workspace_host_disk_full"), { cause: error, code: "ENOSPC" }),
+            initial.snapshotId,
           );
         }
         // A missing saved version cannot be fixed by retrying. Otherwise a retry
@@ -756,7 +772,7 @@ export async function prepareRemoteWorkspace(input: {
           retryable = Boolean(current && current.epoch === initial.epoch && current.writerRunId === input.runId
             && !current.dirty && current.snapshotId === initial.snapshotId);
         }
-        throw new RemoteWorkspaceRestoreError(step, retryable, error);
+        throw new RemoteWorkspaceRestoreError(step, retryable, error, initial.snapshotId);
       }
     } else {
       try {
