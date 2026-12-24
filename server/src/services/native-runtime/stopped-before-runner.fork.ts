@@ -1,4 +1,4 @@
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull, like, or } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -34,7 +34,8 @@ export async function nativeRunAskedForNoRunner(db: Pick<Db, "select">, input: {
   const ofRun = { companyId: input.companyId, runId: input.runId };
   const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, ofRun.companyId), eq(heartbeatRunEvents.runId, ofRun.runId),
-    or(executionStartedEventPredicate(), eq(heartbeatRunEvents.eventType, PREDECESSOR_WAIT_ENDED)))).limit(1);
+    // A recorded turn is work, also when nothing else of its Runner is left in the events.
+    or(executionStartedEventPredicate(), like(heartbeatRunEvents.eventType, "turn.%"), eq(heartbeatRunEvents.eventType, PREDECESSOR_WAIT_ENDED)))).limit(1);
   if (started) return false;
   const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, ofRun.companyId), eq(nativeRunFinalizations.runId, ofRun.runId))).limit(1);

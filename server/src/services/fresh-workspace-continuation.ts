@@ -282,6 +282,19 @@ export async function canSelectFreshWorkspace(input: {
   return ["complete", "exhausted"].includes(system.state) ? wake.id : null;
 }
 
+/** Fork: a start that ended before the task's saved folder was its own: the store or the sandbox provider refused, say. A start records
+ * the folder and marks it dirty in one step, before anything can change it. Without that record nothing of it is in the folder, and
+ * there is nothing to keep apart from it. */
+async function endedBeforeItsFolder(db: Db, source: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const recovery = source.resultJson?.executionRecovery as Record<string, unknown> | undefined, profile = source.runnerProfileJson;
+  if (source.runtimeMode !== "legacy" || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false
+    || profile?.adapterDispatch == null || profile.remoteWorkspace != null || profile.nativeWorkspaceSync != null) return false;
+  const [bound] = await db.select({ metadata: executionWorkspaces.metadata }).from(issues).innerJoin(executionWorkspaces, and(
+    eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, source.companyId), eq(issues.id, issueId)));
+  return Boolean(readRemoteWorkspaceAuthority(bound?.metadata)?.snapshotId);
+}
+
 async function reusableDirectoryAfterPreparationFailure(db: Db, source: typeof heartbeatRuns.$inferSelect, issueId: string) {
   const validation = source.resultJson?.workspaceValidation as Record<string, unknown> | undefined;
   const recovery = source.resultJson?.executionRecovery as Record<string, unknown> | undefined;
@@ -465,9 +478,9 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
     )).limit(1);
     if (!source) throw new Error("Fresh retry source changed");
     // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart: the task goes on in its own
-    // workspace, chosen as for a person's message. So does a start that ended because its saved folder was missing.
+    // workspace, chosen as for a person's message. So does a start that ended because its saved folder was missing, or before it had it.
     if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed"
-      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error))) {
+      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error) || await endedBeforeItsFolder(db, source, issueId))) {
       await db.update(agentWakeupRequests).set({
         payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
       }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),

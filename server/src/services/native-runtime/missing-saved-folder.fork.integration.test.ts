@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { logger } from "../../middleware/logger.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -36,7 +37,8 @@ const REMOTE = "https://git.example.invalid/team/", GITHUB = "https://github.com
 describeEmbeddedPostgres("a task whose saved folder is missing in the store", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  // In 2 parts: the files with ".part-2" and so on in their names play the other cases.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, directory: string;
 
   /** Between the server and its store. It can answer in the store's place, as an outage does. */

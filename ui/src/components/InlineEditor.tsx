@@ -15,7 +15,7 @@ interface InlineEditorProps {
   value: string;
   /** Session replay treatment of the rendered markdown (see `MarkdownBody`). Editing always masks. */
   replayContent?: "customer" | "work";
-  onSave: (value: string, editBase?: { read: () => string; confirm: (saved: string) => void }) => void | Promise<unknown>;
+  onSave: (value: string) => void | Promise<unknown>;
   as?: "h1" | "h2" | "p" | "span";
   className?: string;
   placeholder?: string;
@@ -32,10 +32,6 @@ interface InlineEditorProps {
    * An object sets the curtain's collapsed height and activation buffer (px).
    */
   foldable?: boolean | { collapsedHeight?: number; activationBuffer?: number; className?: string };
-  /** Each change opens the editor, focused: for a host's own visible Edit button. */
-  editSignal?: number;
-  /** Explicit edit controls, read-only preview and stale-text check for the pinned task body. */
-  bodyEditor?: boolean;
   /**
    * Optional host-resolved external object metadata. Forwarded to the read-mode
    * `MarkdownBody` so resolved URLs render with the inline status icon prefix.
@@ -107,8 +103,6 @@ function OwnedInlineEditor({
   readCurrentValue,
   draftOwner,
   replayContent,
-  editSignal,
-  bodyEditor = false,
 }: InlineEditorProps & { draftOwner: string | undefined }) {
   const [editing, setEditing] = useState(false);
   const editingChangeCallback = useRef(onEditingChange);
@@ -124,9 +118,6 @@ function OwnedInlineEditor({
   const [multilineEditing, setMultilineEditing] = useState(multiline && defaultEditing);
   const [multilineFocused, setMultilineFocused] = useState(false);
   const [draft, setDraft] = useState(value);
-  // A refresh must not silently rebase text under the person's hands. Advance only on our own save.
-  const bodyBase = useRef<{ value: string; storedDraft?: string } | null>(null);
-  const editValue = bodyEditor && multilineEditing ? bodyBase.current?.value ?? value : value;
   const unownedDraft = useRef<StoredInlineDraft | null>(null);
   const lastPropValueRef = useRef(value);
   const lastDraftKeyRef = useRef(draftKey);
@@ -145,19 +136,7 @@ function OwnedInlineEditor({
     sourceId: `inline-editor:${useId()}`,
     targetKey: draftKey ?? undefined,
     save: async (next) => {
-      const base = bodyBase.current;
-      await onSave(next, base ? {
-        read: () => base.value,
-        confirm: (saved) => {
-          if (storageKey && bodyBase.current === base && base.storedDraft !== undefined) {
-            const stored = loadStructuredDraft<StoredInlineDraft | null>(storageKey, null);
-            if (stored && stored.base === base.value && stored.draft === base.storedDraft && stored.draft.trim() !== saved) {
-              saveStructuredDraft(storageKey, { ...stored, base: saved });
-            }
-          }
-          base.value = saved;
-        },
-      } : undefined);
+      await onSave(next);
     },
   });
   const { markDirty, clearDirty, reset, run: runAutosave } = autosave;
@@ -176,8 +155,7 @@ function OwnedInlineEditor({
   const runInlineAutosave = useCallback((next: string) => {
     const restored = restoredBaseRef.current;
     const readCurrent = readCurrentValueRef.current;
-    // No restored-draft check while the pinned task body editor holds its base (bodyBase).
-    if (bodyBase.current || !restored || restored.draft.trim() !== next || !readCurrent) return runAutosave(next);
+    if (!restored || restored.draft.trim() !== next || !readCurrent) return runAutosave(next);
     let alreadySaved = false;
     return runAutosave(next, {
       beforeSave: async () => {
@@ -208,26 +186,23 @@ function OwnedInlineEditor({
   const changeDraft = useCallback((next: string) => {
     restoredBaseRef.current = null;
     setDraft(next);
-    if (draftOwner === undefined) unownedDraft.current = { version: 1, draft: next, base: editValue };
+    if (draftOwner === undefined) unownedDraft.current = { version: 1, draft: next, base: value };
     if (!storageKey) return;
-    const base = bodyBase.current;
-    if (base) base.storedDraft = next;
-    const saved = base?.value ?? editValue;
-    if (next.trim() === saved.trim()) clearStoredDraft();
-    else saveStructuredDraft(storageKey, { version: 1, draft: next, base: saved } satisfies StoredInlineDraft);
-  }, [clearStoredDraft, draftOwner, storageKey, editValue]);
+    if (next.trim() === value.trim()) clearStoredDraft();
+    else saveStructuredDraft(storageKey, { version: 1, draft: next, base: value } satisfies StoredInlineDraft);
+  }, [clearStoredDraft, draftOwner, storageKey, value]);
 
   useEffect(() => {
     const previousValue = lastPropValueRef.current;
     const sameTarget = lastDraftKeyRef.current === draftKey;
     lastPropValueRef.current = value;
     lastDraftKeyRef.current = draftKey;
-    if (sameTarget && (previousValue === value || (bodyEditor && multilineEditing))) return;
+    if (sameTarget && previousValue === value) return;
     setDraft((currentDraft) => {
       if (sameTarget && (editing || multilineEditing) && currentDraft !== previousValue) return currentDraft;
       return value;
     });
-  }, [value, draftKey, editing, multilineEditing, bodyEditor]);
+  }, [value, draftKey, editing, multilineEditing]);
 
   // An edit that never saved (reload, crash, outage) comes back. It saves on
   // its own only when the server value is still the one it was based on;
@@ -250,7 +225,6 @@ function OwnedInlineEditor({
       return;
     }
     restoredBaseRef.current = stored;
-    if (bodyEditor) bodyBase.current = { value: stored.base, storedDraft: stored.draft };
     setDraft(stored.draft);
     if (multiline) {
       setMultilineEditing(true);
@@ -258,7 +232,7 @@ function OwnedInlineEditor({
     } else {
       setEditing(true);
     }
-    if (bodyEditor || stored.base === value) void runInlineAutosave(stored.draft.trim());
+    if (stored.base === value) void runInlineAutosave(stored.draft.trim());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);
 
@@ -313,21 +287,6 @@ function OwnedInlineEditor({
     };
   }, [multilineEditing, multiline]);
 
-  const openBody = useCallback(() => {
-    if (multilineEditing) { markdownRef.current?.focus(); return; }
-    bodyBase.current = { value };
-    setDraft(value);
-    justEnteredEditRef.current = true;
-    setMultilineEditing(true);
-  }, [value, multilineEditing]);
-  const seenEditSignal = useRef(editSignal);
-  useEffect(() => {
-    if (seenEditSignal.current === editSignal) return;
-    seenEditSignal.current = editSignal;
-    if (bodyEditor) openBody();
-    else setEditing(true);
-  }, [editSignal, bodyEditor, openBody]);
-
   // Once the editor has been focused at least once, it's blurred, and any
   // autosave has settled, swap back to the MarkdownBody preview so inline
   // issue refs render with status + quicklook.
@@ -339,11 +298,11 @@ function OwnedInlineEditor({
     if (!multiline || !multilineEditing) return;
     if (!hasBeenFocusedRef.current) return;
     // Waiting or failed saves keep the editor open, so the text stays visible.
-    if (autosaveState !== "idle" || (bodyEditor && draft.trim() && draft.trim() !== editValue)) return;
+    if (autosaveState !== "idle") return;
     hasBeenFocusedRef.current = false;
     setMultilineEditing(false);
     onEditingChange?.(false);
-  }, [multiline, multilineEditing, multilineFocused, autosaveState, onEditingChange, bodyEditor, draft, editValue]);
+  }, [multiline, multilineEditing, multilineFocused, autosaveState, onEditingChange]);
 
 
   // A single-line edit that waited for the connection closes once it saves.
@@ -358,12 +317,12 @@ function OwnedInlineEditor({
   /** Save the draft if it changed. Never rejects; a failed save keeps the text. */
   const commit = useCallback(async (nextValue = draft) => {
     const valueToSave = nextValue.trim();
-    const valueChanged = valueToSave !== editValue;
+    const valueChanged = valueToSave !== value;
     const shouldSave = nullable
       ? valueChanged
       : Boolean(valueToSave && valueChanged);
     if (!shouldSave) {
-      setDraft(editValue);
+      setDraft(value);
       if (draftKey) clearStoredDraft();
       if (!multiline) setEditing(false);
       return;
@@ -371,16 +330,16 @@ function OwnedInlineEditor({
     const result = await runInlineAutosave(valueToSave);
     // A single-line edit stays open until it is saved, so its text is not lost.
     if (!multiline && result.kind === "saved") setEditing(false);
-  }, [clearStoredDraft, draft, draftKey, multiline, nullable, runInlineAutosave, editValue]);
+  }, [clearStoredDraft, draft, draftKey, multiline, nullable, runInlineAutosave, value]);
 
   /** Multiline blur/submit: show autosave indicator when persisting */
   const finalizeMultilineBlurOrSubmit = useCallback(() => {
     const trimmed = draft.trim();
-    if (trimmed === editValue || (!trimmed && !nullable)) {
+    if (trimmed === value || (!trimmed && !nullable)) {
       reset();
     }
     void commit();
-  }, [commit, draft, nullable, reset, editValue]);
+  }, [commit, draft, nullable, reset, value]);
 
   const cancelPendingBlurCommit = useCallback(() => {
     if (blurCommitFrameRef.current === null) return;
@@ -433,7 +392,7 @@ function OwnedInlineEditor({
     if (!multilineFocused) return;
     const trimmed = draft.trim();
     // Nullable: empty draft can still be a real edit (clearing); only skip debounce when unchanged or empty is invalid.
-    if (trimmed === editValue || (!trimmed && !nullable)) {
+    if (trimmed === value || (!trimmed && !nullable)) {
       if (autosaveStateRef.current === "saved") clearDirty();
       else reset();
       return;
@@ -451,12 +410,12 @@ function OwnedInlineEditor({
         clearTimeout(autosaveDebounceRef.current);
       }
     };
-  }, [clearDirty, commit, draft, markDirty, multiline, multilineFocused, nullable, reset, editValue]);
+  }, [clearDirty, commit, draft, markDirty, multiline, multilineFocused, nullable, reset, value]);
 
   if (multiline) {
-    const previewValue = !bodyEditor && (autosaveState === "saved" || autosaveState === "idle") ? draft : value;
+    const previewValue = autosaveState === "saved" || autosaveState === "idle" ? draft : value;
     const hasValue = Boolean(previewValue.trim());
-    const showEditor = multilineEditing || multilineFocused || (!bodyEditor && !hasValue);
+    const showEditor = multilineEditing || multilineFocused || !hasValue;
 
     if (!showEditor) {
       const enterEditMode = () => {
@@ -467,9 +426,6 @@ function OwnedInlineEditor({
       };
       const markdown = <MarkdownBody className={cn("paperclip-edit-in-place-content", className)} externalReferences={externalReferences} replayContent={replayContent}>{previewValue}</MarkdownBody>;
       const preview = foldable ? <FoldCurtain {...(typeof foldable === "object" ? foldable : {})}>{markdown}</FoldCurtain> : markdown;
-      if (bodyEditor) return hasValue
-        ? <div className={markdownPad} data-testid="task-chat-description-bubble">{preview}</div>
-        : <button type="button" data-testid="task-chat-description-ghost" className="rounded px-1 py-1 text-sm text-muted-foreground hover:text-foreground" onClick={openBody}>Add body</button>;
       return (
         <div
           className={cn(markdownPad, "rounded transition-colors hover:bg-accent/20")}
@@ -524,7 +480,6 @@ function OwnedInlineEditor({
       >
         <LazyMarkdownEditor
           ref={markdownRef}
-          ariaLabel={bodyEditor ? "Task body" : undefined}
           value={draft}
           onChange={changeDraft}
           placeholder={placeholder}
