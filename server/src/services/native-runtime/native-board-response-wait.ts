@@ -18,10 +18,12 @@ import {
   nativeRunFinalizations,
   nativeRunResults,
   statusDecisions,
+  statusDecisionEffects,
   type Db,
 } from "@paperclipai/db";
 import { acceptedFirstTurnCommentIdsSql, acceptedResultCitesCommentSql, readAndCitedCommentSql } from "../queued-comment-delivery.js";
 import { nativeSha256 } from "./canonical.js";
+import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { acknowledgedSteering } from "./native-steered-chat-replies.js";
 import { isConversation } from "../agent-conversations.js";
 import { completedPlanProposalIds, findHeartbeatRunCompletionComment, readCompletedAssistantMessageCandidate, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
@@ -531,7 +533,7 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
   if (!run.responsibleUserId) return null;
   const steers = acknowledgedSteering(run.resultJson)
     .filter(ack => ack.turnId === turnId && finalSeq !== undefined && ack.seq < finalSeq);
-  const [message] = await db.select({ id: issueComments.id, body: issueComments.body,
+  const [message] = await db.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt,
     eligible: sql<boolean>`${unchangedPersonComment(binding)} and ${issueComments.authorUserId} = ${run.responsibleUserId}
       and btrim(${issueComments.body}) <> '/new' and ${issueComments.conversationSessionGeneration} is null` })
     .from(issueComments).innerJoin(heartbeatRuns, and(
@@ -565,8 +567,71 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
               and entered.payload #>> '{prpEvent,itemId}' = ${turnId} || ':input:' || ${issueComments.id}::text)`) : undefined,
       ),
     )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-  // Do not fall back to an older question if the latest received one changed or disappeared.
-  return message?.eligible && message.body.trim() ? message : null;
+  // Only absence of input permits a Retry lookup. Changed or deleted input stops it.
+  if (!message) return undefined;
+  return message.eligible && message.body.trim() ? message : null;
+}
+
+/** A manual Retry can have no wake input. Follow its own receipt, not the latest task message.
+ * The intervening automatic attempt, if any, has a separate delivered schedule_retry effect.
+ * Never requeue work: the Retry must already have the same whole revision in its prompt. */
+async function retryMessage(db: Db, binding: Binding, runId: string) {
+  const { companyId, issueId, agentId } = binding;
+  const [receipt] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
+    userId: heartbeatRuns.responsibleUserId, previous: sql<string>`${heartbeatRuns.contextSnapshot}->>'previousRunId'`,
+    delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'` })
+    .from(heartbeatRuns).innerJoin(agentWakeupRequests, and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.runId, runId), eq(agentWakeupRequests.status, "coalesced"),
+      eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
+      eq(agentWakeupRequests.requestedByActorId, heartbeatRuns.responsibleUserId),
+      sql`${agentWakeupRequests.id}::text = ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`,
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
+    .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNull(issues.conversationAgentId)))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
+      sql`exists (select 1 from ${agentWakeupRequests} dispatch where dispatch.company_id = ${companyId}
+        and dispatch.id = ${heartbeatRuns.wakeupRequestId} and dispatch.run_id = ${runId} and dispatch.agent_id = ${agentId}
+        and dispatch.idempotency_key = 'task-retry-dispatch:' || ${agentWakeupRequests.id}::text)`));
+  if (!receipt?.userId || !receipt.delivered) return null;
+  const { readTaskRetryIntent } = await import("../task-retry.js");
+  const intent = readTaskRetryIntent(receipt.payload);
+  if (!intent || intent.generationId !== receipt.id || intent.actorId !== receipt.userId ||
+      intent.sourceRunId !== receipt.previous || intent.initiatedBy || intent.canonicalIntentId ||
+      intent.chatActionId || intent.queuedChatRequestId || intent.acceptedConfirmationOrigin) return null;
+
+  let sourceId = intent.sourceRunId;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const [source] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.responsibleUserId, receipt.userId),
+      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "failed"), isNotNull(heartbeatRuns.finishedAt),
+      sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop','personStopHeld','startupCancellation','cancelledByUserId','cancellation'], false)`));
+    if (!source) return null;
+    // A failed turn's generated failure summary is not an answer. Its own visible reply is.
+    const decision = record(source.resultJson?.presentationDecision);
+    const comments = await db.select({ id: issueComments.id, presentation: issueComments.presentation })
+      .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+        eq(issueComments.createdByRunId, source.id), eq(issueComments.authorType, "agent"),
+        eq(issueComments.authorAgentId, agentId), isNull(issueComments.deletedAt)));
+    if (findHeartbeatRunCompletionComment(comments.filter(c =>
+      decision.chosenSource !== "semantic_result_summary" || decision.commentId !== c.id), source.resultJson)) return null;
+
+    const message = await receivedMessage(db, binding, source, null);
+    if (message !== undefined) return message && receipt.delivered[message.id] === message.updatedAt.toISOString() ? message : null;
+    if (attempt || !await isFailedTurnContinuationRun(db, source, issueId)) return null;
+    const [parent] = await db.select({ id: statusDecisions.runId }).from(statusDecisions)
+      .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.decisionId, statusDecisions.id),
+        eq(statusDecisionEffects.companyId, companyId), eq(statusDecisionEffects.issueId, issueId),
+        eq(statusDecisionEffects.effectKind, "schedule_retry"), eq(statusDecisionEffects.deliveryState, "delivered"),
+        eq(statusDecisionEffects.targetType, "agent_wakeup_request"),
+        eq(statusDecisionEffects.targetId, String(source.contextSnapshot?.nativeStatusWakeIntentId))))
+      .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId),
+        eq(statusDecisions.applicationState, "applied")));
+    if (!parent) return null;
+    sourceId = parent.id;
+  }
+  return null;
 }
 
 /** What the earlier runs that got this message posted after it. */
@@ -577,6 +642,7 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
       'queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
       'semanticToolReceipts', ${heartbeatRuns.resultJson}->'semanticToolReceipts')`,
     turnId: nativeRunResults.turnId,
+    retry: sql<boolean>`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null`,
     comment: { id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation },
   }).from(heartbeatRuns)
     .innerJoin(issueComments, and(eq(issueComments.createdByRunId, heartbeatRuns.id),
@@ -593,6 +659,8 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
       isNotNull(heartbeatRuns.finishedAt), or(
         sql`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'->'commentIds' ? ${commentId}`,
         inOpeningSql(commentId),
+        and(sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null`,
+          sql`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages' ? ${commentId}`),
         sql`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' ? ${commentId}`,
         sql`exists (select 1 from ${heartbeatRunEvents} history where history.run_id = ${heartbeatRuns.id}
           and history.company_id = ${binding.companyId} and history.event_type = 'task_history.read'
@@ -608,7 +676,8 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
   const replies: RunComments[] = [];
   for (const [prior, ...rest] of byRun.values()) {
     const final = await readFinalMessage(db, { ...binding, runId: prior.id }, prior.nativeSessionId, prior.turnId);
-    if (await receivedMessage(db, binding, prior, prior.turnId, final?.seq, commentId))
+    const received = await receivedMessage(db, binding, prior, prior.turnId, final?.seq, commentId);
+    if (received || (received === undefined && prior.retry && (await retryMessage(db, binding, prior.id))?.id === commentId))
       replies.push({ comments: [prior.comment, ...rest.map(row => row.comment)], resultJson: prior.resultJson });
   }
   return replies;
@@ -624,7 +693,9 @@ export async function readNativeCarriedMessageReply(db: Db, binding: Binding) {
   if (!run || !(await isAnswerableTask(db, binding))) return null;
   const reply = await readAcceptedReply(db, binding, run);
   if (!reply) return null;
-  const comment = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
+  const received = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
+  const comment = received === undefined && run.contextSnapshot?.taskRetryRequestId
+    ? await retryMessage(db, binding, run.id) : received;
   if (!comment || await hasNewerCauseOrGate(db, binding, comment.id)) return null;
   return { parts: reply.parts, source: { sourceCommentId: comment.id }, carried: true };
 }

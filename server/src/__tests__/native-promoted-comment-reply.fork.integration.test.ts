@@ -427,7 +427,13 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       const replies = scenario === "posted on Retry" ? ["Report:\nDone.", "Which format?"]
         : scenario === "unanswered" || scenario === "progress" ? ["Done."] : [];
       expect(await outcome(runId)).toEqual({ ...answered, replies });
-      if (scenario === "unanswered") expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+      if (scenario === "unanswered") {
+        // Even another delivery of the same original message must find the Retry’s visible answer.
+        const again = await wake(issueId, commentId);
+        await quiet();
+        expect((await outcome(again!.id)).replies).toEqual([]);
+        expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+      }
     }, 60_000);
 
   it("shows the answer to a saved message that a Retry brings", async () => {
