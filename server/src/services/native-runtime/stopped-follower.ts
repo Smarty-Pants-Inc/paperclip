@@ -2,15 +2,11 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { runnerdStateSuspendedBeforeTurn } from "./native-bootstrap-proof.js";
 
-/** Events that mean the provider session opened or worked. Taking over the warm
- * process (`native.process_start_requested`) is not one of them. */
-export const PROVIDER_WORK_EVENT_TYPES = ["harness.ready", "session.started", "session.resumed", "session.updated",
-  "turn.submitted", ...PROVIDER_TURN_ACCEPTED_EVENT_TYPES, "turn.completed", "turn.failed", "provider.event", "provider.rpc_result",
-  "tool.execution.started", "item.started", ...PROVIDER_PROGRESS_EVENT_TYPES];
+export { PROVIDER_WORK_EVENT_TYPES };
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

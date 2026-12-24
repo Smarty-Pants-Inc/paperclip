@@ -15,6 +15,7 @@ import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
@@ -24,6 +25,7 @@ import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
+import { savedFallenStart } from "./fallen-start.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { onlyStatusUnsettled } from "./unsettled-status.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
@@ -570,7 +572,8 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
   if (!current) return { kind: "missing_evidence", reason: "current_binding" };
-  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
+  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true,
+    passFallenStarts: true });
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
     // proof. Read only IDs, and retain the selector's existing 32-row boundary.
@@ -592,8 +595,11 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   if (owner?.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt.getTime() > Date.now()) {
     return { kind: "waiting_for_owner", deadline: owner.leaseExpiresAt };
   }
-  if (source.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(source.status)
-    || source.createdAt > current.createdAt) return { kind: "missing_evidence", reason: "newer_progress_barrier" };
+  if (source.blockedByOpenPeer || source.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(source.status)
+    // Recovery can already have prepared input and started a process. Neither is a delivered turn.
+    || await workedAfter(db, { companyId: input.companyId, runId: input.currentRunId, otherRunId: source.id, ownTurn: true })) {
+    return { kind: "missing_evidence", reason: "newer_progress_barrier" };
+  }
   const profile = record(source.runnerProfileJson), snapshot = record(profile.sessionCheckpoint);
   const identity = record(snapshot.identity);
   if (identity.companyId !== input.companyId || identity.agentId !== input.agentId
@@ -618,6 +624,8 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     || metadata.checkpoint.runnerInstanceId !== source.runnerInstanceId) {
     return { kind: "missing_evidence", reason: "snapshot_digest_or_checkpoint_binding" };
   }
+  const fallen = await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
+  if (fallen) return { kind: "suspended_model_follower", checkpoint: fallen, snapshot: snapshot as unknown as PersistedNativeSession, metadata };
   let checkpoint: DurablePrpCheckpoint | null;
   try {
     checkpoint = await loadNativeRunnerCheckpoint(db, { companyId: input.companyId, issueId: input.issueId, runId: source.id });
