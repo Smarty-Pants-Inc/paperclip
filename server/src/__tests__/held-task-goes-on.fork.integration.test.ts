@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issueComments, issueRecoveryActions, issues,
@@ -33,6 +33,21 @@ import { createStorageService } from "../storage/service.js";
 import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// Every wake that is still under way. The board's route has a server of its own here, and it answers before its wake is over.
+const wakes = vi.hoisted(() => new Set<Promise<unknown>>());
+vi.mock("../services/heartbeat.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return { ...real, heartbeatService: (...args: Parameters<typeof real.heartbeatService>) => {
+    const service = real.heartbeatService(...args);
+    return { ...service, wakeup: (...wake: Parameters<typeof service.wakeup>) => {
+      const started = service.wakeup(...wake), over = () => { wakes.delete(started); };
+      wakes.add(started);
+      started.then(over, over);
+      return started;
+    } };
+  } };
+});
 
 // A run that cannot be set up puts its task on hold, and the assigned-work sweep continues the task later. An earlier
 // finished run of the same task is then assessed again because the task's status changed. That assessment keeps the
@@ -161,6 +176,8 @@ describe("a task on hold after a failed setup", () => {
         await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
           payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
       }
+      // The route's server has machines. While its wake looks for a free slot, it would start the run itself.
+      await Promise.allSettled([...wakes]);
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
