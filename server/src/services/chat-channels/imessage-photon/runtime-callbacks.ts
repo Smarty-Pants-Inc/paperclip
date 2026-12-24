@@ -60,7 +60,10 @@ export function createPhotonRuntimeCallbacks(db: Db, options: PhotonRuntimeOptio
       });
     },
     onPhotonCheckpoint: (sequence) => db.transaction(async (tx) => {
-      if (!(await runtimeCallbackEndpoint(tx, endpointId, context, ["verifying", "active"]))) throw new Error("Photon receiver is no longer current");
+      // Resume catch-up checkpoints run beside accepted delivery wake
+      // admission, whose receipt/work-start authorization takes this row FOR
+      // SHARE NOWAIT. A read-only fence here must not take NO KEY UPDATE.
+      if (!(await runtimeCallbackEndpoint(tx, endpointId, context, ["verifying", "active"], { lockMode: "share" }))) throw new Error("Photon receiver is no longer current");
       if ((await renewDiscordGatewayOwnershipForMessageAdmission(tx, endpointId, context)).kind !== "owned") throw new Error("Photon receiver lease was replaced");
       const state = new PhotonState({ companyId, endpointId }, createChatSdkStatePersistence(tx));
       const identity = { companyId, endpointId, connectionId, runtimeGeneration: context.generation,
