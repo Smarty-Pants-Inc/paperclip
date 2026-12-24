@@ -86,7 +86,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
-import { savedRunCurrent } from "./saved-receipt-authority.js";
+import { carryRecordedRestart, savedDecision, savedRunCurrent } from "./saved-receipt-authority.js";
 import { dependencyCheckoutVersion, hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
@@ -14389,6 +14389,14 @@ export function issueService(db: Db) {
         }
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        if ((actorUserId || actorAgentId) && !assigneeChanged && patch.status &&
+            await carryRecordedRestart(tx, receiptExisting, patch.status)) {
+          // A return to todo must not drop the waiting restart's own claim.
+          delete patch.checkoutRunId;
+          delete patch.executionRunId;
+          delete patch.executionAgentNameKey;
+          delete patch.executionLockedAt;
+        }
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
@@ -15198,6 +15206,10 @@ export function issueService(db: Db) {
       if (options.removal) {
         clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
         await clearCheckoutRunIfTerminal(id, companyId, checkoutRunId);
+      } else if (options.savedRun && savedDecision(options.savedRun)?.kind === "recorded") {
+        // Fork: this restart already owns execution. Clear the failed writer's
+        // terminal checkout without dropping the claim required below.
+        await clearCheckoutRunIfTerminal(id, companyId, checkoutRunId);
       } else {
         await clearStaleRunLocksIfTerminal(id, companyId);
       }
@@ -15319,7 +15331,8 @@ export function issueService(db: Db) {
               eq(issues.companyId, companyId),
               options.continuationState ? and(
                 eq(issues.assigneeAgentId, agentId),
-                or(
+                // savedRunCurrent checked the exact moved version under this same task lock.
+                options.savedRun && savedDecision(options.savedRun)?.kind === "recorded" ? inArray(issues.status, ["todo", "in_progress"]) : or(
                   and(inArray(issues.status, expectedStatuses), eq(issues.statusVersion, options.continuationState.statusVersion)),
                   // A worker may yield after checkout. Only this run can repeat
                   // the exact transition it made, never reclaim a released lock.
