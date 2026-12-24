@@ -13526,6 +13526,7 @@ export function issueService(db: Db) {
         actorAgentId?: string | null;
         actorRunId?: string | null;
         actorRunStopId?: string | null;
+        actorAuthSource?: string | null;
         actorUserId?: string | null;
         workflowControlledAssignment?: boolean;
         expectedPersonalProjectResponsibleUserId?: string;
@@ -13645,6 +13646,7 @@ export function issueService(db: Db) {
         actorAgentId,
         actorRunId,
         actorRunStopId,
+        actorAuthSource,
         actorUserId,
         workflowControlledAssignment,
         expectedPersonalProjectResponsibleUserId,
@@ -14151,7 +14153,7 @@ export function issueService(db: Db) {
           // Recheck under a run lock: a request admitted before Stop must not
           // commit a late Done after cancellation revoked its credentials.
           const actorRun = await assertAgentRunWriteAllowed(tx, receiptExisting.companyId, {
-            agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId,
+            agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId, source: actorAuthSource,
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
         }

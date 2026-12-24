@@ -31,7 +31,10 @@ import {
 import {
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
-import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
+import {
+  isHeartbeatRunRuntimeStatusActive,
+  isHeartbeatRunTerminalStatus,
+} from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -359,13 +362,7 @@ interface MaxTurnContinuationPolicy {
 
 const runResultHashSql = sql<string>`md5(coalesce(${heartbeatRuns.resultJson}::text, ''))`;
 
-export { isHeartbeatRunTerminalStatus };
-
-export function isHeartbeatRunRuntimeStatusActive(
-  status: string | null | undefined,
-): boolean {
-  return status === "queued" || status === "running";
-}
+export { isHeartbeatRunRuntimeStatusActive, isHeartbeatRunTerminalStatus };
 
 type HeartbeatRunRuntimeStatusRunLike = {
   id: string;
