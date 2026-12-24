@@ -35,6 +35,8 @@ export class CheckedObjectStore {
   head: ((headers: Headers) => Headers | null) | null = null;
   /** What happens between the question for an object and the answer. */
   beforeGet: (() => Promise<void>) | null = null;
+  /** Which requests this login may not make: they get a 403. */
+  refuses: ((request: string) => boolean) | null = null;
   versioned = true;
   /** `knows`: S3. `ignores`: takes the header and keeps nothing. `refuses`: answers 501 to it. */
   sums: "knows" | "ignores" | "refuses" = "knows";
@@ -61,6 +63,7 @@ export class CheckedObjectStore {
       ...(wantsSums || request.method === "HEAD" && request.headers["x-amz-checksum-mode"] === "ENABLED" ? ["sum"] : [])].join(" ");
     this.requests.push(word);
     this.log.push({ request: word, key });
+    if (this.refuses?.(word)) return refuse(403, "AccessDenied");
     if (wantsSums && this.sums === "refuses") return refuse(501, "NotImplemented");
     const keeps = this.sums === "knows";
     const keep = (bytes: Buffer, etag: string, kept: string | undefined): Headers => {

@@ -17,6 +17,7 @@ import { heartbeatService } from "../heartbeat.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { unopenedSavesOfSandbox, unopenedSavesOfSandboxQuery } from "./sandbox-removal-saves.fork.js";
 
 describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved conversation", () => {
   const fixture = nativeRestartFixture(), stores: CheckedObjectStore[] = [];
@@ -173,6 +174,31 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     const t = await conversation({ ...options, storeAnswers: false });
     await remove(t);
     expect(t.store.sent()).toEqual([REMOVED]);
+  });
+
+  it("removes a sandbox after the read when this login may not ask for a version of an object", async () => {
+    const t = await conversation();
+    t.store.refuses = request => request.includes("version"); // As with s3:GetObject alone.
+    await t.runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    expect(t.store.sent()).toEqual(["GET", REMOVED]);
+    expect(await t.lease()).toMatchObject({ status: "expired", cleanupStatus: "success" });
+  });
+
+  it("asks fast however many saves the company has", async () => {
+    const t = await conversation();
+    // 20,000 other conversations, and 50 leases of this sandbox. Blocks don't depend on the machine.
+    await t.db.execute(sql`insert into native_harness_backups (company_id, issue_id, run_id, scope_digest, manifest_sha256, status, reference)
+      select ${t.companyId}::uuid, gen_random_uuid(), gen_random_uuid(), md5(n::text) || md5(n::text), md5(n::text), 'current', '{"storeCheck": {}}'::jsonb from generate_series(1, 20000) n`);
+    const { id: _id, ...held } = await t.lease();
+    await t.db.insert(environmentLeases).values(Array.from({ length: 50 }, () => ({ ...held, id: randomUUID(), status: "expired" })));
+    await t.db.execute(sql`analyze native_harness_backups`);
+    const start = performance.now();
+    const found = await unopenedSavesOfSandbox(t.db, { companyId: t.companyId, provider, providerLeaseId: t.sandbox });
+    console.log(`20,000 saves, 51 leases: ${Math.round(performance.now() - start)} ms`);
+    expect(found).toHaveLength(1);
+    const plan = JSON.stringify(await t.db.execute(sql`explain (analyze, format json) ${unopenedSavesOfSandboxQuery({ companyId: t.companyId, provider, providerLeaseId: t.sandbox })}`));
+    // The leases are read once, not once for each save.
+    expect(Math.max(...[...plan.matchAll(/"Actual Loops":(\d+)/g)].map(([, loops]) => Number(loops)))).toBeLessThan(100);
   });
 
   it("reads a save that comes in while the last one is read", async () => {

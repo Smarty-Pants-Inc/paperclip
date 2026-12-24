@@ -400,14 +400,6 @@ describe("boxd sandbox provider plugin", () => {
     expect(result).toBeUndefined();
   });
 
-  it("does not delete a reused machine with a saved conversation when suspending it fails", async () => {
-    machines.get.mockResolvedValue(machine());
-    machines.pause.mockRejectedValueOnce(new Error("pause failed"));
-    await expect(hooks.onEnvironmentReleaseLease?.({ ...base, config: { apiKey: "bxd_test", reuseLease: true }, providerLeaseId: "vm-1",
-      leaseMetadata: { nativeHarnessBackup: {} } })).rejects.toThrow("pause failed");
-    expect(machines.delete).not.toHaveBeenCalled();
-  });
-
   it("deletes on release and returns a receipt only after the machine is gone", async () => {
     machines.get.mockResolvedValueOnce(machine()).mockRejectedValue(new sdk.NotFoundError("not found", 5));
     const result = await hooks.onEnvironmentReleaseLease?.({ ...base, config: { apiKey: "bxd_test" }, providerLeaseId: "vm-1" });

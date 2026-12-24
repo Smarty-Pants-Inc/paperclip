@@ -17,15 +17,19 @@ const ROUNDS = 5;
 
 type Sandbox = Pick<EnvironmentLease, "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "status" | "metadata">;
 
-/** The current saves of every conversation that ran in this sandbox, under whichever lease, that nobody has opened yet. */
+/**
+ * The current saves of every conversation that ran in this sandbox, under whichever lease, that nobody has opened yet. First the
+ * few leases of the sandbox, once, then the saves: the other way round each save of the company is held against each lease.
+ */
+export const unopenedSavesOfSandboxQuery = (lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">) => sql`
+    with held as materialized (select heartbeat_run_id, metadata->'nativeHarnessBackup'->>'sessionScopeSha256' as scope from ${environmentLeases}
+      where company_id = ${lease.companyId} and provider_lease_id = ${lease.providerLeaseId} and provider is not distinct from ${lease.provider})
+    select id as "backupId", scope_digest as "scopeDigest", manifest_sha256 as "manifestSha256" from ${nativeHarnessBackups}
+    where company_id = ${lease.companyId} and status = 'current' and reference ? 'storeCheck' and not reference ? 'fullRead'
+      and (run_id in (select heartbeat_run_id from held) or scope_digest in (select scope from held))`;
+
 export async function unopenedSavesOfSandbox(db: Db, lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">) {
-  if (!lease.providerLeaseId) return [];
-  return db.select({ backupId: nativeHarnessBackups.id, scopeDigest: nativeHarnessBackups.scopeDigest, manifestSha256: nativeHarnessBackups.manifestSha256 })
-    .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.status, "current"),
-      sql`${nativeHarnessBackups.reference} ? 'storeCheck' and not ${nativeHarnessBackups.reference} ? 'fullRead'`,
-      sql`exists (select 1 from ${environmentLeases} held where held.company_id = ${lease.companyId} and held.provider_lease_id = ${lease.providerLeaseId}
-        and held.provider is not distinct from ${lease.provider} and (held.heartbeat_run_id = ${nativeHarnessBackups.runId}
-          or held.metadata->'nativeHarnessBackup'->>'sessionScopeSha256' = ${nativeHarnessBackups.scopeDigest}))`));
+  return lease.providerLeaseId ? db.execute<{ backupId: string; scopeDigest: string; manifestSha256: string }>(unopenedSavesOfSandboxQuery(lease)) : [];
 }
 
 /** Whether the lease is still the one that the caller decided about, and nobody else has begun to use its sandbox. */

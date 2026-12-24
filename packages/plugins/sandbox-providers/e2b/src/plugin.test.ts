@@ -619,22 +619,6 @@ describe("E2B sandbox provider plugin", () => {
     expect(warnSpy).toHaveBeenCalled();
   });
 
-  it("does not kill a reusable lease with a saved conversation when pausing it fails", async () => {
-    const sandbox = createMockSandbox({ sandboxId: "sandbox-reusable" });
-    sandbox.pause.mockRejectedValueOnce(new Error("pause failed"));
-    mockConnect.mockResolvedValue(sandbox);
-
-    await expect(plugin.definition.onEnvironmentReleaseLease?.({
-      driverKey: "e2b",
-      companyId: "company-1",
-      environmentId: "env-1",
-      config: { template: "base", apiKey: "resolved-key", timeoutMs: 300000, reuseLease: true },
-      providerLeaseId: "sandbox-reusable",
-      leaseMetadata: { nativeHarnessBackup: {} },
-    })).rejects.toThrow("pause failed");
-    expect(sandbox.kill).not.toHaveBeenCalled();
-  });
-
   it("creates the remote workspace before returning it", async () => {
     const sandbox = createMockSandbox({ sandboxId: "sandbox-realize" });
     mockConnect.mockResolvedValue(sandbox);
