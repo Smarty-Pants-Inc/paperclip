@@ -13,6 +13,7 @@ import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_
 import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
+import { runNeverBeganAfterItsWait } from "./native-runtime/refused-waiter-end-receipt.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
@@ -150,7 +151,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
+    ...(input.retiredAttachmentOnly || stoppedBeforeRunner || await runNeverBeganAfterItsWait(tx, run)
+      ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
       and ${workspaceOperations.status} = 'succeeded')`] : []),
     // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
     // Only an explicit false says so. Without it the comparison is null, and the record would drop out of the search.
