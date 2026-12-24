@@ -27,10 +27,11 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * Fork: after a provider refused a task's turn, the task goes on by itself on another model, in the same conversation. The
  * company's list (general setting `modelAfterRefusal`) names the model that follows a refusing one; an empty list changes nothing.
  *
- * Which model ran decides when: a Claude model's first refusal, because it repeats; an OpenAI model's second flag in a row,
- * because the first is often a false alarm that the same model passes on the next try. That holds for a turn that had done some
- * work. A text that is flagged before any work is not asked again on the same model: it goes to the next one at the first flag,
- * and without a next one the task is held. Any other model has no rule here.
+ * A model that the list has an entry for, to a provider that may still have the text, gets a refused text no second time: it goes on
+ * there at the first refusal, or the task is held. Without such an entry the model that ran decides. A Claude model's refusal holds the
+ * task, because it repeats. An OpenAI model's first flag is often a false alarm that the same model passes on the next try: after
+ * some work it gets one more turn, and the second flag in a row holds the task. A text that is flagged before any work is not asked
+ * again. Any other model has no rule here.
  *
  * The second model is written where a person sees and changes it: the task's own model choice. It holds for the rest of the
  * conversation: a new one, or another model in the agent's settings, ends it (modelAfterRefusalForRun). A choice that a person
@@ -331,8 +332,9 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   const before = await readRefusedRunsBefore(db, run);
   const result: RefusedTurn = { flagged: (family === "openai" || isOpenAiFlagRefusal(failure)) && !refusal.beforeWork, before: before.map(row => row.run.id), next: null, stop: null, review: false };
   const firstFlag = family === "openai" && before.length === 0 && !refusal.beforeWork;
-  // After a first flag in a turn that had done some work nothing is held: it goes on once on the same model.
-  const held = (stop: string) => firstFlag ? result : { ...result, stop: `${stop} ${STEP}` };
+  // After a first flag in a turn that had done some work nothing is held as long as the list names nobody: it goes on once on the same model.
+  let onceMore = firstFlag;
+  const held = (stop: string) => onceMore ? result : { ...result, stop: `${stop} ${STEP}` };
   const companyList = (await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[issue.companyId], entries = modelsOf(companyList);
   if (issue.assigneeAgentId !== run.agentId) return result;
   const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
@@ -356,16 +358,16 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   // Anthropic: this one needs another prompt, and another model does not help.
   // Nor does another turn on the same model: it is held also at a first flag.
   if (refusal.category === "reasoning_extraction") return { ...result, stop: `${refused} This refusal asks for other words, not another model. ${STEP}` };
-  if (firstFlag) return result;
-
-  const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
-  if (writer === "person") return held(`${refused} A person chose the task's model, so it was not changed.`);
   const known = [refusing, ...earlier.map(row => row.model)];
   const after = await nextModel(db, run.companyId, list, refusing, [...known, ...await refusedOnTask(db, issue)]);
   if ("passed" in after) {
     if (after.passed.length) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, passed: after.passed }, "The listed models after a refusal belong to a provider that refused");
     return held(`${refused} The company's list names no model ${after.passed.length ? "of another provider " : ""}after it${review ? " for a review" : ""}${after.passed.length ? " that has not refused this task" : ""}.`);
   }
+  // From here on the list names who comes next: the same model is not asked a second time, whatever stands in the way.
+  onceMore = false;
+  const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
+  if (writer === "person") return held(`${refused} A person chose the task's model, so it was not changed.`);
   const { entry, model: next } = after;
   // One change for one task, also when a turn has worked since, or the choice was ended before the second model could run.
   if (await changedOnce(db, issue, known)) return held(`${refused} The task had already gone on on another model once.`);

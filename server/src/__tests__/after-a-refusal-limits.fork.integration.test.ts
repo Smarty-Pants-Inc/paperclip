@@ -1,6 +1,7 @@
 // Fork integration test (real PostgreSQL, the real queue, heartbeat, monitor tick, executor and finalizer; a scripted provider that
 // refuses as the Pi driver reports it): what the server does not do of its own accord after a refusal. It changes a task's model once,
-// gives the text to no provider that has refused it there, starts no refused text by a due check, and leaves marked work on its model.
+// gives the text to no provider that has refused it there, starts no refused text by a due check, leaves marked work on its model, and
+// asks no OpenAI model a second time where the company's list names another provider's after it.
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { activityLog, agents, issueComments, issues } from "@paperclipai/db";
@@ -128,6 +129,33 @@ describe.skipIf(!support.supported)("what the server does not do of its own acco
       await t.heartbeat.drainActiveRunExecutions();
       expect(models(t)).toHaveLength(3);
     }, 120_000);
+  });
+
+  describe("an OpenAI flag in the middle of work", () => {
+    const flagged = async (entries: readonly { from: string; to: string }[], before?: (t: Seeded) => Promise<unknown>) => {
+      const t = await begin(SOL, [SOL], entries);
+      await before?.(t);
+      t.gate.speaksFirst = "I looked at the files.";
+      await t.run();
+      return t;
+    };
+    it("goes on with the other provider at once where the list has an entry for the model", async () => {
+      const t = await flagged([{ from: SOL, to: OPUS }]);
+      expect(models(t)).toEqual([SOL, SOL, OPUS]);
+      const notices = (await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system")))).map(comment => comment.body);
+      expect(notices).toContain("OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along.");
+    }, 120_000);
+
+    it.each([["the entry's model cannot be used", [{ from: SOL, to: "elsewhere/claude-opus-5-5" }], undefined, /but it was not used/],
+      ["a person chose the task's model", [{ from: SOL, to: OPUS }], async (t: Seeded) => t.db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: SOL } } }).where(eq(issues.id, t.issueId)), /A person chose the task's model/],
+    ] as const)("is held at once, with no second turn on the same model, where the list has an entry and %s", async (_name, entries, before, reason) => {
+      await expectHeld(await flagged(entries, before), [SOL, SOL], reason);
+    }, 120_000);
+
+    it.each([["an empty list", []], ["a list without an entry for the model", [{ from: OPUS, to: SOL }]], ["an entry that stays with the same provider", [{ from: SOL, to: "gateway/gpt-6.3-astra" }]]] as const)(
+      "gets one more turn on the same model and never a third, with %s", async (_name, entries) => {
+        await expectHeld(await flagged(entries), [SOL, SOL, SOL], /refused the task's text/);
+      }, 120_000);
   });
 
   describe("work that is marked to stay on its model", () => {
