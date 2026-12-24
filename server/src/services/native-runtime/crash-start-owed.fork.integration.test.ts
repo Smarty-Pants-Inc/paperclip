@@ -90,8 +90,8 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
   }
   const sum = (times: number[]) => times.reduce((all, one) => all + one, 0);
   type Task = Awaited<ReturnType<typeof task>>;
-  async function answeredAnew(t: Task) {
-    expect((await t.runs()).length).toBeLessThanOrEqual(4);
+  async function answeredAnew(t: Task, runs = 4) {
+    expect((await t.runs()).length).toBeLessThanOrEqual(runs);
     expect(sum((await t.heard()).violet)).toBe(1);
     expect(await t.waiting()).toEqual([]);
     const last = (await t.runs()).at(-1)!;
@@ -107,8 +107,9 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.recover(fault);
     await writeFile(t.mode, "ok");
     await t.passes();
-    expect((await t.opens()).filter(open => open === t.resume), "one start of the server's own").toHaveLength(2);
-    await answeredAnew(t);
+    // The conversation is as it was, so the message's own start opens it once more. The provider is still broken then.
+    expect((await t.opens()).filter(open => open === t.resume), "one start of the server's own, and one of the message's").toHaveLength(3);
+    await answeredAnew(t, 5);
   }, 300_000);
 
   realProcessIt("the message whose own run crashed first is answered in a new conversation when the server's start falls too", async () => {
@@ -116,7 +117,7 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.recover("exit");
     await writeFile(t.mode, "ok");
     await t.passes();
-    await answeredAnew(t);
+    await answeredAnew(t, 5);
     const notices = await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system")));
     expect(JSON.stringify(notices), "nobody asked for a new one").toContain("the saved conversation could not be continued");
     // Nothing is left for a person to decide.
@@ -126,12 +127,13 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
   realProcessIt("another hold of the start that fell, with a cause of its own, stays when the message is answered", async () => {
     const t = await task("exit", "opening");
     await t.recover("exit");
+    // The message went on in the saved conversation once by itself, and that start has fallen by now as well. The server's own start is the one before.
     const start = (await t.runs())[2]!, active = async () => (await t.holds()).filter(hold => hold.status === "active");
-    const [fall] = await active();
-    expect(fall).toMatchObject({ cause: "native_provider_process_crashed", ownerType: "board", evidence: { runId: start.id } });
+    const fall = (await t.holds()).find(hold => hold.evidence.runId === start.id && hold.cause === "native_provider_process_crashed");
+    expect(fall, "the hold of the fall itself").toBeDefined();
     await writeFile(t.mode, "ok");
     await t.passes(false);
-    await answeredAnew(t);
+    await answeredAnew(t, 5);
     // The fall's own hold is over, and the server has found since that files of that run are not saved: that is for a person still.
     await t.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.id, fall!.id));
     await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog", cause: "native_workspace_finalization_owner_unverified",
@@ -428,8 +430,9 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.drain();
     await writeFile(t.mode, "ok");
     await t.passes();
-    expect((await t.opens()).filter(open => open === t.resume), "one start of the server's own").toHaveLength(2);
-    await answeredAnew(t);
+    // The conversation is as it was, so the message's own start opens it once more. The provider is still broken then.
+    expect((await t.opens()).filter(open => open === t.resume), "one start of the server's own, and one of the message's").toHaveLength(3);
+    await answeredAnew(t, 5);
   }, 180_000);
 
   realProcessIt("several messages of one person come once, in their order", async () => {
@@ -723,4 +726,57 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.passes();
     await answered(t, 1);
   }, 180_000);
+
+  /** Runs that ended well after the first turn, and in which conversation. */
+  const answersIn = async (t: Task) => (await t.runs()).slice(1).filter(run => run.status === "succeeded").map(run => run.nativeSessionId === t.first.nativeSessionId ? "saved" : "new");
+
+  realProcessIt.each(["waited", "was carried"])("the server's start falls while the conversation opens: the message that %s goes on in the saved conversation", async how => {
+    const t = await task("exit", how === "waited" ? "workspace" : "opening");
+    if (how === "waited") await t.write(VIOLET);
+    // The provider works again from the start after the server's own. The message starts by itself, as soon as that one has fallen.
+    t.edits.beforeResume = async execution => { if ((await t.runs()).findIndex(run => run.id === execution.binding.runId) > 2) await writeFile(t.mode, "ok"); };
+    await t.recover("exit");
+    await t.passes();
+    await answered(t, 1);
+    expect(await answersIn(t)).toEqual(["saved"]);
+    expect((await t.opens()).filter(open => open === t.resume)).toHaveLength(3);
+    expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
+  }, 240_000);
+
+  realProcessIt.each(["waited", "was carried"])("the start that the message gets falls as well: the message that %s is answered in a new conversation, and the saved one is not tried a fourth time", async how => {
+    const t = await task("exit", how === "waited" ? "workspace" : "opening");
+    if (how === "waited") await t.write(VIOLET);
+    await t.recover("exit");
+    // Only a saved conversation is refused in this mode: a new one opens.
+    await t.passes(true, 5);
+    await writeFile(t.mode, "ok");
+    await t.passes();
+    await answered(t, 1);
+    expect(await answersIn(t)).toEqual(["new"]);
+    expect((await t.opens()).filter(open => open === t.resume)).toHaveLength(3);
+  }, 240_000);
+
+  realProcessIt("the server's start falls after its turn went out: a new conversation answers", async () => {
+    const t = await task();
+    await t.write(VIOLET);
+    await t.recover("exit-turn").catch(error => { if (!/did not durably suspend/.test(String(error))) throw error; });
+    await writeFile(t.mode, "ok");
+    const start = (await t.runs())[2]!;
+    await t.heartbeat.recoverNativeRunsAfterRestart(new Date(Date.now() + 600_000), [start.id]);
+    await t.drain();
+    completeTerminatedLocalNativeSessionCleanup({ companyId: t.companyId, runId: start.id, runnerInstanceId: start.runnerInstanceId! });
+    await t.passes(true, 5);
+    await answered(t, 1);
+    expect(await answersIn(t)).toEqual(["new"]);
+  }, 240_000);
+
+  realProcessIt("another person's message that waited does not take up the conversation the fallen start acted in", async () => {
+    const t = await task();
+    await t.write(VIOLET, await t.person());
+    await t.recover("exit");
+    await writeFile(t.mode, "ok");
+    await t.passes();
+    await answered(t, 1);
+    expect(await answersIn(t)).toEqual(["new"]);
+  }, 240_000);
 });
