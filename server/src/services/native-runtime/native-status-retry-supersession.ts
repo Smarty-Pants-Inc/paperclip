@@ -9,6 +9,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE } from "./native-environment-blocker.js
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+import { NATIVE_HISTORY_CUT_CODE } from "./native-history-cut.fork.js";
 import { NATIVE_RUN_FAILED_RETRY_CAUSE, type NativeStatusDecision } from "./status-arbiter.js";
 
 function inputFreeRetry(issueId: string, excludedIds: string[]) {
@@ -157,7 +158,7 @@ export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentW
 }
 
 const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_ENVIRONMENT_BLOCKER_CODE,
-  NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_TOOL_CALL_LIMIT_CODE];
+  NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_HISTORY_CUT_CODE];
 
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
   const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
