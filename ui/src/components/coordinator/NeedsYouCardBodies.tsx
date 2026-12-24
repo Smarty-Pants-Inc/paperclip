@@ -104,10 +104,13 @@ export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, l
     : blocked ? `Blocks ${taskLine(blocked)}${blockedCount > 1 ? ` and ${blockedCount - 1} more` : ""}`
       : blockedCount > 0 ? `Blocks ${blockedCount} ${blockedCount === 1 ? "task" : "tasks"}`
         : null;
+  // Fork: a task that waits for a person names what that person has to do. The server's key tells it from a stalled chain, whose line is a general one.
+  const ask = !stalledReview && !blocking && item.dedupKey?.startsWith("blocked-owner:") ? item.whyNow : null;
   const panel = <NeedsYouPanel>
     {/* Without a separate blocker the task is the footer's, so the row only says its state (IA4). */}
     {blocking ? <NeedsYouPanelRow icon={<FileText />} title={taskLine(blocking)} meta={meta}
       href={href ?? undefined} onOpen={href && onOpen ? () => onOpen(href) : undefined} /> : <NeedsYouPanelRow icon={<FileText />} title={meta ?? "Blocked"} />}
+    {ask ? <NeedsYouPanelNote>{ask}</NeedsYouPanelNote> : null}
     {note ? <NeedsYouPanelNote>{note}</NeedsYouPanelNote> : null}
   </NeedsYouPanel>;
   if (stalledReview) {
