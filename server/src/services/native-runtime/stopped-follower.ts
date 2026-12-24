@@ -1,6 +1,6 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest, nativeExecutionHasStopped } from "../acknowledged-native-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
@@ -67,6 +67,13 @@ async function providerWorkOrResult(db: Pick<Db, "select">, run: { id: string; c
   return Boolean(result);
 }
 
+/** Written by the executor whose provider start a person's Stop ended; read by `personStartupStopDidNoProviderWork`. */
+export async function recordStartEndedByStop(db: Pick<Db, "update">, binding: { companyId: string; runId: string }): Promise<void> {
+  // A key of its own: the run's settlement writes `startupCancellation` anew.
+  await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"providerStartEndedByStop":true}'::jsonb` })
+    .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId)));
+}
+
 export type StoppedFollower = { issueId: string; inheritedFromRunId: string };
 
 /**
@@ -111,7 +118,8 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * checkpoint names it without a turn, and no Runner work command of it is known: its journal holds none, or it
  * has no journal and no executor ever claimed it. A remote Runner's controller writes each command to the journal
  * before it sends it; a local Runner keeps no journal, and the executor starts or attaches a Runner only after its
- * claim. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
+ * claim. Or the executor itself recorded that this Stop ended the provider's start before there was a session (`providerStartEndedByStop`):
+ * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
 export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">, input: {
   companyId: string; runId: string; userId: string; commentId: string;
@@ -130,13 +138,24 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
         eq(issueComments.id, input.commentId), isNull(issueComments.deletedAt))).limit(1);
     if (comment?.authorType !== "user" || comment.authorUserId !== input.userId) return false;
     if (!checkpointWithoutTurn(object(run.runnerProfileJson), run.id) || await providerWorkOrResult(db, run)) return false;
+    if (result.providerStartEndedByStop === true) return true;
     // The loader refuses an incomplete journal.
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
     if (journal) return journal.workCommandIds.length === 0;
     const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, bootId: nativeRunFinalizations.controllerBootId })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
-    return coordinator?.attempt === 0 && coordinator.bootId == null;
+    if (coordinator?.attempt === 0 && coordinator.bootId == null) return true;
+    // Fork: the start was claimed, and the Stop came before any Runner of it was heard from. One that was asked for may still come up, so its
+    // sandbox has to be on record as stopped. The next start looks into it before it opens anything there. It also waits for the server that ran
+    // this one to let go of it, so a run that is still held is no reason against it here, just as it is none above when there is a journal.
+    const [start] = await db.select({ agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+    if (!start?.sessionId) return false;
+    const { startStoppedBeforeRunner } = await import("./stopped-start-proof.fork.js");
+    const stopped = await startStoppedBeforeRunner(db as Db, { companyId: run.companyId, agentId: start.agentId, issueId: run.nativeIssueId,
+      normalizedSessionId: start.sessionId, runId: run.id }, true);
+    return stopped !== null && await nativeExecutionHasStopped(db as Db, stopped);
   } catch {
     return false;
   }
