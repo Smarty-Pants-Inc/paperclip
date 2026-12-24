@@ -27,8 +27,8 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   // The start that finds the saved conversation gone from the store is not claimed either. Kept on that conversation, every later start of
-  // the server would end the same way, one after the other without end.
-  boxIt("a saved conversation that is gone for good doesn't hold the task: it goes on in a new one", async () => {
+  // the server would end the same way, one after the other without end. So it is with a save that is there and can't be opened, whatever is wrong with it.
+  boxIt.each(["is gone for good", "is not the one that was saved", "has a key that can't be opened"] as const)("a saved conversation that %s doesn't hold the task: it goes on in a new one", async how => {
     const t = await refusingSandboxTask(fixture, { agentFiles: true });
     try {
       for (const words of ["Check March.", "Check April too."]) { await t.say(words); await t.drain(); }
@@ -42,7 +42,12 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       }, { timeout: 60_000 }).toBe(true);
       const saves = (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(row => row.status === "current");
       expect(saves.map(row => row.runId)).toEqual([second.id]);
-      for (const { reference } of saves) await getStorageService().deleteObject(t.companyId, String(reference.objectKey));
+      for (const { id, reference } of saves) {
+        if (how === "is gone for good") await getStorageService().deleteObject(t.companyId, String(reference.objectKey));
+        // The bytes, or the record of their key, are those of nothing.
+        else await t.db.update(nativeHarnessBackups).set({ reference: { ...reference, ...how === "is not the one that was saved" ? { sha256: "0".repeat(64) }
+          : { material: { ...reference.material as Record<string, unknown>, tag: Buffer.alloc(16).toString("base64") } } } }).where(eq(nativeHarnessBackups.id, id));
+      }
       const forgetOwnCopy = async () => {
         for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups", "current"), { recursive: true, force: true });
       };

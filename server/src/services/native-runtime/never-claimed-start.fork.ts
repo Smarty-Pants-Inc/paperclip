@@ -26,12 +26,6 @@ export async function startNeverClaimed(db: Pick<Db, "select">, input: { company
   return Boolean(row);
 }
 
-/** Fork: this start found that nobody can read the saved conversation again: the store has no such file, or not the one that was saved.
- * A store that gives no answer, or refuses for now, says nothing of the kind. */
-export function savedConversationGone(error: string | null): boolean {
-  return /(?:^|: )(?:Object not found|native_harness_storage_(?:hash_mismatch|size_mismatch|plaintext_mismatch|reference_invalid|binding_mismatch))$/.test(error ?? "");
-}
-
 /** Fork: the server gave this start's folder up, because something else may have written into it. The next start gets a new folder with the
  * last saved files. */
 export async function startLostItsFolder(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<boolean> {
