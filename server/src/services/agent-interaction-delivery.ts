@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { interactionPermissionRefuses } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -220,6 +221,11 @@ function requiresWakeOriginCheck(wake: Wake): boolean {
   return commentIds(payload).length === 0 && commentIds(context).length === 0;
 }
 
+/** Fork: whether a receipt asks for more than its comments: a start of its own, as an assignment is. */
+function carriesAssignment(wake: Wake): boolean {
+  return requiresWakeOriginCheck(wake) && record(record(wake.payload)[ORIGIN_KEY]).operation !== "comment";
+}
+
 async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], issueId: string | null, hasComments: boolean, lock: boolean) {
   const reason = string(record(run.contextSnapshot).wakeReason);
   const runHasIndependentOrigin = Boolean(run.retryOfRunId || reason &&
@@ -227,18 +233,24 @@ async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], iss
   const candidates: Array<Wake | undefined> = wakes.length
     ? wakes.filter(requiresWakeOriginCheck) : hasComments && !runHasIndependentOrigin ? [] : [undefined];
   let denial: unknown;
+  // Fork: the receipts among them that ask for a start of their own, by what the receiver's settings say now.
+  let startRefused = false, allowedStart: Wake | undefined;
   for (const wake of candidates) {
     const current = record(record(wake ? wake.payload : run.resultJson)[DENIALS_KEY]).assignment
       ?? await assignmentDenial(db, run, wake, issueId, lock);
-    if (!current) continue;
+    if (!current) {
+      if (wake && carriesAssignment(wake)) allowedStart ??= wake;
+      continue;
+    }
     denial ??= current;
+    if (!wake || carriesAssignment(wake)) startRefused = true;
     if (wake) await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(),
       error: INTERACTION_DELIVERY_DENIED, updatedAt: new Date(),
       payload: sql`jsonb_set(coalesce(${agentWakeupRequests.payload}, '{}'::jsonb), '{interactionPermissionDenials}',
         coalesce(${agentWakeupRequests.payload}->'interactionPermissionDenials', '{}'::jsonb) || ${JSON.stringify({ assignment: current })}::jsonb)`,
     }).where(eq(agentWakeupRequests.id, wake.id));
   }
-  return denial;
+  return { denial, startRefused, allowedStart };
 }
 
 async function unknownOriginDenial(db: Executor, companyId: string, targetAgentId: string,
@@ -248,7 +260,8 @@ async function unknownOriginDenial(db: Executor, companyId: string, targetAgentI
     : await db.select({ permissions: agents.permissions }).from(agents)
         .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)));
   const key = operation === "comment" ? "canReceiveCommentsFromAgents" : "canReceiveAssignmentsFromAgents";
-  return record(record(target?.permissions).interactions)[key] === false
+  // Fork: an unknown sender is on no list.
+  return interactionPermissionRefuses(record(record(target?.permissions).interactions)[key], null)
     ? { code: "agent_interaction_provenance_unavailable", operation, targetAgentId, issueId } : null;
 }
 
@@ -297,7 +310,8 @@ export async function filterQueuedInteractionComments(db: Executor, input: {
   if (input.wake && allowedIds.length !== input.commentIds.length) {
     const payload = { ...withQueuedCommentIdsInWakePayload(input.wake.payload, allowedIds), [DENIALS_KEY]: denials };
     await db.update(agentWakeupRequests).set({ payload, updatedAt: new Date(),
-      ...(allowedIds.length ? {} : { status: "skipped", error: INTERACTION_DELIVERY_DENIED, finishedAt: new Date() }),
+      // Fork: an assignment in the same receipt outlives its refused comments; its own check decides on it.
+      ...(allowedIds.length || carriesAssignment(input.wake) ? {} : { status: "skipped", error: INTERACTION_DELIVERY_DENIED, finishedAt: new Date() }),
     }).where(eq(agentWakeupRequests.id, input.wake.id));
   }
   return { allowedIds, denials };
@@ -363,7 +377,8 @@ async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wa
     });
   }
   if (run.retryOfRunId && (actorType === "system" || !actorType)) {
-    if (depth >= 16) return unknownOriginDenial(db, run.companyId, run.agentId, operation, issueId);
+    // Fork: as deep as the longest chain of retries: a busy workspace is tried again 30 times (recovery-run-ancestry.ts reads 32).
+    if (depth >= 32) return unknownOriginDenial(db, run.companyId, run.agentId, operation, issueId);
     const [source] = usePrepared
       ? await retrySourceRunStatement(db).execute({
           retryOfRunId: run.retryOfRunId, companyId: run.companyId, agentId: run.agentId,
@@ -485,11 +500,12 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
         for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
       }
     }
-    const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
+    const { denial: assignment, startRefused, allowedStart } = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
     if (assignment) denials.assignment = assignment;
     if (!Object.keys(denials).length) return { run: current, denied: false, denials };
     if (!denials.assignment && allowed.size === allIds.length) return { run: current, denied: false, denials };
-    const denied = Boolean(denials.assignment) || (allIds.length > 0 && allowed.size === 0);
+    // Fork: what is refused falls away; an allowed assignment that waits in the same run still starts it.
+    const denied = startRefused || (!allowedStart && (Boolean(denials.assignment) || (allIds.length > 0 && allowed.size === 0)));
     const primary = wakes.find(wake => wake.id === current.wakeupRequestId);
     if (!denied && primary && allIds.length) await tx.update(agentWakeupRequests).set({
       status: "queued", finishedAt: null, error: null,
@@ -499,6 +515,11 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     const contextSnapshot = allIds.length
       ? withQueuedCommentIdsInRunContext(current.contextSnapshot, [...allowed]) : record(current.contextSnapshot);
     if (allIds.length) delete contextSnapshot.executionContinuation;
+    // Fork: no comment is left to be woken for.
+    if (!denied && allIds.length && allowed.size === 0 && allowedStart) {
+      const reason = string(record(record(allowedStart.payload)._paperclipWakeContext).wakeReason) ?? allowedStart.reason;
+      if (reason) contextSnapshot.wakeReason = reason;
+    }
     const [updated] = await tx.update(heartbeatRuns).set({ contextSnapshot,
       resultJson: { ...record(current.resultJson), [DENIALS_KEY]: denials, ...(denied ? { interactionDeliveryDenied: true } : {}) }, updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, current.id)).returning();
@@ -581,7 +602,7 @@ export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Pr
   const allowed = issueId && inputIds.length
     ? await filterRunMessageInteractionDelivery(db, { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds })
     : new Set<string>();
-  const denial = await recheckAssignmentWakes(db, run, wakes, issueId, inputIds.length > 0, false);
+  const { denial } = await recheckAssignmentWakes(db, run, wakes, issueId, inputIds.length > 0, false);
   if (!denial && allowed.size === inputIds.length) return false;
   if (issueId && allowed.size) await db.transaction(tx => retainAllowedMessages(tx, run, issueId, [...allowed]));
   if (denial) await db.update(heartbeatRuns).set({

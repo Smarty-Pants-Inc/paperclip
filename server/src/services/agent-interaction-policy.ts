@@ -1,5 +1,5 @@
 import { agents, companyMemberships, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
-import { extractAgentMentionIds, isUuidLike, type AgentInteractionPermissionKey } from "@paperclipai/shared";
+import { AGENT_INTERACTION_INCOMING_PERMISSION_KEYS, extractAgentMentionIds, interactionPermissionRefuses, isUuidLike, type AgentInteractionPermissionKey } from "@paperclipai/shared";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { forbidden, notFound } from "../errors.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -33,6 +33,8 @@ export interface AgentInteractionDenial {
   targetAgentId: string | null;
   issueId: string | null;
 }
+
+const INCOMING_PERMISSIONS = new Set<AgentInteractionPermissionKey>(AGENT_INTERACTION_INCOMING_PERMISSION_KEYS);
 
 /** The switches for messages, mentions and work. Edit and configure switches are not among them. */
 const CONTACT_PERMISSIONS = new Set<AgentInteractionPermissionKey>([
@@ -96,8 +98,13 @@ export async function agentInteractionDenial(
     const permissions = byId.get(policyAgentId);
     const interactions = permissions && typeof permissions === "object"
       ? (permissions as Record<string, unknown>).interactions : null;
-    if (!interactions || typeof interactions !== "object" ||
-        (interactions as Record<string, unknown>)[permission] !== false) return null;
+    if (!interactions || typeof interactions !== "object") return null;
+    // Fork: an incoming setting can be a list of senders.
+    const value = (interactions as Record<string, unknown>)[permission];
+    const refused = INCOMING_PERMISSIONS.has(permission)
+      ? interactionPermissionRefuses(value, actorAgentId)
+      : value === false;
+    if (!refused) return null;
     return { code: "agent_interaction_denied", operation, permission, direction,
       policyAgentId, actorAgentId: actorAgentId!, targetAgentId, issueId };
   }
