@@ -1,7 +1,8 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
-import { and, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
+import { CHAT_PROVIDERS } from "@paperclipai/shared";
+import { and, desc, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
@@ -78,6 +79,36 @@ export async function authorizeCommittedChatResponse(
   const authority = committedChatResponseAuthorities.get(db);
   if (!authority) throw new CommittedChatResponseAuthorizationError();
   await authority(tx, input);
+}
+
+type InboundChatSenderAuthority = (input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
+
+const inboundChatSenderAuthorities = new WeakMap<Db, InboundChatSenderAuthority>();
+
+/** The live chat service answers whether the sender of an inbound chat message may still start work. */
+export function registerInboundChatSenderAuthority(db: Db, authority: InboundChatSenderAuthority): () => void {
+  inboundChatSenderAuthorities.set(db, authority);
+  return () => {
+    if (inboundChatSenderAuthorities.get(db) === authority) inboundChatSenderAuthorities.delete(db);
+  };
+}
+
+/** The messages of one run whose senders may no longer start work. An incoming message locks its sender's identity and
+ * then the task, so ask this before the task is locked; each message is asked on its own and holds nothing afterwards. */
+export async function refusedInboundChatMessages(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<Set<string>> {
+  const authority = inboundChatSenderAuthorities.get(db);
+  const refused = new Set<string>();
+  if (!authority) return refused;
+  for (const commentId of input.commentIds) {
+    if (!(await authority({ companyId: input.companyId, issueId: input.issueId, commentId }))) refused.add(commentId);
+  }
+  return refused;
+}
+
+/** A chat run on a task in review is not checked out. When none of its messages may start work, its setup refuses it, not the claim. */
+export function isReviewedChatRun(issueStatus: string | null | undefined, source: unknown): boolean {
+  return issueStatus === "in_review" &&
+    CHAT_PROVIDERS.some((provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`);
 }
 
 export interface FailedChatRunRetryAuthorizationInput {
@@ -378,22 +409,30 @@ export async function findIndependentInboundChatWake(db: Db, scope: {
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       sql`${agentWakeupRequests.runId} is distinct from ${scope.runId}::uuid`,
       sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ? 'githubSteering')`,
-    )).limit(1);
+    // Fork: lock the chosen receipt until its id is bound to the superseded run.
+    )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1).for("update", { of: agentWakeupRequests });
   return wake?.id ?? null;
 }
 
 type DeferredChatWakeOwner = (input: DeferredChatWakeScope) => Promise<DeferredChatWakeDecline | void>;
-const deferredChatWakeOwners = new WeakMap<Db, DeferredChatWakeOwner>();
+// Fork: use the inbound owner's existing authorization and provider transport
+// for a held review. A controller without that owner cannot choose a head.
+export type HeldReviewReader = (companyId: string, requestId: string) => Promise<string | null>;
+const deferredChatWakeOwners = new WeakMap<Db, { resume: DeferredChatWakeOwner; readHead?: HeldReviewReader }>();
+export function readDeferredReviewHead(db: Db, companyId: string, requestId: string) {
+  return deferredChatWakeOwners.get(db)?.readHead?.(companyId, requestId) ?? null;
+}
 
 /** The live inbound owner reauthorizes the original source. Cleanup owns no chat authority. */
-export function registerDeferredChatWakeOwner(db: Db, owner: DeferredChatWakeOwner) {
+export function registerDeferredChatWakeOwner(db: Db, resume: DeferredChatWakeOwner, readHead?: HeldReviewReader) {
+  const owner = { resume, readHead };
   deferredChatWakeOwners.set(db, owner);
   return () => { if (deferredChatWakeOwners.get(db) === owner) deferredChatWakeOwners.delete(db); };
 }
 export async function resumeDeferredChatWake(db: Db, input: DeferredChatWakeScope): Promise<DeferredChatWakeDecline | undefined> {
   const owner = deferredChatWakeOwners.get(db);
   if (!owner) return undefined;
-  return (await owner(input)) ?? undefined;
+  return (await owner.resume(input)) ?? undefined;
 }
 
 /** Internal authority: this object cannot be supplied through a JSON API. */

@@ -170,7 +170,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
                   eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
             : Promise.resolve(null),
           warmFiles && taskSessionForRun?.lastRunId
-            ? reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
+            ? reserveWarmNativeInstructionDirectory({ db, companyId: agent.companyId, agentId: agent.id,
                 previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
                 observabilityCompatibilityKey: input.observabilityCompatibilityKey,
                 canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
@@ -195,7 +195,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
             && readNonEmptyString(priorWorkingCopy.rootPath) !== null
             && readNonEmptyString(priorWorkingCopy.entryPath) !== null;
         if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopy.kind === "agent_files" && taskSession) {
-          releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({
+          releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({ db,
             observabilityCompatibilityKey: input.observabilityCompatibilityKey,
             priorExecution: parseNativeExecutionInput(priorFileInput), companyId: agent.companyId, agentId: agent.id,
             executionWorkspaceId: persistedExecutionWorkspace?.id ?? readRun().id, workspace: executionWorkspace,

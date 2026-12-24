@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { conversationDeliveryBlock, currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
 import { issueTreeControlService } from "../../../services/issue-tree-control.js";
@@ -53,7 +53,7 @@ import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMuta
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
-import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
+import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, readChatWaitingCommentIds, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -390,6 +390,17 @@ async function chatSteeringBoundary(_executor: IssueQueueDb, _issue: Pick<Automa
   return activeRun.createdAt.getTime();
 }
 
+// Same binding as steerableCopy's last check. Read just the attachment registry once for
+// the whole snapshot or head search, never one lookup per wake. Don't parse Markdown.
+async function fileCommentIds(executor: IssueQueueDb, issue: Pick<IssueRow, "companyId" | "id">, ids: string[]) {
+  if (!ids.length) return new Set<string>();
+  const files = await executor.select({ id: issueAttachments.issueCommentId }).from(issueAttachments).where(and(
+    eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueId, issue.id),
+    inArray(issueAttachments.issueCommentId, ids),
+  ));
+  return new Set(files.map(file => file.id));
+}
+
 /**
  * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
  * so a plain Send is not shown as joining it: one saved before the run was created or behind a multi-input opening.
@@ -416,10 +427,11 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   // The boundary is the run's creation (or Infinity behind a carried opening): a message saved before it is the pre-creation backlog, and the loop below marks it, as the head search holds it. It must
   // not return here: the boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
-  // Each message saved before the run was created waits for its own run; the ones saved after it are not held behind it.
+  const files = await fileCommentIds(executor, issue, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
+  // A file or a message from before this run waits for its own turn, without holding later texts.
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
     if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
-      && new Date(entry.comment.createdAt).getTime() < boundary) entry.automaticHold = "next_run";
+      && (files.has(entry.comment.id) || new Date(entry.comment.createdAt).getTime() < boundary)) entry.automaticHold = "next_run";
   }
 }
 
@@ -492,6 +504,9 @@ export async function findAutomaticSteeringHead(
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
   let chatBoundary: number | undefined;
+  const files = issue.conversationAgentId
+    ? await fileCommentIds(executor, issue, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))
+    : null;
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
@@ -543,7 +558,8 @@ export async function findAutomaticSteeringHead(
     if (wake.payload?.queuedCommentInterrupt) return null;
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
-      if (heldForOwnRun.has(comment.id)) continue;
+      // Skip only this message, after checking the wake's reset, pause and interrupt barriers.
+      if (files?.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;
@@ -758,6 +774,11 @@ export async function readBoardQueuedComments(input: {
     actorId: input.actor.actorId,
   });
   if (group) queue.revision = group.revision;
+  // Fork: a chat's queue names the messages behind its head too, so that a page opened now still shows them as waiting.
+  if (input.queueState === undefined && queueState) {
+    const waitingCommentIds = await readChatWaitingCommentIds(input.executor, input.issue, comments.map(({ id }) => id), claimedByFirstTurn);
+    if (waitingCommentIds) queue.waitingCommentIds = waitingCommentIds;
+  }
   if (queueState?.state === "deferred" && activeRun?.status === "running")
     await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue);
   if (wake && queuedInteractionId(wake.payload)) {

@@ -19,6 +19,14 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
+import {
+  createAccountLinkClaimSchema,
+  makeOwnAccountLinkSchema,
+  makePrimaryAgentLinkSchema,
+  primaryAgentLinkEmptyBodySchema,
+  primaryAgentLinkExchangeEnvelopeSchema,
+  reissuePrimaryAgentLinkSchema,
+} from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -71,6 +79,7 @@ import {
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
+  sendPrimaryAgentLinkMessageSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -139,6 +148,7 @@ import {
   createCompanySchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   companyArtifactsQuerySchema,
   companyArtifactsResponseSchema,
   // Decisions
@@ -1472,6 +1482,9 @@ const PUBLIC_OPERATIONS = new Set([
   // Outside clouds fetch a company's workload identity issuer anonymously (routes/workload-identity.ts).
   "GET /oidc/companies/{companyId}/.well-known/openid-configuration",
   "GET /oidc/companies/{companyId}/jwks.json",
+  // The other server of a primary agent link reads a company's link key set and calls the exchange with a signed statement.
+  "GET /oidc/companies/{companyId}/primary-agent-links/jwks.json",
+  "POST /api/primary-agent-link-exchange",
 ]);
 
 const BOARD_ONLY_PREFIXES = [
@@ -1635,7 +1648,13 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/principal-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/primary-agent-links/me",
+  "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/stop",
+  "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/restart",
+  "POST /api/companies/{companyId}/primary-agent-account-links",
+  "POST /api/companies/{companyId}/primary-agent-account-links/claims",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
@@ -1736,10 +1755,19 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
   "PUT /api/companies/{companyId}/primary-agents/{userId}",
+  "POST /api/companies/{companyId}/primary-agent-links",
+  "GET /api/companies/{companyId}/primary-agent-links",
+  "GET /api/companies/{companyId}/primary-agent-links/audit",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/reissue",
   "PUT /api/companies/{companyId}/primary-agent/me/listing",
 ]);
 
 const CREATED_OPERATIONS = new Set([
+  "POST /api/companies/{companyId}/primary-agent-links",
+  "POST /api/companies/{companyId}/primary-agent-account-links",
+  "POST /api/companies/{companyId}/primary-agent-account-links/claims",
   "POST /api/companies/{companyId}/agent-setup-progress",
   "POST /api/adapters/install",
   "POST /api/companies/{companyId}/agent-hires",
@@ -1856,6 +1884,7 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -2448,6 +2477,149 @@ registry.registerPath({
     body: jsonBody(updateCompanyBrandingSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+const linkChangeLimit = {
+  ...r.tooManyRequests,
+  description: "link_change_limit: 60 changes in the last hour, counted separately for personal stops and restarts and for admin changes and ends on each half, and for each switch per company. Changes that cut contact count but are never refused at the limit.",
+};
+// A switch or a half has a fixed number of recorded changes for good; past it only a change that cuts contact is saved.
+const linkChangesUsedUp = { ...r.conflict, description: "link_limit: this half or switch has reached its 4,096 recorded changes. This limit does not hold back a change that cuts contact." };
+const linkAuditTooLarge = { ...r.unprocessable, description: "link_audit_too_large: audit entry exceeds 8 KiB" };
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agents-cross-company",
+  tags: ["companies"],
+  summary: "Turn on or off messages between each person's primary agents in this company and in their other companies",
+  description: "On by default. Only a signed-in person who is an active owner of the company, or an instance admin, may change it. Agents, API keys and other members are refused with 403, and the general company update does not change it. Returns the company.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(updateCompanyPrimaryAgentsCrossCompanySchema),
+  },
+  responses: {
+    200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: linkChangesUsedUp,
+    422: { ...linkAuditTooLarge, description: "link_audit_too_large: enabling would write an audit entry over 8 KiB" },
+    429: linkChangeLimit,
+  },
+});
+
+const primaryAgentLinkParams = z.object({ companyId: z.string() });
+const primaryAgentLinkItemParams = z.object({ companyId: z.string(), linkId: z.string() });
+const primaryAgentLinkAdminNote = "Instance admins only (a session, an unscoped board key, or the local board); never an agent and never an assistant connection (403 instance_admin_required).";
+const primaryAgentLinkPersonNote = "The signed-in person only (a session, or the local board), for their own links; agents and API keys are refused (403 signed_in_person_required) and another person's link answers 404.";
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
+  summary: "Make a link between a person's primary agents in this company and another company",
+  description: `${primaryAgentLinkAdminNote} Makes this company's half of the link for the named local person and the other company (on this server or another, given as an https origin). Answers 201 for a new half. For a half that exists for this person and other company it answers 200 and changes nothing (created false, remade false), in any state; it remakes it (remade true) only after a recorded end (membership ended, primary agent replaced) with a checkedAt later than the end, and never clears a person's or an admin's stop. Refusals: 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, self_link, invalid_peer_server, peer_server_not_approved, no_public_origin, checked_at_in_future, link_field_too_long or link_audit_too_large, 429 link_change_limit on remake.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(makePrimaryAgentLinkSchema) },
+  responses: {
+    200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: { ...r.conflict, description: "peer_conflict, or link_limit (the company or the peer company at capacity, or a remake past the half's 4,096 recorded changes)" },
+    422: { ...r.unprocessable, description: "Cannot make this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
+    429: linkChangeLimit,
+  },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
+  summary: "List this company's primary agent link halves",
+  description: `${primaryAgentLinkAdminNote} Each half with its state (open, waiting_for_peer, stopped, paused, needs_reissue), its blocks, its stops, its stop generation and whether both generations are confirmed, and the exchange's own events as counts with their last time and generations (confirmations, refusals by the other half, refusals here, re-issues needed). The label given for the other company is left out. Filter by userId.`,
+  request: { params: primaryAgentLinkParams, query: z.object({ userId: z.string().optional() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links/audit", tags: ["primary-agent-links"],
+  summary: "This company's primary agent link audit",
+  description: `${primaryAgentLinkAdminNote} Newest first. Acts by people and admins on a half (made, remade, stopped, restarted, re-issued), switch changes and the recorded ends; the exchange's own events are counts on each half instead. Ids, results, reasons and generations only: never message text, a key or a signed statement.`,
+  request: { params: primaryAgentLinkParams, query: z.object({ linkId: z.string().optional(), limit: z.string().optional() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+for (const [action, summary] of [
+  // The titles name no server-wide operation: a search for one finds that operation, not a link's half.
+  ["admin-stop", "Stop one primary agent link half as an admin"],
+  ["admin-restart", "Clear an admin's stop of one primary agent link half"],
+] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/primary-agent-links/{linkId}/${action}`, tags: ["primary-agent-links"],
+    summary,
+    description: `${primaryAgentLinkAdminNote} Affects only an instance admin's stop; the person's own Stop and recorded ends stay. Advances the half's stop generation. A stop tells the other server once, only while contact is on here; a restart says hello when the half is usable.`,
+    request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
+    responses: {
+      200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+      ...(action === "admin-restart" ? { 409: linkChangesUsedUp, 422: linkAuditTooLarge, 429: linkChangeLimit } : {}),
+    },
+  });
+}
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links/{linkId}/reissue", tags: ["primary-agent-links"],
+  summary: "Re-issue a primary agent link half",
+  description: `${primaryAgentLinkAdminNote} Clears "needs re-issue", re-binds the half to this server's current address and says hello. A new address for the other server needs a checkedAt later than the half's (422 checked_at_required) and passes the same checks as a make; it keeps every stop and drops the old confirmation and all waiting work. 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, no_public_origin, invalid_peer_server, peer_server_not_approved, checked_at_in_future, checked_at_required, self_link, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large, 429 link_change_limit.`,
+  request: { params: primaryAgentLinkItemParams, body: jsonBody(reissuePrimaryAgentLinkSchema) },
+  responses: {
+    200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: { ...r.conflict, description: "peer_conflict (a new address), or link_limit (the half's 4,096 recorded changes are used up)" },
+    422: { ...r.unprocessable, description: "Cannot re-issue this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
+    429: linkChangeLimit,
+  },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links/me", tags: ["primary-agent-links"],
+  summary: "My primary agent links in this company",
+  description: `${primaryAgentLinkPersonNote} Each link with the label given for the other company, its state, which stop applies, and whether the person can stop or restart it.`,
+  request: { params: primaryAgentLinkParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+for (const [action, summary] of [
+  ["stop", "Stop one of my primary agent links"],
+  ["restart", "Restart one of my primary agent links that I stopped"],
+] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/primary-agent-links/me/{linkId}/${action}`, tags: ["primary-agent-links"],
+    summary,
+    description: `${primaryAgentLinkPersonNote} Affects only the person's own Stop; an admin's stop and recorded ends stay. Returns the person's links.`,
+    request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
+    responses: {
+      200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+      ...(action === "restart" ? { 409: linkChangesUsedUp, 429: linkChangeLimit } : {}),
+    },
+  });
+}
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-account-links", tags: ["primary-agent-links"],
+  summary: "Link my own accounts in two companies",
+  description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. With another server, claimToken is required: the person mints it signed in on that server, which checks it before it writes its half; a refused claim removes a half this call made. Answers 201 when a half was made, else 200. Never clears a stored stop. 403 not_link_person for another person's account on this server. 409 peer_conflict (with the existing link, or link null when the account is linked with somebody else) or link_limit, 422 self_link, invalid_peer_server, peer_server_not_approved, claim_required, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large. When the other server refuses, its 4xx status is passed on, with its code when this server knows it: 401 assertion_invalid, 403 or 404 claim_invalid, 404 no_link, 409 claim_replayed, claim_expired, peer_conflict, link_limit or paused, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin. Any other code of its becomes invalid_answer: its limit of changes arrives here as 429 invalid_answer, while 429 link_change_limit is this server's own. 502 unreachable or invalid_answer when it gives no usable answer, a 5xx included. A success does not say that the link is open: a stop that stands on either side stays. Treat a code not named here by its status. Read link.state, or links[].state on one server: open, waiting_for_peer, stopped, paused or needs_reissue.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(makeOwnAccountLinkSchema) },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: { ...r.unauthorized, description: "Not signed in, or assertion_invalid: the other server refused this server's signed statement" }, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person, or claim_invalid from the other server" }, 404: { ...r.notFound, description: "Company not found, or claim_invalid or no_link from the other server" }, 409: { ...r.conflict, description: "peer_conflict, link_limit (a company at capacity, here or on the other server, or a half's 4,096 recorded changes), or the other server's claim_replayed, claim_expired or paused" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: { ...linkChangeLimit, description: `${linkChangeLimit.description} With the code invalid_answer: a limit of the other server.` }, 502: { description: "The other server gave no usable answer: unreachable or invalid_answer" } },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-account-links/claims", tags: ["primary-agent-links"],
+  summary: "Mint a claim for linking my account here from another server",
+  description: `${primaryAgentLinkPersonNote} A single-use token for the named account and company on the other server, valid for at most 10 minutes and shown only in this answer; this server stores its hash. After a lost answer or an end the person makes a new claim and links again. Rely only on the newest claim for the same two companies: an older or unused one may be removed at any time. 409 peer_conflict when the person already has a link there, or a used claim, for another account than the one named; link_limit at 64 claims of one person in a company. 422 self_link, invalid_peer_server, peer_server_not_approved, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or link_field_too_long.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(createAccountLinkClaimSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { ...r.conflict, description: "peer_conflict (another account over there is linked, or named in a used claim) or link_limit (64 claims)" }, 422: { ...r.unprocessable, description: "Cannot make a claim: one of the codes above" } },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
+  summary: "A call from the other server of a primary agent link",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim, and the state can be stopped or paused; for message, whether it is new here. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 paused while links or the company's setting are off here, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello also 409 stopped or paused by this half's own state. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit. For message also 409 stopped or paused by this half's own state, stale_generation, message_id_conflict or link_limit, 429 link_rate_limited.",
+  request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
+  responses: {
+    200: r.ok(), 400: { ...r.badRequest, description: "envelope_invalid: the body could not be read" }, 401: r.unauthorized,
+    403: { ...r.forbidden, description: "claim_invalid" }, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable,
+    429: { ...r.tooManyRequests, description: "statement_limit (no free or reusable statement slot on this half), link_change_limit (a person's code would open an ended half again that has had 60 changes in the last hour) or link_rate_limited (its messages of the last hour)" },
+    503: { ...r.serverError, description: "server_error: the sender's link key set cannot be read now; the same call may be tried again" },
+  },
 });
 
 registry.registerPath({
@@ -4153,7 +4325,7 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
-  description: "The agent's detail. For a caller who may read its configuration, nameFixed is true when the agent is live and an active member of the company holds it as their primary agent, listed in GET /api/companies/{companyId}/primary-agents or not: PATCH refuses to rename it for anyone but an instance admin.",
+  description: "The agent's detail. For a caller who may read its configuration, nameFixed is true when the agent is live and an active member of the company holds it as their primary agent, listed in GET /api/companies/{companyId}/primary-agents or not: PATCH refuses to rename it, also for a signed-in instance admin. For the implicit local board (local trusted mode) its own choice does not count, so nameFixed is true only when another active member holds the agent.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -6645,6 +6817,25 @@ registry.registerPath({
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
 });
 
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links", tags: ["agents"],
+  summary: "List your links to your person's primary agents in other companies",
+  description: "Requires the calling primary agent's live, task-bound run, with standard credentials issued for the run's one responsible person, whose current primary agent the caller is. Returns that person's links in this company: the link id, the label the instance admin gave the other company, the state and the person's thread here. Workers and other people's primary agents are refused 403.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/messages", tags: ["agents"],
+  summary: "Send a message to your person's primary agent in another company",
+  description: "Text only, at most 20,000 characters. Others in the company may read what you send from an open task or from the chat; send something private from this link's thread. The same live-run, person and credential checks as the list (403 not_a_primary_agent, responsible_person_mismatch, run_not_task_bound or scoped_credential), plus: the link belongs to that person (403 not_link_person); the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped, link_paused or needs_reissue; 409 waits_for_person after ten answers without a word from the person, 409 link_limit at 100,000 messages of one half, 429 link_rate_limited at 120 in an hour, 413 message_too_long, 422 message_holds_secret when the text holds a whole value registered as secret for the run, or one of many kinds of keys by its shape (nothing is saved, nothing leaves; the answer names the place); keys of other shapes, and a password told in words or as `password: …`, are not found. A repeated call tries a waiting message again at most 50 times in all; after that it only says where the message stands.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkMessageSchema),
+  },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: { ...r.payloadTooLarge, description: "message_too_long" }, 422: { ...r.unprocessable, description: "message_holds_secret" }, 429: r.tooManyRequests },
+});
+
 const agentCommentaryAcknowledgementSchema = z.object({
   id: z.string().uuid(),
   kind: z.enum(["complaint", "suggestion"]),
@@ -7024,7 +7215,19 @@ registry.registerPath({
   tags: ["dashboard"],
   summary: "Get dashboard data",
   request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  // Fork: `runs` is what is being worked on now; the other fields are not described here.
+  responses: {
+    200: r.ok(z.object({
+      runs: z.object({
+        running: z.number().int(),
+        runningOnTasks: z.number().int(),
+        agentsRunning: z.number().int(),
+        waiting: z.number().int(),
+        limit: z.number().int().nullable(),
+      }),
+    }).passthrough()),
+    401: r.unauthorized,
+  },
 });
 
 registry.registerPath({
@@ -7788,7 +7991,7 @@ registerCurrentRoute({
   method: "put",
   path: "/api/companies/{companyId}/workspace-preferences/me",
   tags: ["workspace-preferences"],
-  summary: "Update your personal workspace or time zone; active company membership provides audit context",
+  summary: "Update your personal workspace, time zone or Show reasoning for one of the company's agents; active company membership provides audit context",
   body: updateWorkspacePreferenceSchema,
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -7908,7 +8111,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/primary-agents",
   tags: ["agents"],
   summary: "List other people's primary agents",
-  description: "For the sidebar's read-only list, and for a primary agent that addresses another person's primary agent. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. When the instance operator has set experimental.principalAgentIds, only listed agents are returned. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key is refused. An agent may read it only when it is the current primary agent of an active member of the company, with a standard credential; every other agent is refused with 403, whoever it acts for. An agent is never given conversationIssueId (always null): it addresses a person's primary agent by the person, with POST /api/companies/{companyId}/primary-agents/{userId}/messages.",
+  description: "For the sidebar's read-only list, and for a primary agent that addresses another person's primary agent. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. When the instance operator has set experimental.principalAgentIds, only listed agents are returned. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key is refused. An agent may read it only when it is the current primary agent of an active member of the company, with a standard credential; every other agent is refused with 403, whoever it acts for. A primary agent reads that chat with GET /api/issues/{conversationIssueId}/comments, and writes to the other primary agent by the person, with POST /api/companies/{companyId}/primary-agents/{userId}/messages.",
   request: { params: z.object({ companyId: z.string().uuid() }) },
   responses: {
     200: r.ok(z.array(z.object({
@@ -7917,6 +8120,20 @@ registry.registerPath({
       agentId: z.string().uuid(),
       conversationIssueId: z.string().uuid().nullable(),
     }))),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/principal-agents",
+  tags: ["agents"],
+  summary: "List the agents marked as principals' agents",
+  description: "For the sidebar. agentIds lists the agents of this company that the instance operator marks in experimental.principalAgentIds and that the caller can read. It is null when the setting is unset. While the initial request is pending, the sidebar waits to show chat pins and recent chats. If the request succeeds with a list, it excludes chats with unlisted agents from pins and Recents. If the initial read ultimately fails, the sidebar restores the usual rows as if the setting were unset and offers Retry. If a later refresh fails, it keeps the last successful filter. Chats remain accessible on the chats page. A signed-in company member or a full board API key for this company may read the list. Agent credentials and profile-locked, channel-scoped or action-restricted board keys are refused even when the setting is unset. A wildcard action (*) allows this read only if the key has no profile lock or channel scope.",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(z.object({ agentIds: z.array(z.string().uuid()).nullable() })),
     401: r.unauthorized,
     403: r.forbidden,
   },
@@ -8157,7 +8374,7 @@ registry.registerPath({
   tags: ["instance"],
   summary: "Update general instance settings",
   request: { body: jsonBody(patchInstanceGeneralSettingsSchema) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });
 
 registry.registerPath({
@@ -8176,7 +8393,7 @@ registry.registerPath({
   summary: "Update experimental instance settings",
   description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds and lowTrustCloneRepositories. lowTrustCloneRepositories lists the GitHub repositories (owner/name) that the clone into a low-trust run's sandbox may get a login for; unset means none. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   request: { body: jsonBody(patchInstanceExperimentalSettingsSchema) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });
 
 registry.registerPath({
@@ -9428,7 +9645,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Create an issue thread interaction",
   description:
-    "Resolver policy defaults to canonical `anyone` for every interaction kind. `not_creator` and `human_only` are opt-in restrictions; deprecated `board_or_agents` and `board_only` inputs are accepted as compatibility aliases.",
+    "Resolver policy defaults to canonical `anyone` for every interaction kind, except that an agent's `ask_user_questions` on a task created by or assigned to a person inherits `human_only` unless the caller explicitly supplies a resolver policy or addresses the question to another agent. `not_creator` and `human_only` are opt-in restrictions; deprecated `board_or_agents` and `board_only` inputs are accepted as compatibility aliases.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(createIssueThreadInteractionSchema),
@@ -10424,6 +10641,16 @@ registry.registerPath({
     response_types_supported: z.array(z.string()), subject_types_supported: z.array(z.string()),
     id_token_signing_alg_values_supported: z.array(z.string()), claims_supported: z.array(z.string()),
   }).strict()), ...workloadIdentityPublicNotFound },
+});
+
+registry.registerPath({
+  method: "get", path: "/oidc/companies/{companyId}/primary-agent-links/jwks.json", tags: ["primary-agent-links"],
+  summary: "Company link-only public key set",
+  description: "Unauthenticated. The public ES256 keys a company signs primary agent link statements with: never the keys that sign connection tokens, and never private key members. 404 while links are not enabled on this server or before the company has signed one.",
+  request: { params: workloadIdentityParams },
+  responses: { 200: r.ok(z.object({ keys: z.array(z.object({
+    kty: z.literal("EC"), crv: z.string(), x: z.string(), y: z.string(), kid: z.string(), alg: z.literal("ES256"), use: z.literal("sig"),
+  }).strict()) }).strict()), ...workloadIdentityPublicNotFound },
 });
 
 registry.registerPath({

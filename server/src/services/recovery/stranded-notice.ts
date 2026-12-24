@@ -1,4 +1,5 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
+import { NATIVE_TURN_START_REFUSED, NATIVE_TURN_START_REFUSED_ACTION, NATIVE_TURN_START_REFUSED_TITLE } from "../native-runtime/native-turn-start-refusal.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
@@ -93,6 +94,8 @@ export function classifiedRunFailure(run: {
     if (["runner.ingress.acquire", "runner.transport.connect"].includes(run.failedStage ?? "")) code = "agent_machine_unreachable";
     else if (["environment.acquire", "environment.resume"].includes(run.failedStage ?? "")) code = "agent_machine_unavailable";
   }
+  // Fork: the one answer to a refused start; the run's own error names the mode.
+  if (code === NATIVE_TURN_START_REFUSED) return { code, title: NATIVE_TURN_START_REFUSED_TITLE, detail: NATIVE_TURN_START_REFUSED_ACTION };
   if (code === "agent_machine_unreachable") return { code, title: "Couldn't connect to the agent's machine",
     detail: "No agent work started. Your message is saved." };
   if (code === "agent_machine_unavailable") return { code, title: "The agent's machine was unavailable",
@@ -141,6 +144,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
 };
 
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
+  [NATIVE_TURN_START_REFUSED]: { title: NATIVE_TURN_START_REFUSED_TITLE, body: NATIVE_TURN_START_REFUSED_ACTION,
+    nextAction: "Change the task's mode or choose another agent, then press Retry.", tone: "danger" },
   runner_revision_mismatch: {
     title: "Remote Runner is out of date",
     body: "The remote Runner does not match this Paperclip version, which is expected for a few minutes while a release updates the Runner. "

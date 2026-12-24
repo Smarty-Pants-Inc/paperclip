@@ -175,7 +175,7 @@ export async function stampReadTrackedRun(db: Db, input: { companyId: string; ru
  * before its prompt is built. The PR body lists each field, its source and why.
  */
 export const TASK_OWN_WAKE_FIELDS = new Set([
-  "reason", "addressedInteraction", "nativeStatusRetry", "attachmentOmissions", "externalChatProvider",
+  "reason", "addressedInteraction", "nativeStatusRetry", "runnerLost", "attachmentOmissions", "externalChatProvider",
   "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "dispositionRepair",
   "livenessContinuation", "interactionKind", "interactionStatus", "interactionId", "sourceRunId",
   "externalChatQuestionResponse", "externalInteractionContinuation", "checkboxSelection", "checkedOutByHarness",
@@ -183,6 +183,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
+  "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "questionResponse",
 ]);
 
@@ -386,8 +387,8 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
 
 /**
  * Record, now, that content of these tasks was withdrawn (task_content_withdrawals), as the database triggers do for a deleted or edited row,
- * for withdrawals no trigger sees: deletion of a run's copies, or an overview losing its public channel path. A task that no
- * longer exists is skipped.
+ * for withdrawals no trigger sees: deletion of a run's copies, a replaced title, or an overview losing its public channel path. A task
+ * that no longer exists is skipped.
  */
 export async function recordTaskContentWithdrawn(db: Pick<Db, "execute">, input: { companyId: string; issueIds: readonly (string | null)[] }) {
   const ids = [...new Set(input.issueIds)].filter((id): id is string => typeof id === "string" && isUuidLike(id));
@@ -399,8 +400,17 @@ export async function recordTaskContentWithdrawn(db: Pick<Db, "execute">, input:
 }
 
 /**
+ * Fork: whether replacing this task's title withdraws text. A public overview shows the title and marks no read, so the old one may be in a
+ * conversation another member could continue. A provisional title is made from the description, which stays (its own change is a withdrawal),
+ * so naming a new task takes nothing back: every task's first run does that, and its conversation must still be continued by others.
+ */
+export function replacedTitleIsWithdrawn(before: { title: string; titleNeedsGeneration: boolean }, title: string): boolean {
+  return before.title !== title && !before.titleNeedsGeneration;
+}
+
+/**
  * Whether anything was withdrawn from the tasks these runs worked on since the first of them was created: a comment deleted, a person's
- * comment edited, a file removed, the description changed, a document removed from the task, a document's text changed without keeping its
+ * comment edited, a file removed, the description changed, a named task's title replaced, a document removed from the task, a document's text changed without keeping its
  * earlier revision, or a revision deleted (task_content_withdrawals, written by database triggers in the withdrawing transaction). Such a
  * conversation may hold what is no longer there, by any path it came in (a delivered or clipped message, the fresh-session handoff, a staged
  * file, a Steer), so it never continues for anyone else. A run whose task is unknown counts as withdrawn.

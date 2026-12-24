@@ -6,7 +6,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { agentService } from "../services/agents.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, type Db } from "@paperclipai/db";
 import { toolPolicies } from "@paperclipai/db";
@@ -46,6 +47,14 @@ import {
   sessionConfigMetadataOwingNotice,
 } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// These cases hold the rule from before conversation-keep-rule.fork.ts and its exact-match comparisons, which its switch gives back.
+const keepRuleSwitch = vi.hoisted(() => {
+  const name = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", before = process.env[name];
+  process.env[name] = "off";
+  return { name, before };
+});
+afterAll(() => { if (keepRuleSwitch.before === undefined) delete process.env[keepRuleSwitch.name]; else process.env[keepRuleSwitch.name] = keepRuleSwitch.before; });
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
 const describePostgres = postgresSupport.supported ? describe : describe.skip;
@@ -306,6 +315,69 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   });
 
   const bumpSkill = (f: Fixture) => f.skills.updateFile(f.companyId, f.skill.id, "SKILL.md", `# Hiring models\nVersion ${randomUUID()}.\n`);
+
+  it.each(["level", "level and instructions", "model", "model and level", "prompt only", "same prompt level"])(
+    "keeps the Pi thread through real release selection: %s", async change => {
+      const f = await seed();
+      const { companyId, issueId, agentId } = f;
+      const agentScope = and(eq(agents.companyId, companyId), eq(agents.id, agentId));
+      await db.update(agents).set({ status: "running" }).where(agentScope);
+      const configure = async (model: string, piRpcThinkingLevel: string) => {
+        const [current] = await db.select().from(agents).where(agentScope);
+        await agentService(db).update(current!.id, { adapterConfig: { ...current!.adapterConfig, model, piRpcThinkingLevel } });
+      };
+      const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      const scope = (id: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id));
+      const read = async (id: string) => (await db.select().from(heartbeatRuns).where(scope(id)))[0]!;
+      const select = async () => {
+        const ready = await prepareRun(f);
+        expect(ready.session.resetTaskSession, String(ready.session.sessionResetReason)).toBe(false);
+        const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+        const [run] = await db.update(heartbeatRuns).set({ status: "running" }).where(scope(ready.run.id)).returning();
+        const selected = await selectPiRun(agent!, issue!, run!, ready);
+        if (!selected.selected || !selected.nativeExecution || !("runtimeContext" in selected.nativeExecution)) throw new Error("Missing Pi execution");
+        return { execution: selected.nativeExecution, selected, runId: run!.id, agent: agent!, session: ready.session };
+      };
+      await configure(piConfig.model, "high");
+      const first = await select();
+      const saved = first.execution;
+      expect(saved.provider).toMatchObject({ kind: "pi_rpc", model: piConfig.model, piRpcThinkingLevel: "high" });
+      const sessionId = saved.session.normalizedSessionId!;
+      f.sessionId = sessionId as typeof f.sessionId;
+      await createHeartbeatRunState(db).upsertTaskSession({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+        sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, first.session.configuredModel, first.session.sessionConfigMetadata),
+        sessionDisplayId: sessionId, lastRunId: first.runId, lastError: null });
+      if (change !== "same prompt level") {
+        saved.runtimeContext.prompt = oldContext.prompt;
+        saved.runtimeContext.mcp = await resolveNativeRuntimeMcpSnapshot({ db, agent: first.agent, runId: first.runId });
+        expect(saved.runtimeContext.mcp.assignmentSetId).toBe(`sha256:${saved.runtimeContext.mcp.digest}`);
+        saved.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(saved.runtimeContext);
+      }
+      await db.update(heartbeatRuns).set({ status: "succeeded", driverKind: "pi_rpc", runnerProfileJson: {
+        ...(await read(first.runId)).runnerProfileJson, nativeExecutionInput: saved,
+        sessionCheckpoint: { backendKind: "runner", driverKind: "pi_rpc", sessionId: "prior-thread", providerSessionId: "prior-thread",
+          identity: { ...saved.binding, sessionId } },
+      } }).where(scope(first.runId));
+      const model = change.includes("model") ? "paperclip/second-model" : piConfig.model;
+      const level = change.includes("level") ? "xhigh" : "high";
+      await configure(model, level);
+      if (change.includes("instructions")) await editInstructions(f);
+      expect(await db.select({ id: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+        eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId))))
+        .toEqual([{ id: first.runId }]);
+      const next = await select();
+      const current = next.execution;
+      expect(next.session.taskResumeSessionId).toBe(sessionId);
+      expect(current.provider).toMatchObject({ kind: "pi_rpc", model, piRpcThinkingLevel: level });
+      expect(current.runtimeContext.prompt.revision).toBe("paperclip-execution.v9");
+      expect(current.runtimeContext.mcp.assignmentSetId).toBe(LIVE_APP_CONTRACT);
+      if (change.includes("instructions")) {
+        expect(next.selected.allowPiInstructionChange).toBe(true);
+        expect(current.runtimeContext.instructions.bundle.digest).not.toBe(saved.runtimeContext.instructions.bundle.digest);
+      }
+      expect.soft(current.session.normalizedSessionId).toBe(sessionId);
+      expect((await read(next.runId)).runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: "prior-thread" });
+    });
 
   it.each(["add", "remove", "add with skill and instructions", "unchanged", "already live"])(
     "Pi refreshes app declarations across discovery: %s", async change => {
@@ -925,6 +997,13 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(warm(noticeEdit, undefined, true)).toBe(false);
     const all = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
     expect(warm(all, omissions, true)).toBe(true);
+    // An authorized notice move is not permission to combine a connection-text
+    // change with both a prompt release and a model change.
+    const moved = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "one" });
+    savedOnPreviousRelease(moved);
+    moved.current.provider = { kind: "pi_rpc", model: "fixture/new" } as typeof moved.current.provider;
+    expect(resumes(moved, { allowPiConnectionNotice: omissions })).toBeNull();
+    expect(warm(moved, omissions, true)).toBe(false);
     // Another change with the edit still refuses, authority or not.
     const otherText = { text: "## Connection instructions\n\nUse something else.", digest: createHash("sha256").update("x").digest("hex") };
     const differs = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: otherText, skill: "v1", instructions: "two" });
