@@ -187,16 +187,21 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     expect(await t.db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before!.id))).toHaveLength(1);
     expect(deleted.filter(url => url.includes(String(before!.reference.objectKey)))).toEqual([]);
   }
-  async function sendWith(status: Fault | null, onlyThis = false, found?: "gone" | "expired") {
+  async function sendWith(status: Fault | null, onlyThis = false, found?: "gone" | "expired" | "expired, own copy broken") {
     await firstTurn(found !== undefined);
     // The server has settled the loss before the next message, or the start itself finds that its idle sandbox is gone, or that it is said to be.
     if (!found) await loseBox();
     else {
-      expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ failed: 0 });
-      // A server that was replaced since has no copy of its own.
-      for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
+      // This server still holds the session of the first turn, and its own copy is broken, after a full disk for example: the manifest is whole, and a file of it is not.
+      if (found === "expired, own copy broken") {
+        for (const name of await readdir(t.controller, { recursive: true })) if (name.includes("failover-backups") && name.endsWith("runner-state.json")) await writeFile(join(t.controller, name), "{}");
+      } else {
+        expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ failed: 0 });
+        // A server that was replaced since has no copy of its own.
+        for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
+      }
       let asked = 0;
-      if (found === "expired") t.provider.resume = () => asked++ ? undefined as never : "expired";
+      if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
       else for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
     }
     const [old] = t.boxes.keys(), saved = await save();
@@ -235,6 +240,16 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await open();
     await sendWith(status, false, found);
     if (status) await expectWaiting(reason);
+    fault = null;
+    await expectSameConversation();
+  }, 280_000);
+
+  boxIt.each([["refused", "refuses to give out"], ["gone", "the storage itself probably has a fault"]] as const)(
+    "does the same when this server's own copy of the conversation is broken too, with this answer of the store: %s", async (status, reason) => {
+    if (status === "gone") await neighbour();
+    await open();
+    await sendWith(status, false, "expired, own copy broken");
+    await expectWaiting(reason);
     fault = null;
     await expectSameConversation();
   }, 280_000);
