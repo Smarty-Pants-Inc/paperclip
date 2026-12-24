@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
-import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
@@ -48,6 +48,7 @@ import { unreadSaveAction } from "./native-runtime/unread-saved-conversation.for
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
+import { executionRetryAccounting, executionRetryAttemptCount } from "./execution-recovery-attempt.js";
 import { isLegacyPreparationWait } from "./legacy-execution-recovery.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
@@ -854,6 +855,9 @@ export async function deliverReconciledExecutions(
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
+            // Fork: hand on the count of starts after the tool-call limit, so a crash between them grants no further ones.
+            ...(retried && executionRetryAttemptCount(retried, NATIVE_TOOL_CALL_LIMIT_CODE) > 0
+              ? { executionRetryAccounting: executionRetryAccounting(retried) } : {}),
           }, inputIds),
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
