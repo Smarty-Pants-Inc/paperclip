@@ -223,6 +223,8 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(mine).toMatchObject({ attempt: 1, leaseOwner: expect.any(String) });
       const pressed = await answer!;
       expect(pressed.status, JSON.stringify(pressed.body)).toBe(200);
+      // The run can be closed a moment before its executor gives the claim back. Left standing, the claim would end by itself only when it runs out.
+      await expect.poll(async () => (await claim(stopped!.id)).leaseOwner, { timeout: Math.max(1, mine!.leaseExpiresAt!.getTime() - Date.now()), interval: 50 }).toBeNull();
       return { stopped: (await runs()).find(run => run.id === stopped!.id)!, mine: mine!, claim: await claim(stopped!.id) };
     }
     /** The "New session" line the thread shows for a run that started a new conversation. */
@@ -358,11 +360,10 @@ child.on('exit', code => process.exit(code ?? 0));
           expect(await giveBackClaimOfStoppedStart(tx as unknown as typeof t.db, stopped, its), what).toBe(what === "its own");
           tx.rollback();
         }).catch((error: Error) => { if (error.constructor.name !== "TransactionRollbackError") throw error; });
-        const since = Date.now();
         await t.comment(t.avery, "Only April, please.");
         const next = (await t.drain()).at(-1)!;
-        expect(Date.now() - since, "ms until the message was answered").toBeLessThan(20_000);
         expect(next.id).not.toBe(stopped.id);
+        expect(next.startedAt!.getTime(), "the message did not wait until the claim had run out").toBeLessThan(mine.leaseExpiresAt!.getTime());
         expect(next.status, next.error ?? "the next run").toBe("succeeded");
         expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
         expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
