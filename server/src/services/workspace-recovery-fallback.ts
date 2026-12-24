@@ -316,6 +316,16 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** Fork: whether the task's Blocked status still comes from this run. Its interruption may have blocked the task and left the
+ * run to this hold; the receipt of the block is then on the interruption's own hold. */
+async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  if (holdOwnsBlockedStatus(action, issue, run)) return true;
+  const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+    eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
+  return receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run));
+}
+
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
 const STOPPED_RUN_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
@@ -376,7 +386,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // holds saved before receipts existed, a block set by this run's terminal
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
-    const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
+    const ownsBlock = await runBlockedTask(tx as unknown as Db, action, issue, run);
     // A GitHub review the system stopped as superseded is never continued automatically, with or without its
     // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
     // with no continuation, and the task keeps its block; a person's message continues it.
@@ -557,7 +567,7 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
     // so saved input and normal wakes continue the task. An export hold's
     // status stays with its own result finalization. A newer decision's
     // Blocked status is kept.
-    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && holdOwnsBlockedStatus(action, issue, run)) {
+    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && await runBlockedTask(tx as unknown as Db, action, issue, run)) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
