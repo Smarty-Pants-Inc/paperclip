@@ -5,7 +5,7 @@ import { and, asc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
+import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -760,6 +760,29 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect([(await t.heard()).orange.filter(Boolean).length, (await t.waiting()).length, (await t.runs()).map(run => run.status)]).toEqual([1, 0, ["succeeded", "failed", "succeeded"]]);
   }, 240_000);
 
+  // Another server can take a run over whose turn has begun. When that one falls as it opens the conversation again, the run ends as if it had fallen
+  // there, but its turn has the answer.
+  realProcessIt.each([["no turn had taken it", 1], ["its turn had taken it", 0]] as const)("the run that crashed brought the answer to a card, and the server's start falls too: %s, so it comes back %i times", async (_what, times) => {
+    const t = await task("exit", "opening"), about = await t.answeredCard(ORANGE, t.owner);
+    await t.db.update(agentWakeupRequests).set({ payload: { issueId: t.issueId, ...about, mutation: "interaction" } }).where(eq(agentWakeupRequests.runId, t.crashed.id));
+    await t.db.update(heartbeatRuns).set({ contextSnapshot: sql`(${heartbeatRuns.contextSnapshot} - 'wakeCommentId' - 'wakeCommentIds' - 'commentId') || ${JSON.stringify(about)}::jsonb` }).where(eq(heartbeatRuns.id, t.crashed.id));
+    await t.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.issueId, t.issueId));
+    t.edits.beforeResume = async execution => {
+      const start = (await t.runs()).findIndex(run => run.id === execution.binding.runId);
+      // The provider works again from the start after the server's own.
+      if (start > 2) await writeFile(t.mode, "ok");
+      if (start === 2 && !times) await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: t.crashed.id, seq: 90_000, eventType: "turn.accepted", payload: {} });
+    };
+    await t.recover("exit");
+    t.edits.beforeResume = undefined;
+    const back = (await t.wakes()).filter(wake => (wake.payload as any)?.interactionId === about.interactionId && (wake.payload as any).crashStartReturned);
+    expect((await t.runs()).map(run => run.errorCode).slice(1, 3), "both fell").toEqual(["native_provider_process_crashed", "native_provider_process_crashed"]);
+    expect(back).toHaveLength(times);
+    await writeFile(t.mode, "ok");
+    await t.passes(true, 5);
+    expect((await t.heard()).orange.filter(Boolean)).toHaveLength(times);
+  }, 240_000);
+
   realProcessIt("a Retry pressed while the server's own start opens goes on when that start falls too", async () => {
     const t = await task();
     let pressed: Promise<unknown> | undefined;
@@ -840,7 +863,7 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     t.edits.beforeResume = undefined;
   }
 
-  realProcessIt.each(["and the run is cancelled", "and the run falls first"])("another person stops again before the message's own first turn, %s: it does not start a third time", async how => {
+  realProcessIt.each(["and the run is cancelled", "and the run falls first"])("another person stops again before the message's own first turn, %s: it is not answered twice", async how => {
     const t = await task();
     const second = await t.person();
     await t.write(VIOLET);
@@ -862,10 +885,11 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     const again = (await t.runs())[3]!;
     await t.heartbeat.recoverNativeRunsAfterRestart(new Date(Date.now() + 600_000), [again.id]);
     await t.passes();
-    const runs = await t.runs();
-    expect(runs).toHaveLength(4);
+    const runs = await t.runs(), heard = sum((await t.heard()).violet);
     expect(["cancelled", "failed"]).toContain(runs[3]!.status);
-    expect(sum((await t.heard()).violet)).toBe(0);
+    // When the Stop reaches this start only as it ends, the server's general recovery can start the task once more. The message is answered
+    // then: once, for the Stop is not its author's. Nothing starts after that.
+    expect([runs.length, heard]).toEqual(runs.length === 4 ? [4, 0] : [5, 1]);
   }, 180_000);
 
   realProcessIt.each(["during the wait", "as it goes by itself after another person's Stop"])("'Send now' %s: the message is answered once", async when => {

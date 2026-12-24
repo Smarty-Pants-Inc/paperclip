@@ -10,7 +10,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import type { SavedDecision } from "../saved-receipt-authority.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
-import { runFellOpeningConversation } from "./fallen-start.fork.js";
+import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { personBlockedTaskDuringRun } from "./person-block.fork.js";
@@ -147,6 +147,8 @@ async function unreadAnswersOf(tx: Tx, scope: { companyId: string; issueId: stri
   for (const wake of wakes) {
     if (known.has(wake.payload?.interactionId) || wake.idempotencyKey?.startsWith("chat-inbound:") || queuedCommentIdsFromWakePayload(wake.payload).length) continue;
     known.add(wake.payload?.interactionId);
+    // Another server can have taken a run over whose turn had begun, and fallen as it opened the conversation again. That turn has the answer.
+    if (wake.runId && await providerWorkedFor(tx, { companyId: scope.companyId, runId: wake.runId })) continue;
     if ((await readQueuedInteractionResponse(tx as unknown as Db, scope.companyId, scope.issueId, wake.payload))?.comment.authorUserId === wake.requestedByActorId) answers.push(wake);
   }
   return answers;
