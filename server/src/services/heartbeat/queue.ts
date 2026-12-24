@@ -4070,11 +4070,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Under a run limit, reserved runs first (a member's own agent's, a person's own chat's: reservedRunSql), then
     // the oldest. Without one, every run starts as it comes, as before.
     const limited = limit !== null || localDispatch?.capped === true;
+    const inLine = limited && runsWaitInLine(); // Fork
     // Fork: reserved places (reservedPlaceFreeSql) pass only the server's limit, so without one nobody reads them.
     const placeFree = () => limit === null ? sql<boolean>`false` : reservedPlaceFreeSql();
     const query = db
       .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false`,
-        placeFree: placeFree() })
+        placeFree: placeFree(), companyId: heartbeatRuns.companyId, // Fork: for agentsInLine.
+        contextSnapshot: inLine ? sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`
+          : sql<Record<string, unknown>>`'{}'::jsonb` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4094,15 +4097,48 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const queuedRuns = await (limited ? query.orderBy(heartbeatRuns.createdAt, heartbeatRuns.id) : query);
 
     // The reserved runs first, and only those: an agent's other runs do not come ahead with its reserved run. Then the
-    // other runs, each agent in the order of its oldest such run. An agent with only reserved runs needs no second pass.
+    // other runs, each agent in the order of its oldest such run (Fork: or of its place, agentsInLine). An agent with only reserved
+    // runs needs no second pass.
     // Fork: a free reserved place takes one of the agent's runs, not each, so its runs are in the second pass as well.
     const agentsOf = (runs: typeof queuedRuns) => new Set(runs.map(run => run.agentId));
     for (const agentId of agentsOf(queuedRuns.filter(run => run.reserved || run.placeFree))) {
       await startNextQueuedRunForAgent(agentId, true, true, undefined, { reservedOnly: true });
     }
-    for (const agentId of agentsOf(queuedRuns.filter(run => !run.reserved))) {
+    const others = queuedRuns.filter(run => !run.reserved);
+    for (const agentId of inLine ? await agentsInLine(others) : agentsOf(others)) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }
+  }
+
+  /** Fork: PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE=true, read at every pass. Off: the order and the starts are as they were before it. */
+  const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
+
+  /**
+   * Fork: the agents of these runs (oldest first) in the order of their places under a run limit. An agent's place is its oldest
+   * run whose task waits for no other task. A run whose task does wait goes last within its agent, so while the agent has newer
+   * runs that can start, it must not hold a place for them ahead of other agents. It holds the place only when the agent has
+   * nothing else: a comment may have woken it, and then it can start. The question is the one that orders an agent's own runs. It
+   * is asked for each agent's oldest run, and for the others only where that one waits.
+   */
+  async function agentsInLine(runs: Array<Pick<HeartbeatRun, "agentId" | "companyId" | "contextSnapshot">>) {
+    const byAgent = new Map<string, Array<{ run: (typeof runs)[number]; at: number }>>();
+    runs.forEach((run, at) => { const own = byAgent.get(run.agentId); if (own) own.push({ run, at }); else byAgent.set(run.agentId, [{ run, at }]); });
+    const several = byAgent.size > 1 ? [...byAgent.values()].filter(own => own.length > 1) : [];
+    const waiting = new Set<number>();
+    const ask = async (entries: Array<{ run: (typeof runs)[number]; at: number }>) => {
+      for (const companyId of new Set(entries.map(entry => entry.run.companyId))) {
+        const asked = entries.filter(entry => entry.run.companyId === companyId);
+        const readiness = await listQueuedRunDependencyReadiness(companyId, asked.map(entry => entry.run));
+        for (const { run, at } of asked) {
+          const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+          if (issueId && readiness.get(issueId)?.isDependencyReady === false) waiting.add(at);
+        }
+      }
+    };
+    await ask(several.map(own => own[0]!));
+    await ask(several.filter(own => waiting.has(own[0]!.at)).flatMap(own => own.slice(1)));
+    const place = (own: Array<{ at: number }>) => (own.find(entry => !waiting.has(entry.at)) ?? own[0]!).at;
+    return [...byAgent].map(([agentId, own]) => ({ agentId, at: place(own) })).sort((a, b) => a.at - b.at).map(entry => entry.agentId);
   }
 
   // Startup fast path: start queued turns that never executed, on agents with

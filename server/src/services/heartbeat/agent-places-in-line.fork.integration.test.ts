@@ -1,0 +1,155 @@
+import { agents, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issueRelations, issues, type Db } from "@paperclipai/db";
+import { eq, inArray, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { issueService } from "../issues.js";
+import { registerRunStartHandover } from "../run-start-handover.js";
+import { processRunDispatch } from "./process-run-dispatch.js";
+import { createHeartbeatQueue } from "./queue.js";
+
+// Under a run limit (PAPERCLIP_SERVER_MAX_RUNNING_RUNS) the agents get the free places in the order of their oldest waiting run.
+// A run whose task waits for another task goes last within its agent, so it must not hold the agent's place in front of others.
+// Only with PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE=true. Without it the order is as it was before, which the last cases show.
+// Real PostgreSQL, the real queue and claim; only run execution is a stub, so a claimed run stays running.
+const support = await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!support.supported)("the places of agents in the line of waiting runs", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let db: Db;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-agent-places");
+    db = createDb(database.connectionString, { maxConnections: 8 });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => { registerRunStartHandover(null); await db?.$client.end(); await database?.cleanup(); });
+  beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
+  afterEach(() => { registerRunStartHandover(null); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+
+  /** A server with `limit` places, all taken but `free`. `shared`: several servers share the line, and this one has a dispatch of its own. */
+  async function server({ limit = 2, free = 1, shared = false, inLine = "true" }: { limit?: number | null; free?: number; shared?: boolean; inLine?: string } = {}) {
+    if (limit !== null) vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", String(limit));
+    vi.stubEnv("PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE", inLine);
+    const bootId = currentControllerBootId();
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared ? "true" : "");
+    if (shared) {
+      // Read once for each database, so every case has the same number, more than any of them starts.
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1000");
+      registerRunStartHandover({ admitsDispatch: () => true, subscribe: () => () => {}, subscribeReadiness: () => () => {},
+        readReadiness: () => ({ ready: true }), isYielding: () => false, refreshIfStale: () => null,
+        isLeavingRunStarts: () => false, isActive: () => false } as never);
+      const lease = new Date(Date.now() + 3_600_000);
+      await db.insert(controllerInstances).values({ bootId, processSpace: "test", pid: process.pid, leaseExpiresAt: lease,
+        dispatchingAt: new Date(), dispatchLeaseExpiresAt: lease }).onConflictDoNothing();
+    }
+    const [company] = await db.insert(companies).values({ name: "Team", issuePrefix: "PL", defaultResponsibleUserId: "person" }).returning();
+    const agent = async (name: string, heartbeat: Record<string, unknown> = {}) => (await db.insert(agents).values({ companyId: company!.id,
+      name, role: "engineer", status: "idle", adapterType: "process", adapterConfig: { command: "true" }, runtimeConfig: { heartbeat } }).returning())[0]!;
+    const task = async (agentId: string, values: Partial<typeof issues.$inferInsert> = {}) =>
+      (await db.insert(issues).values({ companyId: company!.id, title: "Task", status: "todo", assigneeAgentId: agentId, ...values }).returning())[0]!;
+    const run = async (agentId: string, values: Partial<typeof heartbeatRuns.$inferInsert> = {}, issue?: typeof issues.$inferSelect) => {
+      const on = issue ?? await task(agentId);
+      return (await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId, status: "queued", invocationSource: "automation",
+        triggerDetail: "system", issueId: on.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_assigned" }, ...values }).returning())[0]!;
+    };
+    const busy = await agent("Busy");
+    const running: Array<{ id: string }> = [];
+    for (let n = 0; n < (limit ?? 0) - free; n++) running.push(await run(busy.id, { status: "running", startedAt: new Date(), runtimeMode: "legacy", controllerBootId: bootId }));
+    /** A run whose task waits for an open one. `comment`: a person's message woke it, so it can start all the same. */
+    const waiting = async (agentId: string, createdAt: Date, { comment = false } = {}) => {
+      const blocker = await task(busy.id, { status: "in_progress" }), on = await task(agentId);
+      await db.insert(issueRelations).values({ companyId: company!.id, issueId: blocker.id, relatedIssueId: on.id, type: "blocks" });
+      if (!comment) return { run: await run(agentId, { createdAt }, on), blocker };
+      const [said] = await db.insert(issueComments).values({ companyId: company!.id, issueId: on.id, authorUserId: "person", authorType: "user", body: "Go on, please." }).returning();
+      return { run: await run(agentId, { createdAt, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_commented", commentId: said!.id, wakeCommentId: said!.id } }, on), blocker };
+    };
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockImplementation(async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    // The real answer to "does this task wait for another one?", as the server has it.
+    const taskService = issueService(db);
+    deps.issuesSvc.listDependencyReadiness.mockImplementation((companyId, issueIds) => taskService.listDependencyReadiness(companyId, issueIds));
+    const queue = createHeartbeatQueue(db, { ...deps, localDispatch: shared ? processRunDispatch(db) : undefined });
+    const drain = async () => {
+      await queue.resumeQueuedRunsAfterDrain();
+      while (deps.activeRunExecutionPromises.size > 0) await Promise.allSettled([...deps.activeRunExecutionPromises]);
+    };
+    const end = (id: string) => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+    const statuses = async (...runs: Array<{ id: string }>) => {
+      const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, runs.map(row => row.id)));
+      return runs.map(row => rows.find(saved => saved.id === row.id)!.status);
+    };
+    return { company: company!, agent, task, run, waiting, running, end, drain, statuses };
+  }
+
+  describe.each([["one server", false], ["several servers share the line", true]])("%s", (_name, shared) => {
+    it.each([["of nobody", false], ["that a comment woke", true]])("a run %s whose task waits does not bring its agent's newer runs ahead of another agent's older one", async (_what, comment) => {
+      const f = await server({ shared }), ahead = await f.agent("Ahead"), idle = await f.agent("Idle");
+      const old = await f.waiting(ahead.id, minutesAgo(50), { comment });
+      const newer = [await f.run(ahead.id, { createdAt: minutesAgo(10) }), await f.run(ahead.id, { createdAt: minutesAgo(9) })];
+      const waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
+      await f.drain();
+      expect(await f.statuses(old.run, ...newer, waits)).toEqual(["queued", "queued", "queued", "running"]);
+      // The next place: now the other agent has nothing else, and the order is by age as before.
+      await f.end(waits.id);
+      await f.drain();
+      expect((await f.statuses(...newer)).filter(status => status === "running")).toHaveLength(1);
+    }, 60_000);
+
+    it("counts for the place again when the other task is done", async () => {
+      const f = await server({ shared }), ahead = await f.agent("Ahead"), idle = await f.agent("Idle");
+      const old = await f.waiting(ahead.id, minutesAgo(50));
+      const newer = await f.run(ahead.id, { createdAt: minutesAgo(10) }), waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, old.blocker.id));
+      await f.drain();
+      expect(await f.statuses(old.run, newer, waits)).toEqual(["running", "queued", "queued"]);
+    }, 60_000);
+
+    it("an agent with nothing but such a run keeps its place by that run's age, and the run starts if a comment woke it", async () => {
+      const f = await server({ shared }), only = await f.agent("Only"), other = await f.agent("Other");
+      const old = await f.waiting(only.id, minutesAgo(50), { comment: true });
+      const younger = await f.run(other.id, { createdAt: minutesAgo(30) }), youngest = await f.run(other.id, { createdAt: minutesAgo(20) });
+      await f.drain();
+      expect(await f.statuses(old.run, younger, youngest)).toEqual(["running", "queued", "queued"]);
+    }, 60_000);
+
+    it("an agent whose only run can't start takes no place from anybody", async () => {
+      const f = await server({ shared }), only = await f.agent("Only"), other = await f.agent("Other");
+      const old = await f.waiting(only.id, minutesAgo(50)), younger = await f.run(other.id, { createdAt: minutesAgo(30) });
+      await f.drain();
+      const [first, second] = await f.statuses(old.run, younger);
+      expect(first).not.toBe("running");
+      expect(second).toBe("running");
+    }, 60_000);
+
+    it("a person's own chat goes first, as before, and brings none of its agent's other runs along", async () => {
+      const f = await server({ shared, free: 2, limit: 3 }), own = await f.agent("Own"), idle = await f.agent("Idle");
+      const chat = await f.task(own.id, { status: "in_progress", conversationAgentId: own.id, conversationUserId: "person", conversationState: "active" });
+      const old = await f.waiting(own.id, minutesAgo(50), { comment: true }), newer = await f.run(own.id, { createdAt: minutesAgo(10) });
+      const waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
+      const message = await f.run(own.id, { createdAt: minutesAgo(1), contextSnapshot: { issueId: chat.id, taskId: chat.id, wakeReason: "issue_commented" } }, chat);
+      await f.drain();
+      expect(await f.statuses(message, waits, newer, old.run)).toEqual(["running", "running", "queued", "queued"]);
+    }, 60_000);
+  });
+
+  it.each([["one server", false], ["several servers share the line", true]])("without the setting the oldest run of all gives the place, as before: %s", async (_name, shared) => {
+    const f = await server({ shared, inLine: "" }), ahead = await f.agent("Ahead"), idle = await f.agent("Idle");
+    const old = await f.waiting(ahead.id, minutesAgo(50), { comment: true });
+    const newer = await f.run(ahead.id, { createdAt: minutesAgo(10) }), waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
+    await f.drain();
+    expect(await f.statuses(old.run, newer, waits)).toEqual(["queued", "running", "queued"]);
+  }, 60_000);
+
+  it("asks nothing more on a server without a limit", async () => {
+    const f = await server({ limit: null }), one = await f.agent("One"), two = await f.agent("Two");
+    const seen: string[] = [], session = (db as unknown as { _: { session: { prepareQuery: (query: { sql: string }, ...rest: unknown[]) => unknown } } })._.session, prepare = session.prepareQuery;
+    vi.spyOn(session, "prepareQuery").mockImplementation(function (this: unknown, query, ...rest) { seen.push(query.sql); return prepare.call(this, query, ...rest); });
+    const runs = [await f.run(one.id, { createdAt: minutesAgo(5) }), await f.run(two.id, { createdAt: minutesAgo(4) })];
+    await f.drain();
+    expect(await f.statuses(...runs)).toEqual(["running", "running"]);
+    expect(seen.length).toBeGreaterThan(5);
+  }, 60_000);
+});
