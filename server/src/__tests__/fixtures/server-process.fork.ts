@@ -8,12 +8,14 @@ import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { deploymentNotifications } from "../../services/deployment-notifications.js";
+import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
 import { joinSplitServers } from "../helpers/split-server.fork.js";
+import { reconcileRetainedWorkspaces } from "../../services/workspace-recovery.js";
 
 type Reply = { reply: number; value?: unknown; error?: { code: number; message: string } };
 const answers = new Map<number, (reply: Reply) => void>();
@@ -39,7 +41,7 @@ const heartbeat = heartbeatService(db, { pluginWorkerManager });
 if (crossProcessWorkEnabled()) await joinSplitServers(db, process.env.DATABASE_URL!);
 
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true }) => {
+process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; recover: true }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
@@ -47,6 +49,10 @@ process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof h
   }
   void (async () => {
     if ("press" in message) return void await createQueuedCommentQueue(db, {} as never).steerQueuedComment(...message.press);
+    if ("recover" in message) {
+      await Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments, true) ?? []);
+      return;
+    }
     if ("takesOver" in message) await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     else await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();

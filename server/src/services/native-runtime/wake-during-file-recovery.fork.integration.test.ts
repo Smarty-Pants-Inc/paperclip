@@ -1,0 +1,446 @@
+// Fork: a run's files could not be saved, and the server saves them later. The hold on the task stays until that run's own
+// result is committed, so that result counts and what woke the task gets one run after it. Real queue, dependency sweep,
+// report delivery, recovery workers, PostgreSQL, executor and Runner. The provider is a stand-in at its plug-in's RPC edge;
+// it refuses the save and shows the moment the box is being stopped.
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { expect } from "vitest";
+import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, environmentLeases, heartbeatRuns, issueComments,
+  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { issueTreeControlRoutes } from "../../routes/issue-tree-control.js";
+import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { issueService } from "../issues.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
+
+type Kind = "chat" | "task";
+
+describeEmbeddedPostgres("an automatic wake while a failed run's files are still being saved", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
+  let stopServer = async () => {};
+
+  async function onTask(kind: Kind, body: () => Promise<void>, olderStorage = false) {
+    t = await refusingSandboxTask(fixture);
+    if (olderStorage) await instanceSettingsService(t.db).updateExperimental({ remoteWorkspaceStorageEnabled: false });
+    t.provider.reopenRecordedFolder = true;
+    if (kind === "chat") await t.db.update(issues).set({ scope: "chat", conversationAgentId: t.agentId, conversationUserId: t.owner,
+      conversationState: "active" }).where(eq(issues.id, t.issueId));
+    try { await body(); }
+    finally {
+      await stopServer();
+      // The background work looks at every task: what one case leaves open must not run in the next one.
+      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, t.companyId));
+      resetProcessRunAdmissionForTests();
+      await t.close();
+    }
+  }
+
+  /** The server's own background work, as index.ts registers it. */
+  async function startServer() {
+    const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    const run = () => true, { heartbeat } = t;
+    const passes = [registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
+      sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } }),
+      registerWorkspaceRecoveryWork(t.db, work, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
+        heartbeat.resumeRemoteStopComments, run),
+      heartbeat.registerResidualRecoveryWork(work, run), heartbeat.registerIssueStateRecoveryWork(work, run),
+      heartbeat.registerDeferredReceiptWork(work, run), heartbeat.registerRunDispatchWork(work, run),
+      heartbeat.registerScheduledRetryCancellationWork(work, run), heartbeat.registerNativeWorkspaceFinalizationWork(work, run),
+      heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeResultCommitWork(work, run),
+      heartbeat.registerUnsafeWorkspaceExportWork(work, run), heartbeat.registerCancelledWorkspacePreservationWork(work, run)];
+    await Promise.all(passes.map(pass => pass.ready));
+    stopServer = async () => { stopServer = async () => {}; await work.stop(); };
+  }
+
+  const issue = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+  const coordinator = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
+  const recovery = async () => (await t.holds()).filter(h => h.cause === "native_workspace_sync_out_retry_exhausted")
+    .map(h => (h.evidence.systemRecovery as { state: string } | undefined)?.state).at(-1);
+  type Run = Awaited<ReturnType<typeof t.runs>>[number];
+  /** The files are out of the box, under either storage. */
+  const filesState = (run: Run) => (run.runnerProfileJson?.remoteWorkspace as { state?: string } | undefined)?.state
+    ?? (run.runnerProfileJson?.nativeWorkspaceSync as { state?: string } | undefined)?.state;
+  const saved = (run: Run) => ["saved", "finalized"].includes(filesState(run)!);
+
+  async function report() {
+    const wakes = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId)).orderBy(agentWakeupRequests.requestedAt);
+    return JSON.stringify({ issue: (await issue()).status,
+      runs: (await t.runs()).map(r => [r.id.slice(0, 4), r.status, r.errorCode, r.nativePhase, r.contextSnapshot?.wakeReason, filesState(r), r.nativeSessionId?.slice(0, 4), r.error?.slice(0, 200)]),
+      wakes: wakes.map(w => [w.reason, w.status, w.runId?.slice(0, 4), (w.payload?.executionWait as { reason?: string } | undefined)?.reason]),
+      holds: (await t.holds()).map(h => [h.status, h.cause, h.ownerType, (h.evidence.systemRecovery as { state?: string } | undefined)?.state, h.resolutionNote]),
+      opens: await t.opens(), turns: (await t.turns()).map(turn => turn.before) });
+  }
+
+  /** One good turn, then one whose files the box does not hand over at any of the three tries. */
+  async function failedSave(result?: Record<string, unknown>) {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    t.provider.result = result;
+    t.provider.refuse = ({ direction, to }) => direction === "out" && !to.includes("/failover-backups/");
+    await t.say("Check April too.");
+    await t.drain();
+    await expect.poll(async () => {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      return (await t.drain())[1]!.errorCode;
+    }, { timeout: 60_000 }).toBe("native_workspace_sync_out_retry_exhausted");
+    t.provider.refuse = () => false;
+    return { first: first!, second: (await t.runs())[1]! };
+  }
+
+  /** The recovery's next try is due now. */
+  const dueNow = () => t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery,nextAttemptAt}', to_jsonb(0))` })
+    .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'awaiting_evidence')`));
+
+  /** This server recovers the files of ended runs once, without the waits. */
+  async function recoverNow() {
+    await dueNow();
+    await Promise.all(await reconcileRetainedWorkspaces(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
+      t.heartbeat.resumeRemoteStopComments, true) ?? []);
+  }
+
+  /** Runs `body` while the recovery stops the box: the files are saved, and the recovery has not ended. */
+  function inTheGap(body: () => Promise<void>) {
+    let done!: () => void, failed!: (error: unknown) => void;
+    const over = new Promise<void>((resolve, reject) => { done = resolve; failed = reject; });
+    over.catch(() => undefined);
+    let entered = false;
+    t.provider.beforeStop = async () => {
+      const second = (await t.runs())[1];
+      if (entered || !second || !saved(second) || await recovery() !== "running") return;
+      entered = true;
+      await body().then(done, failed);
+    };
+    return over;
+  }
+
+  async function reportOwed() {
+    const [done] = await t.db.insert(issues).values({ companyId: t.companyId, title: "March figures", status: "done", completedAt: new Date(),
+      identifier: `FIG-${randomUUID().slice(0, 4)}`, assigneeAgentId: t.agentId, responsibleUserId: t.owner }).returning();
+    await t.db.insert(chatTaskHandoffs).values({ taskId: done!.id, companyId: t.companyId, conversationId: t.issueId, agentId: t.agentId,
+      sessionGeneration: (await issue()).conversationSessionGeneration });
+    await t.db.insert(chatCompletionDeliveries).values({ companyId: t.companyId, taskId: done!.id, statusVersion: done!.statusVersion });
+    return done!.id;
+  }
+  async function dependency() {
+    const [blocker] = await t.db.insert(issues).values({ companyId: t.companyId, title: "March figures", status: "todo" }).returning();
+    await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: blocker!.id, relatedIssueId: t.issueId, type: "blocks" });
+    return blocker!.id;
+  }
+  /** The server's periodic pass over what is owed, with the waits of the delivery already over. */
+  async function sweep(kind: Kind) {
+    if (kind === "task") { await t.heartbeat.reconcileResolvedDependencyWakes(); return; }
+    await t.db.update(chatCompletionDeliveries).set({ nextAttemptAt: new Date(Date.now() - 1_000) });
+    await chatCompletionDeliveryService(t.db, t.heartbeat as never).sweepPending();
+  }
+
+  /** The task's person, at the board. */
+  async function press(path: string, body: Record<string, unknown> = {}) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] };
+      next();
+    });
+    app.use("/api", agentRoutes(t.db, { pluginWorkerManager: t.pluginWorkerManager }), issueTreeControlRoutes(t.db, { pluginWorkerManager: t.pluginWorkerManager }));
+    app.use(errorHandler);
+    const response = await request(app).post(`/api${path}`).send(body);
+    expect(response.status, response.body.error).toBeLessThan(300);
+    return response.body;
+  }
+
+  const YIELDED = { reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", summary: "Waits for the March figures.", idempotencyKey: "march" } };
+  /** What wakes this task by itself is owed from now on. */
+  async function owe(kind: Kind) {
+    if (kind === "chat") await reportOwed(); else await issueService(t.db).update(await dependency(), { status: "done" });
+  }
+  const passes = async (kind: Kind, n: number) => { for (let i = 0; i < n; i++) { await sweep(kind); await t.drain(); } };
+
+  /** The failed run's own result counts, and what woke the task got one run, in the same conversation and the same box. */
+  async function expectOneRunAfter({ first, second }: Awaited<ReturnType<typeof failedSave>>, kind: Kind) {
+    await expect.poll(async () => (await coordinator(second.id)).phase, { timeout: 60_000 }).toBe("committed").catch(() => undefined);
+    t.provider.result = undefined;
+    await expect.poll(async () => { await passes(kind, 1); return (await t.runs()).length; }, { timeout: 60_000 }).toBeGreaterThan(2).catch(() => undefined);
+    await passes(kind, 3);
+    const seen = await report(), runs = await t.runs();
+    expect.soft((await coordinator(second.id)).phase, seen).toBe("committed");
+    expect.soft(runs, seen).toHaveLength(3);
+    expect.soft(runs[2], seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect.soft(t.boxes.size, "boxes").toBe(1);
+    expect.soft(new Set((await t.opens()).map(open => open.thread)).size, "one conversation").toBe(1);
+    expect.soft((await t.turns()).map(turn => turn.before), "each turn knew every turn before it").toEqual([0, 1, 2]);
+    expect((await issue()).status, seen).not.toBe("blocked");
+  }
+
+  boxIt.each(["chat", "task"] as const)("%s", kind => onTask(kind, async () => {
+    const gap = inTheGap(async () => {
+      await owe(kind);
+      // The report is refused more often than it may fail.
+      for (let i = 0; i < 12; i++) await sweep(kind);
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+    });
+    const held = await failedSave(kind === "task" ? YIELDED : undefined);
+    await startServer();
+    await gap;
+    await expectOneRunAfter(held, kind);
+  }), 240_000);
+
+  // Under the older storage the run after a recovery can fail while it opens the box, also when no wake came in the gap. So that
+  // run stays queued here: these cases show that the first result counts and that the wake leads to exactly one run.
+  boxIt.each(["chat", "task"] as const)("%s, older storage", kind => onTask(kind, async () => {
+    const gap = inTheGap(async () => {
+      await owe(kind);
+      for (let i = 0; i < 12; i++) await sweep(kind);
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+      closeProcessRunAdmission();
+    });
+    const { second } = await failedSave(kind === "task" ? YIELDED : undefined);
+    await startServer();
+    await gap;
+    await expect.poll(async () => (await coordinator(second.id)).phase, { timeout: 60_000 }).toBe("committed").catch(() => undefined);
+    await expect.poll(async () => { await sweep(kind); return (await t.runs()).length; }, { timeout: 60_000 }).toBeGreaterThan(2).catch(() => undefined);
+    for (let i = 0; i < 3; i++) await sweep(kind);
+    const seen = await report();
+    expect.soft((await coordinator(second.id)).phase, seen).toBe("committed");
+    expect((await t.runs()).map(run => run.status), seen).toEqual(["succeeded", "succeeded", "queued"]);
+  }, true), 240_000);
+
+  boxIt("a person's message in the gap is answered once, after the result, and the report waits behind it", () => onTask("chat", async () => {
+    const WORDS = "And what about May?";
+    const gap = inTheGap(async () => {
+      await reportOwed();
+      const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: WORDS }).returning();
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: t.owner,
+        payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      await sweep("chat");
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+    });
+    const { first, second } = await failedSave();
+    await startServer();
+    await gap;
+    await expect.poll(() => t.heard(WORDS), { timeout: 60_000, interval: 100 }).toBeGreaterThan(0).catch(() => undefined);
+    for (let i = 0; i < 4; i++) { await t.drain(); await sweep("chat"); }
+    await t.drain();
+    const seen = await report(), runs = await t.runs();
+    expect.soft((await coordinator(second.id)).phase, seen).toBe("committed");
+    expect.soft(runs.slice(2).map(run => [run.status, run.nativeSessionId]), seen).toEqual(runs.slice(2).map(() => ["succeeded", first.nativeSessionId]));
+    expect.soft(t.boxes.size).toBe(1);
+    expect(await t.heard(WORDS)).toBe(1);
+  }), 240_000);
+
+  boxIt.each(["task", "chat"] as const)("%s paused by a person in the gap: nothing starts, and one run when the pause is lifted", kind => onTask(kind, async () => {
+    let pause = "";
+    const gap = inTheGap(async () => {
+      await owe(kind);
+      // A long save: the report is refused more often than it may fail. Then the pause refuses it, for another reason.
+      if (kind === "chat") for (let i = 0; i < 12; i++) await sweep(kind);
+      pause = (await press(`/issues/${t.issueId}/tree-holds`, { mode: "pause" })).hold.id;
+      await sweep(kind);
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+    });
+    const held = await failedSave(kind === "task" ? YIELDED : undefined);
+    await startServer();
+    await gap;
+    await expect.poll(async () => (await coordinator(held.second.id)).phase, { timeout: 60_000 }).toBe("committed").catch(() => undefined);
+    await passes(kind, 2);
+    expect.soft((await coordinator(held.second.id)).phase, await report()).toBe("committed");
+    expect.soft(await t.runs(), await report()).toHaveLength(2);
+    await press(`/issues/${t.issueId}/tree-holds/${pause}/release`);
+    await expectOneRunAfter(held, kind);
+  }), 240_000);
+
+  boxIt("a person's Stop on the failed run in the gap changes nothing: its result counts, and one run follows", () => onTask("task", async () => {
+    const gap = inTheGap(async () => {
+      await owe("task");
+      const failed = (await t.runs())[1]!;
+      await press(`/heartbeat-runs/${failed.id}/cancel`);
+      expect.soft((await t.runs())[1]).toEqual(failed);
+      await sweep("task");
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+    });
+    const held = await failedSave(YIELDED);
+    await startServer();
+    await gap;
+    await expectOneRunAfter(held, "task");
+  }), 240_000);
+
+  boxIt("a report on a chat that waits for a person is given up after its five tries", () => onTask("chat", async () => {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    const reported = await reportOwed();
+    await t.holdNextTurn();
+    await sweep("chat");
+    await t.heartbeat.resumeQueuedRuns();
+    await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(2);
+    // The agent asks its person, and the box dies in the middle of the turn. The files are saved, but nobody knows what the turn did.
+    await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, kind: "ask_user_questions", status: "pending",
+      continuationPolicy: "wake_assignee", createdByAgentId: t.agentId, addresseeUserId: t.owner, requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only", payload: { version: 1, questions: [{ id: "month", prompt: "Which month?", selectionMode: "single",
+        options: [{ id: "april", label: "April" }] }] } });
+    for (const box of t.boxes.values()) box.halt();
+    const hold = async () => (await t.holds()).find(h => h.cause === "native_continuation_requires_reconciliation");
+    await expect.poll(async () => {
+      await t.drain();
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await recoverNow();
+      return (await hold())?.evidence.systemRecovery;
+    }, { timeout: 60_000 }).toMatchObject({ state: "complete" });
+    expect(await hold(), await report()).toMatchObject({ status: "resolved", outcome: "blocked" });
+    for (let i = 0; i < 24; i++) await sweep("chat");
+    const refused = (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).filter(wake => wake.status === "skipped");
+    // The first try was the run that died.
+    expect.soft(refused, await report()).toHaveLength(4);
+    expect.soft((await t.db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, reported)))[0], await report()).toMatchObject({ status: "exhausted" });
+    expect(await t.runs(), await report()).toHaveLength(2);
+  }), 240_000);
+
+  boxIt("a box that can't be stopped keeps the task only until the recovery gives up", () => onTask("task", async () => {
+    t.provider.beforeStop = async () => {
+      if (!(await t.runs())[1] || !saved((await t.runs())[1]!)) return;
+      throw new Error("the box can't be stopped");
+    };
+    await failedSave(YIELDED);
+    await owe("task");
+    for (let i = 0; i < 40 && await recovery() !== "exhausted"; i++) {
+      await sweep("task");
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+      await recoverNow();
+    }
+    expect(await recovery(), await report()).toBe("exhausted");
+    await sweep("task");
+    expect(await t.runs(), await report()).toHaveLength(3);
+    t.provider.beforeStop = undefined;
+  }), 240_000);
+
+  boxIt("another assignee doesn't wait for it", () => onTask("task", async () => {
+    const other = randomUUID();
+    const gap = inTheGap(async () => {
+      await owe("task");
+      await sweep("task");
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+      const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+      await t.db.insert(agents).values({ ...agent!, id: other, name: "Other" });
+      await issueService(t.db).update(t.issueId, { assigneeAgentId: other, status: "todo" });
+      await t.heartbeat.wakeup(other, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "user",
+        requestedByActorId: t.owner, payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_assigned" } });
+      expect.soft(await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)), "the other's run").toHaveLength(1);
+    });
+    await failedSave(YIELDED);
+    await startServer();
+    await gap;
+    await t.drain();
+    expect((await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)))[0]).toMatchObject({ status: "succeeded" });
+  }), 240_000);
+
+  boxIt("a server that stops in the gap leaves the rest to the next one", () => onTask("task", async () => {
+    const other = await t.otherServer();
+    const killed = new Promise<void>(resolve => other.child.once("exit", () => resolve()));
+    // This server's own first try fails before it has the files. The other server makes the next one.
+    t.provider.beforeStop = async () => { t.provider.beforeStop = undefined; throw new Error("the box can't be stopped yet"); };
+    const held = await failedSave(YIELDED);
+    await owe("task");
+    await expect.poll(recovery, { timeout: 60_000 }).toMatch(/scheduled|awaiting_evidence/);
+    t.provider.beforeStop = async () => {
+      if (!saved((await t.runs())[1]!) || other.child.killed) return;
+      other.child.kill("SIGKILL");
+      await killed;
+      throw new Error("nobody waits for this answer");
+    };
+    await dueNow();
+    void other.recover().catch(() => undefined);
+    await killed;
+    expect((await t.runs())[1]!.runnerProfileJson).toMatchObject({ nativeWorkspaceFinalizationOwner: { pid: other.child.pid } });
+    expect(await recovery()).toBe("running");
+    await sweep("task");
+    expect.soft(await t.runs(), await report()).toHaveLength(2);
+    // The dead server's claim on the box runs out, which takes up to 15 minutes.
+    await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupLeaseExpiresAtMs":1}'::jsonb` })
+      .where(and(eq(environmentLeases.issueId, t.issueId), sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`));
+    await startServer();
+    // All passes of a new server start at once. When two want the same task's rows, the recovery can lose and is due again later.
+    await expect.poll(async () => { await recoverNow(); return (await coordinator(held.second.id)).phase; }, { timeout: 60_000 }).toBe("committed").catch(() => undefined);
+    await expectOneRunAfter(held, "task");
+  }), 240_000);
+
+  boxIt("nothing starts between the end of the recovery and the result it applies", () => onTask("task", async () => {
+    let release!: () => void, holder: Promise<unknown> | undefined;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    /** Statements that wait for a lock. */
+    const waiting = async () => Number((await t.db.execute<{ n: number }>(sql`select count(*) n from pg_locks where not granted`))[0]!.n);
+    const gap = inTheGap(async () => {
+      await owe("task");
+      // Somebody else reads the finalizer's row for a moment: the result can't be applied before that ends.
+      const second = (await t.runs())[1]!;
+      await new Promise<void>(taken => { holder = t.db.transaction(async tx => {
+        await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id)).for("update");
+        taken();
+        await released;
+      }); });
+    });
+    const held = await failedSave(YIELDED);
+    await startServer();
+    await gap;
+    await expect.poll(waiting, { timeout: 60_000 }).toBeGreaterThan(0);
+    const wake = sweep("task");
+    await expect.poll(async () => (await t.runs()).length > 2 || await waiting() > 1, { timeout: 60_000 }).toBe(true);
+    expect.soft(await t.runs(), await report()).toHaveLength(2);
+    release();
+    await Promise.all([holder, wake]);
+    await expectOneRunAfter(held, "task");
+  }), 240_000);
+
+  boxIt.each(["task", "chat"] as const)("%s: nothing starts while the saved result waits for its second try", kind => onTask(kind, async () => {
+    // The database refuses the first commit of the result, as after a deadlock. The finalizer records that as a failure of its own.
+    await t.db.execute(sql`create or replace function refuse_decision() returns trigger language plpgsql as $$ begin raise exception 'deadlock detected' using errcode = '40P01'; end $$`);
+    const accept = () => t.db.execute(sql`drop trigger if exists refuse_decision on status_decisions`);
+    try {
+      const gap = inTheGap(async () => {
+        await owe(kind);
+        await t.db.execute(sql`create trigger refuse_decision before insert on status_decisions for each row execute function refuse_decision()`);
+      });
+      const held = await failedSave(kind === "task" ? YIELDED : undefined);
+      await startServer();
+      await gap;
+      await expect.poll(async () => (await coordinator(held.second.id)).phase, { timeout: 60_000 }).toBe("retryable_failure");
+      for (let i = 0; i < 12; i++) await sweep(kind);
+      expect.soft(await t.runs(), await report()).toHaveLength(2);
+      await accept();
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date() }).where(eq(nativeRunFinalizations.runId, held.second.id));
+      await expectOneRunAfter(held, kind);
+    } finally { await accept(); }
+  }), 240_000);
+
+  boxIt("a run that a server without this rule left queued is not started", () => onTask("task", async () => {
+    const gap = inTheGap(async () => {
+      await owe("task");
+      const hold = eq(issueRecoveryActions.id, (await t.holds()).find(h => h.status === "active")!.id);
+      closeProcessRunAdmission();
+      await t.db.update(issueRecoveryActions).set({ status: "cancelled" }).where(hold);
+      await sweep("task");
+      await t.db.update(issueRecoveryActions).set({ status: "active" }).where(hold);
+      expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed", "queued"]);
+      resetProcessRunAdmissionForTests();
+      await t.heartbeat.resumeQueuedRuns();
+      expect.soft((await t.runs())[2], await report()).toMatchObject({ status: "cancelled", startedAt: null, errorCode: "execution_reconciliation_required" });
+    });
+    await failedSave(YIELDED);
+    await startServer();
+    await gap;
+  }), 240_000);
+});
