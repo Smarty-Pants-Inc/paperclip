@@ -42,15 +42,17 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   });
   afterEach(async () => { await t?.close(); });
 
-  /** The first box refuses the calls this names, until the returned function lets it work again. */
+  /** The first box, or every one, refuses the calls this names, until the returned function lets it work again. */
   function refuse(when: (method: string, params: Record<string, unknown>) => boolean | Promise<boolean>,
-    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" })) {
+    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" }), everyBox = false) {
     const [box] = [...t.boxes.keys()], call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
     let refusing = true;
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, unknown>, ...rest: never[]) => {
       const lease = params.lease as { providerLeaseId?: string } | undefined;
-      if (refusing && (lease?.providerLeaseId ?? params.providerLeaseId) === box && await when(method, params))
+      if (refusing && (everyBox || (lease?.providerLeaseId ?? params.providerLeaseId) === box) && await when(method, params))
         throw refusal();
+      // As the provider's plug-in does it: a release stops the box and says so. Without that word nobody may use the folder again.
+      if (everyBox && method === "environmentReleaseLease") method = "environmentStopLease";
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;
     return () => { refusing = false; };
@@ -235,11 +237,12 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await t.db.insert(agentTaskSessions).values(saved!);
   }
 
-  /** A second turn whose folder never leaves its box, and the message after it. */
+  /** A second turn whose folder never leaves its box, and the message after it. The provider refuses every box's transfers: a new box can't
+   * take the folder either, so the start for that message fails, whichever box it takes. */
   async function unsavedFolder(refused = async () => true) {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    const working = refuse(async method => transfers(method) && await refused());
+    const working = refuse(async method => transfers(method) && await refused(), undefined, true);
     await t.say("The second turn, never saved.");
     await t.drain();
     await t.say(WORDS);
