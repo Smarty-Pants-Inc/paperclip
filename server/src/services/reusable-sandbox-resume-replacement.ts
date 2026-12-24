@@ -303,19 +303,15 @@ export async function sandboxSeenDestroyed(lease: { providerLeaseId: string | nu
 }
 
 /**
- * Fork: whether the store holds a save of this task's conversation that opens, also one of an earlier turn: then it goes on from there (last-saved-turn.fork.ts).
- * It is asked for the task that starts. The last lease of its sandbox can be that of another task in the same folder.
+ * Fork: whether the store has a save of this task's conversation, also one of an earlier turn: then it goes on from there (last-saved-turn.fork.ts).
+ * It is asked for the task that starts. The last lease of its sandbox can be that of another task in the same folder. Whether that save
+ * opens is not decided here: the start reads it itself, and one failed look is not enough (unread-saved-conversation.fork.ts).
  */
-export async function anySaveOpens(db: Db, task: { companyId: string; issueId: string | null }): Promise<boolean> {
-  const storage = durableNativeHarnessStorage();
-  if (!task.issueId || !storage) return false;
-  const saves = await db.select({ scopeDigest: nativeHarnessBackups.scopeDigest, manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups)
-    .where(and(eq(nativeHarnessBackups.companyId, task.companyId), eq(nativeHarnessBackups.issueId, task.issueId), eq(nativeHarnessBackups.status, "current")));
-  for (const save of saves) {
-    if (await verifyDurableNativeHarnessBackup({ db, storage, companyId: task.companyId, ...save })
-      .catch(error => { if (isDamagedSave(error)) return false; throw error; })) return true;
-  }
-  return false;
+export async function anySave(db: Db, task: { companyId: string; issueId: string | null }): Promise<boolean> {
+  if (!task.issueId || !durableNativeHarnessStorage()) return false;
+  const [save] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+    .where(and(eq(nativeHarnessBackups.companyId, task.companyId), eq(nativeHarnessBackups.issueId, task.issueId), eq(nativeHarnessBackups.status, "current"))).limit(1);
+  return save !== undefined;
 }
 
 /**
