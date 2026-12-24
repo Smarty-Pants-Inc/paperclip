@@ -7,10 +7,12 @@ import {
   receiveDatabaseWorkNotification,
 } from "@paperclipai/db/work-signals";
 import { activityLog, companies, createDb, externalObjectMentions, externalObjects, issues } from "@paperclipai/db";
+import { recognizeLinkPreview } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { ghFetch } from "../services/github-fetch.js";
+import { createGitHubLinkPreviewProvider } from "../services/github-link-preview.js";
 import { createPullRequestMergeStateResolver } from "../services/github-pull-request-merge.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -246,5 +248,68 @@ describeWithDatabase("links to GitHub while GitHub refuses", () => {
     await passUntil([only], start + HOUR + MINUTE);
     expect(github.in(0)).toHaveLength(1);
     expect(github.in(1)).toHaveLength(1);
+  });
+
+  /** One server of its own whose GitHub answers with `answer`. */
+  function serverWith(answer: (path: string, credential: string | null) => Response | Promise<Response>, tokenProvider: () => string | null = () => null) {
+    const asked: string[] = [];
+    const fetch = async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      asked.push(path);
+      return answer(path, new Headers(init?.headers).get("authorization"));
+    };
+    const own = createDb(database.connectionString, { maxConnections: 4 });
+    cleanups.push(() => own.$client.end({ timeout: 1 }));
+    return { asked, service: externalObjectService(own, { github: { fetch, tokenProvider } }) };
+  }
+
+  it("asks for a repository that the credential can't see once in five minutes for all its links, and at once with a new token", async () => {
+    const { companyId, objectIds } = await companyWithLinks(4);
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    let token: string | null = null;
+    const { asked, service } = serverWith((_path, credential) => credential
+      ? Response.json({ state: "closed", merged: true, title: "Made up", updated_at: "2026-01-01T00:00:00Z" }) : new Response(null, { status: 404 }), () => token);
+    const refresh = (link: number) => service.refreshObject(objectIds[link]!, { companyId });
+
+    expect((await refresh(0)).object).toMatchObject({ liveness: "auth_required", nextRefreshAt: new Date(start + 5 * MINUTE) });
+    expect(asked).toEqual(["/repos/acme/app/pulls/1", "/repos/acme/app"]);
+    vi.setSystemTime(start + 4 * MINUTE);
+    expect((await refresh(1)).object).toMatchObject({ liveness: "auth_required" });
+    expect(asked).toHaveLength(2);
+    vi.setSystemTime(start + 5 * MINUTE);
+    await refresh(2);
+    expect(asked.slice(2)).toEqual(["/repos/acme/app/pulls/3", "/repos/acme/app"]);
+    token = "token-a";
+    expect((await refresh(3)).object).toMatchObject({ liveness: "fresh", statusKey: "merged" });
+  });
+
+  it("waits until the later of two refusals ends, also when that one arrives first", async () => {
+    const { companyId, objectIds } = await companyWithLinks(3);
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    let refuseShortly = (_answer: Response) => {};
+    const short = new Promise<Response>(resolve => { refuseShortly = resolve; });
+    const { asked, service } = serverWith(path => path.endsWith("/pulls/1") ? short
+      : new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String((start + 10 * MINUTE) / 1000) } }));
+    const refresh = (link: number) => service.refreshObject(objectIds[link]!, { companyId });
+
+    const first = refresh(0);
+    // vi.waitFor would move the calendar.
+    while (!asked.length) await new Promise(resolve => setTimeout(resolve, 2));
+    expect((await refresh(1)).object.nextRefreshAt).toEqual(new Date(start + 10 * MINUTE));
+    refuseShortly(new Response("", { status: 429, headers: { "retry-after": "60" } }));
+    await first;
+    vi.setSystemTime(start + 2 * MINUTE);
+    expect((await refresh(2)).object).toMatchObject({ liveness: "rate_limited", nextRefreshAt: new Date(start + 10 * MINUTE) });
+    expect(asked).toHaveLength(2);
+  });
+
+  it("holds back the preview of a link and a merge check with the same credential", async () => {
+    const { own, github, companyId } = await refusedOnce();
+    const options = { fetch: github.fetch, tokenProvider: () => null };
+    const preview = await createGitHubLinkPreviewProvider(own, options).resolve(recognizeLinkPreview("https://github.com/acme/app/pull/2")!,
+      { companyId, userId: null }, new AbortController().signal);
+    expect(preview.preview).toBeNull();
+    await createPullRequestMergeStateResolver(own, options)(companyId, { host: "github.com", owner: "acme", repo: "app", number: 3 });
+    expect(github.questions).toHaveLength(1);
   });
 });
