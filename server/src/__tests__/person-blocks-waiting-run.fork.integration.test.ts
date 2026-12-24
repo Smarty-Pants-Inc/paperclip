@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals, issueRelations, issues,
+import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals, issueComments, issueRelations, issues,
   provisionProcessWorkClaims } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -255,6 +255,30 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     await patch(t.person, id, { status: "todo" });
     await expect.poll(async () => { await settle(); return (await next())[1]?.status; }, { timeout: 15_000 }).toBe("succeeded");
     expect((((await next())[1]!.contextSnapshot?.paperclipWake as { comments: Array<{ body: string }> }).comments).map(comment => comment.body)).toEqual([WORDS]);
+  }, 90_000);
+
+  it("a note written with the hand-over reaches the agent that gets the task back", async () => {
+    const t = await setup(), id = await message(t), heartbeat = heartbeatService(db);
+    const [other] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.otherAgentId, status: "running", startedAt: new Date() }).returning();
+    const bodies = async (run: typeof heartbeatRuns.$inferSelect | undefined) => (await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(eq(issueComments.issueId, id)))
+      .filter(comment => (run?.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(comment.id)).map(comment => comment.body).sort();
+    const waiting = async (agentId: string) => bodies((await runsOf(id)).filter(run => run.agentId === agentId && run.status === "queued").at(-1));
+    const NOTE = "Send it to the printer.", MORE = "In colour.";
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId, comment: NOTE });
+    await expect.poll(() => waiting(t.otherAgentId), { timeout: 15_000 }).toEqual([WORDS, NOTE].sort());
+    await say(t.person, id, MORE);
+    await expect.poll(() => waiting(t.otherAgentId), { timeout: 15_000 }).toEqual([WORDS, NOTE, MORE].sort());
+    // The second agent hasn't begun. The page ends its waiting run before it gives the task back.
+    await patch(t.person, id, { assigneeAgentId: t.workerId });
+    await expect.poll(async () => (await runsOf(id)).filter(run => run.agentId === t.workerId && run.status === "queued").length, { timeout: 15_000 }).toBe(1);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, other!.id));
+    t.free();
+    const begun = async () => (await runsOf(id)).filter(run => run.startedAt && run.contextSnapshot?.wakeReason !== "missing_issue_comment");
+    await expect.poll(async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); return (await begun())[0]?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    const heard = (await begun()).map(run => [run.agentId === t.workerId ? "first" : "second",
+      ...((run.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> } | undefined)?.comments ?? []).map(comment => comment.body)]);
+    expect(heard.filter(([, ...messages]) => messages.length > 0)).toEqual([["first", WORDS, NOTE, MORE]]);
+    expect(heard.filter(([agent]) => agent === "second")).toEqual([]);
   }, 90_000);
 
   it("starts the agent when the person starts it on the task afterwards", async () => {

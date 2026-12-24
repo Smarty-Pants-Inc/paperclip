@@ -13,6 +13,9 @@ export const PERSON_TASK_WAKES = ["issue_assigned", "issue_status_changed", "iss
 const HANDED_OVER = "The task was given to somebody else before this request was taken up";
 /** What the queue writes when the next agent's wake ends the waiting run of the one before (`releaseReassignedHolder`). The same hand-over. */
 const RUN_RELEASED = "Execution lock released after issue reassigned to a different agent";
+/** What the task's page writes when it ends the agent's waiting run just before it gives the task away (routes/issues.ts). A note sent with the
+ * hand-over before waits in such a run. A run that had started has received its messages, so they are not handed on. */
+const ENDED_FOR_HAND_OVER = "Cancelled before issue reassignment";
 
 /** Every change of the task's owner cancels what people asked of the old one. Only a request that still waited is named so. */
 export function handedOverRequestError(): SQL<string | null> {
@@ -27,7 +30,7 @@ export async function handedOverMessageIds(db: Db, input: { issueId: string; age
   const requests = await db.select({ companyId: agentWakeupRequests.companyId, payload: agentWakeupRequests.payload }).from(issues)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, issues.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).where(and(
     eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId), eq(agentWakeupRequests.status, "cancelled"),
-    inArray(agentWakeupRequests.error, [HANDED_OVER, RUN_RELEASED]), eq(agentWakeupRequests.requestedByActorType, "user"),
+    inArray(agentWakeupRequests.error, [HANDED_OVER, RUN_RELEASED, ENDED_FOR_HAND_OVER]), eq(agentWakeupRequests.requestedByActorType, "user"),
     eq(agentWakeupRequests.requestedByActorId, input.personId)));
   const waited = [...new Set(requests.flatMap(request => queuedCommentIdsFromWakePayload(request.payload)))];
   if (!waited.length) return [];
