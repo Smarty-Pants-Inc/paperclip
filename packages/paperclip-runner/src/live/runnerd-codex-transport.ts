@@ -67,6 +67,7 @@ import type {
 } from "../drivers/codex/app-server-transport.js";
 import { runnerDeliveryOf, withRunnerDelivery } from "../drivers/codex/app-server-transport.js";
 import { createSanitizedCodexEnvironment } from "../drivers/codex/app-server-transport.js";
+import { repeatedMessagesOf } from "../drivers/codex/app-server-transport.js";
 import { CODEX_SKILLLESS_PERMISSION_PROFILE, CODEX_PLANNING_PERMISSION_PROFILE } from "../drivers/codex/codex-security-config.js";
 import {
   CodexAppServerDriver,
@@ -10361,12 +10362,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   /** The delivery that names one Runner event to the driver. */
-  #runnerDelivery(event: { sourceEventId: string; sourceSeq: number }): CodexRunnerDelivery {
+  #runnerDelivery(event: { sourceEventId: string; sourceSeq: number; envelope: Record<string, unknown> }): CodexRunnerDelivery {
     const applied = this.#appliedFrontierDelivery;
     if (applied !== null && applied.sourceSeq === event.sourceSeq && applied.sourceEventId === event.sourceEventId) {
       return applied;
     }
-    return { sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq };
+    const repeated = repeatedMessagesOf(record(event.envelope.payload));
+    return { sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq, ...(repeated ? { repeated } : {}) };
   }
 
   /**
