@@ -1,4 +1,4 @@
-// Fork: a box is not destroyed while it alone holds the last lines of a conversation that was replaced in it.
+// Fork: a box is not destroyed while it alone holds the last lines of an earlier conversation.
 import { and, asc, eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { environmentLeases } from "@paperclipai/db";
@@ -65,6 +65,42 @@ describeEmbeddedPostgres("the box of a task that is done, after its conversation
     expect([first, second].map(thread => left.has(thread))).toEqual([true, true]);
     expect((await leases()).filter(({ metadata }) => (metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "stopped")).not.toEqual([]);
     // It stays kept, whoever asks next.
+    await server.finish();
+    expect(t.boxes()).toBe(1);
+  }, 300_000);
+
+  boxIt("is kept, stopped, when the server and the Runner ended and the old conversation came back without its lines", async () => {
+    let server = await firstTurn();
+    expect(await server.say("Check April.")).toMatchObject(succeeded);
+    await server.kill();
+    t.stopRunner();
+    t.loseNextTranscript();
+    server = await t.startController();
+    // Answered in another session, beside the first one in the same box.
+    expect(await server.say("Check May.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    const [first, second] = (await t.opens()).filter(({ event }) => event === "start").map(({ thread }) => thread);
+    expect((await t.turns()).map(({ thread, before }) => [thread, before])).toEqual([[first, 0], [first, 1], [second, 0]]);
+    expect(await unsavedIfTheBoxWereReplaced()).toBe(true);
+    await server.finish();
+    expect(t.boxes()).toBe(1);
+    expect(await t.inBoxes()).toContain(first);
+  }, 300_000);
+
+  boxIt("is kept, stopped, when the last of three conversations is saved, and the one in the middle is not", async () => {
+    let server = await firstTurn();
+    await replaced(server);
+    t.refuseSaves(true);
+    expect(await server.pause()).toMatchObject({ closed: 0, failed: 1 });
+    await server.kill();
+    server = await t.startController();
+    await t.refuseNextResume();
+    expect(await server.say("Check June.")).toMatchObject({ status: "failed" });
+    expect(await server.retry()).toMatchObject(succeeded);
+    t.refuseSaves(false);
+    expect(await server.say("Check July.")).toMatchObject(succeeded);
+    expect(await server.pause()).toMatchObject(saved);
+    expect((await t.opens()).filter(({ event }) => event === "start")).toHaveLength(3);
     await server.finish();
     expect(t.boxes()).toBe(1);
   }, 300_000);

@@ -212,7 +212,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const pack = await sealPack(join(root, "pack"), shared);
 
   const boxes = new Map<string, Box>();
-  let loseNextSave = false, refuseSaves = false;
+  let loseNextSave = false, refuseSaves = false, loseNextTranscript = false;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -233,7 +233,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
         await cp(source, target, { recursive: file.kind === "directory", verbatimSymlinks: true,
-          filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
+          filter: path => {
+            if (loseNextTranscript && direction === "out" && path.endsWith("/session.jsonl")) return loseNextTranscript = false;
+            return !(file.exclude ?? []).some(name => path === join(source, name));
+          } });
         if (file.mode) await chmod(target, file.mode);
         if (file.kind === "file") bytesTransferred += (await stat(target)).size;
       }
@@ -333,6 +336,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   return { db, companyId, issueId, startController,
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
+    /** The next download of a saved folder comes without its conversation. */
+    loseNextTranscript: () => { loseNextTranscript = true; },
     /** From now on every download of a saved folder fails, or none does. */
     refuseSaves: (on: boolean) => { refuseSaves = on; },
     /** The conversations whose lines still lie in a box, also in a folder that was put aside. */
