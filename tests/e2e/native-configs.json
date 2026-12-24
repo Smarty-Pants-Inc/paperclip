@@ -64,7 +64,12 @@
       "config": "playwright-transcript-delivery.config.ts",
       "mode": "report",
       "native": true,
-      "reason": "the journey never finds 'Could not load events. Try again.' on fix-line 712c573a"
+      "reason": "the upstream journey forces a 503, which the UI treats as transient (ui/src/api/errors.ts:45), so it never shows the inline events error; the fork journey in playwright-transcript-delivery-events-error.fork.config.ts covers both the error and the transient path"
+    },
+    {
+      "config": "playwright-transcript-delivery-events-error.fork.config.ts",
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-multiuser.config.ts",
