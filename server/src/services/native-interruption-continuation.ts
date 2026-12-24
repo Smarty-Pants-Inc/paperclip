@@ -106,6 +106,12 @@ export async function continueNativeInterruption(tx: Db, input: {
     || coordinator?.phase !== "terminal_failure" || coordinator.nextAttemptAt || coordinator.leaseOwner || coordinator.resultId)
     return false;
   const fresh = await continueFreshInTransaction(tx, { companyId: action.companyId, runId: run.id, trigger: "recovery_refused", now });
+  // Fork: a person stopped it while it fell. Nothing is left for the system or the board to do.
+  if (isSystemHeldProviderCrash(action) && fresh.kind === "person_owned" && fresh.reason === "stopped_on_request") {
+    await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "cancelled", resolvedAt: now, updatedAt: now,
+      resolutionNote: "Stopped by a person." }).where(eq(issueRecoveryActions.id, action.id));
+    return true;
+  }
   // A provider crash the system cannot continue in its own session is the board's now, never a fresh session.
   if (isSystemHeldProviderCrash(action) && fresh.kind === "person_owned"
     && (PROVIDER_CRASH_BOARD_REASONS as readonly string[]).includes(fresh.reason)) {

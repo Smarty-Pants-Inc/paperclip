@@ -1,6 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
+import { cameAfter } from "./native-runtime/native-run-order.fork.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -150,10 +151,10 @@ export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "c
 
 /**
  * Why the fallback gives a Pi provider crash the system holds to the board (native-interruption-continuation.ts hands
- * it over) instead of continuing it: a person's input waits for the task, or retryKeepsSession cannot prove the saved
- * session is still the task's (a person's Retry already kept it, an external chat). Never a fresh session.
+ * it over) instead of continuing it: retryKeepsSession cannot prove the saved session is still the task's (a person's
+ * Retry already kept it, an external chat). Never a fresh session. A person's message that waits is no such reason.
  */
-export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_person_input_waiting", "provider_crash_session_not_kept"] as const;
+export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_session_not_kept"] as const;
 
 export type FreshContinuationResult =
   | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
@@ -1108,8 +1109,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
     sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
-    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
+    // Fork: a run made later can have worked before this one, while this one waited.
+    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), cameAfter(run.id)))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.
@@ -1241,13 +1242,21 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     }
   }
 
-  // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
-  // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
+  // A Pi provider crash the system holds continues only in its own saved session: decided here, under the task lock and
+  // before the delivery, so every carrier gets the same answer.
   const providerCrash = crash && owned.includes(crash);
   if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash)
     return { kind: "person_owned", reason: run.errorCode };
-  if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
-  if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+  if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+  // Fork: a person's message that waits is no reason to give the conversation up. It goes with the start that is recorded here.
+  if (providerCrash) savedInput = undefined;
+  // Fork: a person's Stop reached the run while it fell. It ended as failed, but the Stop is not undone.
+  // While a press can still turn out to have missed, the start waits for that, and nothing is ended for good.
+  if (providerCrash) {
+    const { stoppedAt, stopUndecided } = await import("./native-runtime/crash-start-stop.fork.js");
+    if (await stoppedAt(run) !== null) return stopUndecided(run.resultJson) && pending("person_stop_undecided", recheck)
+      || { kind: "person_owned", reason: "stopped_on_request" };
+  }
   if (providerCrash) {
     const keep = await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
       adapterType: "paperclip_runner", sourceRunId: run.id });
@@ -1255,7 +1264,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       const wait = pending("task_session_publication", recheck);
       if (wait) return wait;
     }
-    if (keep !== true) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
+    if (keep !== true) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
   }
 
   // (c) Hard consecutive non-progressing cap across hours and cadences.
