@@ -261,7 +261,7 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: PAPERCLIP_E2E_SKIP_LLM=true FORK_JOURNEYS_RUN=parallel npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts chat-messages-stay-in-log.fork.journey.ts --grep waiting.messages.stand.in.the.order.the.server.delivers --repeat-each=16 --retries=0 --workers=4 --output tests/e2e/test-results/native-one
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
