@@ -1015,6 +1015,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   /** The Runner's own working directory for this run; absent when the caller cannot name it. */
   assignedRemoteRoot?: string | null;
+  /** Fork: the newest turn is gone with its sandbox, and the conversation can't go back behind it (last-saved-turn.fork.ts). */
+  conversationLost?: boolean;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   /** smarty-dev#25608: the fingerprint replayed these skills for this exact saved task session. */
@@ -1061,6 +1063,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
+        conversationLost: input.conversationLost,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
@@ -1082,6 +1085,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
+        conversationLost: input.conversationLost,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
@@ -1383,6 +1387,8 @@ export function rebindNativeSessionCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   /** The Runner's own working directory for this run; absent when the caller cannot name it. */
   assignedRemoteRoot?: string | null;
+  /** Fork: the newest turn is gone with its sandbox, and the conversation can't go back behind it (last-saved-turn.fork.ts). */
+  conversationLost?: boolean;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   /** smarty-dev#25608: the fingerprint replayed these skills for this exact saved task session. */
@@ -1599,6 +1605,7 @@ export function rebindNativeSessionCheckpoint(input: {
   // named refusal.
   const savedRoot = rawCheckpoint.workingDirectory;
   const assignedRoot = input.assignedRemoteRoot;
+  if (input.conversationLost && !hasUnfinishedGoal) return null;
   if (input.executionTargetKind === "remote" && !hasUnfinishedGoal &&
     typeof savedRoot === "string" && savedRoot.startsWith("/") &&
     typeof assignedRoot === "string" && assignedRoot.startsWith("/") &&
