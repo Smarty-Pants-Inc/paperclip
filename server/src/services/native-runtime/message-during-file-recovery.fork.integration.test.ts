@@ -1,0 +1,173 @@
+// Fork: the files of a finished turn could not be saved, and the server recovers them later. A person's message that comes
+// meanwhile waits. Then the recovered result closes the task, and the message still gets its answer.
+// Real queue, worker, PostgreSQL, routes, executor and Runner; the sandbox provider is a stand-in at its plug-in's RPC edge.
+import { join } from "node:path";
+import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { afterEach, beforeEach, expect } from "vitest";
+import { agentWakeupRequests, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+
+const WORDS = "Check April too.";
+const BETWEEN = "between two tries", READING = "while the files are read";
+type Call = (plugin: string, method: string, ...args: unknown[]) => Promise<unknown>;
+
+describeEmbeddedPostgres("a person's message while the files of an ended run are recovered", () => {
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
+  // The hooks run in this order: close the task while its database is still open.
+  afterEach(async () => {
+    if (!t) return;
+    // The next case advances the clock of the whole database, and the recovery has two places. This one's task is over by then.
+    await t.db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    await t.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, t.issueId));
+    for (const { id, status } of await t.runs()) {
+      if (status === "queued" || status === "scheduled_retry") await t.heartbeat.cancelRun(id, "Stopped").catch(() => undefined);
+    }
+    await t.close();
+  });
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+
+  function board() {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] }; next(); });
+    app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http"))),
+      { pluginWorkerManager: t.pluginWorkerManager }));
+    app.use(errorHandler);
+    return request(app);
+  }
+
+  /** What the server does with an ended run at intervals, with every wait it recorded already over. */
+  async function finishRun() {
+    const last = (await t.runs()).at(-1)!;
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, last.id));
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+  }
+  async function pass() {
+    const later = new Date(Date.now() + 60 * 60_000);
+    await finishRun();
+    await settleUnrecoverableExecutions(t.db, later);
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.promoteDueScheduledRetries(later);
+    // Nothing starts on the task while the ended run's sandbox still has its cleanup before it.
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
+      .where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.drain();
+  }
+  /** The server's own recovery has its next try. */
+  async function recoverFiles() {
+    await t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery,nextAttemptAt}', '1'::jsonb)` })
+      .where(sql`${issueRecoveryActions.sourceIssueId} = ${t.issueId} and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'scheduled'`);
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+  }
+  const recovery = async () => (await t.holds()).map(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state);
+  const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+  const parked = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"))));
+
+  /** A finished turn whose files the provider refuses until its run ends. The provider works again, and the message comes while
+   * the server's recovery reads them, or before that, between two of its tries. Then the recovery has the files. */
+  async function messageDuringRecovery(when: typeof BETWEEN | typeof READING, where: "this server" | "another server", then?: () => Promise<void>) {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    const [box] = t.boxes.keys();
+    t.provider.reopenRecordedFolder = true;
+    t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
+    await t.say("The second turn, not saved.");
+    const second = (await t.drain()).at(-1)!;
+    const row = async () => (await t.runs()).find(run => run.id === second.id)!;
+    for (let i = 0; i < 5 && (await row()).status === "running"; i++) await finishRun();
+    expect(await row()).toMatchObject({ status: "failed", errorCode: "native_workspace_sync_out_retry_exhausted" });
+    await expect.poll(recovery, { timeout: 30_000 }).toContain("scheduled");
+    const other = where === "another server" ? await t.otherServer() : null;
+
+    const send = async () => {
+      if (other) await t.say(WORDS, {}, other.wakeup);
+      else expect((await board().post(`/api/issues/${t.issueId}/comments`).send({ body: WORDS })).status).toBe(201);
+      await expect.poll(async () => (await parked()).length, { timeout: 20_000 }).toBe(1);
+      await then?.();
+    };
+    if (when === BETWEEN) {
+      await send();
+      // The server writes down a second time that this run is not repeated.
+      if (!then) expect((await t.holds()).map(hold => hold.cause)).toContain("native_continuation_requires_reconciliation");
+    }
+    t.provider.refuse = () => false;
+    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+    let go = () => {}, reading = false;
+    const gate = new Promise<void>(resolve => { go = resolve; });
+    manager.call = async (plugin, method, ...args) => {
+      if (when === READING && method === "environmentSyncOut" && !reading) { reading = true; await gate; }
+      return call.call(manager, plugin, method, ...args);
+    };
+    try {
+      const recovering = recoverFiles();
+      if (when === READING) {
+        await expect.poll(() => reading, { timeout: 20_000 }).toBe(true);
+        await send();
+      }
+      go();
+      await recovering;
+    } finally { go(); manager.call = call; }
+    // Whoever closes the task ends its recovery too. Otherwise a try that found the sandbox busy is made again.
+    if (!then) await expect.poll(async () => {
+      await recoverFiles();
+      return (await recovery()).filter(state => state !== undefined).every(state => state === "complete");
+    }, { timeout: 60_000, interval: 500 }).toBe(true);
+    expect(await t.heard(WORDS)).toBe(0);
+    return second;
+  }
+
+  boxIt.each([[BETWEEN, "this server"], [BETWEEN, "another server"], [READING, "this server"], [READING, "another server"]] as const)(
+    "is answered once the recovered result has closed the task: message %s, on %s", async (when, where) => {
+    const second = await messageDuringRecovery(when, where);
+    for (let i = 0; i < 6 && !(await t.heard(WORDS) && (await t.drain()).at(-1)!.status === "succeeded"); i++) await pass();
+    const seen = `${(await task()).status}: ${(await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"}`).join(", ")}; parked ${JSON.stringify((await parked()).map(wake => wake.payload?.executionWait))}`;
+    process.stdout.write(`DURING RECOVERY, ${when}, ${where}: heard=${await t.heard(WORDS)} answers=${await t.answerCount()} ${seen}\n`);
+    expect(await t.heard(WORDS), seen).toBe(1);
+    expect(await t.answerCount()).toBe(3);
+    expect(await parked()).toEqual([]);
+    const runs = await t.runs();
+    expect(runs).toHaveLength(3);
+    // The recovered result counts too: that run is not repeated.
+    expect(runs.find(run => run.id === second.id)!.status).toBe("succeeded");
+    expect(runs.at(-1)!.status).toBe("succeeded");
+    expect((await task()).status).toBe("done");
+  }, 200_000);
+
+  boxIt.each(([BETWEEN, READING] as const).flatMap(when => (["closes the task during the recovery", "reopens and closes the task after the result",
+    "cancels the task after the result"] as const).map(how => [how, when] as const)))("stays quiet when the person %s: message %s", async (how, when) => {
+    const set = async (status: string) => { const res = await board().patch(`/api/issues/${t.issueId}`).send({ status }); expect(res.status, JSON.stringify(res.body)).toBe(200); };
+    await messageDuringRecovery(when, "this server", how.endsWith("recovery") ? () => set("done") : undefined);
+    if (!how.endsWith("recovery")) {
+      for (let i = 0; i < 5 && (await task()).status !== "done"; i++) await finishRun();
+      const closed = await task();
+      expect(closed.status).toBe("done");
+      expect(await parked(), "the message still waits").toHaveLength(1);
+      // The run's decision stays the last one that a run made. Written past the route: that starts the agent when it reopens a task.
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      await set(how.startsWith("cancels") ? "cancelled" : "done");
+      expect((await task()).lastStatusDecisionId).toBe(closed.lastStatusDecisionId);
+    }
+    for (let i = 0; i < 3; i++) await pass();
+    expect(await t.heard(WORDS)).toBe(0);
+    expect((await task()).status).toBe(how.startsWith("cancels") ? "cancelled" : "done");
+  }, 200_000);
+});

@@ -10,7 +10,8 @@ export type NativeWorkspaceFailureCode =
 export type WorkspaceSaveRestCause =
   | "sandbox_disk_full"
   | "git_operation_in_progress"
-  | "unsupported_git_setting";
+  | "unsupported_git_setting"
+  | "unreadable_file";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
   "remote_workspace_archive_git_operation_in_progress";
@@ -54,6 +55,8 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   if (text.startsWith(`${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}:`)) return "sandbox_disk_full";
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
+  // A file or folder whose rights keep the save from reading it.
+  if (/^remote_workspace_archive_fs_(?:eacces|eperm)$/.test(text)) return "unreadable_file";
   return null;
 }
 
