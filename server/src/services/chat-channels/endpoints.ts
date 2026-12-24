@@ -1,5 +1,6 @@
 import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
+import { notifyChatNativeProgress } from "../chat-native-progress-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import { slackSetupState } from "./slack/setup.js";
@@ -384,6 +385,8 @@ function providerSetupState(
             : {}),
         },
       });
+      // Fork: a company's first chat service: its runs' progress was not looked at before.
+      await notifyChatNativeProgress(tx, { companyId });
     });
     await logActivity(db, {
       companyId,

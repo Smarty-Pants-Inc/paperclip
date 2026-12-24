@@ -32,10 +32,12 @@ describeEmbeddedPostgres("a start that was cut off, with files that nobody can v
 
   /** One answered message. The next one goes to another server, which ends while it brings its files into the sandbox. */
   async function cutOff(shared: boolean) {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(shared));
+    // The stand-in doesn't join the others here: shareWork does, and it can leave the work to them.
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
     // A server that is gone is known to be gone after this time, instead of 90 seconds.
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "10000");
     t = await refusingSandboxTask(fixture);
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(shared));
     let takesWork = true;
     if (shared) alone = await shareWork(t.db, fixture.current.temporary.connectionString, t.heartbeat, () => takesWork);
     await t.say("Check March.");
