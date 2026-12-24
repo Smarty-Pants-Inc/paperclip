@@ -3,7 +3,7 @@
 // tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
+import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -107,6 +107,37 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect([met > 0, limits(isUnpacking), runs.length, await t.heard("And May.")]).toEqual([true, [], 3, 1]);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "resume", "resume"]);
     expect(t.boxes.size).toBe(1);
+  }, 240_000);
+
+  boxIt("gives a server that takes a running turn over the short limits, up to the save of the conversation", async () => {
+    const other = await t.otherServer();
+    await t.hold("answer");
+    void t.say(WORDS, {}, other.wakeup).catch(() => undefined);
+    await expect.poll(() => t.heard(WORDS), { timeout: 60_000 }).toBe(1);
+    const run = (await t.runs()).at(-1)!, gone = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await gone;
+    orders.length = 0;
+    // This server launches no Runner: the one of the server that died goes on with its turn.
+    await t.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, run.id));
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.release("answer");
+    await expect.poll(async () => { await t.drain(); return (await t.runs()).at(-1)!.status; }, { timeout: 90_000 }).toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    expect([(await t.runs()).length, await t.heard(WORDS)], "the same run, heard once").toEqual([2, 1]);
+    expect(limits(isStateRead).length).toBeGreaterThan(0);
+    expect(limits(isStateRead).filter(limit => limit > 10_000)).toEqual([]);
+  }, 240_000);
+
+  boxIt("gives a message that finds the Runner of the last one still warm the short limits", async () => {
+    await t.say(WORDS, {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    orders.length = 0;
+    await t.say("And May.", {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    expect([await t.heard("And May."), (await t.opens()).length], "no new start of the provider").toEqual([1, 2]);
+    expect(limits(command => isStateRead(command) || isLook(command) || isStateMove(command)).filter(limit => limit > 10_000)).toEqual([]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
