@@ -654,7 +654,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
 
   const endings: Record<string, { options?: Parameters<typeof seed>[0]; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
     "a new session asked for": { wake: { forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
-    "the task assigned anew": { wake: { wakeReason: "issue_assigned" }, act: async () => {}, reason: "the task was assigned anew" },
+    "an assignment that asks for a new session": { wake: { wakeReason: "issue_assigned", forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
+    "an assignment after the model account changed": { options: { envKey: "OPENROUTER_API_KEY" }, wake: { wakeReason: "issue_assigned" }, act: t => t.rotate(), reason: "the agent's AI account changed" },
     "the sessions reset by a person": { act: async t => { await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }); }, reason: "no saved conversation was found for this task" },
     "the last run's content deleted": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"contentDeletedAt": "2026-01-01"}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
       reason: "the previous run's content was deleted" },
@@ -682,6 +683,101 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The agent is told the same, and only then.
     const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
     expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
+  }, 120_000);
+
+  async function runAssignment(t: Seeded, agentId: string, mutation: "create" | "update") {
+    const { heartbeat, issueId, owner } = t;
+    await heartbeat.wakeup(agentId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, mutation },
+      contextSnapshot: { issueId, source: `issue.${mutation}` },
+    });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+  }
+
+  it("a first assignment that fails before the turn opens just one conversation on Retry, without a continuity notice", async () => {
+    const t = await seed();
+    // Refuse the setup ledger write before native selection, as in the bootstrap retry suite.
+    await t.db.execute(sql`alter table heartbeat_runs add constraint refuse_preparation
+      check (status <> 'running' or not (usage_json ? 'ledgerScope'))`);
+    try {
+      await runAssignment(t, t.agentId, "create");
+    } finally {
+      await t.db.execute(sql`alter table heartbeat_runs drop constraint refuse_preparation`);
+    }
+    const runs = await t.runs();
+    expect(runs).toMatchObject([{ status: "failed", contextSnapshot: { wakeReason: "issue_assigned" },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }]);
+    expect(t.turns).toHaveLength(0);
+    expect(await t.pointer()).toBeUndefined();
+
+    await t.heartbeat.wakeup(t.agentId, {
+      source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: runs[0]!.id,
+      requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, taskId: t.issueId },
+      contextSnapshot: { actorId: t.owner, responsibleUserId: t.owner, triggeredBy: "board" },
+    });
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+
+    const attempts = await t.runs();
+    expect(attempts).toMatchObject([{ status: "failed" }, { status: "succeeded", nativeSessionId: expect.any(String) }]);
+    expect(t.turns).toMatchObject([{ runId: attempts[1]!.id, how: "opened" }]);
+    expect((await t.pointer()).sessionParamsJson?.sessionId).toBe(attempts[1]!.nativeSessionId);
+    const notices = await t.db.select().from(issueComments).where(and(
+      eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system")));
+    for (const notice of notices) {
+      expect(notice.metadata?.sections?.some(section => section.title === "Conversation")).not.toBe(true);
+      expect(notice.body).not.toMatch(/conversation|saved session/i);
+    }
+  }, 120_000);
+
+  it("a task returned after another agent worked on it resumes with the revised brief and intervening comments", async () => {
+    const t = await seed();
+    t.gate.accepts = true;
+    const tasks = issueService(t.db);
+    await runAssignment(t, t.agentId, "create");
+    const [first] = await t.runs();
+    expect(first).toMatchObject({ status: "succeeded", nativeSessionId: expect.any(String) });
+
+    const other = randomUUID();
+    await t.db.insert(agents).values({ id: other, companyId: t.companyId, name: "Reviewer", role: "engineer",
+      status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } });
+    await tasks.update(t.issueId, { assigneeAgentId: other, status: "todo" });
+    await runAssignment(t, other, "update");
+    const [middle] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other));
+    expect(middle).toMatchObject({ status: "succeeded", nativeSessionId: expect.any(String) });
+    expect(middle!.nativeSessionId).not.toBe(first!.nativeSessionId);
+
+    const description = "Deploy the blue service to staging only.";
+    const comments = ["The build passed.", "Use the west region.", "Send the health check result."];
+    await tasks.update(t.issueId, { description });
+    for (const body of comments) {
+      await tasks.addComment(t.issueId, body, { userId: t.owner }, { authorType: "user" });
+    }
+    await tasks.update(t.issueId, { assigneeAgentId: t.agentId, status: "todo" });
+    await runAssignment(t, t.agentId, "update");
+
+    const [, back] = await t.runs();
+    expect(back).toMatchObject({ status: "succeeded", contextSnapshot: { wakeReason: "issue_assigned" } });
+    const turn = t.turns.find(item => item.runId === back!.id)!;
+    expect(turn.message).toContain(description);
+    for (const body of comments) expect(turn.message).toContain(body);
+    expect(back!.nativeSessionId).toBe(first!.nativeSessionId);
+    expect(turn.how).toBe("recovered");
+  }, 120_000);
+
+  it("a task given back to its agent goes on in the same conversation, and the agent reads what was written meanwhile", async () => {
+    const t = await seed();
+    const first = await t.run({ wakeReason: "issue_assigned" });
+    expectStarted(first, t.first);
+    const tasks = issueService(t.db);
+    await tasks.update(t.issueId, { assigneeAgentId: null, status: "todo" });
+    await tasks.addComment(t.issueId, "The blue half is done, take the rest.", { userId: t.owner }, { authorType: "user" });
+    await tasks.update(t.issueId, { assigneeAgentId: t.agentId });
+    const back = await t.run({ wakeReason: "issue_assigned", source: "issue.update" });
+    expectSameConversation(first, back, t.first);
+    expect(back.turn!.message).toContain("The blue half is done");
   }, 120_000);
 
   it("a chat keeps its conversation across a secret's new version, and /new begins another", async () => {

@@ -77,7 +77,6 @@ export function resetReasonForPerson(input: {
   if (wake.workspaceSelectionChanged) return "the task workspace selection changed";
   if (input.contentDeleted) return "the previous run's content was deleted";
   if (decision.trustReset) return TRUST_RESET_REASON;
-  if (wake.reason === "issue_assigned") return "the task was assigned anew";
   if (wake.reason === "execution_approval_requested" || wake.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) return "a review of this task began anew";
   // The server asks for one too: after a saved conversation that the provider or its program refused.
   if (wake.forceFresh) return wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
