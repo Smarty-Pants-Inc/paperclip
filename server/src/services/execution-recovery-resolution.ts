@@ -85,8 +85,8 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  AWAITS_REVIEW_STOP_KEY, boardHeldReviewStopCondition, nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition, savedWorkspaceForRunCondition,
-  systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
+  AWAITS_REVIEW_STOP_KEY, boardHeldReviewStopCondition, nativeTerminalHoldBoundFromSql, nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition,
+  savedWorkspaceForRunCondition, systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -1022,7 +1022,7 @@ const REVIEW_STOP_UNCONFIRMED = "The older review's end could not be confirmed. 
 export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
   // Fork: a superseded review's hold too, but this timer never clears that one. Only the proof of its stop does.
   const due = and(timedNativeTerminalHoldCondition(),
-    sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+    sql`${nativeTerminalHoldBoundFromSql()}
       <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`);
   const candidates = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     sourceIssueId: issueRecoveryActions.sourceIssueId, runId: canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`) })
@@ -1347,7 +1347,9 @@ export async function settleUnrecoverableExecutions(
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
           if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
+          // Fork: a hold of the system's that waits for another task stays the system's.
           if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" ||
+              (fresh.kind === "dependency_wait" && action.ownerType === "system") ||
               (fresh.kind === "person_owned" && fresh.reason === CAP_START_REFUSED)) {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;
