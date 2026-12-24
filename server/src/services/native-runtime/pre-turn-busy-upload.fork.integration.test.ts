@@ -21,6 +21,7 @@ import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js"
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -45,7 +46,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  // In three parts: the files with ".part-2" and ".part-3" in their names play the other two thirds of these cases.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
 
   /** One finished turn, its session held warm and its conversation saved. */
