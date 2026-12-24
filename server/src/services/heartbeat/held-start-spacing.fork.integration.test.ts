@@ -4,12 +4,13 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
+  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";
+import { recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
@@ -143,6 +144,47 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(next).toBeGreaterThan(0);
   }, 60_000);
 
+  /** What the look reads and its writers change without its updated_at. */
+  async function seedWritten() {
+    const f = await seed({ behind: "hold", run: "stopped", status: "blocked" }), at = new Date(Date.now() - 3_600_000);
+    const primaryId = randomUUID();
+    await db.update(issueRecoveryActions).set({ evidence: { ...f.hold!.evidence, coalescedIntoRecoveryActionId: primaryId,
+      continuationDelivery: "coalesced" } }).where(eq(issueRecoveryActions.id, f.hold!.id));
+    await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId, status: "released",
+      provider: "local", cleanupStatus: "success", releasedAt: at, metadata: { runnerTaskLease: true }, createdAt: at, updatedAt: at });
+    const [older] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded", runtimeMode: "native", issueId: f.issueId,
+      nativeIssueId: f.issueId, responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId }, createdAt: new Date(+at - 60_000), finishedAt: at }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: older!.id, phase: "committed", createdAt: at, updatedAt: at });
+    const times = async () => [...await db.select({ at: issueRecoveryActions.updatedAt }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)),
+      ...await db.select({ at: environmentLeases.updatedAt }).from(environmentLeases).where(eq(environmentLeases.issueId, f.issueId)),
+      ...await db.select({ at: nativeRunFinalizations.updatedAt }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, f.issueId))];
+    const check = (reason: string) => recordFreshContinuationCheck(db, { companyId: f.companyId, actionId: f.hold!.id },
+      { kind: "exact_recovery_pending", reason, retryAt: new Date(Date.now() + 60_000), progressAt: Date.now() }, new Date());
+    return { ...f, primaryId, times, check };
+  }
+
+  it.each(["a check of the hold with another answer", "the hold's delivery", "a stop recorded on the sandbox lease", "a detail of the completion record"])(
+    "is tried at the very next pass after a change that sets no time: %s", async change => {
+    const f = await seedWritten(), passes = server(f.companyId), before = await f.times();
+    expect((await passes(6)).releases.map(count => count > 0)).toEqual([true, true, true, false, false, false]);
+    if (change.startsWith("a check")) await f.check("saved_work_recovery_running");
+    if (change.startsWith("the hold")) await settleCoalescedFreshContinuationHolds(db, { companyId: f.companyId, primaryId: f.primaryId, delivery: "invalidated" });
+    if (change.startsWith("a stop")) await db.update(environmentLeases).set({ metadata: { runnerTaskLease: true, runnerTaskExecutionStopped: true } })
+      .where(eq(environmentLeases.issueId, f.issueId));
+    if (change.startsWith("a detail")) await db.update(nativeRunFinalizations).set({ failureDetail: { warmSessionClosed: true } })
+      .where(eq(nativeRunFinalizations.issueId, f.issueId));
+    expect(await f.times()).toEqual(before);
+    expect((await passes(1)).releases[0]).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("keeps its pause while a check of the hold only renews its own marks", async () => {
+    const f = await seedWritten(), passes = server(f.companyId);
+    await f.check("saved_work_recovery_running");
+    const tries = [];
+    for (let pass = 0; pass < 8; pass++) { await f.check("saved_work_recovery_running"); tries.push((await passes(1)).releases[0]! > 0); }
+    expect(tries).toEqual([true, true, true, false, false, false, false, false]);
+  }, 60_000);
+
   it.each(["person", "agent"] as const)("starts at the next pass once its hold settles, four minutes into the pause: from a %s", async from => {
     const f = await seed({ behind: "hold", run: from === "person" ? "failed" : "succeeded", from, hold: "active" }), passes = server(f.companyId);
     await passes(3 + 8);
@@ -168,6 +210,21 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     const seen = (await passes(8)).releases;
     expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
     expect(new Set(seen).size).toBe(1);
+  }, 60_000);
+
+  it("reads the holds of a task with many of them cheaply", async () => {
+    const f = await seed({ behind: "hold", run: "stopped", status: "done" }), pass = server(f.companyId), at = new Date(Date.now() - 3_600_000);
+    await db.insert(issueRecoveryActions).values(Array.from({ length: 50 }, (_, index) => ({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `old-${index}`, nextAction: "Settle it.", evidence: { runId: randomUUID(), text: Array.from({ length: 160 }, () => randomUUID()).join(" ") },
+      resolvedAt: at, createdAt: at, updatedAt: at })));
+    let look: { query: string; params: unknown[] } | undefined;
+    await pass(1, {}, (query, params) => { if (query.includes("concat_ws") && params.includes(f.wake.id)) look = { query, params: [...params] }; });
+    const [plan] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${look!.query}`, look!.params as never[]);
+    const { Plan, "Execution Time": took } = plan!["QUERY PLAN"][0], pages = Plan["Shared Hit Blocks"] + Plan["Shared Read Blocks"];
+    console.info("pages and ms a look, 50 holds of 6 kB:", pages, took);
+    // Unpacking each hold once, not once for each part of it that is compared.
+    expect(pages).toBeLessThan(300);
   }, 60_000);
 
   it("unpacks a long saved start once, however many comments of people its task has", async () => {
