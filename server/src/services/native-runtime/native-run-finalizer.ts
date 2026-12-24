@@ -382,6 +382,11 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
       + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
+  if (saveRestCause === "unreadable_file") {
+    return "Saving the workspace stopped because it has a file or folder that the save is not allowed to read. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; "
+      + `follow the run's recovery action. Last cause: ${failureCause}`;
+  }
   // Ours: the run's own Runner reported the full disk (native-session-executor.ts marks the run), though the save's
   // last error does not name it.
   if (failureCode === "native_workspace_sync_out_retry_exhausted" && sandboxDiskFull) {
