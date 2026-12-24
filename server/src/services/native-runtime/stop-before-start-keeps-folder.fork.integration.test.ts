@@ -303,10 +303,9 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
   }
 
-  // The conversation can hold what was read with the first person's access. After a Stop another person begins anew, whatever the
-  // stopped run was doing. A start that failed without a Stop leaves the conversation to whoever writes next, as it always did.
-  boxIt.each([["begins a new conversation", "a Stop", 2], ["goes on, as before this wait existed,", "a failed save", 1]] as const)(
-    "%s for another person after the start that waited was ended by %s", (_what, ending, conversations) => onTask(false, async () => {
+  // A start that waited did no work. Whoever writes next goes on in the task's conversation, as with an ordinary message.
+  boxIt.each(["a Stop", "a failed save"] as const)(
+    "goes on for another person after the start that waited was ended by %s", ending => onTask(false, async () => {
       const first = await firstTurn();
       const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
       if (ending === "a Stop") expect((await stop(run.id)).status).toBe(200);
@@ -319,10 +318,10 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       await answered("Only June, please.", 180_000);
       const seen = await report(), last = (await t.runs()).at(-1)!;
       expect(await t.heard("Only June, please.")).toBe(1);
-      expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(conversations === 1);
-      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(conversations);
+      expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(true);
+      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(1);
       // The server can try the failed start again first. Then its message is one of the turns before.
       const turns = await t.turns();
-      expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(conversations === 1 ? turns.length - 1 : 0);
+      expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(turns.length - 1);
     }), 480_000);
 });
