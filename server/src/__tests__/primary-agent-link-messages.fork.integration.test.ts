@@ -44,6 +44,7 @@ type TestServer = {
   db: Db;
   app: Awaited<ReturnType<typeof createApp>>;
   origin: string;
+  dropNextStatement(): void;
   beforeAnswer(hook: ((kind: string) => Promise<boolean | "page">) | null): void;
   /** Stop answering on the address (the database and the process stay). */
   close(): Promise<void>;
@@ -82,7 +83,13 @@ const support = await getEmbeddedPostgresTestSupport();
     await app.locals.bundledPluginsStartup;
     // A test may look at an exchange call's answer before it leaves, and cut it off (true) or put a proxy's own page in its place.
     let beforeAnswer: ((kind: string) => Promise<boolean | "page">) | null = null;
+    let dropStatement = false;
     const handle = (req: IncomingMessage, res: ServerResponse) => {
+      // Like a proxy stripping a header. The exchange itself must refuse the request.
+      if (dropStatement && req.headers["paperclip-primary-agent-link-assertion"]) {
+        delete req.headers["paperclip-primary-agent-link-assertion"];
+        dropStatement = false;
+      }
       const statement = req.headers["paperclip-primary-agent-link-assertion"];
       if (beforeAnswer && typeof statement === "string") {
         const kind = JSON.parse(Buffer.from(statement.split(".")[1]!, "base64url").toString()).kind as string;
@@ -110,6 +117,7 @@ const support = await getEmbeddedPostgresTestSupport();
     };
     return {
       name, db, app, origin,
+      dropNextStatement() { dropStatement = true; },
       beforeAnswer(hook) { beforeAnswer = hook; },
       close: closeHttp,
       async reopen() {
@@ -1022,6 +1030,27 @@ const support = await getEmbeddedPostgresTestSupport();
     request(s.app).post(`/api/companies/${companyId}/primary-agent-links/me/${linkId}/${act}`).set(asPerson(person)).send({});
   const outboxRow = async (s: TestServer, messageId: string) =>
     (await s.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.messageId, messageId)))[0]!;
+
+  it("counts only consecutive refused statements, not ones separated by delivery", async () => {
+    const p = await linkedPerson("rory");
+    const input = { body: "Is the train here?", idempotencyKey: "train" };
+    const refuse = async (message: typeof input) => {
+      s2.dropNextStatement();
+      const res = await send(s1, p.run, p.link1, message);
+      expect(res.body.state).toBe("not_confirmed");
+      const { events } = await audit(s1, w.admin1, w.a1, p.link1);
+      expect(events).toContainEqual(expect.objectContaining({
+        messageId: res.body.messageId, event: "message_attempt", reason: "assertion_invalid",
+      }));
+    };
+    await refuse(input);
+    expect((await send(s1, p.run, p.link1, input)).body.state).toBe("delivered");
+    const next = { body: "Which platform?", idempotencyKey: "platform" };
+    await refuse(next);
+    expect((await adminLink(s1, w.admin1, w.a1, p.link1)).state).toBe("open");
+    await refuse(next);
+    expect((await adminLink(s1, w.admin1, w.a1, p.link1)).state).toBe("needs_reissue");
+  });
 
   it("carries the first message of a link while the operator has turned new private tasks off", async () => {
     const p = await linkedPerson("ingrid");

@@ -567,11 +567,18 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
   const settled = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     // The half first, then the message: the order every attempt and every stop takes.
-    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId)).for("update");
+    const [half] = await tx.select({ assertionRefusalCount: primaryAgentLinks.assertionRefusalCount })
+      .from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId)).for("update");
     const [current] = await tx.select().from(primaryAgentLinkMessages).where(messageIn(row)).for("update");
     if (!current || current.state !== "not_confirmed") return current ?? null;
     const now = new Date();
-    if (delivered && claimed === row.messageId) return settleOutbound(tx, current, link, "delivered", null);
+    if (delivered && claimed === row.messageId) {
+      // A matching delivery verified the statement. End the streak under the same half lock as settlement.
+      if (half?.assertionRefusalCount) {
+        await tx.update(primaryAgentLinks).set({ assertionRefusalCount: 0, updatedAt: now }).where(linkIn(row.companyId, row.linkId));
+      }
+      return settleOutbound(tx, current, link, "delivered", null);
+    }
     const refused = !delivered && code !== null && TERMINAL.has(code) && answer.status >= 400 && answer.status < 500;
     // The other server looks for the message before it refuses one, and then names it. A refusal that names none (its links
     // are off, a proxy answered) says nothing about an earlier try.
