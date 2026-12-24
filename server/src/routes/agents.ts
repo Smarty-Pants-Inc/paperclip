@@ -4462,7 +4462,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ),
       getExperimentalSettings: () => instanceSettings.getExperimental(),
       listReadOnlyRuntimeSkillEntries: companySkills.listReadOnlyRuntimeSkillEntries,
-      listRuntimeSkillEntries: companySkills.listRuntimeSkillEntries,
       withAssignedSkillVersions,
     });
     res.json(payload);
@@ -8391,7 +8390,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
-          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
+          // Fork: not for update. An event append that holds the run row can need a key share of the task row.
+          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("no key update");
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
