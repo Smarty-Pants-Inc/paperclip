@@ -157,6 +157,9 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     ...(who === "person" ? { actorUserId: t.owner } : { actorAgentId: t.agentId }) });
   const take = (db: Db, runId: string, minutes = 1) => claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: "here",
     now: new Date(Date.now() + minutes * 60_000), deferIneligible: false, onError: error => { throw error; } });
+  /** Keeps the server's own timer off this run while the test looks at its claim by itself. Its looks are 60 seconds ahead. */
+  const holdTimer = (runId: string) => t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() + 50_000) })
+    .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure")));
   /** The run is taken after its wait, and that claim comes back before any turn. */
   async function comesBack({ second, claim }: Awaited<ReturnType<typeof runWaits>>, how: "failed preparation" | "busy files") {
     expect(await take(t.db, second.id)).toMatchObject([{ runId: second.id }]);
@@ -659,6 +662,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   boxIt.each(["", "true"])("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused, cross-process work: '%s'", async crossProcess => {
     const { comment, second, claim } = await runWaits("blocked", true);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess); // Every look from here on.
+    await holdTimer(second.id);
     const due = (db: Db) => take(db, second.id);
     await branch(async db => {
       await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
@@ -710,12 +714,14 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       expect(await look(5), what).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
       expect(await look(11), what).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
     });
+    await holdTimer(second.id);
     const [taken] = await due(t.db);
     expect(taken).toMatchObject({ runId: second.id });
     const held = await claim();
     expect(await handBackFailedResumePreparation({ db: t.db, companyId: t.companyId, runId: second.id, leaseOwner: held.leaseOwner!, attempt: held.attempt,
       failure: { step: "fixture", errorClass: "Error", errorCode: null } as never, nextAttemptAt: new Date() })).toMatchObject({ outcome: "handed_back" });
     expect((await claim()).failureCode).toBe("resume_preparation_failed");
+    await holdTimer(second.id);
     await branch(async db => {
       await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
       expect(await due(db), "the comment was deleted after the first claim").toEqual([]);
@@ -728,6 +734,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const id = eq(heartbeatRuns.id, second.id);
     const blocked = (db: Db) => db.update(issues).set({ status: "blocked" }).where(eq(issues.id, t.issueId));
     const assignment = (db: Db) => db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeReason: "issue_assigned" } }).where(id);
+    await holdTimer(second.id);
     for (const wake of [undefined, assignment]) await branch(async db => {
       await blocked(db);
       await wake?.(db);
@@ -764,6 +771,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       },
       "the task is paused": db => db.insert(issueTreeHolds).values({ companyId: t.companyId, rootIssueId: t.issueId, mode: "pause", status: "active", reason: "a person paused it" }),
     };
+    await holdTimer(second.id);
     for (const [why, change] of Object.entries(refused)) await branch(async db => {
       await blocked(db);
       await change(db);

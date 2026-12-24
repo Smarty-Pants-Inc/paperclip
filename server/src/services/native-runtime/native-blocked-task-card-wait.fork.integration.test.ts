@@ -3,7 +3,7 @@
 // along. Real queue, worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the
 // provider is a stand-in.
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -103,6 +103,9 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
   }, 200_000);
 
   function claimChecks(second: typeof heartbeatRuns.$inferSelect) {
+    /** Keeps the server's own timer off this run while the test looks at its claim by itself. Its looks are 60 seconds ahead. */
+    const holdTimer = () => t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() + 50_000) })
+      .where(and(eq(nativeRunFinalizations.runId, second.id), eq(nativeRunFinalizations.phase, "retryable_failure")));
     const due = (db: Db, minutes = 1) => claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here",
       now: new Date(Date.now() + minutes * 60_000), deferIneligible: false, onError: error => { throw error; } });
     const rollback = new Error("end of a branch");
@@ -119,12 +122,13 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
       expect(await look(5)).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
       expect(await look(11)).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
     };
-    return { due, branch, endsRefused };
+    return { due, branch, endsRefused, holdTimer };
   }
 
   boxIt("lets both inputs through after ten minutes, but ends the wait if neither stands", async () => {
     const { card, second, commentId } = await answerWaits("blocked", true, true);
-    const { due, branch, endsRefused } = claimChecks(second);
+    const { due, branch, endsRefused, holdTimer } = claimChecks(second);
+    await holdTimer();
     await branch(async db => {
       await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId!));
       await db.update(issueThreadInteractions).set({ status: "cancelled" }).where(eq(issueThreadInteractions.id, card.id));
@@ -135,7 +139,8 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
 
   boxIt("lets a Retry with the answer in, refuses a run whose card is not a person's answer to this agent, and ends its wait when the agent is paused", async () => {
     const { card, second } = await answerWaits("blocked", true);
-    const { due, branch, endsRefused } = claimChecks(second);
+    const { due, branch, endsRefused, holdTimer } = claimChecks(second);
+    await holdTimer();
     const thisCard = eq(issueThreadInteractions.id, card.id);
     const refused: Record<string, (db: Db) => Promise<unknown>> = {
       "the card is gone": db => db.delete(issueThreadInteractions).where(thisCard),
@@ -161,6 +166,7 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
     const [held] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id));
     expect(await handBackFailedResumePreparation({ db: t.db, companyId: t.companyId, runId: second.id, leaseOwner: held!.leaseOwner!, attempt: held!.attempt,
       failure: { step: "fixture", errorClass: "Error", errorCode: null } as never, nextAttemptAt: new Date() })).toMatchObject({ outcome: "handed_back" });
+    await holdTimer();
     await branch(async db => { await refused["the answer was taken back"]!(db); await endsRefused(db); });
     await branch(async db => { await pause(db); await endsRefused(db); });
     expect(await due(t.db), "it still stands after the failed preparation").toMatchObject([{ runId: second.id }]);
