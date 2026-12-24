@@ -62,6 +62,7 @@ import { leavesSandboxStateBehind } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { earlierSaveOfRun, lostSaveBehindRun, startsInSandboxOfLastSave } from "./earlier-save.fork.js";
+import { onlyUndeliveredStartsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -11424,8 +11425,17 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal" || retained.admittedBy === "stopped_turn";
-    const stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution));
-    state = await readRemoteRunnerState({ runner: target.runner, stateDirectory, limitMs: KEPT_SANDBOX_FIRST_READ_LIMIT_MS });
+    const runner = target.runner, stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs = KEPT_SANDBOX_FIRST_READ_LIMIT_MS;
+    const { companyId, issueId, agentId, runId: currentRunId } = input.execution.binding, goodRunId = prior.runId;
+    state = await readRemoteRunnerState({ runner, stateDirectory, limitMs }).catch(async (error: unknown) => {
+      // Fork: a start whose server was killed had put this Runner's state aside and never got a Runner of its own. Its
+      // archive bears this Runner's name; everything below still holds for what is read from there.
+      if (!(error instanceof Error) || !error.message.startsWith("runner_remote_state_unavailable: exit=1 timedOut=false") || typeof goodRunId !== "string"
+        || !await onlyUndeliveredStartsSince(input.db, { companyId, issueId, agentId, normalizedSessionId: nativeSessionKey(input.execution), goodRunId, currentRunId })) throw error;
+      await showArchivedState(runner, posix.join(stateDirectory, "runner-state.json"), posix.join(posix.dirname(stateDirectory), "authority-epochs",
+        `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`, "runner-state.json")).catch(() => { throw error; });
+      return readRemoteRunnerState({ runner, stateDirectory, limitMs });
+    });
     // Fork: a start that a person's Stop ended can have written its own state there since.
     if (state.runId !== prior.runId) state = await stateBeforeStoppedStart({ runner: target.runner, stateDirectory, prior: prior as unknown as DurableRecoveryIdentity,
       live: state, current: { db: input.db, execution: input.execution } }) ?? state;
