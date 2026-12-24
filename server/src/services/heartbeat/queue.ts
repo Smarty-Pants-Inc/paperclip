@@ -72,7 +72,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { heldPersonDecision, noBlockedDecisionSql, personStopPressedAt, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -106,6 +106,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
@@ -338,13 +339,41 @@ const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredSc
   parkedAgentTasksQuery(db, holdScopeParameters(shape)).prepare(`heartbeat_parked_agent_tasks_${shape}`),
 );
 
+/** Fork: a person's message that waited behind a run that fell, and whose wait names no hold: it was saved while that run worked.
+ * The end of that run's hold releases it like one that names the hold, as long as the task has had no newer run. Not after a
+ * Stop, and not after a fresh continuation or a hold folded into one: that releases what waits itself. A run's context can be many megabytes: newer runs are looked
+ * for by their own column first, each by its index, and the context is asked only of a run that has no such column. Not after somebody ended
+ * a hold with "blocked" either. A Stop during the end of a run leaves no cancellation: resolvedHoldPersonPick compares its time. */
+const waitedBehindFallenRunSql = sql`(${issueRecoveryActions.outcome} = 'restored' and ${issueRecoveryActions.evidence}->'freshContinuation' is null
+  and ${issueRecoveryActions.evidence}->>'coalescedIntoRecoveryActionId' is null
+  and ${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' is null
+  and coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
+  and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null
+  and coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+  and ${noBlockedDecisionSql({ companyId: issueRecoveryActions.companyId, issueId: issueRecoveryActions.sourceIssueId,
+    runId: sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`, messageAt: agentWakeupRequests.requestedAt })}
+  and exists (select 1 from heartbeat_runs fallen
+    join issues task on task.company_id = fallen.company_id and task.id = ${issueRecoveryActions.sourceIssueId}
+    where fallen.company_id = ${issueRecoveryActions.companyId}
+      and fallen.id = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
+      and fallen.agent_id = ${agentWakeupRequests.agentId} and fallen.status in ('failed', 'timed_out', 'interrupted')
+      and ${agentWakeupRequests.requestedAt} >= fallen.created_at
+      and task.execution_run_id is null and task.assignee_agent_id = fallen.agent_id and task.status not in ('done', 'cancelled')
+      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id and newer.native_issue_id = task.id
+        and newer.created_at >= fallen.created_at and (newer.created_at, newer.id) > (fallen.created_at, fallen.id)
+        and not ${endedBeforeStartingWorkSql("newer")})
+      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id and newer.native_issue_id is null
+        and newer.context_snapshot->>'issueId' = task.id::text
+        and newer.created_at >= fallen.created_at and (newer.created_at, newer.id) > (fallen.created_at, fallen.id)
+        and not ${endedBeforeStartingWorkSql("newer")})))`;
+
 /** A person's saved request that waits on a hold that has since resolved, in dispatch order. */
 function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: string; agentId?: string }, cutoff: HoldReadCutoff) {
   return db.select({ wake: agentWakeupRequests, action: issueRecoveryActions })
     .from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
       eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
       sql`${issueRecoveryActions.sourceIssueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
-      sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
+      sql`(${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' or ${waitedBehindFallenRunSql})`,
       sql`${issueRecoveryActions.status} = 'resolved'`))
     .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
       scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
@@ -354,7 +383,7 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
       // Fork: a hold that turned out to hold nothing also releases a message that waited for the stopped run's proof or its box.
       // No other pass would: those look at messages behind a hold that still stands.
-      sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery' or (${issueRecoveryActions.outcome} = 'false_positive'
+      sql`(coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') = 'execution_recovery' or (${issueRecoveryActions.outcome} = 'false_positive'
         and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup')))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
@@ -3882,15 +3911,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .orderBy(...wakeDispatchOrder);
     const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
       hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-    const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
+    const owed = saved.filter(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
       queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id)));
-    if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) return null;
     // Once a false-positive hold disappears, admission no longer sees its
     // source. Retain that source's Stop boundary; old input cannot undo Stop.
     const [source] = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, hinted.companyId),
       sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+    // Fork: a message whose wait names no hold has no admission that compares it with a Stop during the end of the run. One from before that
+    // Stop is not sent by itself, and doesn't keep back what the person wrote after it.
+    const pressedAt = source ? personStopPressedAt(source) : null;
+    const beforePress = (receipt: (typeof saved)[number]) => pressedAt !== null && !(receipt.requestedAt.getTime() > pressedAt)
+      && !receipt.idempotencyKey?.startsWith("chat-inbound:") && receipt.payload?.queuedCommentInterrupt == null
+      && typeof parseObject(receipt.payload?.executionWait).recoveryActionId !== "string";
+    const wake = owed.find(receipt => !beforePress(receipt));
+    if (!wake) return owed[0] ? { wake: owed[0], predatesStop: true } : null;
+    if (wake.idempotencyKey?.startsWith("chat-inbound:")) return null;
     const stoppedAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
     if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false };
     // A Retry can be newer than the source Stop. This is only a hint;
