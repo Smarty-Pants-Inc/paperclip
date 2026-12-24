@@ -2,7 +2,7 @@ import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { isWorkspacePreparationWait } from "../pre-dispatch-execution-evidence.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
-import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { beforeToolLimitTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -948,7 +948,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     delete retryContextSnapshot[CAP_START_RETRY_KEY];
-    if (beforeCapTurn(run)) retryContextSnapshot[CAP_START_RETRY_KEY] = run.id;
+    if (beforeToolLimitTurn(run)) retryContextSnapshot[CAP_START_RETRY_KEY] = run.id;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,

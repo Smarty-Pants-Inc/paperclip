@@ -17,6 +17,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { personBlockedWaitingRun } from "../../../services/native-runtime/person-block.fork.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
+import { NATIVE_HISTORY_CUT_CODE } from "../../../services/native-runtime/native-history-cut.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
@@ -228,7 +229,7 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
   // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
   // a person's block after scheduling still stops it.
-  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
+  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE || contextSnapshot?.livenessContinuationReason === NATIVE_HISTORY_CUT_CODE) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
@@ -236,7 +237,8 @@ function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: R
     "native_resume_refused_continuation", "interrupted_preparation",
     // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
     // later block or another run's lock stops it before dispatch.
-    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
+    // The history guard's continuation is owned the same way.
+    NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_HISTORY_CUT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 

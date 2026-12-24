@@ -1,6 +1,7 @@
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { readHistoryCutStop } from "./native-runtime/native-history-cut.fork.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
@@ -452,6 +453,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "cancelled" && run.errorCode === CAP_START_REFUSED && issue.status === "blocked" &&
       run.agentId === issue.assigneeAgentId && !hasOwnRetryWait)
     return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" };
+  // Fork: the history guard ended the turn too often in a row, and Paperclip stopped continuing it (native-history-cut.fork.ts).
+  const historyCutStop = readHistoryCutStop(run.resultJson?.historyCutStop);
+  if (historyCutStop && ["cancelled", "failed"].includes(run.status) && issue.status === "blocked" && run.agentId === issue.assigneeAgentId && !hasOwnRetryWait)
+    return { ...base, state: "failed", canRetry: true, historyCutStop };
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
     return issue.status === "blocked" && input.agentBlockerNeedsPerson
       ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;

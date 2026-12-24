@@ -166,6 +166,8 @@ export interface TaskInterruptionPresentation {
    * work started (`native_run_payload_too_large`). Plain-language copy only;
    * never raw internal IDs, file paths, or stack traces.
    */
+  /** Fork: the conversation could not be saved in time this often within an hour, so the task waits for Retry. The page words it. */
+  historyCutStop?: { cuts: number; lastSavedAt: string | null; place: "task" | "agent_chat" | "outside_chat" };
   configurationLimitFailure?: {
     message: string;
     manageSkills?: boolean;

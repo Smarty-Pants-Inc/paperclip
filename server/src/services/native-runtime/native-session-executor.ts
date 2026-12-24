@@ -44,7 +44,7 @@ import { readActiveNativeTurn, notifyNativeCommandOwnerAttached } from "./native
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
-import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "./cap-start.fork.js";
+import { beforeCapTurn, beforeToolLimitTurn, capStart, withdrawnBeforeTurn } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
@@ -20192,7 +20192,7 @@ async function executePaperclipNativeSessionAttempt(
         const exited = !ownershipUnverified && remoteRunnerRecovery?.stage === "process_verification" &&
           remoteRunnerRecovery.reason === "process_not_running";
         const [exitedRun] = exited ? await tx.select().from(heartbeatRuns).where(boundFailureRun) : [];
-        const capExit = exitedRun && beforeCapTurn(exitedRun);
+        const capExit = exitedRun && beforeToolLimitTurn(exitedRun);
         const phase = capExit ? "terminal_failure" : plannedPhase;
         // providerFailure keeps the first attempt's failure. A typed Antigravity
         // account refusal that ends the run is stored beside it, so the account
@@ -20562,7 +20562,7 @@ async function executePaperclipNativeSessionAttempt(
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
           && !findNativeCheckpointResumeRefusal(error);
-        if (capExit || (replaceRefusedResume && beforeCapTurn(updatedRun))) {
+        if (capExit || (replaceRefusedResume && beforeToolLimitTurn(updatedRun))) {
           // Neither a fresh-session replacement nor the generic failure
           // projection may displace the original action or a newer decision.
           if (stillOwnsTask) await capStart(tx as unknown as Db, updatedRun, "refusal", failurePublications);

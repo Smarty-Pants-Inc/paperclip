@@ -45,12 +45,30 @@ const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
   ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
+    : readFileSync(${JSON.stringify(mode)}, 'utf8').startsWith('cut') ? ['--hold-turn']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap' ? [] : ['--terminal-result-file', ${JSON.stringify(report)}]),
   '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
-let threadId;
+let threadId, cutting;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (cutting && frame.id === 'cut') return;
+  if (cutting && frame.method === 'turn/completed') {
+    // The Pi driver's own end of a turn whose history could not be sealed in time: its warning carries no turn id
+    // (pi-proxy-events.ts), then one 'turn/completed' whose status is 'cancelled', or 'failed' when the last save failed too.
+    const { turnId, ending } = cutting, why = 'seal_tool_call:deadline_7500ms';
+    cutting = undefined;
+    const send = value => process.stdout.write(JSON.stringify(value)+'\\n');
+    // The agent can write the same words itself, and another warning can quote them; neither is the driver's notice.
+    if (ending === 'cut-quoted') send({ method: 'warning', params: { threadId, code: 'pi_warning', message: 'Saved after pi_history_boundary:' + why } }), send({ method: 'item/completed', params: { threadId, turnId,
+      item: { id: 'quoted', type: 'agentMessage', text: 'pi_history_boundary:' + why } } });
+    else send({ method: 'warning', params: { threadId, code: 'pi_history_failure', message: 'pi_history_boundary:' + why, historyCode: 'boundary', why, detail: {} } });
+    send({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, ...(ending === 'cut-unsaved'
+      ? { status: 'failed', error: { code: 'pi_history_unverified', why,
+        message: 'The history store could not verify this Pi turn (why=' + why + '). The local session was kept.' } }
+      : { status: 'cancelled' }) } } });
+    return;
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -79,6 +97,17 @@ createInterface({input:child.stdout}).on('line', line => {
   if (frame.method === 'turn/started' && readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap') {
     process.stdout.write(JSON.stringify({ method: 'warning', params: { threadId, turnId: frame.params.turn.id,
       code: 'pi_tool_call_limit_reached', message: 'Paperclip tool-call limit for one run reached (450).' } })+'\\n');
+  }
+  const ending = readFileSync(${JSON.stringify(mode)}, 'utf8');
+  if (frame.method === 'turn/started' && ending.startsWith('cut')) {
+    const turnId = frame.params.turn.id;
+    // The Pi driver aborts its idle-to-be Pi first: the provider's own turn is over before the driver reports the end.
+    const cut = () => { cutting = { turnId, ending }; child.stdin.write(JSON.stringify({ id: 'cut', method: 'turn/interrupt', params: { threadId, turnId } })+'\\n'); };
+    if (ending !== 'cut-held') cut();
+    else {
+      appendFileSync(${JSON.stringify(join(root, "held"))}, '');
+      const released = setInterval(() => { if (existsSync(${JSON.stringify(join(root, "release"))})) { clearInterval(released); cut(); } }, 10);
+    }
   }
 });
 createInterface({input:process.stdin}).on('line', line => {
