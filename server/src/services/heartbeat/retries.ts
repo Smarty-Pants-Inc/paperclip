@@ -1,4 +1,5 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
@@ -882,7 +883,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
         ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
-        ...contextSnapshot,
+        ...(run.status === "succeeded" || retryReason === MAX_TURN_CONTINUATION_RETRY_REASON ? withoutKeptCrash(contextSnapshot) : contextSnapshot),
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
         // The normal transient backoff must not outlive a newly linked approval.

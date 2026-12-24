@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
@@ -2801,7 +2802,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
-        ...contextSnapshot,
+        ...withoutKeptCrash(contextSnapshot),
         retryOfRunId: run.id,
         wakeReason: "missing_issue_comment",
         retryReason: "missing_issue_comment",
