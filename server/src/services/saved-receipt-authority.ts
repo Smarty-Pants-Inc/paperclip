@@ -1,6 +1,7 @@
 import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -15,7 +16,7 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" |
   "assigneeAgentId" | "executionRunId" | "checkoutRunId">;
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
-  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
+  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency" | "recorded";
   wait?: Record<string, unknown>;
   liftedForAnswer?: true;
   originalReason?: string | null;
@@ -27,6 +28,10 @@ export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusD
 export function savedDecision(run: Pick<Run, "contextSnapshot" | "wakeupRequestId">): SavedDecision | null {
   const person = run.contextSnapshot?.savedPersonDecision as SavedDecision | undefined;
   if (person && run.wakeupRequestId && person.wakeId === run.wakeupRequestId) return person;
+  // Fork: a recorded recovery uses the same locked claim, checkout and dispatch
+  // checks as saved input, but is consumed rather than handed back on refusal.
+  const recorded = run.contextSnapshot?.recordedContinuationDecision as SavedDecision | undefined;
+  if (recorded?.kind === "recorded" && run.wakeupRequestId && recorded.wakeId === run.wakeupRequestId) return recorded;
   const dependency = settledDependencyDecision(run);
   return dependency ? { ...dependency, kind: "dependency" } : null;
 }
@@ -72,16 +77,56 @@ export async function returnedPersonRetry(tx: Db, issueId: string, wake: Wake) {
   if (at) return { explicitRetryRunId: retry.id, explicitRetryAt: at };
 }
 
+// Fork: a board or agent move between runnable columns creates no wake. Carry authority
+// one version at a time, never across a park, reassignment or new decision.
+function recordedPosition(task: Task, checkedOut: boolean) {
+  const evidence = issueRecoveryActions.evidence;
+  const stamp = sql`coalesce(${evidence}#>'{freshContinuation,runnableMove}', ${evidence}#>'{freshContinuation,releasedDecision}')`;
+  const matches = (status: string, statusVersion: number) =>
+    sql`${stamp} = ${JSON.stringify({ status, statusVersion, lastStatusDecisionId: task.lastStatusDecisionId })}::jsonb`;
+  return or(matches(task.status, task.statusVersion),
+    checkedOut && task.status === "in_progress" ? matches("todo", task.statusVersion - 1) : undefined);
+}
+
+export async function carryRecordedRestart(tx: Db, task: Task, status: string) {
+  if (!task.assigneeAgentId || !(task.status === "todo" && status === "in_progress" ||
+      task.status === "in_progress" && status === "todo")) return false;
+  const evidence = issueRecoveryActions.evidence;
+  const move = { status, statusVersion: task.statusVersion + 1, lastStatusDecisionId: task.lastStatusDecisionId };
+  const [carried] = await tx.update(issueRecoveryActions)
+    .set({ evidence: sql`jsonb_set(${evidence}, '{freshContinuation,runnableMove}', ${JSON.stringify(move)}::jsonb)` })
+    .where(and(eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, task.assigneeAgentId), eq(issueRecoveryActions.status, "resolved"),
+      sql`${evidence}#>>'{freshContinuation,delivery}' = 'recorded'`,
+      recordedPosition(task, !!task.executionRunId && task.checkoutRunId === task.executionRunId),
+      sql`((${evidence}->>'continuationDelivery' = 'pending' and ${task.executionRunId}::uuid is null)
+        or exists (select 1 from ${heartbeatRuns} r where r.company_id = ${task.companyId}
+          and r.context_snapshot#>>'{recordedContinuationDecision,wait,recoveryActionId}' = ${issueRecoveryActions.id}::text
+          and r.agent_id = ${task.assigneeAgentId} and r.status in ('queued','scheduled_retry','running')
+          and r.id = coalesce(${task.executionRunId}::uuid, ${canonicalExecutionUuid(sql`${evidence}->>'continuationRunId'`)})
+          and r.result_json->>'firstTurnDispatchCommitted' is distinct from 'true'
+          and (r.runtime_mode = 'native' or r.usage_json#>>'{budgetDispatch,handedOffAt}' is null)))`))
+    .returning({ id: issueRecoveryActions.id });
+  return !!carried && !!task.executionRunId;
+}
+
 /** The caller owns the task lock. A board resolution can leave both the status
  * and its version unchanged. A later run cannot erase an earlier Stop. */
 export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, decision: SavedDecision,
   runId?: string, requireExecution = false): Promise<boolean> {
   if (task.assigneeAgentId !== agentId || ["done", "cancelled", "backlog"].includes(task.status) ||
       task.lastStatusDecisionId !== decision.lastStatusDecisionId) return false;
-  const checkedOut = runId && task.checkoutRunId === runId && task.status === "in_progress";
+  if (requireExecution && task.executionRunId !== runId) return false;
+  const checkedOut = !!runId && task.checkoutRunId === runId && task.status === "in_progress";
   if (task.status !== (checkedOut ? "in_progress" : decision.status) ||
-      task.statusVersion !== (checkedOut ? dependencyCheckoutVersion(decision) : decision.statusVersion) ||
-      (requireExecution && task.executionRunId !== runId)) return false;
+      task.statusVersion !== (checkedOut ? dependencyCheckoutVersion(decision) : decision.statusVersion)) {
+    if (decision.kind !== "recorded" || !["todo", "in_progress"].includes(task.status)) return false;
+    const [moved] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+      eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${decision.wait?.recoveryActionId ?? null}::text`)),
+      recordedPosition(task, checkedOut)));
+    if (!moved) return false;
+  }
   const [wake] = await tx.select({ requestedAt: agentWakeupRequests.requestedAt, payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, decision.wakeId),
       eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, agentId),
@@ -101,7 +146,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     if (veto) return false;
   }
   if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId)) return false;
-  if (decision.kind === "dependency") {
+  if (decision.kind === "dependency" || decision.kind === "recorded") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
   }
@@ -171,6 +216,33 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
   const decision = savedDecision(run);
   if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
+  if (decision.kind === "recorded") {
+    // Fork: consume the automatic wake. Only return real, joined user messages
+    // to the original hold, on their own receipts and under their own authors.
+    const ids = queuedCommentIdsFromRunContext(run.contextSnapshot);
+    const issueId = String(run.contextSnapshot?.issueId);
+    if (!ids.length || !decision.wait?.recoveryActionId) return null;
+    const joined = await tx.select({ wake: agentWakeupRequests, commentId: issueComments.id })
+      .from(agentWakeupRequests).innerJoin(issueComments, and(
+        eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
+        eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId),
+        isNull(issueComments.deletedAt), inArray(issueComments.id, ids),
+        sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
+      .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
+        eq(agentWakeupRequests.reason, "issue_execution_same_name"), eq(agentWakeupRequests.requestedByActorType, "user"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).for("update", { of: agentWakeupRequests });
+    for (const { wake, commentId } of joined) {
+      const context = withQueuedCommentIdsInRunContext({ issueId, taskId: issueId, source: "issue.comment",
+        wakeReason: "issue_commented" }, [commentId]);
+      await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", reason: "issue_commented",
+        runId: null, claimedAt: null, finishedAt: null, updatedAt: now,
+        payload: withQueuedCommentIdsInWakePayload({ ...wake.payload, executionWait: decision.wait,
+          _paperclipWakeContext: context }, [commentId]),
+      }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
+    }
+    return joined[0]?.wake.id ?? null;
+  }
   // Retain only this run's own checkout transition. A later board edit must
   // not become a fresh grant just because we are returning the wake.
   const [owned] = decision.kind === "dependency" ? await tx.select({ version: issues.statusVersion }).from(issues).where(and(
