@@ -60,13 +60,17 @@ const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 type Entry = { action: PgColumn; details: PgColumn };
 
-/** Whether by this entry of the activity log the agent wrote something on a task other than a comment or a card, or handed it over. */
+/**
+ * Whether by this entry of the activity log the agent wrote something on a task other than a comment or a card, or handed it over.
+ * A plugin that does it for the agent names the changes under `patch`.
+ */
 function agentWrote(entry: Entry): SQL {
   return sql`(${entry.action} in ('issue.assigned', 'issue.handed_off', 'issue.reassigned', 'issue.attachment_added', 'issue.work_product_created',
       'issue.work_product_updated')
     or (${entry.action} like 'issue.document%' and ${entry.action} <> 'issue.document_annotation_remapped')
     or (${entry.action} = 'issue.updated' and not coalesce(${entry.details} ? 'interactionId', false)
       and (${entry.details} ?| array['title', 'description', 'assigneeUserId', 'assigneeAgentId']
+        or ${entry.details} -> 'patch' ?| array['title', 'description', 'assigneeUserId', 'assigneeAgentId']
         or (not ${entry.details} ? '_previous' and ${entry.details} ->> 'status' = ${entry.details} ->> 'previousStatus'))))`;
 }
 
@@ -187,6 +191,11 @@ export async function decidedSince(
   const wroteUnder = await db.select({ id: approvalComments.approvalId, at: sql`min(${approvalComments.createdAt})`.mapWith(approvalComments.createdAt) })
     .from(approvalComments).where(and(eq(approvalComments.companyId, input.companyId), eq(approvalComments.authorAgentId, input.agentId),
       gte(approvalComments.createdAt, firstMessage))).groupBy(approvalComments.approvalId);
+  // Both lists go into the queries as rows: one condition for all of them, however many approvals the agent wrote under.
+  const askedUnder = wroteUnder.map(({ id }) => id);
+  const underRows = sql`unnest(${sql.param(askedUnder)}::uuid[], ${sql.param(wroteUnder.map(({ at }) => at.toISOString()))}::text[]) as asked_under(approval, at)`;
+  const underAt = sql`asked_under.at::timestamptz`;
+  const goneLinks = sql`unnest(${sql.param(unlinked.map((row) => row.issueId))}::uuid[], ${sql.param(unlinked.map((row) => row.approvalId))}::uuid[]) as gone_link(task, approval)`;
   /** What the person did on an approval that ends the message. `wrote`: when the agent wrote under it, if that is how it asked there. */
   const answeredApproval = (wrote?: SQL) => {
     const since = (at: SQL | PgColumn) => wrote ? and(sinceMessage(at), sql`${at} >= ${wrote}`) : sinceMessage(at);
@@ -217,18 +226,17 @@ export async function decidedSince(
           since(sql`date_trunc('milliseconds', greatest(${approvalComments.createdAt}, ${approvalComments.updatedAt}))`)))),
         exists(db.select({ id: issueApprovals.issueId }).from(issueApprovals).where(and(eq(issueApprovals.companyId, input.companyId),
           eq(issueApprovals.approvalId, approvals.id), wroteOn(issueApprovals.issueId, onItsTask)))),
-        ...unlinked.map(({ issueId: task, approvalId }) => and(eq(approvals.id, approvalId!), wroteOn(sql`${task}::uuid`, onItsTask))),
+        unlinked.length === 0 ? undefined : sql`exists (select 1 from ${goneLinks} where gone_link.approval = ${approvals.id} and ${wroteOn(sql`gone_link.task`, onItsTask)})`,
       )),
     );
   };
-  const asTime = (at: Date) => sql`${at.toISOString()}::timestamptz`;
-  const [approval] = await db
-    .select({ id: approvals.id })
-    .from(approvals)
-    .innerJoin(issueComments, messages)
-    .where(and(eq(approvals.companyId, input.companyId), or(and(askedFor, answeredApproval()),
-      ...wroteUnder.map(({ id, at }) => and(eq(approvals.id, id), answeredApproval(asTime(at)))))))
-    .limit(1);
+  const [approval] = [
+    ...await db.select({ id: approvals.id }).from(approvals).innerJoin(issueComments, messages)
+      .where(and(eq(approvals.companyId, input.companyId), askedFor, answeredApproval())).limit(1),
+    ...askedUnder.length === 0 ? [] : await db.select({ id: approvals.id }).from(approvals).innerJoin(issueComments, messages)
+      .innerJoin(underRows, sql`asked_under.approval = ${approvals.id}`)
+      .where(and(eq(approvals.companyId, input.companyId), inArray(approvals.id, askedUnder), answeredApproval(underAt))).limit(1),
+  ];
   if (approval) return `approval ${approval.id}`;
 
   // A decision on a record's page also where no open approval stands behind it: another agent is the reviewer, the review was
@@ -241,26 +249,33 @@ export async function decidedSince(
       sql`${askedReview.entityId} = ${activityLog.details} ->> 'recordId'`, eq(askedReview.agentId, input.agentId),
       eq(askedReview.action, "coordination.record_review_requested"), sql`${askedReview.details} -> 'recordRequirementIds' ? ${activityLog.entityId}`))))).limit(1);
   // They can also settle it on the record itself: waive the requirement, call it not applicable, or take it off. The requirement names
-  // them only until somebody clears that again, which their agent may do, so their own entry for the record counts as well.
-  const askedOf = (record: PgColumn) => exists(db.select({ id: askedReview.id }).from(askedReview).where(and(eq(askedReview.companyId, input.companyId),
-    eq(askedReview.entityType, "record"), sql`${askedReview.entityId} = ${record}::text`, eq(askedReview.agentId, input.agentId),
-    eq(askedReview.action, "coordination.record_review_requested"))));
-  const [settled] = recordReview ? [recordReview] : [
-    ...await db.select({ id: recordRequirements.id }).from(recordRequirements).where(and(eq(recordRequirements.companyId, input.companyId),
+  // them only until somebody clears that again, which their agent may do, so their own entry for the record counts as well. It counts
+  // for a requirement that the agent asked about, and only when that review was not over before the message.
+  const settledByThem = recordReview ? [] : [...new Set([
+    ...(await db.select({ id: recordRequirements.id }).from(recordRequirements).where(and(eq(recordRequirements.companyId, input.companyId),
       eq(recordRequirements.resolvedByUserId, input.personUserId), isNotNull(recordRequirements.overrideOutcome),
-      gte(recordRequirements.resolvedAt, firstMessage), askedOf(recordRequirements.recordId))).limit(1),
-    ...await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "record"),
-      eq(activityLog.action, "coordination.record_requirements_updated"), eq(activityLog.actorType, "user"), eq(activityLog.actorId, input.personUserId),
-      gte(activityLog.createdAt, firstMessage), askedOf(activityLog.entityId))).limit(1),
-  ];
+      gte(recordRequirements.resolvedAt, firstMessage)))).map(({ id }) => id),
+    ...(await db.select({ ids: sql<unknown>`${activityLog.details} -> 'settledRecordRequirementIds'` }).from(activityLog).where(and(eq(activityLog.companyId, input.companyId),
+      eq(activityLog.entityType, "record"), eq(activityLog.action, "coordination.record_requirements_updated"), eq(activityLog.actorType, "user"),
+      eq(activityLog.actorId, input.personUserId), gte(activityLog.createdAt, firstMessage)))).flatMap(({ ids: named }) => Array.isArray(named) ? named.map(String) : []),
+  ])].filter((id) => UUID_RE.test(id));
+  const overBefore = alias(activityLog, "over_before");
+  const [settled] = recordReview ? [recordReview] : settledByThem.length === 0 ? [] : await db.select({ id: askedReview.id }).from(askedReview)
+    .innerJoin(sql`unnest(${sql.param(settledByThem)}::text[]) as settled(id)`, sql`${askedReview.details} -> 'recordRequirementIds' ? settled.id`)
+    .where(and(eq(askedReview.companyId, input.companyId), eq(askedReview.entityType, "record"), eq(askedReview.agentId, input.agentId),
+      eq(askedReview.action, "coordination.record_review_requested"),
+      not(exists(db.select({ id: overBefore.id }).from(overBefore).where(and(eq(overBefore.companyId, input.companyId), eq(overBefore.entityType, "record_requirement"),
+        sql`${overBefore.entityId} = settled.id`, eq(overBefore.action, "coordination.record_review_decided"), gte(overBefore.createdAt, askedReview.createdAt),
+        lt(overBefore.createdAt, firstMessage))))),
+      not(exists(db.select({ id: approvals.id }).from(approvals).where(and(eq(approvals.companyId, input.companyId),
+        sql`${approvals.payload} ->> 'recordRequirementId' = settled.id`, gte(approvals.decidedAt, askedReview.createdAt), lt(approvals.decidedAt, firstMessage))))))).limit(1);
   if (settled) return "a record's review";
 
   // Words that they gave when they put a card, an approval or a decision away in their Inbox, or handed it on. It stays open.
-  const askedUnder = wroteUnder.map(({ id }) => id);
   const askedOrWroteUnder = or(askedFor, askedUnder.length === 0 ? undefined : inArray(approvals.id, askedUnder));
   // Their ids are read first: compared as text, the database could not use its index on them.
   const putAwayIds = (await db.selectDistinct({ id: sql<string | null>`${activityLog.details} ->> 'sourceId'` }).from(activityLog)
-    .where(and(eq(activityLog.companyId, input.companyId), inArray(activityLog.action, ["attention.closed", "attention.transferred"]),
+    .where(and(eq(activityLog.companyId, input.companyId), inArray(activityLog.action, ["attention.closed", "attention.transferred", "decision_queue_item.removed"]),
       eq(activityLog.actorType, "user"), eq(activityLog.actorId, input.personUserId), gte(activityLog.createdAt, firstMessage),
       hasWords(sql`${activityLog.details} ->> 'reason'`)))).map(({ id }) => id ?? "").filter((id) => UUID_RE.test(id));
   const [putAway] = putAwayIds.length === 0 ? [] : [
@@ -277,6 +292,8 @@ export async function decidedSince(
   const aboutTask = (test: (task: PgColumn) => SQL | undefined) => or(test(decisions.originIssueId),
     exists(db.select({ id: decisionTargetIssues.issueId }).from(decisionTargetIssues).where(and(eq(decisionTargetIssues.companyId, input.companyId),
       eq(decisionTargetIssues.decisionId, decisions.id), test(decisionTargetIssues.issueId)))));
+  // One that expired, or that the agent took back, has no time of a decision. Its last change says when it was over.
+  const decisionOver = sql`case when ${decisions.status} = 'open' then null else coalesce(${decisions.decidedAt}, ${decisions.updatedAt}) end`;
   const [decision] = await db
     .select({ id: decisions.id })
     .from(decisions)
@@ -286,7 +303,7 @@ export async function decidedSince(
       eq(decisions.originAgentId, input.agentId),
       or(
         and(eq(decisions.decidedByUserId, input.personUserId), sinceMessage(decisions.decidedAt)),
-        and(openAtMessage(decisions.decidedAt), aboutTask((task) => wroteOn(task, decisions.createdAt))),
+        and(openAtMessage(decisionOver), aboutTask((task) => wroteOn(task, decisions.createdAt))),
       ),
     ))
     .limit(1);
@@ -347,14 +364,20 @@ export async function decidedSince(
       writtenByAgent(documentRevisions.documentId, documentRevisions.createdAt))).limit(1);
   if (changed) return "a document that you wrote";
 
-  // In the chat itself, besides their messages: a vote against a message, or one with a reason, and what they do there on a document
-  // or on a piece of work that was handed in.
+  // In the chat itself, besides their messages: a vote against a message, or one with a reason, what they do there on a document, and a
+  // piece of work that they send back, or take away after a turn of the message handed it in.
+  const handedIn = alias(activityLog, "handed_in");
   const [inChat] = await db.select({ id: activityLog.id }).from(activityLog).innerJoin(issueComments, messages).where(and(
     eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
     eq(activityLog.actorType, "user"), eq(activityLog.actorId, input.personUserId), sinceMessage(activityLog.createdAt), or(
       and(eq(activityLog.action, "issue.feedback_vote_saved"),
         sql`(${activityLog.details} ->> 'vote' is distinct from 'up' or ${activityLog.details} ->> 'hasReason' = 'true')`),
-      eq(activityLog.action, "issue.work_product_updated"),
+      and(eq(activityLog.action, "issue.work_product_updated"),
+        sql`'changes_requested' in (${activityLog.details} ->> 'reviewState', ${activityLog.details} ->> 'status')`),
+      and(eq(activityLog.action, "issue.work_product_deleted"), exists(db.select({ id: handedIn.id }).from(handedIn).where(and(eq(handedIn.companyId, input.companyId),
+        eq(handedIn.entityType, "issue"), sql`${handedIn.entityId} = ${activityLog.entityId}`, eq(handedIn.action, "issue.work_product_created"),
+        eq(handedIn.agentId, input.agentId), sql`${handedIn.details} ->> 'workProductId' = ${activityLog.details} ->> 'workProductId'`,
+        byTheseTurns(handedIn.runId, handedIn.createdAt))))),
       and(sql`${activityLog.action} like 'issue.document%'`, ne(activityLog.action, "issue.document_annotation_remapped"))))).limit(1);
   if (inChat) return "a message or a document in this chat";
 
@@ -380,7 +403,7 @@ export async function decidedSince(
         sql`${approvals.id}::text = ${activityLog.details} ->> 'approvalId'`))))))).limit(1);
   // A task that a decision was only about goes with its link to it, but the decision still names it.
   const [decisionOnIt] = wasThere || gone.length === 0 ? [] : await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, input.companyId),
-    eq(decisions.originAgentId, input.agentId), or(isNull(decisions.decidedAt), gte(decisions.decidedAt, firstMessage)),
+    eq(decisions.originAgentId, input.agentId), or(eq(decisions.status, "open"), gte(sql`coalesce(${decisions.decidedAt}, ${decisions.updatedAt})`, firstMessage)),
     sql`${decisions.targetSnapshots} ?| ${sql.param(gone)}::text[]`)).limit(1);
   if (wasThere || decisionOnIt) return DELETED_TASK;
 
@@ -409,11 +432,12 @@ export async function decidedSince(
 
   // A task that a turn of the message made or wrote on, and one that the agent made for them or handed to them and that was still
   // open: the question can stand in its title, its text or a file.
-  // A cancel or a pause of a task reaches every task under it, and the log names only the one on top. The hold names them all.
+  // A cancel or a pause of a task reaches every task under it, and the log names only the one on top. The hold names them all. One
+  // that stood still already is skipped, but words given with the hold are for it too.
   const theirHold = (more?: SQL) => db.select({ id: issueTreeHoldMembers.issueId }).from(issueTreeHolds)
     .innerJoin(issueTreeHoldMembers, and(eq(issueTreeHoldMembers.holdId, issueTreeHolds.id), eq(issueTreeHoldMembers.companyId, issueTreeHolds.companyId)))
     .where(and(eq(issueTreeHolds.companyId, input.companyId), eq(issueTreeHolds.createdByUserId, input.personUserId), inArray(issueTreeHolds.mode, ["cancel", "pause"]),
-      gte(issueTreeHolds.createdAt, firstMessage), eq(issueTreeHoldMembers.skipped, false), more));
+      gte(issueTreeHolds.createdAt, firstMessage), or(eq(issueTreeHoldMembers.skipped, false), hasWords(sql`${issueTreeHolds.reason}`)), more));
   const ownTasks = [...new Set([...wroteOnTasks, ...actedOnTasks])].filter((id) => UUID_RE.test(id));
   const touchedTasks = [...new Set([...ownTasks, ...(await theirHold()).map(({ id }) => id)])];
   const given = alias(activityLog, "given");
@@ -426,8 +450,14 @@ export async function decidedSince(
     eq(did.actorType, "user"), eq(did.actorId, input.personUserId), not(saysNothing(did)), sinceMessage(did.createdAt), gte(did.createdAt, asked)))),
     exists(theirHold(and(sql`${issueTreeHoldMembers.issueId} = ${issues.id}`, sinceMessage(issueTreeHolds.createdAt), gte(issueTreeHolds.createdAt, asked)))));
   const leftThem = alias(activityLog, "left_them");
+  // A choice of a decision can hand a task on, and no entry on the task says whose it was. The decision itself keeps that.
+  const handedOn = touchedTasks.length === 0 ? [] : (await db.select({ before: decisions.targetSnapshots }).from(decisions)
+    .where(and(eq(decisions.companyId, input.companyId), gte(decisions.decidedAt, firstMessage))))
+    .flatMap(({ before }) => Object.entries(before ?? {})).filter(([id, task]) => UUID_RE.test(id)
+      && (task as { assigneeUserId?: unknown } | null)?.assigneeUserId === input.personUserId).map(([id]) => id);
   /** It was theirs at the message: they have it now, or it left them since, by whomever. Handing it back is an answer too. */
   const openForThem = and(openAtMessage(sql`coalesce(${issues.completedAt}, ${issues.cancelledAt})`), or(eq(issues.assigneeUserId, input.personUserId),
+    handedOn.length === 0 ? undefined : inArray(issues.id, handedOn),
     exists(db.select({ id: leftThem.id }).from(leftThem).where(and(eq(leftThem.companyId, input.companyId), eq(leftThem.entityType, "issue"),
       sql`${leftThem.entityId} = ${issues.id}::text`, sinceMessage(leftThem.createdAt),
       sql`coalesce(${leftThem.details} #>> '{_previous,assigneeUserId}', ${leftThem.details} ->> 'previousAssigneeUserId') = ${input.personUserId}`)))));
@@ -436,14 +466,14 @@ export async function decidedSince(
     exists(db.select({ id: askedCard.id }).from(askedCard).where(and(eq(askedCard.companyId, input.companyId), sql`${askedCard.issueId} = ${issues.id}`,
       eq(askedCard.createdByAgentId, input.agentId), openAtMessage(askedCard.resolvedAt), sql`${askedCard.createdAt} <= ${by}`))),
     exists(db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, input.companyId), aboutTask((task) => sql`${task} = ${issues.id}`),
-      eq(decisions.originAgentId, input.agentId), openAtMessage(decisions.decidedAt), sql`${decisions.createdAt} <= ${by}`))),
+      eq(decisions.originAgentId, input.agentId), openAtMessage(decisionOver), sql`${decisions.createdAt} <= ${by}`))),
     exists(db.select({ id: approvals.id }).from(approvals).where(and(eq(approvals.companyId, input.companyId),
       or(and(askedFor, openAtMessage(approvals.decidedAt), sql`${approvals.createdAt} <= ${by}`),
-        ...wroteUnder.map(({ id, at }) => and(eq(approvals.id, id), sql`${asTime(at)} <= ${by}`))),
+        askedUnder.length === 0 ? undefined : sql`exists (select 1 from ${underRows} where asked_under.approval = ${approvals.id} and ${underAt} <= ${by})`),
       or(
         exists(db.select({ id: issueApprovals.issueId }).from(issueApprovals).where(and(eq(issueApprovals.companyId, input.companyId),
           eq(issueApprovals.approvalId, approvals.id), sql`${issueApprovals.issueId} = ${issues.id}`))),
-        ...unlinked.map(({ issueId: task, approvalId }) => and(eq(approvals.id, approvalId!), sql`${issues.id} = ${task}::uuid`)))))));
+        unlinked.length === 0 ? undefined : sql`exists (select 1 from ${goneLinks} where gone_link.approval = ${approvals.id} and gone_link.task = ${issues.id})`)))));
   const [onTask] = touchedTasks.length === 0 ? [] : await db
     .select({ id: issues.id, task: issues.identifier })
     .from(issues)

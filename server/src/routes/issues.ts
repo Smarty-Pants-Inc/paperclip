@@ -14603,6 +14603,9 @@ export function issueRoutes(
         details: {
           workProductId: product.id,
           changedKeys: Object.keys(req.body).sort(),
+          // Fork: whether it was sent back (person-decided-since.ts). The row itself keeps only its last state.
+          ...(req.body.reviewState !== undefined ? { reviewState: product.reviewState } : {}),
+          ...(req.body.status !== undefined ? { status: product.status } : {}),
         },
       });
       await revalidateActiveSourceRecoveryAfterCommittedWrite({
@@ -20041,6 +20044,8 @@ export function issueRoutes(
             : {}),
           _previous: {
             status: issue.status,
+            // A task that a person had leaves them here: what they wrote on it still has to be read (person-decided-since.ts).
+            ...(issue.assigneeUserId ? { assigneeUserId: issue.assigneeUserId } : {}),
             ...(checkoutResponsibleUserChange
               ? { responsibleUserId: checkoutResponsibleUserChange.from }
               : {}),

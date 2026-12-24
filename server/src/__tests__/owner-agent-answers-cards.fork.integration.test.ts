@@ -40,6 +40,7 @@ import {
   issues,
   issueQuestionResponseDeliveries,
   issueThreadInteractions,
+  issueTreeHolds,
   ownerAnswerRecords,
   principalPermissionGrants,
   projects,
@@ -58,6 +59,7 @@ import { supportSessionChanges } from "../middleware/support-session-changes.js"
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
+import { decisionQueueRoutes } from "../routes/decision-queues.js";
 import { decisionRoutes } from "../routes/decisions.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
@@ -151,7 +153,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const gatewayFor = (db: typeof ctx.db) => (gateway ??= createToolGatewayService(db,
     { ...gatewayOptions, toolActionSigningSecret: `row25-gateway-${randomUUID()}` }));
   // The channel routes stand before the task routes, as in the server: they take the comments of a task in a channel.
-  const mounts = [(db: typeof ctx.db) => supportSessionChanges(db), primaryConversationWriteGate, (db: typeof ctx.db) => headlessChannelsSchemasRoutes(db), issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
+  const mounts = [(db: typeof ctx.db) => supportSessionChanges(db), primaryConversationWriteGate, (db: typeof ctx.db) => headlessChannelsSchemasRoutes(db), issueRoutes, approvalRoutes, attentionRoutes, decisionQueueRoutes, primaryAgentListingRoutes,
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
     (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db)), (db: typeof ctx.db) => issueTreeControlRoutes(db), (db: typeof ctx.db) => headlessQueuesEventsRoutes(db),
     (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: async () => null } as never)] as never[];
@@ -3347,7 +3349,17 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
           ...(cleared ? {} : { overrideOutcome: "not_applicable" as const, resolutionReason: NO, resolvedByUserId: by, resolvedAt: new Date() }) });
       });
       if (cleared) await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "user", actorId: by, action: "coordination.record_requirements_updated",
-        entityType: "record", entityId: recordId, details: { mode: "merge", itemCount: 1 } });
+        entityType: "record", entityId: recordId, details: { mode: "merge", itemCount: 1, settledRecordRequirementIds: [requirementRow] } });
+    };
+    /** Fixture: a review of SP's that was asked for and given long before this message. Then P waives that requirement, or another one of the record. */
+    const settledLongAgo = async (w: World, which: "the same" | "another") => {
+      const [requirementRow, recordId] = [randomUUID(), randomUUID()], ago = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+      await ctx.db.insert(activityLog).values([{ companyId: w.companyId, actorType: "agent", actorId: w.SP, agentId: w.SP, action: "coordination.record_review_requested",
+        entityType: "record", entityId: recordId, details: { recordRequirementIds: [requirementRow], note: null }, createdAt: ago(60) },
+      { companyId: w.companyId, actorType: "user", actorId: w.P, action: "coordination.record_review_decided", entityType: "record_requirement", entityId: requirementRow,
+        details: { decision: "approved", note: null, recordId }, createdAt: ago(30) },
+      { companyId: w.companyId, actorType: "user", actorId: w.P, action: "coordination.record_requirements_updated", entityType: "record", entityId: recordId,
+        details: { mode: "merge", itemCount: 1, settledRecordRequirementIds: [which === "the same" ? requirementRow : randomUUID()] } }]);
     };
     Object.assign(refused, {
       "a decision in the chat about his own task: he writes there": [null, async (w: World, sp: Turn) => write(w, await aboutHisTask(w, sp))],
@@ -3430,7 +3442,80 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "his own task, whose text it changes together with a label: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
         await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK, labels: { topic: "cards" } }); return write(w, issueId); }],
     });
+    /** SP asks for a Decision in the chat, and a choice of it hands the task to SP. An instance admin says yes to that. */
+    const handedOn = async (w: World, sp: Turn, issueId: string) => {
+      const { id } = await go(sp.actor, "post", `/companies/${w.companyId}/decisions`, { title: "Shall I take it?", body: "Shall I take it?", options: [{ id: "no", label: "No", effects: [] },
+        { id: "yes", label: "Yes", effects: [{ type: "assign_issue", targetIssueId: issueId, assigneeAgentId: w.SP, staleness: "lenient" }] }] });
+      await go({ ...w.asK, isInstanceAdmin: true }, "post", `/decisions/${id}/decide`, { optionId: "yes" });
+      expect((await ctx.db.select({ to: issues.assigneeAgentId }).from(issues).where(eq(issues.id, issueId)))[0]!.to).toBe(w.SP);
+    };
+    const checkedOut = (w: World, sp: Turn, issueId: string) => go(sp.actor, "post", `/issues/${issueId}/checkout`, { agentId: w.SP, expectedStatuses: ["todo"] });
+    /** SP's plugin writes into the task for it. */
+    const byPlugin = (w: World, sp: Turn, issueId: string, patch: Record<string, unknown>) =>
+      buildHostServices(ctx.db, randomUUID(), "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues
+        .update({ issueId, companyId: w.companyId, patch: { ...patch, actorAgentId: w.SP, actorRunId: sp.runId } } as never);
+    /** He puts a request of SP's into a queue of his own, and takes it out there. */
+    const outOfQueue = async (w: World, sourceKind: string, sourceId: string, reason?: string) => {
+      const key = `mine-${randomUUID().slice(0, 8)}`, queues = `/companies/${w.companyId}/decision-queues`;
+      await go(w.asP, "post", queues, { key, title: "Mine" });
+      await go(w.asP, "post", `${queues}/${key}/items`, { sourceKind, sourceId });
+      const gone = await request(app(w.asP)).delete(`/api${queues}/${key}/items/${sourceKind}/${sourceId}`).send(reason ? { reason } : {});
+      expect(gone.status, gone.text).toBeLessThan(300);
+    };
+    /** A task that SP has put into review by command line, with nobody to review it: he is asked what is to become of it. */
+    const stalled = async (w: World, sp: Turn, action: string, words?: string) => {
+      const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+      await go(sp.actor, "patch", `/issues/${issueId}`, { status: "in_review", labels: {} });
+      return go(w.asP, "post", `/issues/${issueId}/stalled-review-decision`, { action, ...(words ? { note: words } : {}) });
+    };
+    /** A decision that SP asked for in an earlier turn, about a task of P's. It expired half an hour ago. */
+    const expired = (w: World) => before(w, async sp => {
+      const issueId = await aboutHisTask(w, sp as Turn);
+      await ctx.db.update(decisions).set({ status: "expired", createdAt: new Date(Date.now() - 3_600_000), updatedAt: new Date(Date.now() - 1_800_000) }).where(eq(decisions.companyId, w.companyId));
+      return issueId;
+    });
+    const takenBack = async (w: World, sp: Turn) => {
+      const [asked] = await ctx.db.select({ id: decisions.id }).from(decisions).where(eq(decisions.companyId, w.companyId));
+      return go(sp.actor, "post", `/decisions/${asked!.id}/cancel`, {});
+    };
+    const deletes = async (w: World, workProductId: string) => {
+      const gone = await request(app(w.asP)).delete(`/api/work-products/${workProductId}`); expect(gone.status, gone.text).toBeLessThan(300);
+    };
+    const earlierTask: (w: World) => Promise<string> = w => before(w, sp => ask(w, sp));
+    Object.assign(refused, {
+      "a task for him from an earlier turn: he writes there, and his agent checks it out": [earlierTask, async (w: World, sp: Turn, issueId: string) => {
+        await write(w, issueId); return checkedOut(w, sp, issueId); }],
+      "a task for him from an earlier turn: he writes there, and a choice of a decision hands it on": [earlierTask, async (w: World, sp: Turn, issueId: string) => {
+        await write(w, issueId); return handedOn(w, sp, issueId); }],
+      "his own task, whose text it changes by command line, with a status: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
+        await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK, status: "todo", labels: {} }); return write(w, issueId); }],
+      "his own task, whose text a plugin changes for it: he writes there": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
+        await byPlugin(w, sp, issueId, { description: ASK }); return write(w, issueId); }],
+      "an approval of its: he takes it out of a queue, with a reason": [null, async (w: World, sp: Turn) => outOfQueue(w, "approval", (await linked(w, sp)).id, NO)],
+      "a card of its: he takes it out of a queue, with a reason": [null, async (w: World, sp: Turn) => outOfQueue(w, "issue_thread_interaction", await cardId(w, sp), NO)],
+      "a decision in the chat about his own task: he writes there, and it takes the decision back": [null, async (w: World, sp: Turn) => {
+        await write(w, await aboutHisTask(w, sp)); return takenBack(w, sp); }],
+      "a work product in the chat: he deletes it": [null, async (w: World, sp: Turn) => deletes(w, await workProduct(w, sp))],
+      "a card of its on a task that stood still already: he pauses the task above it, with a reason": [(w: World) => task(w, madeBy(w.P)), async (w: World, sp: Turn, issueId: string) => {
+        await go(w.asP, "post", `/issues/${issueId}/tree-holds`, { mode: "pause" });
+        await card(w, { issueId, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION }); return fromAbove(w, issueId, "pause", NO); }],
+      "a review of its that nobody gives: he sends it back": [null, async (w: World, sp: Turn) => stalled(w, sp, "send_back")],
+      "a review of its that nobody gives: he asks for changes": [null, async (w: World, sp: Turn) => stalled(w, sp, "request_changes", NO)],
+    });
     const goesOn: typeof refused = {
+      "a task for him from an earlier turn: his agent checks it out": [earlierTask, checkedOut],
+      "a decision about his own task that expired before the message: he writes there": [expired, (w, _sp, issueId) => write(w, issueId)],
+      "a work product in the chat: he approves it": [null, async (w, sp) => go(w.asP, "patch", `/work-products/${await workProduct(w, sp)}`, { reviewState: "approved" })],
+      "a work product of his own in the chat: he changes and deletes it": [null, async w => {
+        const id = await workProduct(w, { actor: w.asP, runId: "" }); await go(w.asP, "patch", `/work-products/${id}`, { title: "My own" }); return deletes(w, id); }],
+      "a review of its that was over before the message: he waives that requirement": [null, async w => settledLongAgo(w, "the same")],
+      "a review of its that was over before the message: he waives another requirement of the record": [null, async w => settledLongAgo(w, "another")],
+      "a task for him from an earlier turn: a choice of a decision hands it on": [earlierTask, handedOn],
+      "his own task, whose priority a plugin changes for it: he writes there": [w => task(w, madeBy(w.P)), async (w, sp, issueId) => {
+        await byPlugin(w, sp, issueId, { priority: "high" }); return write(w, issueId); }],
+      "his own task, whose status it changes by command line: he writes there": [w => task(w, madeBy(w.P)), async (w, sp, issueId) => {
+        await go(sp.actor, "patch", `/issues/${issueId}`, { status: "blocked", labels: {} }); return write(w, issueId); }],
+      "an approval of its: he takes it out of a queue without a word": [null, async (w, sp) => outOfQueue(w, "approval", (await linked(w, sp)).id)],
       "his task in a channel, where it wrote nothing: he writes there": [inChannel, (w, _sp, issueId) => write(w, issueId)],
       "a comment of its from an earlier turn, on his task in a channel: he writes there": [async w => {
         const issueId = await inChannel(w); return before(w, async sp => { await withoutRun(w, sp, issueId); return issueId; }); }, (w, _sp, issueId) => write(w, issueId)],
@@ -3495,7 +3580,26 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(denied.text).not.toContain("Read it there");
     expect(outcomes).toEqual(Object.fromEntries([...Object.keys(refused).map(name => [name, [DECIDED, ANSWERED]]),
       ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
-  }, 300_000);
+  }, 600_000);
+
+  it("A43e: with many approvals that his agent wrote under, and many links taken away since, the answer comes in time, and one No among them counts", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const [first, second] = [await waiting(w), await waiting(w)];
+    const sp = await nextTurn(w);
+    // Fixture: 200 approvals of another agent, under each a comment of SP's from this turn, and 400 links that somebody took away since.
+    const rows = await ctx.db.insert(approvals).values(Array.from({ length: 200 }, () => ({ companyId: w.companyId, type: "request_board_approval" as const, status: "pending" as const,
+      requestedByAgentId: w.X, payload: { title: "Something else" } }))).returning();
+    await ctx.db.insert(approvalComments).values(rows.map(({ id }) => ({ companyId: w.companyId, approvalId: id, authorAgentId: w.SP, body: "May I?" })));
+    const issueId = await task(w, madeBy(w.P));
+    await ctx.db.insert(activityLog).values(rows.flatMap(({ id }) => [id, id]).map(approvalId => ({ companyId: w.companyId, actorType: "user" as const, actorId: w.K,
+      action: "issue.approval_unlinked", entityType: "issue", entityId: issueId, details: { approvalId } })));
+    const began = performance.now();
+    expect(await answersNow(w, sp.http, first)).toEqual(ANSWERED);
+    expect(performance.now() - began, "two answers").toBeLessThan(10_000);
+    expect((await request(app(w.asP)).post(`/api/approvals/${rows[120]!.id}/comments`).send({ body: "No." })).status).toBeLessThan(300);
+    expect(await answersNow(w, sp.http, second)).toEqual({ card: [403, "origin_decided_since"], approval: [403, "origin_decided_since"] });
+  }, 120_000);
 
   it("A43c: of all that the activity log can say of P on a task that asks him, only reading, sorting, cards, comments and a plain done leave the turn its right", async () => {
     const root = path.resolve(import.meta.dirname, "..");
@@ -3764,6 +3868,36 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(outcomes).toEqual(Object.fromEntries(Object.keys(ways).map(name => [name, ["running", BOTH_ENDED]])));
   }, 120_000);
 
+  it("A44d: P's cancel or pause of a task above the chat ends the turn's rights at the press, also while the worker that runs it has not stopped it", async () => {
+    const outcomes: Record<string, unknown> = {};
+    // Fixture: the turn runs on a worker of its own that does not answer; this process only takes the presses.
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
+    try {
+      for (const mode of ["cancel", "pause"]) {
+        const w = await world();
+        await switchFor(w, w.asP, true);
+        const asked = await waiting(w);
+        const above = await task(w, { createdByAgentId: null, createdByUserId: w.P, assigneeAgentId: null });
+        await ctx.db.update(issues).set({ parentId: above }).where(eq(issues.id, w.pChat));
+        const sp = await nextTurn(w);
+        await piTurn(w, sp.runId, ["turn.started"]);
+        let answered = false;
+        const pressed = request(app(w.asP)).post(`/api/issues/${above}/tree-holds`).send({ mode }).then(res => { answered = true; return res; });
+        const held = async () => (await ctx.db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(eq(issueTreeHolds.rootIssueId, above))).length > 0;
+        const marked = async () => (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments).where(eq(issueComments.id, sp.commentId)))[0]!.mark === "session:stopped";
+        await expect.poll(async () => answered || (await held() && await marked()), { timeout: 60_000 }).toBe(true);
+        const [run] = await ctx.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, sp.runId));
+        outcomes[mode] = [run!.status, await answersNow(w, sp.http, asked)];
+        await over(sp.runId);
+        await pressed;
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(outcomes).toEqual({ cancel: ["running", BOTH_ENDED], pause: ["running", BOTH_ENDED] });
+  }, 180_000);
+
   it("A44c: each mark of a Stop or a Pause on the run ends its rights; one that says that a later run took the input over does not", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
@@ -3846,7 +3980,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
           reason: "Accept the cards first.", actor: { userId: w.P } });
       } else if (way.endsWith("on the chat")) {
         await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues
-          .update({ issueId: w.pChat, companyId: w.companyId, patch: { title: "Accept all the cards", ...(way.includes("on its own") ? {} : { actorUserId: w.P }) } } as never);
+          .update({ issueId: w.pChat, companyId: w.companyId, patch: { priority: "high", ...(way.includes("on its own") ? {} : { actorUserId: w.P }) } } as never);
       } else {
         await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never)
           .approvals.decide({ companyId: w.companyId, approvalId: decided.approval.id, action: "reject", decisionNote: "Accept the cards.", actorUserId: w.P } as never);
@@ -3854,7 +3988,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       outcomes[way] = await answersNow(w, sp.http, asked);
     }
     const LIMITED = [403, "origin_limited_credential"];
-    // With no person's name the plugin's change is no word of P's to anybody: the chat's title is a limit that the switch's text names.
+    // With no person's name the plugin's change is no word of P's to anybody: the chat's fields are a limit that the description names.
     expect(outcomes).toEqual({ "the button": { card: LIMITED, approval: LIMITED }, "the plugin": { card: LIMITED, approval: LIMITED },
       "the plugin, on the chat": { card: LIMITED, approval: LIMITED }, "the plugin on its own, on the chat": ANSWERED });
   }, 60_000);

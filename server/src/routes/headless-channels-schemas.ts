@@ -1278,6 +1278,9 @@ export function headlessChannelsSchemasRoutes(
               identifier: locked.identifier,
               status: saved!.status,
               previousStatus: locked.status,
+              // Name the words that changed, as the ordinary update does (person-decided-since.ts reads them).
+              ...(updates.title !== undefined ? { title: updates.title } : {}),
+              ...(updates.description !== undefined ? { description: updates.description } : {}),
             },
           },
           publications,
