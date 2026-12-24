@@ -147,6 +147,23 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
   return TOOL_CALL_HTTP_PATHS.some((pattern) => pattern.test(pathname));
 }
 
+const CHAT_MESSAGE_HTTP_PATHS = [
+  /^\/api\/agents\/me\/chat\/messages\/?$/i,
+  /^\/api\/board\/chat\/stream\/?$/i,
+];
+
+/**
+ * A chat message is private until it is posted, and a failed send posted
+ * nothing. Its failed-request log line keeps the route and status only: not
+ * the body, and not an error text, which can quote it (a failed query's text
+ * carries its parameters).
+ */
+export function isPrivateChatMessageHttpRequest(url: string | undefined): boolean {
+  if (!url) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  return CHAT_MESSAGE_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+}
+
 /**
  * Primary agent links: the exchange between servers (a signed statement and a message), and the admin and person
  * routes (people, companies and servers). Their headers, bodies and error text are never logged, on any method,
