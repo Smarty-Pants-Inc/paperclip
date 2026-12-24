@@ -67,8 +67,17 @@ jobs:
           run-id: ${{ steps.cached.outputs.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/macos-runner-runtime
-      - run: pnpm install --frozen-lockfile
+      - name: Install dependencies
         if: steps.cached.outputs.run_id == ''
+        # A pull request never commits pnpm-lock.yaml, so a PR that adds or
+        # changes a workspace manifest carries a stale lockfile. Resolve it in
+        # place for this run, as setup-ci-dependencies does on a cache miss.
+        run: |
+          if ! pnpm install --frozen-lockfile --prefer-offline; then
+            echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
+            pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+            pnpm install --frozen-lockfile --prefer-offline
+          fi
       - run: pnpm --filter @paperclipai/paperclip-runner build:typescript
         if: steps.cached.outputs.run_id == ''
       - run: pnpm --filter @paperclipai/paperclip-runner build:binary
