@@ -173,6 +173,11 @@ export type MigrationState =
 
 export interface DatabaseClientOptions {
   prepare?: boolean;
+  /**
+   * With `prepare: true`, a statement text is prepared from this use on, counted within ten minutes (default 1, the
+   * first use). A client prepares a limited number of texts, so a server keeps them for the ones it uses often.
+   */
+  prepareAfterUses?: number;
   /** postgres.js `max` — connection pool size (driver default: 10). */
   maxConnections?: number;
   /** On the API's main pool, queue work for the next free connection instead of behind a busy one. */
@@ -275,6 +280,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   const options: DatabaseClientOptions = {};
   const prepare = envBoolean(env, "DATABASE_PREPARED_STATEMENTS");
   if (prepare !== undefined) options.prepare = prepare;
+  const prepareAfterUses = envPositiveInteger(env, "DATABASE_PREPARE_AFTER_USES");
+  if (prepareAfterUses !== undefined) options.prepareAfterUses = prepareAfterUses;
   const maxConnections = resolveProcessDatabasePoolMax(env);
   if (maxConnections !== undefined) options.maxConnections = maxConnections;
   // `0` is allowed here: it disables idle reaping (the driver default).
@@ -686,7 +693,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     ...(!owner && resolved.requestPool && { max_pipeline: 0 }),
   });
   const preparedState = resolved.prepare === true
-    ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
+    ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState({ afterUses: resolved.prepareAfterUses })
     : undefined;
   if (preparedState) installPreparedQueries(sql, preparedState);
   const key = hostPortKeyOrNull(url);
