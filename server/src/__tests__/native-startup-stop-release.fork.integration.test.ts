@@ -14,6 +14,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { createHeartbeatRunPreparation, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 import { decodeDurablePrpCheckpoint } from "../vendor/paperclip-runner/index.js";
@@ -352,7 +353,8 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
   });
 
   // A message saved after the Stop. The run's release goes through it once. After that, only the server's regular pass does.
-  async function messageAfterEmptyStop(lease?: "active" | "pending_cleanup", behindSettledHold = false, withdrawn = false) {
+  async function messageAfterEmptyStop(lease?: "active" | "pending_cleanup", behindSettledHold = false, withdrawn = false,
+    stopProven?: "by the recovery" | "by the provider") {
     const { db } = h;
     const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat, settle } = await seed();
     await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
@@ -362,6 +364,13 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, environmentId: environment!.id,
         provider: "sandbox-test", providerLeaseId: `box-${runId}`, status: lease, releasedAt: lease === "active" ? null : new Date(),
         cleanupStatus: lease === "active" ? null : "failed" });
+      if (stopProven) {
+        const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
+        const receipt = remoteTerminationReceipt(row!, { providerLeaseId: row!.providerLeaseId, state: "stopped" });
+        await db.update(environmentLeases).set({ leasePolicy: "ephemeral", metadata: stopProven === "by the recovery"
+          ? { workspaceRecoveryCleanup: { runId, stopReceipt: receipt } }
+          : { runnerTaskLease: true, runnerTaskExecutionStopped: true, remoteExecutionTermination: receipt } }).where(eq(environmentLeases.id, row!.id));
+      }
     }
     const [hold] = behindSettledHold ? await db.insert(issueRecoveryActions).values({
       companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", status: "resolved",
@@ -427,6 +436,14 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     expect(await t.serverPass()).toBe(1);
     expect(await t.serverPass()).toBe(1);
   });
+
+  // The sandbox has stopped, and only its deletion still fails. A new message starts beside it, so a saved one does too.
+  it.each([["by the recovery", false], ["by the provider", false], ["by the recovery", true], ["by the provider", true]] as const)(
+    "the message starts once while the stopped sandbox is still being deleted: its stop is proven %s, behind a settled hold: %s", async (proof, held) => {
+      const t = await messageAfterEmptyStop("pending_cleanup", held, false, proof);
+      expect(held ? await t.serverPass() : await t.callback()).toBe(1);
+      expect(await t.serverPass()).toBe(1);
+    });
 
   it.each(["todo", "in_progress", "in_review"])("the server's own pass starts the message once after a person's block is lifted to %s", async status => {
     const t = await messageAfterEmptyStop();

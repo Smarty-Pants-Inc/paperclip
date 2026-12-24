@@ -3,6 +3,7 @@ import { environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/
 import { parseObject } from "../../adapters/utils.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
+import { hasRecoveredCleanupStopReceipt, hasStoppedEphemeralPluginTaskCleanupReceipt } from "../remote-execution-termination.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { hasNativeProviderOrRunnerEvidence, isUnacknowledgedPersonRunOnlyStop, messageInterruptedRun } from "./pre-provider-person-stop.js";
@@ -25,12 +26,13 @@ export async function emptyStartupStop(db: Db, run: Source, issueId: string | un
   return !!issueId && undispatchedPersonStop(run, issueId) && !await hasNativeProviderOrRunnerEvidence(db, run);
 }
 
-/** The stopped run's environment is still in use, or owes its cleanup. */
+/** The stopped run's environment is still in use, or its stop is not proven. A proven stop with
+ * only the deletion left holds nothing back, as for every other start (execution-blocker.ts). */
 async function environmentUnsettled(db: Db, run: Source) {
-  const [lease] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+  const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
-    inArray(environmentLeases.status, ["active", "pending_cleanup"]))).limit(1);
-  return !!lease;
+    inArray(environmentLeases.status, ["active", "pending_cleanup"])));
+  return leases.some(lease => !hasRecoveredCleanupStopReceipt(lease) && !hasStoppedEphemeralPluginTaskCleanupReceipt(lease));
 }
 
 /** For a message saved after the Stop. The empty start left its task open. A
