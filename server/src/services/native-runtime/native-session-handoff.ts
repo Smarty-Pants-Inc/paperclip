@@ -10,7 +10,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
-import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
+import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF, NOT_CONTINUED_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
@@ -90,6 +90,8 @@ export async function buildNativeSessionHandoff(input: {
    * A card belongs to them also when they brought its answer (`cardIds`), or when it was answered since, whoever had asked. Not the one that
    * this very run brings (`ownCardIds`): that is in its own text. */
   missing?: { runIds: string[]; commentIds: string[]; cardIds: string[]; ownCardIds: string[]; since: Date; /** The newest of them was ended before it had an answer: what it had said until then counts as well. */ unfinished?: boolean };
+  /** Fork: the server began this conversation, because the saved one could not go on. */
+  notContinued?: boolean;
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId, missing } = input;
   const [issue] = await db.select({
@@ -271,7 +273,7 @@ export async function buildNativeSessionHandoff(input: {
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
   const why = !missing && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF
-    : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : undefined; // Fork
+    : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
   return renderNativeSessionHandoff({ why, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
