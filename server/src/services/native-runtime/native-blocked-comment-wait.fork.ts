@@ -3,7 +3,7 @@ import { agentWakeupRequests, issueComments, type Db, type heartbeatRuns, type i
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
-import { allowsIssueInteractionWake, deriveCommentId, readRunStartDecision } from "../../modules/run-dispatch/index.js";
+import { allowsIssueInteractionWake, readRunStartDecision } from "../../modules/run-dispatch/index.js";
 import { startsPastOpenDependency } from "../heartbeat/queued-dependency-start.fork.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, isVerifiedIssueTreeControlInteractionWake } from "../issue-tree-control.js";
 import { issueService } from "../issues.js";
@@ -31,21 +31,22 @@ export async function startsAfterItsWait(tx: Db, task: Task, run: Run, owner: Ow
     || waiterStopRecorded(run)
     || owner.attempt !== 0 || owner.failureDetail?.restartOnlyRouting || owner.failureDetail?.providerEventsExist !== false
     || (owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !carried)) return false;
-  const commentId = allowsIssueInteractionWake(context, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS) ? deriveCommentId(context) : null;
   const since = parseObject(owner.failureDetail.waitingForOwner).since;
+  const expired = typeof since !== "string" || !Number.isFinite(Date.parse(since)) || now.getTime() - Date.parse(since) >= WARM_OWNER_HANDOVER_TIMEOUT_MS;
   // With no named clock, or once it has run out, keep just the original exception: a comment or an answered card on a blocked task.
-  if (typeof since !== "string" || !Number.isFinite(Date.parse(since)) || now.getTime() - Date.parse(since) >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
-    if (task.status !== "blocked" || context.dependencyBlockedInteraction !== true || task.checkoutRunId || task.assigneeAgentId !== run.agentId
-      || !(commentId ? await isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId,
-        contextSnapshot: context, runId: run.id, wakeupRequestId: run.wakeupRequestId })
-        : await isVerifiedDependencyInteractionResponse(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId, context }))) return false;
-  }
+  if (expired && (task.status !== "blocked" || context.dependencyBlockedInteraction !== true || task.checkoutRunId || task.assigneeAgentId !== run.agentId)) return false;
   const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.runId, run.id),
     eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "claimed"))).for("update");
   if (wake?.payload?.issueId !== task.id || !await waiterDidNoWork(tx, run)) return false;
-  // Recheck even after a hand-back.
-  if (commentId && !await commentStillStands(tx, task, run)) return false;
+  // An answer can bring a saved comment along. Recheck both as alternatives, even after a hand-back.
+  const hasComment = allowsIssueInteractionWake(context, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS);
+  if (expired || hasComment) {
+    const commentStands = hasComment && await commentStillStands(tx, task, run)
+      && (!expired || await isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId,
+        contextSnapshot: context, runId: run.id, wakeupRequestId: run.wakeupRequestId }));
+    if (!commentStands && !await isVerifiedDependencyInteractionResponse(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId, context })) return false;
+  }
   if (!(await issueService(tx).getDependencyReadiness(task.id, tx)).isDependencyReady && !await startsPastOpenDependency(tx, run, task.id)) return false;
   return (await readRunStartDecision(tx, { companyId: run.companyId, runId: run.id, now }))?.stale === false;
 }

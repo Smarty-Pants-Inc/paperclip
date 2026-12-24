@@ -1,11 +1,11 @@
 // Fork: a person's answer to a card starts a run on a blocked task too, as a comment does. When another server holds the
-// conversation warm, that run waits for it, and has to stay let in while it waits. The answer's wake carries a card and no
-// comment. Real queue, worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the
+// conversation warm, that run waits for it, and has to stay let in while it waits. The answer can bring a saved comment
+// along. Real queue, worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the
 // provider is a stand-in.
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agents, heartbeatRuns, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -32,7 +32,7 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
   afterEach(async () => { await stopSignals?.(); await t?.close(); });
 
   /** One turn on the other server, which keeps the session warm. Then a person answers a card of the agent, and that run waits here. */
-  async function answerWaits(status: "in_progress" | "blocked", dependency: boolean) {
+  async function answerWaits(status: "in_progress" | "blocked", dependency: boolean, withComment = false) {
     const other = await t.otherServer();
     await t.say("Check March.", {}, other.wakeup);
     const [first] = await t.drain();
@@ -41,6 +41,16 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
       const blocker = randomUUID();
       await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, title: "Close March", status: "in_progress", responsibleUserId: t.owner });
       await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: blocker, relatedIssueId: t.issueId, type: "blocks" });
+    }
+    // Save a comment while the agent is paused. The answer's wake picks it up from the queue.
+    let commentId: string | undefined;
+    if (withComment) {
+      await t.db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, t.agentId));
+      const comment = await t.say("Include the totals.", {}, async (...wake) => {
+        await expect(t.heartbeat.wakeup(...wake)).rejects.toMatchObject({ details: { reason: "paused" } });
+      });
+      commentId = comment.id;
+      await t.db.update(agents).set({ status: "active", pauseReason: null }).where(eq(agents.id, t.agentId));
     }
     await t.db.update(issues).set({ status, completedAt: null }).where(eq(issues.id, t.issueId));
     // The agent's own question, answered by a person; then the wake as the route sends it.
@@ -62,19 +72,28 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
     expect((await claim())?.failureDetail, second.error ?? "it waits for the other server").toMatchObject({ waitingForOwner: { runId: first!.id } });
     await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!.failureDetail,
       { timeout: 30_000, interval: 250 }).toMatchObject({ warmSessionClosed: {} });
-    return { card: card!, second };
+    if (withComment) expect(second.contextSnapshot).toMatchObject({ interactionId: card!.id, wakeCommentId: commentId, dependencyBlockedInteraction: true });
+    return { card: card!, second, commentId };
   }
 
-  boxIt.each([["in progress", "in_progress", false], ["blocked by another task", "blocked", true]] as const)(
-    "reaches the same conversation once the other server has closed it: the task is %s", async (_how, status, dependency) => {
-    const { second } = await answerWaits(status, dependency);
-    for (const end = Date.now() + 45_000; Date.now() < end && (await t.runs())[1]!.status === "running";) {
+  boxIt.each([
+    ["in progress", "in_progress", false, null],
+    ["blocked by another task", "blocked", true, null],
+    ["blocked, comment deleted within ten minutes", "blocked", true, "within"],
+    ["blocked, comment deleted and first look after ten minutes", "blocked", true, "after"],
+  ] as const)("reaches the same conversation once the other server has closed it: the task is %s", async (_how, status, dependency, firstLook) => {
+    const { second, commentId } = await answerWaits(status, dependency, firstLook !== null);
+    if (commentId) await t.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId));
+    if (firstLook === "after") await t.db.update(nativeRunFinalizations).set({
+      failureDetail: sql`jsonb_set(${nativeRunFinalizations.failureDetail}, '{waitingForOwner,since}', to_jsonb(clock_timestamp() - interval '601 seconds'))`,
+    }).where(eq(nativeRunFinalizations.runId, second.id));
+    await expect.poll(async () => {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
         .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await t.heartbeat.drainActiveRunExecutions();
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
+      return (await t.runs())[1]!.status;
+    }, { timeout: 45_000, interval: 250 }).not.toBe("running");
     expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
     const opens = await t.opens();
     expect(opens.slice(1)).toEqual([{ event: "resume", thread: opens[0]!.thread }]);
@@ -83,13 +102,40 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
     if (dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
   }, 200_000);
 
-  boxIt("lets a Retry with the answer in, refuses a run whose card is not a person's answer to this agent, and ends its wait when the agent is paused", async () => {
-    const { card, second } = await answerWaits("blocked", true);
+  function claimChecks(second: typeof heartbeatRuns.$inferSelect) {
     const due = (db: Db, minutes = 1) => claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here",
       now: new Date(Date.now() + minutes * 60_000), deferIneligible: false, onError: error => { throw error; } });
     const rollback = new Error("end of a branch");
     const branch = (check: (db: Db) => Promise<void>) => t.db.transaction(async tx => { await check(tx as unknown as Db); throw rollback; })
       .catch(error => { if (error !== rollback) throw error; });
+    /** The run is refused at every look, and ends at the bound of its wait. */
+    const endsRefused = async (db: Db) => {
+      const look = async (minutes: number) => {
+        expect(await due(db, minutes)).toEqual([]);
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
+        return { status: run!.status, errorCode: run!.errorCode, heldByRun: issue!.executionRunId, task: issue!.status };
+      };
+      expect(await look(5)).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
+      expect(await look(11)).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
+    };
+    return { due, branch, endsRefused };
+  }
+
+  boxIt("lets both inputs through after ten minutes, but ends the wait if neither stands", async () => {
+    const { card, second, commentId } = await answerWaits("blocked", true, true);
+    const { due, branch, endsRefused } = claimChecks(second);
+    await branch(async db => {
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId!));
+      await db.update(issueThreadInteractions).set({ status: "cancelled" }).where(eq(issueThreadInteractions.id, card.id));
+      await endsRefused(db);
+    });
+    await branch(async db => { expect(await due(db, 11)).toMatchObject([{ runId: second.id }]); });
+  }, 200_000);
+
+  boxIt("lets a Retry with the answer in, refuses a run whose card is not a person's answer to this agent, and ends its wait when the agent is paused", async () => {
+    const { card, second } = await answerWaits("blocked", true);
+    const { due, branch, endsRefused } = claimChecks(second);
     const thisCard = eq(issueThreadInteractions.id, card.id);
     const refused: Record<string, (db: Db) => Promise<unknown>> = {
       "the card is gone": db => db.delete(issueThreadInteractions).where(thisCard),
@@ -108,17 +154,6 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeReason: "task_retry" } }).where(eq(heartbeatRuns.id, second.id));
       expect(await due(db), "a Retry with the answer").toMatchObject([{ runId: second.id }]);
     });
-    /** The run is refused at every look, and ends at the bound of its wait. */
-    const endsRefused = async (db: Db) => {
-      const look = async (minutes: number) => {
-        expect(await due(db, minutes)).toEqual([]);
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
-        const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
-        return { status: run!.status, errorCode: run!.errorCode, heldByRun: issue!.executionRunId, task: issue!.status };
-      };
-      expect(await look(5)).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
-      expect(await look(11)).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
-    };
     const pause = (db: Db) => db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
     await branch(async db => { await pause(db); await endsRefused(db); });
     expect(await due(t.db), "the answer still stands").toMatchObject([{ runId: second.id }]);
