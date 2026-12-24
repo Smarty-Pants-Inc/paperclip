@@ -71,7 +71,7 @@ export const FOLDER_RESET_REASON = "the task now works in another folder";
 
 /** Why a new conversation had to begin, in one plain line for the person who reads it in the chat or task. */
 export function resetReasonForPerson(input: {
-  wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean }; contentDeleted: boolean; reset: boolean;
+  wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean; otherPersonRetry?: boolean }; contentDeleted: boolean; reset: boolean;
   decision: Omit<ConversationKeepDecision, "lastRun">; modelChanged: boolean;
   credentialCompatible: boolean; changedCategories: readonly string[];
 }): string | null {
@@ -82,6 +82,7 @@ export function resetReasonForPerson(input: {
   if (decision.trustReset) return TRUST_RESET_REASON;
   if (wake.reason === "issue_assigned") return "the task was assigned anew";
   if (wake.reason === "execution_approval_requested" || wake.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) return "a review of this task began anew";
+  if (wake.otherPersonRetry) return PERSON_RESET_REASON;
   // The server asks for one too: after a saved conversation that the provider or its program refused.
   if (wake.forceFresh) return wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
   // Another person or managed account has a reason of its own (nameCredentialIdentityReset).
@@ -243,11 +244,13 @@ export type ConversationKeepDecision = {
 
 /**
  * Which changed categories of settings keep this saved Pi conversation, and whether a change of trust ends it.
- * Costs one read of the last run, and only when the settings differ or the session was saved without its identity. A session
- * saved without it may need one read of the agent's settings history too, once.
+ * Reads the published run when settings differ or the saved identity is missing. A session saved without it
+ * may need the agent's settings history too. A later pinned stall has its own record of who took part.
  */
 export async function decideConversationKeep(db: Db, input: {
   companyId: string; agentId: string; lastRunId: string | null; settingsDiffer: boolean; sameModelRule: boolean;
+  /** Only for a proven continuation of a cancelled stall, whose turn is newer than the task row. */
+  stalledWriterId?: string;
   storedModel: string | null; configuredModel: string | null;
   /** taskSessionCredentialCompatible: the saved conversation may continue for this person on this managed account. */
   credentialCompatible: boolean; savedIdentity: unknown; storedManagedIdentity: boolean; current: SavedConversationIdentity;
@@ -265,7 +268,13 @@ export async function decideConversationKeep(db: Db, input: {
   const lowTrust = savedTrust === "low" || input.current.trust === "low";
   // The run's own record goes first: somebody can have steered into it after the row's field was written. Two runs for nobody
   // in particular had no person's own access either.
-  const samePerson = lastRun ? lastRun.persons.every(person => person === input.current.person) : saved?.person === input.current.person;
+  // The published row still owns the saved settings, account and trust. The pinned turn owns the
+  // people it acted for, including steering that the earlier publication could not have seen.
+  const people = input.stalledWriterId
+    ? (await readLastRun(db, { companyId: input.companyId, agentId: input.agentId, runId: input.stalledWriterId }))?.persons
+    : lastRun?.persons;
+  const samePerson = people ? people.every(person => person === input.current.person)
+    : !input.stalledWriterId && saved?.person === input.current.person;
   const everyCategory = input.credentialCompatible && samePerson && savedTrust === "standard" && !lowTrust && sameAccount === true && sameProvider && input.sameModelRule;
   return {
     keptCategories: everyCategory ? CATEGORIES_THAT_KEEP : CATEGORIES_THAT_KEPT_BEFORE,

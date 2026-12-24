@@ -2,6 +2,7 @@ import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
+import type { ConversationFolder } from "./kept-workspace-folder.fork.js";
 /**
  * Centralized environment run orchestrator.
  *
@@ -26,7 +27,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
   type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
-import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { diskRestoringNote, sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -781,7 +782,8 @@ export function environmentRunOrchestrator(
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
         // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
-        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata,
+          ...diskRestoringNote(resumed.metadata) }; // Today's word of the provider, not the one the lease was first given with.
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
@@ -878,6 +880,8 @@ export function environmentRunOrchestrator(
     runnerTaskProjectIds?: readonly string[];
     preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
     deferInitialSave?: boolean;
+    /** Fork: the folder of the saved conversation this start goes on in. */
+    conversationFolder?: ConversationFolder | null;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
     /**
@@ -931,6 +935,7 @@ export function environmentRunOrchestrator(
         db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
         deferInitialSave: input.deferInitialSave,
+        conversationFolder: input.conversationFolder,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,

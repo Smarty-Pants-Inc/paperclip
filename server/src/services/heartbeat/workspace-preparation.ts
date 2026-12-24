@@ -28,6 +28,8 @@ import { reserveFreshPluginTaskWorkspace, stageProviderFreshWorkspace } from "..
 import { freshWorkspaceSchema, type PluginFreshWorkspace } from "@paperclipai/plugin-sdk";
 import { pluginRegistryService } from "../plugin-registry.js";
 import { attachPreservedWorkspaceSnapshots } from "../workspace-recovery-snapshot.js";
+import { conversationFolderForStart, type ConversationFolder } from "../kept-workspace-folder.fork.js";
+import { sayWhatFilesTheTurnHas } from "../last-save-notice.fork.js";
 import { describeRetainedPriorWorkspace, materializeFreshWorkspaceSeed } from "../fresh-workspace-seed.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
@@ -1658,6 +1660,7 @@ async function prepareHeartbeatWorkspaceLocked(
   // A workspace created by this admission may inherit its parent's repository
   // requests (never its files); see executionWorkspaceRepositoryService.
   let createdExecutionWorkspaceThisRun = false;
+  let savedConversationFolder: ConversationFolder | null = null;
   try {
     if (remoteAuthority) {
       if (!remoteSourceState.value || !issueId) throw new Error("remote_workspace_source_missing");
@@ -1692,6 +1695,12 @@ async function prepareHeartbeatWorkspaceLocked(
       if (!persistedExecutionWorkspace?.cwd) throw new Error("remote_workspace_reservation_missing");
       executionWorkspace.cwd = persistedExecutionWorkspace.cwd;
       resolvedWorkspace.cwd = executionWorkspace.cwd;
+      // Fork: before a sandbox is taken. Only a start that was allowed to go on in a saved session has one here.
+      const savedSessionId = input.config.runnerTaskResumeSessionId;
+      if (savedSessionId && agent.adapterType === "paperclip_runner" && !runOptions.nativeRestartRecovery) {
+        savedConversationFolder = await conversationFolderForStart(db, { companyId: agent.companyId, agentId: agent.id, issueId,
+          sessionId: savedSessionId, run, workspace: persistedExecutionWorkspace, model: readNonEmptyString(mergedConfig.model) });
+      }
     } else persistedExecutionWorkspace =
       pluginPrepared
         ? (isDeepStrictEqual(pluginPrepared.metadata ?? null, nextExecutionWorkspaceMetadata)
@@ -2172,6 +2181,7 @@ async function prepareHeartbeatWorkspaceLocked(
         // A fresh Runner task still has the default legacy marker until runtime selection, after realization.
         deferInitialSave: remoteAuthority && agent.adapterType === "paperclip_runner" && selectedEnvironment.driver === "sandbox"
           && (!run.runtimeModeResolvedAt || run.runtimeMode === "native") && !runOptions.nativeRestartRecovery && !detachedCrossStorageReview,
+        conversationFolder: savedConversationFolder,
         ...(input.signal ? { signal: input.signal } : {}),
         assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
         duplexObservabilityRecorder,
@@ -2208,6 +2218,9 @@ async function prepareHeartbeatWorkspaceLocked(
     // the issue before dispatch so warm turns reuse the exact same workspace
     // and lease scope instead of silently creating a per-run replacement.
     await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
+    // Fork: the task's files are there now.
+    if (remoteAuthority && issueId && persistedExecutionWorkspace) await sayWhatFilesTheTurnHas(db, { companyId: agent.companyId, issueId,
+      runId: run.id, workspaceId: persistedExecutionWorkspace.id });
     const workspaceRealization = realizationResult.workspaceRealization;
     const executionTarget = realizationResult.executionTarget;
     assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });

@@ -411,8 +411,10 @@ attempt already recorded a result, its output was already published, the run
 did not start from a GitHub message, or the requester's GitHub access changed),
 a person's Retry continues the task from its saved work instead, the same way a
 new message on the task would. That continuation runs as the person who clicked
-Retry in a fresh session, never with the GitHub requester's authority, and never
-repeats the original request or its output. It still passes the normal current
+Retry, never with the GitHub requester's authority, and never repeats the
+original request or its output. It starts a fresh session, unless that
+person is proven to have started the failed attempt: then it goes on in the saved
+conversation under the rules of an ordinary task Retry. It still passes the normal current
 access and executor-containment checks. Automatic Retry on a person's behalf
 does not take this path; it continues only with the exact GitHub request.
 

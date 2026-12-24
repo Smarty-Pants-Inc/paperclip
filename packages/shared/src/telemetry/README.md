@@ -145,7 +145,10 @@ code that the mapping does not know is sent as `unknown`. The provider failure
 category decides the code only for the generic `adapter_failed` and
 `provider_failed` codes, or when there is no error code. The mapping reuses the
 run failure code sets in `server/src/services/continuation-cause.ts`, and a
-test fails when a code in those sets has no telemetry code.
+test fails when a code in those sets has no telemetry code. A provider turn
+stopped for lack of progress maps to the existing `provider_error` category,
+not a person-requested stop. This classification does not add `failure_cause`
+to cancelled runs or send the stalled turn's content.
 
 The `adapter_type` dimension on `agent.task_run` and `agent.task_completed`
 reports the harness the agent runs, as `agentHarnessType()` resolves it. A

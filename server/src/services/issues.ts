@@ -36,7 +36,7 @@ import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuati
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
-import { PERSON_BLOCKED_ACTION } from "./native-runtime/person-block.fork.js";
+import { PERSON_BLOCKED_ACTION, personBlockMark } from "./native-runtime/person-block.fork.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -86,7 +86,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
-import { savedRunCurrent } from "./saved-receipt-authority.js";
+import { carryRecordedRestart, savedDecision, savedRunCurrent } from "./saved-receipt-authority.js";
 import { dependencyCheckoutVersion, hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
@@ -14389,6 +14389,14 @@ export function issueService(db: Db) {
         }
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        if ((actorUserId || actorAgentId) && !assigneeChanged && patch.status &&
+            await carryRecordedRestart(tx, receiptExisting, patch.status)) {
+          // A return to todo must not drop the waiting restart's own claim.
+          delete patch.checkoutRunId;
+          delete patch.executionRunId;
+          delete patch.executionAgentNameKey;
+          delete patch.executionLockedAt;
+        }
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
@@ -14796,11 +14804,15 @@ export function issueService(db: Db) {
           );
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
-        // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place.
-        if (personBlockedAt && actorUserId && updated.status === "blocked" && updated.blockedTransitionAt) {
+        // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place. A run that
+        // waits in the queue reads it before it starts, also when the person said Blocked, or what the task waits for, once more.
+        const newBlockAt = personBlockedAt ? updated.blockedTransitionAt : null;
+        const saidAgain = !actorAgentId && receiptExisting.status === "blocked" && (issueData.status === "blocked" || Boolean(issueData.unblockDescriptor));
+        if (actorUserId && updated.status === "blocked" && (newBlockAt || saidAgain)) {
           const { publication } = await persistActivity(tx as unknown as Db, { companyId: updated.companyId, actorType: "user",
             actorId: actorUserId, action: PERSON_BLOCKED_ACTION, entityType: "issue", entityId: updated.id,
-            details: { identifier: updated.identifier, blockedAt: updated.blockedTransitionAt.toISOString() } });
+            details: { identifier: updated.identifier, ...personBlockMark({ newBlockAt, standingBlockAt: updated.blockedTransitionAt,
+              awaitsTasks: Boolean(blockedByIssueIds?.length) }) } });
           activityPublications.push(publication);
         }
         emitTaskStatusTransitionAfterCommit({
@@ -15198,6 +15210,10 @@ export function issueService(db: Db) {
       if (options.removal) {
         clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
         await clearCheckoutRunIfTerminal(id, companyId, checkoutRunId);
+      } else if (options.savedRun && savedDecision(options.savedRun)?.kind === "recorded") {
+        // Fork: this restart already owns execution. Clear the failed writer's
+        // terminal checkout without dropping the claim required below.
+        await clearCheckoutRunIfTerminal(id, companyId, checkoutRunId);
       } else {
         await clearStaleRunLocksIfTerminal(id, companyId);
       }
@@ -15319,7 +15335,8 @@ export function issueService(db: Db) {
               eq(issues.companyId, companyId),
               options.continuationState ? and(
                 eq(issues.assigneeAgentId, agentId),
-                or(
+                // savedRunCurrent checked the exact moved version under this same task lock.
+                options.savedRun && savedDecision(options.savedRun)?.kind === "recorded" ? inArray(issues.status, ["todo", "in_progress"]) : or(
                   and(inArray(issues.status, expectedStatuses), eq(issues.statusVersion, options.continuationState.statusVersion)),
                   // A worker may yield after checkout. Only this run can repeat
                   // the exact transition it made, never reclaim a released lock.
