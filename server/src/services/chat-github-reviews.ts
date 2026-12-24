@@ -1,3 +1,4 @@
+import { maskFileKeys } from "./masked-patches.fork.js";
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
 import { githubPublicationActionKey, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
@@ -1234,6 +1235,15 @@ export function githubChatReviewService(
       const result = await api.request<Record<string, unknown>>(
         `/contents/${parsed.path.split("/").map(encodeURIComponent).join("/")}?ref=${parsed.revision === "head" ? pull.head.sha : pull.base.sha}`,
       );
+      // Fork: a file with a NUL byte is binary, as Git decides it. Its bytes say nothing to the reading agent, and as
+      // base64 they are often too large for one tool result.
+      if (result.encoding === "base64" && typeof result.content === "string") {
+        const bytes = Buffer.from(result.content, "base64");
+        if (bytes.includes(0)) {
+          return { untrusted: true, path: parsed.path, encoding: "none", binary: true,
+            content: `binary, ${Math.ceil(bytes.length / 1024)} KB`, sha: result.sha, size: result.size };
+        }
+      }
       // Provider URLs can contain credentials or direct download capabilities.
       return {
         untrusted: true,
@@ -1242,6 +1252,8 @@ export function githubChatReviewService(
         content: result.content,
         sha: result.sha,
         size: result.size,
+        // Fork: the keys that are masked in a patch are masked in the file too.
+        ...(result.encoding === "base64" && typeof result.content === "string" ? maskFileKeys(Buffer.from(result.content, "base64")) : {}),
       };
     }
     if (name === "begin_review") {

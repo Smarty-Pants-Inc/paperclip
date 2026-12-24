@@ -84,6 +84,8 @@ export const AGENT_ROLE_LABELS: Record<AgentRole, string> = {
 };
 
 export const AGENT_DEFAULT_MAX_CONCURRENT_RUNS = 20;
+/** Fork: the most places one agent can have beyond the server's run limit (runtimeConfig.heartbeat.reservedRuns). */
+export const AGENT_MAX_RESERVED_RUNS = 10;
 export const WORKSPACE_BRANCH_ROUTINE_VARIABLE = "workspaceBranch";
 
 // Config keys owned by Paperclip/company state rather than one concrete adapter.
