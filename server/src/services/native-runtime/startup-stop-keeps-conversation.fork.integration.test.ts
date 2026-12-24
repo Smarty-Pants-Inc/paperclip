@@ -199,6 +199,8 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(mine).toMatchObject({ attempt: 1, leaseOwner: expect.any(String) });
       const pressed = await answer!;
       expect(pressed.status, JSON.stringify(pressed.body)).toBe(200);
+      // The run can be closed a moment before its executor gives the claim back. Left standing, the claim would end by itself only when it runs out.
+      await expect.poll(async () => (await claim(stopped!.id)).leaseOwner, { timeout: Math.max(1, mine!.leaseExpiresAt!.getTime() - Date.now()), interval: 50 }).toBeNull();
       return { stopped: (await runs()).find(run => run.id === stopped!.id)!, mine: mine!, claim: await claim(stopped!.id) };
     }
     /** The "New session" line the thread shows for a run that started a new conversation. */
