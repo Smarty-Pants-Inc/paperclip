@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
+import { blockedTaskWaitsForPerson } from "@/lib/coordinator-attention";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { StalledReviewActions } from "@/components/StalledReviewActions";
@@ -104,8 +105,8 @@ export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, l
     : blocked ? `Blocks ${taskLine(blocked)}${blockedCount > 1 ? ` and ${blockedCount - 1} more` : ""}`
       : blockedCount > 0 ? `Blocks ${blockedCount} ${blockedCount === 1 ? "task" : "tasks"}`
         : null;
-  // Fork: a task that waits for a person names what that person has to do. The server's key tells it from a stalled chain, whose line is a general one.
-  const ask = !stalledReview && !blocking && item.dedupKey?.startsWith("blocked-owner:") ? item.whyNow : null;
+  // Fork: a task that waits for a person names what that person has to do.
+  const ask = !stalledReview && !blocking && blockedTaskWaitsForPerson(item) ? item.whyNow : null;
   const panel = <NeedsYouPanel>
     {/* Without a separate blocker the task is the footer's, so the row only says its state (IA4). */}
     {blocking ? <NeedsYouPanelRow icon={<FileText />} title={taskLine(blocking)} meta={meta}
