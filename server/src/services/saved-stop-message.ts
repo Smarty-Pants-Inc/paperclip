@@ -10,6 +10,7 @@ import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from 
 import { getExecutionBlocker, stoppedBeforeProviderTurnCondition } from "./execution-blocker.js";
 import { isUserCommentContinuationReason } from "./explicit-native-continuation.js";
 import { interruptionBlockMayLift, liftInterruptionBlock } from "./interruption-block-release.js";
+import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-delivery.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { userStopBoundaryAt } from "./run-cancellation.js";
@@ -183,9 +184,10 @@ async function stoppedSaves(tx: Db, companyId: string, issueId: string, agentId:
     parseObject(stopped.resultJson?.nativeCancellation).beforeProviderTurn === true && !stopped.resultJson?.firstTurnDispatchCommitted);
 }
 
+/** When a person last pressed Stop on this run, of the presses that took effect. The run's mark keeps only the first. */
 function stopPressedAt(stopped: Run): Date {
-  const pressed = parseObject(stopped.resultJson?.personStop).requestedAt;
-  return typeof pressed === "string" && Number.isFinite(Date.parse(pressed)) ? new Date(pressed) : userStopBoundaryAt(stopped)!;
+  const pressed = Math.max(...effectivePersonStopPresses(stopped).map(press => Date.parse(press.pressedAt)).filter(Number.isFinite));
+  return Number.isFinite(pressed) ? new Date(pressed) : userStopBoundaryAt(stopped)!;
 }
 
 /** The latest run that carried this message was handed back unstarted, and the task has changed since the version that
