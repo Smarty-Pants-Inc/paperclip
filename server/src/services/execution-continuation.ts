@@ -21,6 +21,7 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { messagesLeftWaiting } from "./native-runtime/crash-start-waiting.fork.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
@@ -354,7 +355,9 @@ export async function buildExecutionContinuation(input: {
     }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-  const rows = await db
+  // Fork: a message that waits for its own turn is no history yet, and no objective of somebody else's run.
+  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId }) : null;
+  const rows = (await db
     .select()
     .from(issueComments)
     .where(
@@ -363,7 +366,7 @@ export async function buildExecutionContinuation(input: {
         eq(issueComments.issueId, issueId),
       ),
     )
-    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id))).filter(row => !left?.has(row.id));
   const interactions = await db
     .select()
     .from(issueThreadInteractions)
