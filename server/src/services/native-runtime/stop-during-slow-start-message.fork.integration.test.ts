@@ -284,6 +284,21 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", ...times === "twice" ? ["cancelled"] : [], "succeeded"]);
     }, 500_000);
 
+  // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes
+  // in between waits for that. A server that never lets go, because it died, keeps nobody waiting for long.
+  boxIt.each([["after three seconds", "the same"], ["never", "a new"]] as const)("is heard when the message comes before the stopped start's server lets go of it, which it does %s", async (letsGo, conversation) => {
+    await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    await allEnded();
+    const held = (leaseOwner: string | null) => t.db.update(nativeRunFinalizations).set({ leaseOwner, leaseExpiresAt: leaseOwner && new Date(Date.now() + 300_000) })
+      .where(eq(nativeRunFinalizations.runId, slow)).then(() => undefined);
+    await held("the server that ran it");
+    const released = letsGo === "never" ? null : new Promise(done => setTimeout(done, 3_000)).then(() => held(null));
+    await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", conversation);
+    await released;
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
+
   // The sandbox is slow: the server has sent the order to start the Runner, got no answer in time, and the Stop is confirmed. By then the journal names
   // what that Runner was to do, so nobody can say that this start did nothing: nothing is put back in the empty place. The order arrives after all,
   // when the next start is about to launch its own Runner. The late one holds the port; the same run ends it and launches again, which takes about
