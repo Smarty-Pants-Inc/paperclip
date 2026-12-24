@@ -44,6 +44,7 @@ import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
+import { saveCountsWithStopOwed } from "./stop-owed-after-save.fork.js";
 import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
@@ -401,7 +402,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{pendingCleanupLeaseExpiresAtMs}', ${JSON.stringify(Date.now() + 15 * 60_000)}::jsonb)` })
             .where(and(eq(environmentLeases.id, lease.id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${ownership.token}`));
         }).catch(() => undefined); }, 30_000);
-        let stopSettled = false;
+        let stopSettled = false, stopLeftToCleanup = false;
         try {
           const opened = await input.environmentRuntime.resumeWorkspaceRecoveryLease({ source: input,
             leaseId: cleanupLease.id, environmentId: environment.id, ownership }).catch(error => {
@@ -427,6 +428,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
           let operationId: string;
+          let savedVersion: { workspaceId: string; snapshotId: string } | null = null; // Fork
           if (source.remoteReference && source.remoteWorkspace) {
             const [workspace] = await db.select().from(executionWorkspaces).where(and(
               eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, source.remoteWorkspace.id),
@@ -483,6 +485,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
                 storage: "remote_workspace", epoch: source.remoteReference.epoch,
               } }).returning({ id: workspaceOperations.id }))[0]!;
             operationId = operation.id;
+            savedVersion = { workspaceId: workspace.id, snapshotId: saved.snapshotId };
           } else if (reference) {
             const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
             if (!copied) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
@@ -508,14 +511,20 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
+          // Fork: the files are saved. A second stop that the provider does not confirm stays owed; it does not take them back.
+          const stopOwed = async () => savedVersion !== null && await saveCountsWithStopOwed(db, { companyId: input.companyId, issueId: input.issueId,
+            agentId: inspected.run.agentId, leaseId: lease.id, ...savedVersion });
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
-            lease: cleanupLease as EnvironmentLease });
+            lease: cleanupLease as EnvironmentLease }).catch(async error => { if (!await stopOwed()) throw error; });
           const settled = await settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token, receipt });
           stopSettled = Boolean(settled && hasRemoteTerminationReceipt(settled));
-          if (!stopSettled) throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
+          if (!stopSettled && !await stopOwed()) throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
+          stopLeftToCleanup = !stopSettled;
+          if (!stopSettled) logger.warn({ runId: input.runId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId },
+            "Files saved; the provider has not confirmed the second stop of their sandbox yet, and the clean-up asks again");
         } finally {
           clearInterval(keepalive); await renewal;
-          if (!stopSettled) {
+          if (!stopSettled && !stopLeftToCleanup) {
             // A lost resume/export reply retains the same stop-only obligation.
             // The maintenance worker must never turn it into destructive cleanup.
             try {

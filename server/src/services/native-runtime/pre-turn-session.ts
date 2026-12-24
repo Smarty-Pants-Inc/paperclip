@@ -167,7 +167,10 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     } else if (!beforeRegistration || row.retirement != null) return null;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
       eq(environmentLeases.heartbeatRunId, row.id)));
-    if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
+    // Fork: a box that was opened again to save this start's files counts with its confirmed stop from before.
+    const { savedWithStopOwed } = await import("../stop-owed-after-save.fork.js");
+    for (const lease of leases) if (lease.issueId !== row.issueId || !hasRemoteTerminationReceipt(lease) && !await savedWithStopOwed(db, lease)) return null;
+    if (!leases.length) return null;
     const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
     // The last run on record can also be a start that fell while Pi opened the conversation: it changed nothing in it.
     const writer = saved?.lastRunId === row.inherited || saved?.lastRunId === row.id || (saved?.lastRunId != null

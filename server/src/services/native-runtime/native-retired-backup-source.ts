@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { savedWithStopOwed } from "../stop-owed-after-save.fork.js";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
@@ -290,11 +291,13 @@ async function idleWarmSourceRetiresBackup(
  */
 async function settledRestoreHoldRetiresSource(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
   const marker = lease.metadata?.workspaceRestoreRecovery as { schema?: unknown; runId?: unknown } | undefined;
-  if (lease.leasePolicy !== "retain_on_failure" || lease.status !== "released" || !lease.heartbeatRunId
+  // Fork: its files are saved and only the second stop is owed; the confirmed stop before that save counts for the conversation.
+  const stopOwed = lease.status === "pending_cleanup" && await savedWithStopOwed(db, lease);
+  if (lease.leasePolicy !== "retain_on_failure" || lease.status !== "released" && !stopOwed || !lease.heartbeatRunId
     || marker?.schema !== LEGACY_WORKSPACE_RECOVERY_SCHEMA || marker.runId !== lease.heartbeatRunId) return false;
   // Provider expiry cannot revive the allocation; it only makes the source
   // more final. Every other stop-and-retain receipt check stays strict.
-  if (!hasConfirmedSandboxStopAndRetain({ ...lease, expiresAt: null })) return false;
+  if (!stopOwed && !hasConfirmedSandboxStopAndRetain({ ...lease, expiresAt: null })) return false;
   // Includes the dirty remote writer source (`preparedRemoteWorkspaceSource`).
   // Fork: files that were given up and are held there for a person do not bind the conversation. Restoring its saved state
   // into another sandbox changes nothing in this one, which stays stopped with those files.
