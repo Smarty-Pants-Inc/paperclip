@@ -605,7 +605,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),
         ...(cause ? { cause } : {}),
         ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
-        ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt } : {}),
+        ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt, notBefore: absence.notBefore } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;

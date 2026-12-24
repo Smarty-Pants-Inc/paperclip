@@ -8,6 +8,7 @@ import { afterEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, environmentLeases, environments, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { requestTaskRetry } from "../task-retry.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 
 /** The second question comes 60 seconds after the first, the third 120 seconds later. */
@@ -93,7 +94,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     await t.heartbeat.sweepPendingCleanupLeases();
     await t.heartbeat.resumeQueuedRuns();
   }
-  const recovery = async (runId: string) => (await t.holds()).map(hold => hold.evidence.systemRecovery as { sourceRunId: string; state: string; attempts: number; retriesUsed: number; firstFailureAt: number; deadlineAt: number;
+  const recovery = async (runId: string) => (await t.holds()).map(hold => hold.evidence.systemRecovery as { sourceRunId: string; state: string; attempts: number; retriesUsed: number; firstFailureAt: number; deadlineAt: number; nextAttemptAt: number | null;
     failure: { code: string; cause?: { label: string; code: string | null } } | null } | undefined).filter(state => state?.sourceRunId === runId).at(-1);
   const answered = async () => { await passes(); return [await t.heard("Go on with April."), (await t.runs()).at(-1)!.status]; };
   const monthsSaved = () => [...t.boxes.values()].flatMap(box => readdirSync(box.outside("/box"), { recursive: true }).filter(name => String(name).endsWith("/month.txt")));
@@ -169,6 +170,25 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     expect((await t.runs()).length, "nothing goes on without the files").toBe(runs);
     expect((await t.holds()).find(hold => hold.evidence.systemRecovery)).toMatchObject({ ownerType: "board" });
   }, 1_200_000);
+
+  boxIt("a person mends the key after an hour of doubt and presses Retry: the files are asked for at once, not at the far next question", async () => {
+    const { run } = await stopped();
+    missing = () => true;
+    await expectNothingGivenUp(run, "KEY_SEES_NO_OTHER");
+    for (let passed = 0; passed < 60; passed += 5) { await minutesLater(5); await passes(); }
+    // Until the next question is far away.
+    for (let n = 0; n < 40 && (await recovery(run.id))!.nextAttemptAt! < Date.now() + 8 * 60_000; n++) { await minutesLater(1); await passes(); }
+    expect((await recovery(run.id))!.nextAttemptAt).toBeGreaterThan(Date.now() + 8 * 60_000);
+    missing = () => false;
+    const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "session",
+      idempotencyKey: randomUUID(), observedRunId: (await t.runs()).at(-1)!.id });
+    expect(receipt).toMatchObject({ accepted: true });
+    await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
+    // The last question was just now, and between two there are 60 seconds.
+    await expect.poll(answered, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
+    expect((await recovery(run.id))!.state).toBe("complete");
+    expect(monthsSaved()).not.toEqual([]);
+  }, 840_000);
 
   boxIt("the last save came from an earlier sandbox than the lost turn's: it still opens, and the conversation goes on", async () => {
     const { sandbox } = await stopped({ newBox: true });

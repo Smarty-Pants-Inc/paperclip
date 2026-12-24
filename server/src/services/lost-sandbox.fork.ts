@@ -20,7 +20,8 @@ import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRec
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
-import { SystemRecoveryFailure, type RecoveryFailureCause, type SystemRecoveryState } from "./system-recovery-state.js";
+import { readSystemRecovery, SystemRecoveryFailure, type RecoveryFailureCause, type SystemRecoveryState } from "./system-recovery-state.js";
+import { updateSystemRecovery } from "./system-recovery.js";
 
 const LABEL = "sandbox_absent";
 /** How long after the first answer the provider is asked again, at the earliest. A person's Retry starts with a first answer again. */
@@ -36,6 +37,18 @@ const DOUBTS = ["SEVERAL_AT_ONCE", "KEY_SEES_NO_OTHER", "LIST_GAVE_NO_ANSWER"];
 const DOUBT_LASTS_MS = 2 * 60 * 60_000, DOUBT_STEP_MAX_MS = 20 * 60_000;
 export const inDoubtOfSandbox = (state: Pick<SystemRecoveryState, "failure"> | null | undefined) =>
   state?.failure?.cause?.label === LABEL && DOUBTS.includes(state.failure.cause.code ?? "");
+
+/** A person who has mended the key presses Retry: the provider is asked again at once, or when 60 seconds have passed since the last question.
+ * The newest run is often a later message's start that waited for these files, so all files of the task that wait in doubt count. */
+export async function askInDoubtNow(tx: Db, task: { companyId: string; issueId: string }, now = Date.now()) {
+  const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, task.companyId),
+    eq(issueRecoveryActions.sourceIssueId, task.issueId), sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'scheduled'`)).for("update");
+  for (const { id, evidence } of holds) {
+    const state = readSystemRecovery(evidence), due = Math.max(now, state?.providerCooldownAt ?? 0);
+    if (state && inDoubtOfSandbox(state) && (state.nextAttemptAt ?? 0) > due) await updateSystemRecovery(tx,
+      { ...task, runId: state.sourceRunId, actionId: id }, state, { ...state, revision: state.revision + 1, nextAttemptAt: due });
+  }
+}
 
 const fingerprint = (sandbox: string) => createHash("sha256").update(`${LABEL}:${sandbox}`).digest("hex");
 
@@ -112,12 +125,14 @@ async function othersAbsentJustNow(db: Db, companyId: string, mine: string, now:
  * try. The first time is a passing fault, as before. The second is the last word, unless something speaks against it: then the cause names
  * what. A list that gives no answer, or says that it doesn't know, counts for nothing: neither as gone nor as another answer in between. */
 export async function judgeSandboxAbsence(db: Db, input: Asked & { companyId: string; runId: string; tried: SystemRecoveryState }, now = Date.now()):
-  Promise<{ failure: SystemRecoveryFailure; evidenceFingerprint: string | undefined; cause: RecoveryFailureCause; retryAfterAt?: number; tried: SystemRecoveryState }> {
+  Promise<{ failure: SystemRecoveryFailure; evidenceFingerprint: string | undefined; cause: RecoveryFailureCause; retryAfterAt?: number; notBefore?: number; tried: SystemRecoveryState }> {
   const { tried } = input, mine = fingerprint(input.lease.providerLeaseId!), before = tried.failure?.cause?.label === LABEL && tried.failure.evidenceFingerprint === mine;
   const since = tried.firstFailureAt ?? now;
   const waits = (code: string | null, counts = true) => ({ failure: new SystemRecoveryFailure("provider_unavailable", "retry_transient"),
     evidenceFingerprint: counts ? mine : undefined, cause: { label: LABEL, code, status: null }, tried, retryAfterAt: now + ABSENCE_ASKED_AGAIN_AFTER_MS });
-  const doubts = (code: string, counts = true) => ({ ...waits(code, counts), retryAfterAt: now + Math.min(DOUBT_STEP_MAX_MS, Math.max(ABSENCE_ASKED_AGAIN_AFTER_MS, (now - since) / 2)),
+  const doubts = (code: string, counts = true) => ({ ...waits(code, counts),
+    // Our own patience, no wish of the provider: a person who has mended the key and presses Retry doesn't wait for it.
+    notBefore: now + Math.min(DOUBT_STEP_MAX_MS, (now - since) / 2),
     // This try is given back, and the window reaches over the last question.
     tried: { ...tried, retriesUsed: Math.max(0, tried.retriesUsed - 1), firstFailureAt: since,
       deadlineAt: Math.max(tried.deadlineAt ?? 0, since + DOUBT_LASTS_MS + DOUBT_STEP_MAX_MS) } });
