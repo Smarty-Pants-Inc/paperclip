@@ -168,9 +168,12 @@ function alwaysHeldSql() {
       where run.id = ${environmentLeases.heartbeatRunId}), false)
     -- Fork: a replaced sandbox without a save from after its run's end stays stopped (replacedSandboxUnsaved). Listed
     -- here, each destroy would only become the next stop.
+    or (${reusableSandboxRetiredSql()} and coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'onlyCopy', '') = 'true')
     or (${reusableSandboxRetiredSql()} and coalesce((select run.finished_at is null
         or not coalesce(case when ${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
           then (${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
+          -- A start that a person's Stop ended left no turn: the runs before it are asked when the sandbox is destroyed.
+          and coalesce(run.result_json->>'providerStartEndedByStop', '') <> 'true'
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
     or exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
