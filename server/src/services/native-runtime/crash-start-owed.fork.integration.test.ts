@@ -71,6 +71,8 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
       async age(minutes: number) {
         const at = new Date(Date.now() - minutes * 60_000);
         await t.db.update(heartbeatRuns).set({ finishedAt: at }).where(eq(heartbeatRuns.id, t.crashed.id));
+        // The run before it ended earlier still: the order of a task's attempts looks at their ends too.
+        await t.db.update(heartbeatRuns).set({ finishedAt: new Date(at.getTime() - 60_000) }).where(eq(heartbeatRuns.id, t.first.id));
         await t.db.update(issueRecoveryActions).set({ createdAt: at }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
       },
       /** What the server does by itself, `own` = also its own start after the crash. Nobody writes or presses. */
