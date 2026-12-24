@@ -2,12 +2,38 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { startedAfter } from "./native-run-order.fork.js";
-import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { loadNativeRunnerCheckpoint, nativeRunnerAttachedWithoutTurn } from "./native-runner-checkpoint.js";
+import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 
-/** Fork: a start that fell while Pi opened the saved conversation. Its own settled rows say so, and no turn, provider
- * event or result of it exists: the conversation is where the last good turn left it. */
+/** Fork: a start whose Runner opened the saved conversation and then fell silent, before any turn. Its server gave it up, and
+ * the next try found no state of it. Its journal shows the attach and the orders to end, and its Runner's exit is proven. */
+export async function fellSilentAfterAttach(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; normalizedSessionId: string; runId: string; runnerInstanceId?: string;
+}): Promise<boolean> {
+  const { companyId, issueId, runId, normalizedSessionId } = input;
+  if (!isUuidLike(runId)) return false;
+  const [failed] = await db.select({ runnerInstanceId: heartbeatRuns.runnerInstanceId, detail: nativeRunFinalizations.failureDetail,
+    retirement: nativeRunFinalizations.runnerRetirement }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
+      isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.decisionId), isNull(nativeRunFinalizations.leaseOwner)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, input.agentId),
+      eq(heartbeatRuns.nativeSessionId, normalizedSessionId), eq(heartbeatRuns.id, runId),
+      input.runnerInstanceId ? eq(heartbeatRuns.runnerInstanceId, input.runnerInstanceId) : undefined,
+      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
+      eq(heartbeatRuns.errorCode, "native_continuation_requires_reconciliation")));
+  if (!failed?.runnerInstanceId || failed.detail?.providerEventsExist !== false) return false;
+  const retired = readNativeRunnerRetirement(failed.retirement, failed.runnerInstanceId), exit = retired?.stopEvidence;
+  if (!retired?.incarnation || exit?.kind !== "process_exit" || !["not_running", "stopped"].includes(exit.observed)
+    || exit.pid !== retired.incarnation.pid || exit.nonce !== retired.incarnation.nonce) return false;
+  return !await providerWorkedFor(db, { companyId, runId }) && await nativeRunnerAttachedWithoutTurn(db, { companyId, issueId, runId },
+    { runnerInstanceId: failed.runnerInstanceId, normalizedSessionId });
+}
+
+/** Fork: a start that fell while Pi opened the saved conversation, or right after. Its own settled rows say so, and no turn,
+ * provider event or result of it exists: the conversation is where the last good turn left it. */
 export async function fellOpeningConversation(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; normalizedSessionId: string; runId: string; runnerInstanceId?: string;
 }): Promise<boolean> {
@@ -24,7 +50,8 @@ export async function fellOpeningConversation(db: Pick<Db, "select">, input: {
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
       eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
-  if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return false;
+  if (!failed) return fellSilentAfterAttach(db, input);
+  if (crash?.failedStage !== "thread_open" || failed.detail?.providerEventsExist !== false) return false;
   // Includes both acceptance events and every progress event, in this company only.
   return !await providerWorkedFor(db, { companyId, runId });
 }

@@ -8,6 +8,7 @@ import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-s
 import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { fellSilentAfterAttach } from "./fallen-start.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { lastStartedAt, openedAfterMade, startedAfter } from "./native-run-order.fork.js";
@@ -179,7 +180,8 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
         and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,sessionId}' = ${saved.threadId}`));
     if (!parent) return null;
     if (row.journal && !await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
-      runnerInstanceId: row.runnerInstanceId }, "attach")) return null;
+      runnerInstanceId: row.runnerInstanceId }, "attach") && !await fellSilentAfterAttach(db, { ...binding, agentId: row.agentId,
+      normalizedSessionId: row.sessionId, runnerInstanceId: row.runnerInstanceId })) return null;
     return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
   }
   if (!row.journal) return beforeRegistration ? row : null;

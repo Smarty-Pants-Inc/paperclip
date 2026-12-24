@@ -93,6 +93,10 @@ function sameRunner(header: string | null | undefined, prior: DurableRecoveryIde
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
+/** What a Runner says after it opened the saved conversation, when no turn is under way in it. */
+const openedWithoutTurn = (result: unknown) => (result as { status?: unknown } | undefined)?.status === "resumed"
+  && (result as { activeProviderTurnId?: unknown }).activeProviderTurnId === null;
+
 /** A start that failed before any turn gives way to the next start of the same saved conversation, whoever begins it:
  * the server's own repeat, a Retry or a person's message. The live state only names the failed run B. B's own rows and
  * journal prove the failed attach, on the same Runner, workspace and session as A. A Runner that ended in order shows it
@@ -110,16 +114,18 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   if (!identity || identity.runId !== runId) return null;
   const receipts = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
   if (!receipts || live.compactedThroughControllerSeq !== 0 || live.warmTransition != null || !Array.isArray(live.outbox)) return null;
-  // The journal holds every command before it is sent. After the failed attach only the orders to end may follow.
+  // The journal holds every command before it is sent. After the attach only the orders to end may follow. The attach failed, or
+  // the Runner fell silent after it (fellSilentAfterAttach).
   const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).length;
   const commands = Array.from({ length: sent }, (_, index) => JSON.parse(journal.records.get(`command:${index + 1}`) ?? "null"));
   const seen = Object.keys(receipts).length;
   if (seen < 1 || seen > sent || live.lastControllerCommandSeq !== seen) return null;
   for (const [index, command] of commands.entries()) {
     const receipt = receipts[command?.commandId], first = index === 0;
-    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" : !ENDING_ORDERS.includes(command.type))) return null;
+    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" && !(command.status === "completed" && openedWithoutTurn(command.result?.result))
+      : !ENDING_ORDERS.includes(command.type))) return null;
     if (!receipt ? index < seen : receipt.commandId !== command.commandId || receipt.commandType !== command.type ||
-        receipt.controllerSeq !== index + 1 || (first && receipt.status !== "failed")) return null;
+        receipt.controllerSeq !== index + 1 || (first && (receipt.status !== command.status || receipt.status === "completed" && !openedWithoutTurn(receipt.result)))) return null;
   }
   const ended = live.lifecycle === "suspended" && sent === 3 && seen === 3 && live.outbox.length === 0 &&
     live.pendingTerminalDelivery == null && live.pendingProviderCleanup == null && commands.every((command, index) =>
