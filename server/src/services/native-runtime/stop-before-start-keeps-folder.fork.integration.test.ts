@@ -21,7 +21,7 @@ import { createOwnershipReportState, runOwnershipReconciliationPass } from "../r
 import { UNCHANGED_BASELINE_KEY } from "../remote-workspace-unchanged-baseline.js";
 import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
-import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Transfer = { direction: string; to: string };
@@ -159,6 +159,37 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     await draining;
     // The background pass over parked messages takes one after 30 seconds at the earliest. The person does not wait for it.
     expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
+    await expectKept(first, "Only April, please.", 2);
+  }), 240_000);
+
+  // A kept sandbox that wakes gets its disk back while the start already reads in it, so these reads may take a while. The person's
+  // Stop doesn't wait for them: it ends the start at once.
+  boxIt.each([
+    ["the first read of the last Runner's state", /^sh -c test -f (\S+\/runner-state\.json.) && base64 < \1$/],
+    ["the look at the saved conversation", /^sh -c test -f \S+\/runner-state\.json. && test -f \S+ && base64 < \S+$/],
+  ] as const)("ends at once while %s gets no answer, and the next message goes on in the same conversation", (_name, which) => onTask(false, async () => {
+    const first = await firstTurn();
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    t.provider.reopenRecordedFolder = true; // As the real plug-in, when the server fetches what the stopped start may have left.
+    let answer!: () => void, asked = 0;
+    const late = new Promise<void>(resolve => { answer = resolve; });
+    letGo = () => answer();
+    t.provider.needs = async command => {
+      if (which.test(command) && ++asked === 1) await late;
+      return 0;
+    };
+    await t.say("Check April too.");
+    const draining = t.drain();
+    await expect.poll(() => asked, { timeout: 60_000 }).toBe(1);
+    const run = (await t.runs()).at(-1)!;
+    expect((await stop(run.id)).status).toBe(200);
+    await expect.poll(() => owner(run.id), { timeout: 8_000 }).toBeNull();
+    expect((await t.runs()).find(row => row.id === run.id)!.status).toBe("cancelled");
+    await t.say("Only April, please.");
+    // The next start still waits until the old read is over, here its whole limit of 60 seconds.
+    expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(75_000);
+    letGo();
+    await draining;
     await expectKept(first, "Only April, please.", 2);
   }), 240_000);
 
