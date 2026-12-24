@@ -13,6 +13,7 @@ import { importNativeControllerRecovery, readNativeControllerRecovery } from "./
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
 import { providerPackWorkspaceId, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeSha256 } from "./canonical.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import type { StorageService } from "../../storage/types.js";
 import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
@@ -41,13 +42,13 @@ async function confirmedOlderSuccessfulSnapshot(db: Db, selected: Selected,
     || typeof snapshot.sessionId !== "string" || !snapshot.sessionId.trim()
     || typeof olderRunId !== "string" || olderRunId === source.id
     || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(olderRunId)) return null;
-  const [prior] = await db.select({ createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt,
+  const [prior] = await db.select({ finishedAt: heartbeatRuns.finishedAt,
     runnerInstanceId: heartbeatRuns.runnerInstanceId, snapshot: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, olderRunId), eq(heartbeatRuns.companyId, selected.companyId),
       eq(heartbeatRuns.agentId, selected.agentId), eq(heartbeatRuns.nativeIssueId, selected.issueId),
       eq(heartbeatRuns.nativeSessionId, selected.sessionId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "succeeded")));
   const priorSnapshot = record(prior?.snapshot), priorIdentity = record(priorSnapshot.identity);
-  if (!prior?.finishedAt || prior.createdAt >= source.createdAt
+  if (!prior?.finishedAt || !await workedAfter(db, { companyId: selected.companyId, runId: olderRunId, otherRunId: source.id, archive: true })
     || !source.runnerInstanceId || prior.runnerInstanceId !== source.runnerInstanceId
     || priorIdentity.runId !== olderRunId || Object.entries(scope).some(([key, value]) => priorIdentity[key] !== value)
     || priorSnapshot.sessionId !== snapshot.sessionId || priorSnapshot.backendKind !== snapshot.backendKind) return null;
