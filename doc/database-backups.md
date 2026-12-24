@@ -83,8 +83,17 @@ Environment overrides:
   and publishes no partial backup. The whole restore, including local decrypt,
   digest and extraction, has a 30-minute outer limit
   (`native_harness_storage_restore_deadline_exceeded`). Stop ends the restore.
-  The per-turn backup that saves provider state after an accepted turn follows the
-  same rule. Its upload and its verifying read-back each have a five-minute idle
+  The per-turn backup that saves provider state after an accepted turn is sent with
+  its SHA-256. On S3 with bucket versioning the server then asks for the size and the
+  SHA-256 of exactly the version it made (`HeadObject` with `ChecksumMode`, which needs
+  `s3:GetObjectVersion`), and does not fetch the backup again. Another size or sum
+  refuses the backup, and the last one stays current. From a store that gives no such
+  answer the backup is fetched and compared, and the server logs
+  `native_harness_storage_save_fetched` with the reason and its counts since it started.
+  Before a sandbox is removed, its backup is fetched once and decrypted. The same
+  version is not fetched for that a second time.
+  The time limits follow the same rule as a restore. The upload and, where there is
+  one, its verifying read-back each have a five-minute idle
   limit instead of a fixed five-minute total, so a large backup or a slow store
   keeps saving while the store makes progress. For an upload, progress is a chunk
   the store takes or, when the store sends the file itself (S3), a request it
