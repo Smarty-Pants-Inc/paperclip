@@ -404,7 +404,8 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
     await draining;
     const seen = await report();
     expect.soft(await status(), seen).toBe("blocked");
-    expect.soft((await t.holds()).map(hold => hold.cause), seen).toEqual(["native_continuation_requires_reconciliation"]);
+    // The system's own save of that run's files can stand beside it, closed (#3486). A person sees the open one.
+    expect.soft((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.cause), seen).toEqual(["native_continuation_requires_reconciliation"]);
     await t.say(NEXT);
     await answered(NEXT);
     expect(await t.heard(NEXT), await report()).toBe(1);
