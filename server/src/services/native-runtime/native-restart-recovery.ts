@@ -206,6 +206,7 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
       holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
         eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
         eq(held.controllerGeneration, holder.controllerGeneration))))));
+  await giveBackWaitersSandbox(db, input); // Fork
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
@@ -1222,6 +1223,7 @@ async function hasNativeRunEvent(
   return event !== undefined;
 }
 
+import { giveBackWaitersSandbox } from "../waiter-sandbox.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 
 export { hasNativeExecutionStartEvidence };

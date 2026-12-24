@@ -125,8 +125,9 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.obsoleteStallTraceSeal);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
   await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: null,
-    failureCode: code, failureDetail: { message: reason, providerEventsExist: false, providerSessionEstablished: false,
-      obsoleteStallWakeId: run.wakeupRequestId },
+    // The server it waited for can still be at work in the sandbox (waiter-sandbox.fork.ts).
+    failureCode: code, failureDetail: sql`jsonb_strip_nulls(jsonb_build_object('waitingForOwner', ${nativeRunFinalizations.failureDetail}->'waitingForOwner'))
+      || ${JSON.stringify({ message: reason, providerEventsExist: false, providerSessionEstablished: false, obsoleteStallWakeId: run.wakeupRequestId })}::jsonb`,
     leaseExpiresAt: null, controlDeadlineAt: null, updatedAt: now }).where(and(
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.runId, run.id)));
   const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now,
