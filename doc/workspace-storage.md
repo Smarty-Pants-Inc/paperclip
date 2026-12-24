@@ -204,7 +204,7 @@ Most remote workspace commands have a fixed 300-second budget. The `capture`
 command, and the extraction step of `restore`, read, hash and verify the whole
 tree, including every Git repository's object store, so their budget follows the
 tree's size like the archive transfer's: 60 seconds plus 1 second per MiB, never
-below 300 seconds, up to a ceiling. Restore uses the archive's size. Capture uses
+below 300 seconds, up to a ceiling. Restore uses the archive's expanded size. Capture uses
 an estimate that it takes while it installs the archive helper: the sizes of the
 files the archive will read, without reading them. Like the archive, the estimate
 skips dependency trees that Git does not track. If an entry cannot be read, or
@@ -502,21 +502,68 @@ object alternates are normalized into standalone Git storage. The versioned
 exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
+There are two archive formats. `execution_workspace_snapshots.format` names the
+one a save has. In `paperclip.remote-workspace-archive.v1` every file is stored
+as it is. In `paperclip.remote-workspace-archive.v2` each ordinary file is
+compressed on its own. Git packs, loose objects, and files whose first MiB does
+not shrink stay as they are. A larger file that shrinks only at its start can
+take about 0.03% more than its own size. `server/src/services/remote-workspace-archive-io.ts` describes
+the layout. Both formats hold the same list with the same `manifest_digest`: it
+covers each path, type, mode, link, and the size and hash of the expanded file.
+
+**This build reads the second format and does not write it.** The capture has an
+option for it, `compressFiles`, which nothing in the product passes and no
+setting turns on. Do not enable writes until every server, controller and
+cleanup worker runs both this reader and a cleanup check that verifies a
+compressed replacement by restoring it. After the first such save, do not go
+back to a build without this reader: it refuses the save with
+`remote_workspace_archive_invalid_header`.
+
+Before writing anything, a restore expands each compressed file up to its
+listed size and checks its hash. It expands the files again as it writes them.
+A compressed file that fails these checks gives
+`remote_workspace_archive_file_size_exceeded` or
+`remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
+archive of an unknown format is `remote_workspace_archive_invalid_header`. The
+limits of Files and the time budget of a restore count the expanded size. On the
+server's own disk, restore refuses a compressed archive if its expanded file
+contents would leave less than 256 MiB free (`remote_workspace_archive_no_room_to_expand`).
+
 The current snapshot and active run/restore/recovery/unfinished-operation
-references pin saved data. Unreferenced superseded versions receive a seven-day
-grace. Retention uses committed producer notifications and actual deadlines;
+references pin saved data, including Retry and retained recovery predecessors.
+Unreferenced superseded versions receive a seven-day grace.
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS` sets a shorter one,
+in whole hours from 24 to 168, only for a save that a newer save replaces. That
+deadline is written when the newer save commits, and an existing deadline is not
+rewritten. Versions the cleanup pass schedules itself, and unfinished uploads,
+keep seven days. The grace never replaces the checks below. Before cleanup a
+published save needs a readable committed descendant in the same workspace
+or an explicit owner retirement receipt. Deleting a workspace, losing its
+pointer or retiring an unfinished upload is not such a receipt.
+
+**Cleanup accepts only v1 for published saves.** It never deletes a published
+v2 (compressed) save, even after owner retirement, and never counts one as
+proof that an older save can be deleted. Publishing v2 can still mark a v1
+save as superseded. If v2 is its only replacement and the owner has not
+retired the v1 save, cleanup returns the v1 save to committed without a
+deadline when it comes due. In a v1 → v2 → v1 chain, the last v1 can still
+release the first. Cleanup verifies the stored replacement object, not each
+file, both at claim and again before deletion.
+
+Unproven legacy cleanup claims return to committed without a deadline.
+Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
-`on` (default), `dry-run` (log the company and snapshot IDs it would claim,
-without changing rows or touching storage), or `off` (no retention worker).
+`on`, `dry-run` (log due, unpinned candidates without verifying their format
+or storage, changing rows or deleting objects), or `off` (default, no retention worker).
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. Omit the variable for no exclusions. Blank or invalid values for
-either setting stop startup. If a UUID matches no company, the controller
+any of these settings stop startup. If a UUID matches no company, the controller
 logs `snapshot_retention_unknown_company` with `unknownCompanyCount` and
 starts without retention for any company. Check the mode, exclusions and
 `matchedCompanyCount` on every controller after restart. An old process
@@ -554,6 +601,7 @@ environment on unchanged. With it, the helper does three things:
   program, a proxy, a certificate rule, or another address. It removes settings
   that it does not know from the server's copy, and the run log names them. The
   first version of the file stays in `saved-repository-settings` for 30 days.
+  That folder keeps at most 1,000 files and 64 MiB. Over that, the oldest go first.
 - **Lock.** Commands share one lock file for each repository, in
   `locks/repositories`. A change of the settings file or a repair uses it alone.
   After 20 seconds the caller gets `workspace_repository_busy`, and the run

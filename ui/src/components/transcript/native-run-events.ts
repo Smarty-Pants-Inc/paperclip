@@ -683,6 +683,8 @@ function runnerConnectionLabel(payload: Record<string, unknown> | null): string 
     case "lost": return "The computer running this conversation was lost. Resuming from your last saved turn.";
     // The run then ends; its failure and Retry line replace the status line.
     case "failed": return "Could not reconnect to this conversation's computer.";
+    // Fork: the next turn waits until the one before is saved. "restored" ends it.
+    case "saving_last_turn": return "Waiting until your last turn is saved…";
     default: return undefined;
   }
 }

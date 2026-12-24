@@ -22,6 +22,7 @@ import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { actsForThePerson } from "../services/responsibility-privacy.js";
 import { skillAccessService } from "../services/skill-access.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
@@ -157,8 +158,8 @@ export function activityRoutes(db: Db) {
     throw forbidden("Missing permission: audit:view_agent_actions");
   }
 
-  async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
-    const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
+  async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId" | "actsForPerson">) {
+    const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null, ...(actsForThePerson(req.actor) ? { actsForPerson: true } : {}) });
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
     const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
     // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
@@ -408,6 +409,10 @@ export function activityRoutes(db: Db) {
     const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
       throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
+    // Invite replay relies on the server's own claim and primary agent records.
+    if (normalizedAction === "join.requested" || normalizedAction.startsWith("primary_agent.")) {
+      throw forbidden("Join claims and primary agent events cannot be submitted directly");
     }
     // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
     if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {

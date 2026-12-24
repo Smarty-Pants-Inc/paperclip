@@ -1,3 +1,4 @@
+import type { ReasoningDisplay } from "../workspace-preferences.js"; // Fork: for reasoningDisplayDefault.
 import type { FeedbackDataSharingPreference } from "./feedback.js";
 
 export const DAILY_RETENTION_PRESETS = [3, 7, 14] as const;
@@ -37,6 +38,13 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
+  /**
+   * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
+   * this server in both directions while it is set; absent or `false` means off.
+   */
+  primaryAgentLinksStopped?: boolean;
 }
 
 export interface InstanceExperimentalSettings {
@@ -159,6 +167,11 @@ export interface InstanceExperimentalSettings {
    */
   enableOwnerInstanceAdmin: boolean;
   /**
+   * Guard for links between a person's primary agents in two companies. Off (absent): no link can be made,
+   * and every link is paused as if the kill switch were on. Present only when on.
+   */
+  enablePrimaryAgentLinks?: boolean;
+  /**
    * Kill switch for the sandbox duplex command-stream bridge. Default off. The
    * host reads this per run before it selects the callback bridge transport.
    * Off forces the file bridge for every run with no manifest change and no
@@ -253,4 +266,14 @@ export interface InstanceSettings {
   experimental: InstanceExperimentalSettingsWithManaged;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** Fork: a saved model name that the operator's gateway answers with another model. Display only. */
+export interface ModelAnswerName {
+  /** The saved name without its provider prefix. */
+  saved: string;
+  savedLabel: string;
+  shown: string;
+  /** ISO time from which the other model answers. Runs before it keep their own name. */
+  since: string;
 }
