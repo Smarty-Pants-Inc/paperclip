@@ -2,6 +2,7 @@ import { describeError } from "@/api/errors";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { onChunkLoadReloadAbandoned, reloadForChunkLoadError } from "@/lib/chunk-load-recovery";
 import { captureBrowserException } from "@/lib/sentry";
+import { ServerAwayNotice } from "./ServerAwayNotice";
 
 type AppErrorBoundaryState = {
   error: Error | null;
@@ -57,9 +58,14 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppErro
     if (!error) return this.props.children;
     if (reloading) {
       return (
-        <div role="status" className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">
-          Reloading Paperclip…
-        </div>
+        <ServerAwayNotice
+          wholePage
+          first={(
+            <div role="status" className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">
+              Loading…
+            </div>
+          )}
+        />
       );
     }
 
