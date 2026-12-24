@@ -6,7 +6,7 @@ import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups,
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups,
   nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -15,8 +15,10 @@ import { errorHandler } from "../../middleware/error-handler.js";
 import { activityRoutes } from "../../routes/activity.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { getStorageService } from "../../storage/index.js";
+import { aiConnectionService } from "../ai-connections.js";
+import { releaseSettledNativeRunProcess } from "../native-local-process-stop.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
-import { findWayBack, orderWayBack } from "./ordered-way-back.fork.js";
+import { findWayBack, orderWayBack, takeUpWayBack } from "./ordered-way-back.fork.js";
 
 describeEmbeddedPostgres("a way back into a task's earlier conversation", () => {
   const fixture = nativeRestartFixture();
@@ -39,7 +41,7 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
   const run = async (id: string) => (await t.runs()).find(row => row.id === id)!;
   const pause = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
   /** What the person says is answered, by the server's own work. */
-  async function answered(words: string, context: Record<string, unknown> = {}, how = () => t.say(words, context)) {
+  async function answered(words: string, context: Record<string, unknown> = {}, how: () => Promise<unknown> = () => t.say(words, context)) {
     const before = (await t.turns()).length;
     await how();
     await serverWorksUntil(t, async () => (await t.turns()).length > before, 150_000);
@@ -88,9 +90,23 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     return id;
   };
 
+  /** What another person writes in the task. */
+  async function saidBy(person: string, body: string) {
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body }).returning();
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
+      payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    return comment!;
+  }
+
   boxIt.each([["one server", ""], ["servers that share their work", "true"]])("the next message goes on in the earlier conversation, and the one after it (%s)", async (_name, shared) => {
     process.env.PAPERCLIP_CROSS_PROCESS_WORK = shared;
-    const { good, fell, other } = await begunAnew(), runs = (await t.runs()).length;
+    const { good, fell: { id: fellId }, other } = await begunAnew(), runs = (await t.runs()).length;
+    // The server puts the process of every ended run away once its sandbox is let go, also without an order. That is over before the order comes.
+    await expect.poll(() => releaseSettledNativeRunProcess(t.db, fellId), { timeout: 60_000, interval: 250 }).toBe("skipped");
+    const fell = await run(fellId);
+    expect(fell.processPid).toBeNull();
     expect(await order(good)).toEqual({ ready: true, runId: good.id, from: other.nativeSessionId, to: good.nativeSessionId, forUserId: t.owner });
     await t.drain();
     expect(await t.runs(), "the order starts nothing").toHaveLength(runs);
@@ -147,17 +163,127 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     expect(turn.before).toBe(1);
   }, 420_000);
 
-  boxIt("starts that fall on the way back: it is tried twice, and then the message is answered in a new conversation, once", async () => {
-    const { good } = await begunAnew();
+  /** What a person reads when the order didn't work. */
+  const givenUp = async () => (await told()).filter(body => body.includes("earlier conversation"));
+  const NOT_BACK = "Your agent couldn’t go back to the earlier conversation of this task, as it was ordered.";
+  const TRIED = `${NOT_BACK} It was tried twice. The order is over.`;
+  const backs = async () => (await t.runs()).filter(run => (run.runnerProfileJson as any)?.lastSavedTurn?.sandbox === "ordered");
+  /** In which conversation a run was. */
+  const which = (run: Run, good: Run, other: Run) => run.nativeSessionId === good.nativeSessionId ? "the earlier one" : run.nativeSessionId === other.nativeSessionId ? "the present one" : "a new one";
+
+  boxIt.each(["an upload is refused", "an upload is refused to another server", "the save can't be opened", "the save isn't accepted any more"])(
+    "starts that fall on the way back: it is tried again, and then the message is answered in the present conversation, once (%s)", async why => {
+    const { good, other } = await begunAnew();
+    const unfit = why === "the save isn't accepted any more", said = unfit ? `${NOT_BACK} That conversation doesn’t fit your agent’s settings of now. Your agent goes on in the present one.` : TRIED;
+    if (unfit) await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || '{"nativeToolContractFingerprint":"another"}'::jsonb` }).where(eq(heartbeatRuns.id, good.id));
     expect(await order(good)).toMatchObject({ ready: true });
     let refused = 0;
-    t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && refused++ < 1;
-    const { last } = await answered("And May?");
-    expect(refused).toBeGreaterThan(0);
-    expect((await t.runs()).filter(run => (run.runnerProfileJson as any)?.lastSavedTurn?.sandbox === "ordered").map(run => run.status)).toEqual(["failed", "failed"]);
+    if (why.startsWith("an upload")) t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && refused++ < 1;
+    if (why === "the save can't be opened") {
+      await t.db.update(nativeHarnessBackups).set({ manifestSha256: `sha256:${"0".repeat(64)}` }).where(and(eq(nativeHarnessBackups.runId, good.id), eq(nativeHarnessBackups.status, "current")));
+      for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
+    }
+    const elsewhere = why.endsWith("another server") ? (await t.otherServer()).wakeup : undefined;
+    const { last, turn } = await answered("And May?", {}, () => t.say("And May?", {}, elsewhere));
+    if (why.startsWith("an upload")) expect(refused).toBeGreaterThan(0);
+    expect((await backs()).map(run => run.status)).toEqual(unfit ? ["failed"] : ["failed", "failed"]);
     expect(last.status, last.error ?? "").toBe("succeeded");
-    expect(last.nativeSessionId).not.toBe(good.nativeSessionId);
+    expect({ in: which(last, good, other), knows: turn.before }).toEqual({ in: "the present one", knows: 1 });
     expect(await t.heard("And May?")).toBe(1);
+    expect(await givenUp()).toEqual([said]);
+    await pause();
+    const next = await answered("And June?");
+    expect({ in: which(next.last, good, other), knows: next.turn.before }, "and it stays there").toEqual({ in: "the present one", knows: 2 });
+    expect(await givenUp(), "said once").toEqual([said]);
+    if (why !== "an upload is refused") return;
+    await pause();
+    // The half-copied conversation still lies in this sandbox, and nobody opens it there. In another one it opens.
+    for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
+    expect(await order(good), "it can be ordered again").toMatchObject({ ready: true });
+    const back = await answered("And July?");
+    expect({ in: which(back.last, good, other), knows: back.turn.before }).toEqual({ in: "the earlier one", knows: 1 });
+  }, 420_000);
+
+  boxIt.each(["the same person", "another person"])("a message that comes while the way back falls, from %s, is heard once", async who => {
+    const { good, other } = await begunAnew();
+    expect(await order(good)).toMatchObject({ ready: true });
+    let refused = 0;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction !== "in" || !to.includes("/sessions/") || refused++) return false;
+      await (who === "the same person" ? t.say("And June?") : saidBy(await person(), "And June?"));
+      return true;
+    };
+    await t.say("And May?");
+    await serverWorksUntil(t, async () => await t.heard("And May?") > 0 && await t.heard("And June?") > 0, 200_000);
+    await t.drain();
+    expect([await t.heard("And May?"), await t.heard("And June?")]).toEqual([1, 1]);
+    const after = (await t.runs()).filter(run => run.status === "succeeded").slice(2);
+    // Another person doesn't go on in this person's conversation. That is the rule also without an order.
+    if (who === "the same person") expect(new Set(after.map(run => which(run, good, other)))).toEqual(new Set(["the present one"]));
+    else expect(after.map(run => [run.responsibleUserId === t.owner, which(run, good, other)])).toEqual([[false, "a new one"]]);
+  }, 420_000);
+
+  boxIt("a Stop while the earlier conversation is being opened leaves the task where it is, and the next message is answered there or in the earlier one, never in a new one", async () => {
+    const { good, other } = await begunAnew(), pointer = async () => (await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId)))
+      .map(row => [row.sessionParamsJson?.sessionId, row.lastRunId]), was = await pointer();
+    expect(await order(good)).toMatchObject({ ready: true });
+    let stop: Promise<unknown> | undefined;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction === "in" && to.includes("/sessions/")) stop ??= t.runs().then(runs => t.heartbeat.cancelRun(runs.at(-1)!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }));
+      return false;
+    };
+    await t.say("And May?");
+    await t.drain();
+    await stop;
+    const [stopped] = await backs();
+    expect(stopped!.status).toBe("cancelled");
+    expect(await t.turns(), "it was stopped before its turn").toHaveLength(2);
+    expect(await pointer()).toEqual(was);
+    t.provider.refuse = () => false;
+    const { last, turn } = await answered("And June?");
+    // The stopped start can have saved the conversation once more, as its own. Then nobody goes back to the ordered save.
+    const at = which(last, good, other), present = at === "the present one";
+    expect({ at, knows: turn.before }).toEqual({ at: present ? at : "the earlier one", knows: 1 });
+    expect(await givenUp()).toEqual([present ? `${NOT_BACK} It was tried once, and it can’t be tried again now. Your agent goes on in the present one.`
+      : "Your agent is back in the earlier conversation of this task, as it was ordered. It gets what was said in the other one since."]);
+  }, 420_000);
+
+  boxIt("a start that carries another person's message as well doesn't take the order up", async () => {
+    const { good } = await begunAnew(), second = await person();
+    expect(await order(good)).toMatchObject({ ready: true });
+    const [mine, theirs] = await t.db.insert(issueComments).values([t.owner, second].map(authorUserId => ({ companyId: t.companyId, issueId: t.issueId, authorType: "user" as const, authorUserId, body: "And May?" }))).returning();
+    const [starts] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "running", responsibleUserId: t.owner }).returning();
+    const [taskSession] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+    const takesUp = async (ids: string[]) => (await takeUpWayBack(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId, runId: starts!.id, person: t.owner,
+      context: { wakeCommentId: ids.at(-1), wakeCommentIds: ids }, taskSession: taskSession! }))?.taskSession.sessionParamsJson?.sessionId ?? null;
+    expect(await takesUp([theirs!.id, mine!.id])).toBeNull();
+    expect(await takesUp([mine!.id])).toBe(good.nativeSessionId);
+    await t.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, starts!.id));
+  }, 300_000);
+
+  boxIt("the AI account of the earlier conversation is not the one of now: the order says so, and a start that finds it goes on in the present conversation", async () => {
+    const accounts: Record<string, unknown> = {};
+    const use = async (name: string) => {
+      accounts[name] ??= await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openrouter", method: "api_key", ownership: "shared", routing: { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] },
+        name, apiKey: `fixture-${name}`, agentIds: [], allAgents: true }, `fixture-${name}`);
+      await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openrouter", method: "api_key", mode: "shared", ...accounts[name] as object } } }).where(eq(agents.id, t.agentId));
+    };
+    await use("first");
+    const { good } = await fallen();
+    await use("second");
+    const { last: other, turn: anew } = await answered("Please go on.");
+    expect({ in: which(other, good, good), knows: anew.before }).toEqual({ in: "a new one", knows: 0 });
+    await pause();
+    expect(await order(good)).toEqual({ ready: false, reason: "another_account" });
+    // The account can change after the order.
+    await use("first");
+    expect(await order(good)).toMatchObject({ ready: true });
+    await use("second");
+    const { last, turn } = await answered("And May?");
+    expect({ in: which(last, good, other), knows: turn.before }).toEqual({ in: "the present one", knows: 1 });
+    expect(turn.text).not.toContain("Another conversation worked here since");
+    expect(await backs(), "no start fell for it").toEqual([]);
+    expect(await givenUp()).toEqual([`${NOT_BACK} That conversation used another AI account. Your agent goes on in the present one.`]);
   }, 420_000);
 
   boxIt.each(["asks for a new session", "is another one"])("the person who writes %s: the order is not taken up, and it is over once that run has its turn", async who => {
@@ -165,13 +291,7 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     expect(await order(good)).toMatchObject({ ready: true });
     if (who === "is another one") {
       const second = await person();
-      await answered("", {}, async () => {
-        const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: second, body: "What about May?" }).returning();
-        await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
-        return t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: second,
-          payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
-          contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } }) as never;
-      });
+      await answered("", {}, () => saidBy(second, "What about May?"));
     } else await answered("Begin again.", { forceFreshSession: true });
     const between = (await t.runs()).at(-1)!;
     expect(between.nativeSessionId).not.toBe(good.nativeSessionId);

@@ -1,7 +1,7 @@
 // Fork: what one run decided about the turns its conversation has to do without (last-saved-turn.fork.ts). It binds that run
 // alone: every later run looks for itself.
-import { eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
@@ -12,6 +12,16 @@ export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
     .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   return run?.pin?.schema === "paperclip.last-saved-turn.v1" ? run.pin : null;
+}
+
+/** An ordered start whose conversation can't go on with what the agent has now: its error begins like this. */
+export const ORDERED_NOT_ACCEPTED = "ordered_conversation_not_opened";
+
+/** An ordered start that had no turn in the conversation it was to go back to. */
+export async function fellOnWayBack(db: Pick<Db, "select">, run: { id: string; companyId: string; runnerProfileJson: Record<string, unknown> | null }): Promise<boolean> {
+  if ((run.runnerProfileJson?.[LAST_SAVED_TURN_KEY] as LastSavedTurnPin | undefined)?.sandbox !== "ordered") return false;
+  return (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "turn.started"))).limit(1)).length === 0;
 }
 
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";
