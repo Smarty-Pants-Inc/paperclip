@@ -20,7 +20,7 @@ const identity = {
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-type Plan = { workTurn?: 2; bytes: number; perItem: number; parts: Array<{ pieces: number; by: "message" | "helper" | "both" }> };
+type Plan = { workTurn?: 2; steady?: true; bytes: number; perItem: number; parts: Array<{ pieces: number; by: "message" | "helper" | "both" }> };
 type Outbox = Array<{ eventType: string; byteSize: number; envelope: { payload: { payload: Record<string, unknown> } } }>;
 type TransportOptions = Parameters<typeof createCapabilityRunnerdCodexTransport>[0];
 
@@ -33,8 +33,9 @@ async function working(plan: Plan, { stays = false } = {}) {
   await mkdir(gates);
   const server = createServer();
   let authority: DurablePrpControlPlane | null = null, routeOwner: object | null = null, core!: DurablePrpControlPlane;
+  let online = true;
   server.on("upgrade", (request, socket, head) => {
-    if (authority) authority.handleUpgrade(request, socket, "/runner", head);
+    if (authority && online) authority.handleUpgrade(request, socket, "/runner", head);
     else socket.destroy();
   });
   await new Promise<void>(resolveListen => server.listen(0, "127.0.0.1", resolveListen));
@@ -106,6 +107,9 @@ async function working(plan: Plan, { stays = false } = {}) {
   };
   return {
     first, turn, opened, runnerState, whileItWorks, core: () => core,
+    /** The Runner's connection breaks, and the server takes no other until it is `backOnline`. */
+    offline: () => { online = false; core.disconnectActiveRunner(); },
+    backOnline: () => { online = true; },
     /** The last controller is gone; the Runner is not. */
     leave: () => bundles.at(-1)!.detachControllerForRestart(),
     open: (part: number) => writeFile(join(gates, `part-${part}`), ""),
@@ -315,4 +319,36 @@ describe("the next turn is asked for while the end of a live one is unread", () 
     expect(under.get(turn.id)).toEqual(upTo(count));
     expect(ended).toEqual([turn.id, await starting]);
   }, 300_000);
+});
+
+// What the provider writes while the server takes nothing waits with the provider: a connected Runner takes no more than 128 events that
+// are not acknowledged, and one that has lost its connection stops when its own outbox is full.
+describe("the server takes nothing in the middle of a live turn", () => {
+  const small: Plan = { steady: true, bytes: 24, perItem: 500, parts: [{ pieces: 7_000, by: "message" }, { pieces: 500, by: "message" }] };
+  const large: Plan = { steady: true, bytes: 4_096, perItem: 50, parts: [{ pieces: 6_000, by: "message" }, { pieces: 50, by: "message" }] };
+  const total = (plan: Plan) => plan.parts.reduce((sum, part) => sum + part.pieces, 0);
+
+  /** Its reader stands still. Whatever comes in after that stays with the Runner and the provider. */
+  async function readerStands(plan: Plan) {
+    const run = await working(plan), recovery = await run.takeOver();
+    expect(recovery.reason ?? "recovered").toBe("recovered");
+    if (plan === large) run.offline();
+    await run.open(0);
+    if (plan === large) {
+      await run.whileItWorks(async () => expect(await run.runnerState()).toMatchObject({ lifecycle: "backpressure" }));
+      const { outbox } = await run.runnerState();
+      expect(bytes(outbox, true) + bytes(outbox, false)).toBeGreaterThan(14 * 1024 * 1024);
+      run.backOnline();
+    }
+    await run.whileItWorks(() => expect(run.core().holdsEvents).toBe(true));
+    return { ...run, recovery };
+  }
+
+  it.each([
+    { state: "its connection holds", plan: small }, { state: "its connection was broken and the Runner's outbox is full", plan: large },
+  ])("goes on with every piece once when its reader reads again and $state", async ({ plan }) => {
+    const { recovery, opened, open, runnerState } = await readerStands(plan);
+    if (plan === small) expect((await runnerState()).outbox.length).toBeLessThan(256);
+    await goesOn(recovery, opened, open, total(plan), plan.perItem);
+  }, 400_000);
 });

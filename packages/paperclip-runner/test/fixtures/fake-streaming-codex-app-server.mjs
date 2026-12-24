@@ -5,6 +5,9 @@
 //   { bytes, perItem, parts: [{ pieces, by }, ...], workTurn?, finish? }: part N of the turn's pieces is written once the file `part-N` is there, by
 //   the main thread ("message"), by the helper's commands ("helper"), or by both in turn ("both"). `began-N` tells that it is.
 //   The work is done in the first turn of the conversation, or in turn `workTurn`; every other turn is a short one.
+//   With `steady` it looks for messages between two pieces, as a model at work does: it repeats what a turn/steer says, and a
+//   turn/interrupt ends the turn as completed. It writes no further while 3 MiB of what it wrote are not taken, as the real Pi's
+//   proxy does. Without it a part is written in one go.
 //   With `finish`, the turn ends with a call of paperclip_finish with those arguments.
 import { existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,7 +30,17 @@ const opened = part => new Promise(resolve => {
   if (existsSync(join(gates, `part-${part}`))) done();
 });
 
-let finished = () => undefined;
+let finished = () => undefined, stopped = false, stop;
+const stopping = new Promise(resolve => { stop = resolve; });
+/** Whoever asked is answered, and the turn goes on or ends. */
+const controls = {
+  "turn/steer": (id, params) => {
+    const said = params.input.map(entry => entry.text).join(" ");
+    send({ id, result: { turnId: params.expectedTurnId } });
+    send({ method: "item/completed", params: { threadId, turnId: params.expectedTurnId, item: { id: `heard-${id}`, type: "agentMessage", text: `You said: ${said}` } } });
+  },
+  "turn/interrupt": id => { stopped = true; stop(); send({ id, result: {} }); },
+};
 
 async function work(turnId) {
   let piece = 0;
@@ -37,24 +50,27 @@ async function work(turnId) {
   send({ method: "item/completed", params: { threadId: helperId, turnId: "helper-turn", item: { id: "helper-ready", type: "commandExecution",
     command: "pwd", cwd: "/workspace", commandActions: [], status: "completed", exitCode: 0, aggregatedOutput: "/workspace" } } });
   for (const [part, { pieces, by }] of plan.parts.entries()) {
+    if (stopped) break;
     await opened(part);
     writeFileSync(join(gates, `began-${part}`), "");
-    for (let left = pieces, index = 0; left > 0; index += 1) {
+    for (let left = pieces, index = 0; left > 0 && !stopped; index += 1) {
       const type = by === "message" || (by === "both" && index % 2 === 0) ? "agentMessage" : "commandExecution", id = `${type}-${part}-${index}`;
       const write = (method, body) => send({ method, params: { ...(type === "agentMessage" ? { threadId, turnId } : { threadId: helperId, turnId: "helper-turn" }), ...body } });
       const command = { command: "make check", cwd: "/workspace", commandActions: [] };
       write("item/started", { item: { id, type, ...(type === "agentMessage" ? { text: "" } : { ...command, status: "inProgress" }) } });
       let text = "";
-      for (let count = Math.min(left, plan.perItem); count > 0; count -= 1, left -= 1) {
+      for (let count = Math.min(left, plan.perItem); count > 0 && !stopped; count -= 1, left -= 1) {
         const delta = `<${piece++}> `.padEnd(plan.bytes, "still at work ");
         text += delta;
         write(type === "agentMessage" ? "item/agentMessage/delta" : "item/commandExecution/outputDelta", { itemId: id, delta });
+        if (plan.steady) await new Promise(resolve => { setImmediate(resolve); });
+        if (plan.steady && process.stdout.writableLength > 3 * 1024 * 1024) await Promise.race([new Promise(resolve => { process.stdout.once("drain", resolve); }), stopping]);
       }
       write("item/completed", { item: { id, type, ...(type === "agentMessage" ? { text }
         : { ...command, status: "completed", exitCode: 0, aggregatedOutput: text }) } });
     }
   }
-  if (plan.finish) {
+  if (plan.finish && !stopped) {
     const answered = new Promise(resolve => { finished = resolve; });
     send({ id: "finish-call", method: "item/tool/call", params: { threadId, turnId, callId: "finish-call", tool: "paperclip_finish", arguments: plan.finish } });
     await answered;
@@ -87,5 +103,6 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
       setTurn(turnId, "completed");
       send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
     }
-  } else send({ id, error: { code: -32601, message: "streaming_fixture_unsupported_method" } });
+  } else if (controls[method]) controls[method](id, params);
+  else send({ id, error: { code: -32601, message: "streaming_fixture_unsupported_method" } });
 });
