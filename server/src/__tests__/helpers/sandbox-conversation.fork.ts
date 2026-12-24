@@ -121,6 +121,21 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before, files, folder });
+    if (existsSync(shared + "/fail-next")) {
+      // The model's provider declines the request after some words: its typed answer ends the turn.
+      rmSync(shared + "/fail-next");
+      if (folder) writeFileSync(join(folder, "may.txt"), "Written before the turn failed.");
+      const turn = { id: "failed-" + randomUUID() }, words = "I looked at the first page.", message = "Provider declined this request.", code = "provider_policy_refusal";
+      const item = { id: "words-" + turn.id, type: "agentMessage", text: words }, send = frame => process.stdout.write(JSON.stringify(frame) + "\\n");
+      write({ type: "message", message: { role: "assistant", content: words } });
+      send({ id, result: { turn } });
+      send({ method: "turn/started", params: { threadId: thread, turn } });
+      send({ method: "item/started", params: { threadId: thread, turnId: turn.id, item: { ...item, text: "" } } });
+      send({ method: "item/completed", params: { threadId: thread, turnId: turn.id, item } });
+      send({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error: { code, message, providerFailure: {
+        schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", providerCode: code, retryability: "requires_action", message } } } } });
+      return;
+    }
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -240,7 +255,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const boxes = new Map<string, Box>();
   /** When a sandbox was stopped, and when one that had been stopped was started again. */
   const stops: { box: string; at: number }[] = [], restarted = new Map<string, string>(), asleep = new Set<string>();
-  let loseNextSave = false;
+  let loseNextSave = false, filesRefused = false;
   let toolLivesOn = false, filesLoadUntil = 0, silent = false, namesRestarts = true, saveTakes = 0, slowSaves = 0, askedForFiles = 0;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -255,6 +270,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       let bytesTransferred = 0;
       for (const file of files) {
         if (saveTakes && direction === "out" && file.kind === "directory") { slowSaves++; await new Promise(done => setTimeout(done, saveTakes)); }
+        // A conversation is saved from its own folder into the store of the saves. Everything else that leaves the sandbox is the task's files.
+        if (filesRefused && direction === "out" && !file.targetPath.includes("/failover-backups/") && !file.sourcePath.includes("/sessions/")) throw new Error("Boat signed download failed");
         if (loseNextSave && direction === "out" && file.kind === "directory") {
           loseNextSave = false;
           throw new Error("Boat signed download failed");
@@ -395,6 +412,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     async loseBox() {
       for (const [id, box] of boxes) { boxes.delete(id); await box.stop(); }
     },
+    /** While it is true, the task's files can't be fetched from a sandbox. A conversation still can. */
+    refuseDownloads: (yes: boolean) => { filesRefused = yes; },
+    /** The next turn fails after some words. */
+    failNext: () => writeFile(join(shared, "fail-next"), ""),
     /** The next model process holds its turn open until it is stopped. */
     holdNext: () => writeFile(join(shared, "hold-next"), ""),
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
