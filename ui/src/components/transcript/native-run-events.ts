@@ -685,6 +685,9 @@ function runnerConnectionLabel(payload: Record<string, unknown> | null): string 
     case "failed": return "Could not reconnect to this conversation's computer.";
     // Fork: the next turn waits until the one before is saved. "restored" ends it.
     case "saving_last_turn": return "Waiting until your last turn is saved…";
+    // Fork: the last answer is only on a computer that doesn't respond. The server writes the same words into the run's log.
+    case "not_responding": return `The agent’s computer isn’t responding. Waiting up to ${typeof payload.waitMinutes === "number" ? payload.waitMinutes : 10} minutes for it to come back, then your agent continues on a new one.`;
+    case "back": return "The agent’s computer is back. Your agent is continuing where it left off.";
     default: return undefined;
   }
 }
