@@ -24845,7 +24845,7 @@ async function createRunnerdBackendWithinSessionClaim(
     applicationFrontier: () => runnerApplicationFrontier(input.db, input.execution.binding, effectiveRunnerInstanceId),
     appliedRunnerEvents: (afterSourceSeq: number) => appliedRunnerEventIds(input.db, input.execution.binding, effectiveRunnerInstanceId, afterSourceSeq), // Fork
     onJournalGap: (gap: { from: number; through: number }) => void recordRunnerJournalGap(input.db, input.execution.binding, effectiveRunnerInstanceId, gap) // Fork
-      .catch(err => logger.warn({ err, runId: input.execution.binding.runId, ...gap }, "could not write down what a run's record lacks")),
+      .catch(err => logger.warn({ ...boundedErrorFields(err), runId: input.execution.binding.runId, ...gap }, "could not write down what a run's record lacks")),
     recordedTurnItemIds: (providerTurnId: string, itemIds: readonly string[]) =>
       recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId, itemIds),
   } : {};

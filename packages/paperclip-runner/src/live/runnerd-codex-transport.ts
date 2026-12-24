@@ -9297,7 +9297,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!core.semanticToolResultsSettled()) await this.#settleOrphanedSourceToolInputs(core);
       if (!core.semanticToolResultsSettled()) throw new NativeRunnerSourceReconciliationRequiredError("semantic");
       if (runtimeContext !== null) writeFileSync(localRuntimeContextPath, `${JSON.stringify(runtimeContext)}\n`, { mode: 0o600 });
-      await this.#attachRunWork(sourceAttachmentTarget);
+      // Fork: the old run is left now. attachRun is not the way here, so what it does afterwards is done here.
+      await this.#attachRunWork(sourceAttachmentTarget).finally(() => { this.#leavingRun = false; });
       this.#sourceRecoveryIdentity = null;
       this.#sourceAttachmentDeadline = null;
     }
@@ -10128,10 +10129,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /**
    * Fork: a server that took more in than the journal holds, for a run it was about to leave, was lost before it was written down. An
    * event can only have left the journal when as many as it holds came after it: a later one that is missing here is a streamed one,
-   * which no checkpoint keeps and whose text comes again with the end of its message.
+   * which no checkpoint keeps and whose text comes again with the end of its message. The newest event of each kind that tells how the
+   * session stands stays however old it is, and takes the place of one that came later.
    */
   #reportJournalGap(committedEvents: readonly DurableRecoveryCommittedEvent[], appliedSourceSeq: number): void {
-    const leftThrough = this.#eventSourceSeq - JOURNAL_EVENTS;
+    let leftThrough = this.#eventSourceSeq - JOURNAL_EVENTS;
+    for (const { sourceSeq } of committedEvents) {
+      if (sourceSeq > leftThrough) break;
+      leftThrough += 1;
+    }
     let from = 0, through = 0, next = appliedSourceSeq + 1;
     for (const { sourceSeq } of committedEvents) {
       if (sourceSeq < next) continue;

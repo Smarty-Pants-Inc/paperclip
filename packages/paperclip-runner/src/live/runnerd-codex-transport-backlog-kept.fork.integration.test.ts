@@ -702,7 +702,9 @@ describe("a second controller is lost during the replay", () => {
 
 describe("a controller is lost while it goes on to the next run", () => {
   // It has then taken all of the old run's output in, for the Runner goes on only when that is acknowledged, and the journal holds 4,096 of it.
-  it.each([{ count: 6_300, before: "the transcript reached the 500th" }, { count: 2_500, before: "the transcript reached the 500th" }, { count: 6_300, before: "the transcript had any" }])(
+  // A few more than it holds: then only some of the oldest have left it.
+  it.each([{ count: 6_300, before: "the transcript reached the 500th" }, { count: 2_500, before: "the transcript reached the 500th" }, { count: 6_300, before: "the transcript had any" },
+    ...[4_090, 4_091, 4_092, 4_093, 4_094, 4_096].map(count => ({ count, before: "the transcript had any" }))])(
     "and the next one names what neither the transcript nor the journal has, when $before of $count events", async ({ count, before }) => {
     const { runner, second, acked, last, notifications, nextRun: registration, attach, applied, restore, core } = await absence(items(count), true);
     await second.transport.request("thread/read", {});
@@ -722,11 +724,33 @@ describe("a controller is lost while it goes on to the next run", () => {
     const held = new Set(core().store.state.committedEvents.map(event => event.sourceSeq));
     const lost = range(none ? 1 : reached + 1, last).filter(sourceSeq => !held.has(sourceSeq));
     expect(lost.length > 1_000).toBe(count === 6_300);
+    if (count === 4_096) expect(lost.length).toBeGreaterThan(0);
     expect(named).toEqual(lost.length === 0 ? [] : [{ from: lost[0], through: lost.at(-1) }]);
     if (none) return;
     // What it names is what is missing, and no more.
     const after = await readThrough(third.transport.notifications()[Symbol.asyncIterator](), last);
     expect(range(reached + 1, last).filter(sourceSeq => !after.includes(sourceSeq))).toEqual(lost);
+  }, 60_000);
+});
+
+// The next controller comes for the next run, and finds the Runner still in the old one: it leaves that run while it starts.
+describe("a controller that leaves the old run while it starts", () => {
+  it("holds the new run's events back again when nobody reads them", async () => {
+    const { runner, first, attach, restore, core } = await session();
+    runner.completeTurn();
+    await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(runner.lastSourceSeq), { timeout: 20_000 });
+    await first.detachControllerForRestart();
+    await restore();
+    const second = attach({ prpIdentity: { ...identity, ...nextRun }, resumeActiveTurnId: undefined, onStagedRunAttachment: async () => undefined });
+    await second.transport.request("thread/read", {});
+    expect(runner.leftRunsAt).toHaveLength(1);
+    const notifications = second.transport.notifications()[Symbol.asyncIterator]();
+    runner.emit(...items(1));
+    await readThrough(notifications, runner.lastSourceSeq);
+    runner.emit(...deltas(30_000, 22));
+    await cursorAtRest(runner);
+    expect(core().holdsEvents).toBe(true);
+    expect(runner.ackedSourceSeq).toBeLessThan(runner.lastSourceSeq);
   }, 60_000);
 });
 
