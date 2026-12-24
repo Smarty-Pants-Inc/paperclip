@@ -265,6 +265,12 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
      * the scopes of its own key (and unkeyed scopes), not against every scope.
      */
     scopeKey?: { entry(entry: Entry): string; scope(scope: Scope): string | undefined };
+    /**
+     * The id of the only entry a scope can match, or undefined when it can
+     * match more. Such a scope finds its entry by id: no other entry is tested
+     * and no index is built. `matches` still decides. Replaces `scopeKey`.
+     */
+    scopeEntryId?(scope: Scope): string | undefined;
     load(scope?: Scope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[] | null; complete: boolean; keepUnseen?: boolean }>;
     // Owners may retain pending queue priority while refreshing eligibility.
     mergeEntry?(pending: Entry, loaded: Entry): Entry;
@@ -309,7 +315,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   /** Whether an entry matches any of `scopes`, without testing every scope. */
   function matcher(scopes: Array<Scope | undefined>): (entry: Entry) => boolean {
     if (scopes.length === 0) return () => false;
-    const keyOf = options.scopeKey;
+    const keyOf = options.scopeEntryId
+      ? { entry: (entry: Entry) => entry.id, scope: options.scopeEntryId } : options.scopeKey;
     if (!keyOf) return entry => scopes.some(scope => options.matches(entry, scope));
     const unkeyed: Array<Scope | undefined> = [];
     const keyed = new Map<string, Scope[]>();
@@ -335,11 +342,18 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   function next() {
     if (!canRun()) return dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
     let nextAt: number | null = null;
-    const take = (at: number) => { nextAt = nextAt === null ? at : Math.min(nextAt, at); };
-    for (const hint of dirty) take(Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0));
+    for (const hint of dirty) {
+      const at = Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0);
+      if (nextAt === null || at < nextAt) nextAt = at;
+    }
     const unavailable = matcher(dirtyScopes());
-    for (const entry of entries.values()) if (!unavailable(entry))
-      take(Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0));
+    for (const entry of entries.values()) {
+      // An entry never runs before its due time, so most need no lookup. Only one
+      // that would bring the deadline forward needs the scope test.
+      if (nextAt !== null && entry.dueAt >= nextAt) continue;
+      const at = Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0);
+      if ((nextAt === null || at < nextAt) && !unavailable(entry)) nextAt = at;
+    }
     return nextAt;
   }
   const worker = coordinator.register(options.queue, {
@@ -379,6 +393,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           ids.add(entry.id); byKey.set(key, ids);
         };
         const entriesIn = (scope: Scope | undefined): Entry[] => {
+          const entryId = scope === undefined ? undefined : options.scopeEntryId?.(scope);
+          if (entryId !== undefined) {
+            const entry = entries.get(entryId);
+            return entry ? [entry] : [];
+          }
           const key = scope === undefined ? undefined : options.scopeKey?.scope(scope);
           if (key === undefined) return [...entries.values()];
           if (!byKey) { byKey = new Map(); for (const entry of entries.values()) indexEntry(entry); }
@@ -424,8 +443,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         forgetDecoded();
         const unavailable = matcher(dirtyScopes());
         const dueNow = Date.now();
-        const due = [...entries.values()].filter(entry => !unavailable(entry)
-          && Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= dueNow)
+        const due = [...entries.values()].filter(entry => entry.dueAt <= dueNow
+          && (failures.get(entry.id)?.retryAt ?? 0) <= dueNow && !unavailable(entry))
           .sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
             || a.dueAt - b.dueAt || a.id.localeCompare(b.id));
         const batch = takeCompanyWorkBatch(due, options.batchSize ?? 25, lastCompany); lastCompany = batch.lastCompany;

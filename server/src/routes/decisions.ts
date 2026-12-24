@@ -85,11 +85,13 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
         item,
       ]));
       const found = new Map<string, AttentionItem>();
+      // Fork: read only, as it writes nothing. A run's own call would otherwise lock the row of its lease while the
+      // whole list loads, and the lease could not be renewed.
       const snapshot = await db.transaction(async (tx) => attentionService(tx as unknown as Db).list(companyId, {
         includeDismissed: true,
         all: true,
         allowUnscopedAll: true,
-      }), { isolationLevel: "repeatable read" });
+      }), { isolationLevel: "repeatable read", accessMode: "read only" });
       for (const item of snapshot.items) {
         const key = `${item.sourceKind}:${item.subject.id}`;
         if (requested.has(key)) found.set(key, item);

@@ -2376,10 +2376,18 @@ export function recoveryService(
           eq(activityLog.companyId, issue.companyId),
           eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, issue.id),
-          eq(activityLog.action, "issue.updated"),
           gte(activityLog.createdAt, runBeganAt),
-          sql`${activityLog.details}->>'reopened' = 'true'`,
-          sql`${activityLog.details}->>'resumeIntent' = 'true'`,
+          or(
+            and(
+              eq(activityLog.action, "issue.updated"),
+              sql`${activityLog.details}->>'reopened' = 'true'`,
+              sql`${activityLog.details}->>'resumeIntent' = 'true'`,
+            ),
+            and(
+              eq(activityLog.action, "issue.reopened_for_resume"),
+              sql`${activityLog.details}->>'resumeIntent' = 'true'`,
+            ),
+          ),
         ),
       )
       .limit(1)
