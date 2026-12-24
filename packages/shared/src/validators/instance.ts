@@ -66,6 +66,9 @@ export const instanceGeneralSettingsSchema = z.object({
   executionMode: z.enum(["kubernetes", "any"]).optional(),
   // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
   reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
+  // Fork: what the message boxes on this server leave out. Absent = offered.
+  planModeHidden: z.boolean().optional(),
+  skillCommandsHidden: z.boolean().optional(),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.

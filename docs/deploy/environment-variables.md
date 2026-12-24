@@ -292,7 +292,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference` and `reasoningDisplayDefault`). The operator value substitutes for the
+`feedbackDataSharingPreference`, `reasoningDisplayDefault`, `planModeHidden` and `skillCommandsHidden`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -309,6 +309,14 @@ also hides the control and floors value-changing writes.
 Example: `PAPERCLIP_SETTING_DEFAULTS='{"reasoningDisplayDefault":"folded"}'`
 folds agents' reasoning in chats for everyone who has not set "Show reasoning"
 for that agent. A person's own choice wins. Without it, reasoning shows Inline.
+
+Example: `PAPERCLIP_SETTING_DEFAULTS='{"planModeHidden":true,"skillCommandsHidden":true}'`
+leaves two things out of the message boxes for everybody on this server: Plan
+mode (in the Add menu, behind "/" and on the keyboard), and the names of skills
+and routines behind "/". "/plan ..." written by hand is then an ordinary
+message, and a task that is in Plan mode takes the next message in Auto mode.
+This only changes what the page offers: agents keep their skills and routines,
+and the API still accepts Plan mode. Without it, both are offered.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
