@@ -50,6 +50,7 @@
   "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-handoff.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts",
+  "server/src/services/native-runtime/cancelled-crash-start.fork.integration.test.ts",
   "server/src/__tests__/settled-dependency-native.fork.integration.test.ts",
   "server/src/__tests__/policy-refusal-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts",

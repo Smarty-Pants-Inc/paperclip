@@ -36,7 +36,7 @@ import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueAfterFinishedDependencies, continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
-import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
+import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, takeCancelledCrashStart, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
@@ -2587,6 +2587,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!claimedRun || !issueId || !ownsIssue) return;
       // Release and the bounded scheduler can insert a retry directly, without wakeup().
       // Bind that retry at its first claim, before preparation can replace a saved session.
+      if (!run.startedAt && agent.adapterType === "paperclip_runner") await takeCancelledCrashStart(tx, claimedRun, issueId);
       const inherited = claimedRun.contextSnapshot?.preTurnRetrySession;
       const binding = { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.id };
       // Fork: the next receiver must prove the whole Retry before session preparation.
@@ -6403,7 +6404,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
             if (continuationToDeliver.requireSameSession && (opts.taskRetryRequestId || opts.failedRunId) && !failedChatRetry
-              && personRetryQuestionSource?.sourceRunId === continuationToDeliver.sourceRunId && opts.contextSnapshot?.forceFreshSession !== true)
+              && personRetryQuestionSource && [continuationToDeliver.sourceRunId, continuationToDeliver.cancelledRunId].includes(personRetryQuestionSource.sourceRunId) && opts.contextSnapshot?.forceFreshSession !== true)
               delete enrichedContextSnapshot.forceFreshSession;
             const explicitReset = opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true;
             keptCrash = continuationToDeliver.requireSameSession === true && !explicitReset;
