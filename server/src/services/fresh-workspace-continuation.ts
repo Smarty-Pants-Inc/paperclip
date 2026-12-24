@@ -478,6 +478,13 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).limit(1);
     if (!source) throw new Error("Fresh retry source changed");
+    // Fork: this run takes the place of the one start after a crash, which was cancelled while it waited. The saved conversation can be
+    // opened in the task's own workspace only, so that is chosen as for a person's message.
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "cancelled" && !source.startedAt && run.contextSnapshot?.requireSameSession === true) {
+      await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)` })
+        .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id), sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`));
+      return null;
+    }
     // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart: the task goes on in its own
     // workspace, chosen as for a person's message. So does a start that ended because its saved folder was missing, or before it had it.
     // And one that could not read the saved conversation: in the folder it only restored and compared.

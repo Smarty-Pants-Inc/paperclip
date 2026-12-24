@@ -203,5 +203,6 @@
   "server/src/services/native-runtime/failed-turn-saved-here.fork.integration.test.ts",
   "server/src/services/native-runtime/unanswered-look-at-runner.fork.integration.test.ts",
   "server/src/services/native-runtime/unanswered-look-at-runner.part-2.fork.integration.test.ts",
-  "server/src/services/native-runtime/replaced-conversation-keeps-box.fork.integration.test.ts"
+  "server/src/services/native-runtime/replaced-conversation-keeps-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/cancelled-crash-start.fork.integration.test.ts"
 ]
