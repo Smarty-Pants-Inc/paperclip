@@ -9,7 +9,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts, issueRecoveryActions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -162,6 +162,22 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     await expectKept(first, "Only April, please.", 2);
   }), 240_000);
 
+  boxIt("leaves no hold on the task when the person stops such a start and writes nothing more", () => onTask(false, async () => {
+    await firstTurn();
+    const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
+    expect((await stop(run.id)).status).toBe(200);
+    saved();
+    await draining;
+    await expect.poll(() => owner(run.id), { timeout: 60_000 }).toBeNull();
+    // The server's own passes come by meanwhile. None of them may start a run or ask anybody.
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+    const [task] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId));
+    expect.soft(task!.status).toBe("in_progress");
+    expect.soft(await t.db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), eq(issueRecoveryActions.status, "active")))).toEqual([]);
+    expect((await t.runs()).map(each => each.status)).toEqual(["succeeded", "cancelled"]);
+  }), 240_000);
+
   boxIt.each([false, true])("keeps folder and conversation when that save got through before the person wrote on (agent files: %s)", agentFiles => onTask(agentFiles, async () => {
     const first = await firstTurn();
     const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
@@ -295,10 +311,10 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     return async () => { await t.db.execute(sql.raw(`drop function if exists no_next_try cascade`)); };
   }
 
-  // The next turn after a start that failed or was stopped is a run of the one who writes. Another person than the one that start
-  // worked for begins anew.
-  boxIt.each(["a Stop", "a failed save, and no next try waits"] as const)(
-    "begins a new conversation for another person after the start that waited was ended by %s", ending => onTask(false, async () => {
+  // A start that a person stopped while it waited did no work: whoever writes next goes on in the task's conversation, as with any message. The
+  // next turn after a start that failed is a run of the one who writes, and another person than the one it worked for begins anew.
+  boxIt.each([["goes on", "a Stop"], ["begins a new conversation", "a failed save, and no next try waits"]] as const)(
+    "%s for another person after the start that waited was ended by %s", (what, ending) => onTask(false, async () => {
       const first = await firstTurn();
       const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
       const again = ending === "a Stop" ? null : await noNextTry();
@@ -321,9 +337,10 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       // The run opened for the one who wrote. The first person's own message can still join its turn later.
       expect.soft((await t.db.select({ person: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
         .where(and(eq(runIdentityContexts.runId, last.id), eq(runIdentityContexts.messageId, comment)))), seen).toEqual([{ person, cause: "instruction" }]);
-      expect.soft(last.nativeSessionId, seen).not.toBe(first.nativeSessionId);
-      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(2);
-      expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(0);
+      const same = what === "goes on", turns = await t.turns();
+      expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(same);
+      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(same ? 1 : 2);
+      expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(same ? turns.length - 1 : 0);
     }), 480_000);
 
   // The server's next try is that start once more: the same person's, in the same conversation. Whoever writes while it waits joins it, as
