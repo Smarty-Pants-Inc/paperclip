@@ -303,6 +303,17 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectSameConversation();
   }, 280_000);
 
+  // The settings name a wrong bucket, and it can be written: what was saved since then opens there, and everything before is not found.
+  boxIt("does not believe that a save is gone when only younger ones open", async () => {
+    await neighbour();
+    await open();
+    await sendWith("gone", true);
+    await t.db.update(nativeHarnessBackups).set({ createdAt: new Date() }).where(sql`${nativeHarnessBackups.issueId} <> ${t.issueId}`);
+    await expectWaiting("the storage itself probably has a fault");
+    fault = null;
+    await expectSameConversation();
+  }, 280_000);
+
   boxIt("does not believe that a save is gone when too many are at once", async () => {
     const other = await neighbour();
     await open();

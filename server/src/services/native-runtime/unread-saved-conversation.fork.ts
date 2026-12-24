@@ -120,14 +120,16 @@ async function lastTry(db: Db, run: { companyId: string; runId: string }): Promi
   return !!own && executionRetryAttemptCount(own, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= MOST_TRIES;
 }
 
-/** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone. */
+/** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone.
+ * One that is at least as old as the lost one: in a wrong bucket that can be written, every save made since then opens. */
 async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
   const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost", "earlier"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
       gte(nativeRunFinalizations.updatedAt, new Date(Date.now() - LOST_SAVE.withinMs))));
   if (gone!.others + 1 >= LOST_SAVE.atOnce) return false;
   const others = await db.select({ companyId: nativeHarnessBackups.companyId, scopeDigest: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups)
-    .where(and(eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId)))
+    .where(and(eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId), sql`${nativeHarnessBackups.createdAt} <= (select max(lost.created_at)
+      from native_harness_backups lost where lost.company_id = ${run.companyId} and lost.issue_id = ${run.issueId} and lost.status = 'current')`))
     .orderBy(sql`(${nativeHarnessBackups.companyId} = ${run.companyId}) desc`, sql`(${nativeHarnessBackups.reference}->>'byteSize')::bigint`).limit(3);
   const { restoreDurableNativeHarnessBackup } = await import("./native-harness-backup-storage.js");
   for (const other of others) {
