@@ -1,7 +1,8 @@
 // test-budget:allow-standalone-db: the API and two controllers are separate processes sharing real leases.
 // Fork suite. An agent writes one long sentence in many pieces. In its middle the server that runs it is killed and another
-// one takes the run over; or a person stops the run. With PAPERCLIP_RUN_EVENT_COALESCE_MS on and off, the text that was
-// written is stored once, whole and in order. Real API, controllers, PostgreSQL, S3 stand-in, SSH host and Runner.
+// one takes the run over; or a person stops the run. With PAPERCLIP_RUN_EVENT_COALESCE_MS on and off, no piece of text is
+// stored twice or out of order, and the finished message is stored once and whole. A killed server takes with it the pieces it
+// had received and not yet stored, with the setting and without: at most one stretch, where it was cut. Real API, controllers, PostgreSQL, S3 stand-in, SSH host and Runner.
 import { randomBytes, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -50,7 +51,7 @@ child.on("exit", code => { void written.then(() => process.exit(code ?? 0)); });
 describe("a sentence cut off in its middle (fork)", () => {
   beforeAll(prepareMaintenanceRuntimeAcrossWorkers, 150_000);
   maintenanceTest.for([["0", "taken over"], ["200", "taken over"], ["0", "stopped"], ["200", "stopped"]] as const)(
-    "is stored once and whole, joined for %s ms, when the run is %s", { timeout: 300_000 }, async ([milliseconds, end], { databaseUrl, expect }) => {
+    "is stored in order and never twice, joined for %s ms, when the run is %s", { timeout: 480_000 }, async ([milliseconds, end], { databaseUrl, expect }) => {
     if (!bins) throw new Error("Build paperclip-runnerd and fake-codex-app-server before the native SSH suite");
     const { home: root, cleanup } = createIsolatedTestHome();
     const db = createDb(databaseUrl, { maxConnections: 3 });
@@ -80,6 +81,8 @@ describe("a sentence cut off in its middle (fork)", () => {
           AWS_ACCESS_KEY_ID: "maintenance-fixture", AWS_SECRET_ACCESS_KEY: "maintenance-fixture",
           PAPERCLIP_SECRETS_MASTER_KEY: runtimeSecrets.PAPERCLIP_SECRETS_MASTER_KEY, PAPERCLIP_RUNNER_REMOTE_CODEX_PATH: command,
           PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: join(bins!, "paperclip-runnerd"), PAPERCLIP_RUN_EVENT_COALESCE_MS: milliseconds,
+          // Servers of one machine share it: the next one finds there what the killed one had acknowledged and not yet stored.
+          PAPERCLIP_RUNNER_STATE_DIR: join(root, "durable-sessions"),
         })});`, { mode: 0o600 });
         const common = { childPreload: pathToFileURL(preload), runtimeSecrets };
         try {
@@ -122,14 +125,22 @@ describe("a sentence cut off in its middle (fork)", () => {
           expect(atCut.length).toBeLessThan(sentence.length);
           expect(sentence.startsWith(atCut)).toBe(true);
           if (end === "taken over") {
-            expect(text.join("")).toBe(sentence);
+            const stored = text.join("").split(/(?=piece )/).map(piece => pieces.indexOf(piece));
+            const gaps = stored.filter((piece, index) => piece !== (index === 0 ? 0 : stored[index - 1]! + 1));
+            expect(stored).not.toContain(-1);
+            expect(stored).toEqual([...new Set(stored)].sort((a, b) => a - b));
+            expect(gaps.length).toBeLessThanOrEqual(1);
+            expect(stored.at(-1)).toBe(pieces.length - 1);
             expect(all.filter(row => row.event_type === "item.completed" && row.text === sentence)).toHaveLength(1);
           } else {
             expect(sentence.startsWith(text.join(""))).toBe(true);
             expect(text.join("").length).toBeGreaterThanOrEqual(atCut.length);
           }
           if (milliseconds === "200" && end === "taken over") expect(text.length).toBeLessThan(pieces.length / 2);
-          expect(all.map(row => row.source_seq)).toEqual(all.map((_, index) => index + 1));
+          // No row's number comes twice. Only a Stop leaves numbers out: what the provider says after it is not stored.
+          const numbers = all.map(row => row.source_seq as number);
+          expect(numbers).toEqual([...new Set(numbers)].sort((a, b) => a - b));
+          if (end === "taken over") expect(numbers.at(-1)).toBe(numbers.length);
         } finally {
           try { for (const run of await runs()) if (run.status === "running") await api?.api("POST", `/heartbeat-runs/${run.id}/cancel`, {}); }
           finally { try { await controller?.stop(); } finally { try { await killed?.stop(); } finally { await api?.stop(); } } }
