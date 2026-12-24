@@ -98,6 +98,7 @@ const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_sea
   "trace_search_deny_uris_invalid", "trace_search_deny_location_unset", "trace_search_deny_query_role_unset", "trace_search_deny_list_unreadable",
   "trace_search_deny_list_timeout",
   "trace_search_deny_list_invalid", "trace_search_deny_list_company_mismatch",
+  "trace_search_deny_list_sum_mismatch", "trace_search_deny_list_unchecked", "trace_search_deny_list_stale",
   "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
 const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
