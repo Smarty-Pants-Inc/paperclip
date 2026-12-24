@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
@@ -43,7 +43,12 @@ export async function providerInputRedactor(db: Db, input: {
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), and the live run.
-  const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const issueRuns = issueId ? await executor.select({
+    id: heartbeatRuns.id,
+    // Read the server's own identifier once in the existing scope query. A
+    // caller-supplied field name or task-shaped object is not proof of it.
+    identifier: sql<string | null>`(select i.identifier from ${issues} i where i.company_id = ${input.companyId} and i.id = ${issueId})`,
+  }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
@@ -59,7 +64,9 @@ export async function providerInputRedactor(db: Db, input: {
     .sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
-  return providerTextMasker(values, { scope: [input.companyId, issueId, input.runId ?? null], providerExcerpts: input.providerExcerpts });
+  const identifier = issueRuns[0]?.identifier;
+  const task = issueId && identifier ? { id: issueId, identifier } : undefined;
+  return providerTextMasker(values, { scope: [input.companyId, issueId, input.runId ?? null], providerExcerpts: input.providerExcerpts, task });
 }
 
 /**
@@ -108,8 +115,9 @@ export function endMaskedTexts(start: ProviderExcerpts, runId: string) {
   logger.info({ runId, entries, bytes, passes: work.passes, searched: work.searched, values: work.values, maskingMs: Math.round(work.ms) }, "masked the texts of a run's start");
 }
 
-/** The masker for one read of the values. `scope` names the run they were read for. */
-function providerTextMasker(values: string[], input: { scope: readonly (string | null)[]; providerExcerpts?: ProviderExcerpts }) {
+/** The masker for one read of the values. `scope` names the run they were read for; `task` is its verified identifier. */
+function providerTextMasker(values: string[], input: { scope: readonly (string | null)[]; providerExcerpts?: ProviderExcerpts;
+  task?: { id: string; identifier: string } }) {
   const start = input.providerExcerpts, opened = start && maskedTexts.get(start);
   let set: string | null = null;
   if (opened) {
@@ -148,9 +156,9 @@ function providerTextMasker(values: string[], input: { scope: readonly (string |
   };
   return Object.assign(<T>(value: T): T => {
     const work = start && maskingWork.get(start);
-    if (!work) return maskProviderText(value, values, maskText, start);
+    if (!work) return maskProviderText(value, values, maskText, start, undefined, false, input.task);
     const began = performance.now();
-    try { return maskProviderText(value, values, maskText, start); }
+    try { return maskProviderText(value, values, maskText, start, undefined, false, input.task); }
     finally { work.passes += 1; work.values = values.length; work.ms += performance.now() - began; }
   }, { values });
 }
@@ -271,10 +279,9 @@ export function providerExcerpt(input: ProviderExcerptInput, source: string, lim
 /** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
 export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
 
-/** Whether a protocol value or receipt that is never rewritten (a kind, a status, a revision) holds a registered value of
- * eight or more characters. A shorter value is not looked for here: a receipt (a digest) can hold one by chance. */
-function holdsRegisteredValue(text: string, values: string[]) {
-  return text.length >= 8 && redactionForms(values).some(form => form.length >= 8 && text.includes(form));
+/** Match a complete registered form inside the field. A receipt or minted UUID can contain a short value by chance. */
+function holdsRegisteredValue(text: string, values: string[], minimumLength = 8) {
+  return text.length >= minimumLength && redactionForms(values).some(form => form.length >= minimumLength && text.includes(form));
 }
 
 /** Keys whose string values are ids. An id can carry data (a question or option id is free text), so it is checked for
@@ -289,8 +296,7 @@ const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  * may include nested provider-specific maps. An array of option records, by contrast, has fixed record fields. */
 const DATA_KEYED = new Set(["answers", "options", "optionsById", "optionMap", "kvLabels", "previousGenerations"]);
 
-/** Whether an id or a data key that is never rewritten holds a registered value the ordinary masker would mask in text,
- * whatever its length. */
+/** Free-form IDs and data keys retain the ordinary text masker's protection for fragments. */
 function dataHoldsRegisteredValue(text: string, values: string[]) {
   if (MINTED_ID.test(text)) return holdsRegisteredValue(text, values);
   return redactRegisteredSecretValues(text, values) !== text;
@@ -308,10 +314,10 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], maskText: (source: string) => string, sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
+function maskProviderText<T>(value: T, values: string[], maskText: (source: string) => string, sources?: ProviderExcerpts, key?: string, inMetadata = false,
+  task?: { id: string; identifier: string }): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return maskText(value) as T;
-    // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
@@ -328,8 +334,17 @@ function maskProviderText<T>(value: T, values: string[], maskText: (source: stri
     // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
     const project = fields?.get(entryKey);
     const field = dataMap ? undefined : entryKey;
+    // The task copy in the wake or the context is a complete identifier, not
+    // clipped text. Still refuse if it carries a whole registered form.
+    if (task && (key === "issue" || key === "paperclipIssue") && field === "identifier" &&
+        (value as Record<string, unknown>).id === task.id && entry === task.identifier &&
+        !holdsRegisteredValue(task.identifier, values, 1)) return [entryKey, entry];
+    // Do not propagate this exception to comments, arrays, choices or metadata.
+    const taskChild = key === undefined
+      ? field === "issue" || field === "paperclipIssue" || field === "paperclipWake" || field === "paperclipWakePayload"
+      : (key === "paperclipWake" || key === "paperclipWakePayload") && field === "issue";
     return [entryKey, project ? project(raw => maskProviderText(raw, values, maskText))
-      : maskProviderText(entry, values, maskText, sources, field, inMetadata || field === "metadata")];
+      : maskProviderText(entry, values, maskText, sources, field, inMetadata || field === "metadata", taskChild ? task : undefined)];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;
