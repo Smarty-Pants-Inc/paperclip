@@ -22,7 +22,7 @@ import {
   issueApprovalService,
   logActivity,
 } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertMaySetReservedRuns, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayResolveApproval, assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -428,6 +428,8 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
+    // Fork: approving a hire applies its runtimeConfig, so a proposal needs the same right.
+    if (approvalInput.type === "hire_agent") assertMaySetReservedRuns(req, approvalInput.payload?.runtimeConfig);
     // Linking an approval into a person's chat with their primary agent writes to it, as /issues/:id/approvals does.
     if (!primaryAgentRuleAlwaysAllows(req.actor)) {
       for (const issueId of uniqueIssueIds) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
@@ -704,6 +706,9 @@ export function approvalRoutes(
       return;
     }
 
+    if (existing.type === "hire_agent" && req.body.payload) {
+      assertMaySetReservedRuns(req, req.body.payload.runtimeConfig, existing.payload.runtimeConfig); // Fork: as on create.
+    }
     const approval = await svc.resubmit(id, req.body.payload);
     const actor = getActorInfo(req);
     await logActivity(db, {
