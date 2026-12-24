@@ -25,12 +25,16 @@ export const MOST_TRIES = 36;
 /** What the task says once the last try has failed. A Retry or a message is one of these tries, so it needn't have taken the whole day. */
 const SAVED_CONVERSATION_UNREAD_ACTION = "The agent's saved conversation could not be read in " + MOST_TRIES + " tries, so Paperclip stopped trying "
   + "instead of starting a new one. Check the file storage, then press Retry or send a message: the agent goes on in the same conversation.";
+/** And when no next try was allowed, for example because the person's message was changed meanwhile. Then it says nothing of how often it was tried. */
+const SAVED_CONVERSATION_NOT_TRIED_AGAIN_ACTION = "The agent's saved conversation could not be read, and this start is not tried again by itself. No new conversation was started. "
+  + "Press Retry or send a message, and Paperclip tries again.";
 /** The same when the sandbox of a lost copy stands and no start got it. */
 const SAVED_CONVERSATION_IN_SANDBOX_ACTION = "The last saved copy of the agent's conversation is missing or damaged. Its sandbox still holds the conversation, but no start "
   + "could use it in " + MOST_TRIES + " tries, so Paperclip stopped trying. Press Retry or send a message: ";
 /** For the task's card, or null when its last start failed for another reason. */
 export function unreadSaveAction(detail: Record<string, unknown> | null | undefined): string | null {
   if (!detail?.savedConversationUnread) return null;
+  if (detail.notTriedAgain === true) return SAVED_CONVERSATION_NOT_TRIED_AGAIN_ACTION;
   if (detail.inSandbox !== true) return SAVED_CONVERSATION_UNREAD_ACTION;
   const { savedAt, missingFrom, missingTo } = (detail.wayOn ?? {}) as Partial<EarlierSave>;
   return SAVED_CONVERSATION_IN_SANDBOX_ACTION + (savedAt ? `the agent goes on from the saved copy of ${savedAt}, and what came after it${missingFrom && missingTo ? ` (from ${missingFrom} to ${missingTo})` : ""} is missing. `
@@ -146,16 +150,17 @@ const lostSaves = new WeakSet<object>();
 /** Whether this very error is the one that ended its conversation. */
 export const isLostSave = (error: unknown): boolean => typeof error === "object" && error !== null && lostSaves.has(error);
 
-/** Who holds the start: its own lease, or the claim of a server that took it over from one that died. */
-export type UnreadStart = { leaseOwner?: string | null; restartRecovery?: { kind: string; leaseOwner: string } };
+/** Who holds the start: its own lease, or the claim of a server that took it over from one that died. `claimed`: this very start has claimed the run already,
+ * and then asks what the owner before it left. Its first claim is no turn yet. */
+export type UnreadStart = { leaseOwner?: string | null; claimed?: { leaseOwner: string; attempt: number }; restartRecovery?: { kind: string; leaseOwner: string } };
 
 /** The error to throw when the saved conversation of a start can't be read. Its coordinator ends here with the proof that this start never used
  * the conversation (preTurnFailure), so the next one opens that same one. A run that already had a turn is left to its own recovery. */
 export async function unreadSaveError(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }, start: UnreadStart,
   error: unknown, /** This start got the sandbox of the save: what it holds doesn't open, or that isn't known. */ sandbox?: { failed: string } | "unclear"): Promise<unknown> {
-  const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.leaseOwner;
+  const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.claimed?.leaseOwner ?? start.leaseOwner;
   const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
-    isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : eq(nativeRunFinalizations.attempt, 0),
+    isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : inArray(nativeRunFinalizations.attempt, start.claimed?.attempt === 1 ? [0, 1] : [0]),
     or(isNull(nativeRunFinalizations.leaseOwner), owner ? eq(nativeRunFinalizations.leaseOwner, owner) : undefined));
   let words = WORDS[kind], earlier: EarlierSave | "asked again" | null = null, wayOn: EarlierSave | null | undefined;
   if (kind === "gone" && (sandbox === "unclear" || await secondLook(db, run))) {
@@ -212,6 +217,12 @@ export async function unreadSaveOf(db: Pick<Db, "select">, run: { id: string; co
     eq(heartbeatRuns.scheduledRetryReason, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON))).where(and(
     eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), inArray(mark, ["away", "refused", "gone", "earlier"]))).limit(1);
   return start ? start.wait ? "waits" : "stopped" : null;
+}
+
+/** The start gets no next try, although its tries aren't used up. The card must not say that they are. */
+export async function unreadSaveNotTriedAgain(db: Db, run: { id: string; companyId: string }): Promise<void> {
+  await db.update(nativeRunFinalizations).set({ failureDetail: sql`${nativeRunFinalizations.failureDetail} || '{"notTriedAgain":true}'::jsonb`, updatedAt: new Date() })
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), inArray(mark, ["away", "refused", "gone", "earlier"])));
 }
 
 /** What the task's card says after such a start, or null when the run is none. */

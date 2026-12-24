@@ -38,11 +38,14 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
   const ANSWERS = { refused: [403, "AccessDenied"], "no answer": [503, "ServiceUnavailable"], gone: [404, "NoSuchKey"] } as const;
   let fault: Fault | null = null, only: string | null = null, asked = 0;
   const deleted: string[] = [];
+  /** Done once, while the store is asked for a saved conversation. */
+  let meanwhile: (() => Promise<unknown>) | null = null;
   // In front of the store: it answers the reads of saved conversations (or of only this one) in this way, and passes everything else on.
-  const front = createServer((incoming, answer) => {
+  const front = createServer(async (incoming, answer) => {
     const url = incoming.url!, now = incoming.method === "GET" && url.includes("/native-harness-backups/") && (!only || url.includes(only)) ? fault : null;
     if (incoming.method === "DELETE") deleted.push(url);
     if (now) asked++;
+    if (now && meanwhile) { const doIt = meanwhile; meanwhile = null; await doIt(); }
     if (now && now !== "wrong byte") {
       const [status, code] = ANSWERS[now];
       answer.writeHead(status, { "Content-Type": "application/xml" }).end(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code><Message>${code}</Message></Error>`);
@@ -74,11 +77,14 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     t = await refusingSandboxTask(fixture);
     // As a real provider does: a sandbox comes back with the folder it had.
     t.provider.reopenRecordedFolder = true;
-    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; },
-      crossProcessQueues: process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" });
-    const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
-    end = async () => { await signals.stop(); await coordinator.stop(); await t.close(); };
-    await signals.ready();
+    // With shared work the task's helper is such a server already.
+    if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") end = () => t.close();
+    else {
+      const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
+      const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
+      end = async () => { await signals.stop(); await coordinator.stop(); await t.close(); };
+      await signals.ready();
+    }
     // No case finds the wait of an earlier one, or counts its lost saves.
     await t.db.update(nativeRunFinalizations).set({ updatedAt: new Date(Date.now() - 60 * 60_000) }).where(sql`${nativeRunFinalizations.failureDetail} ? 'savedConversationUnread'`);
     for (const run of await t.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry")))
@@ -201,7 +207,9 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
         for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
       }
       let asked = 0;
-      if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
+      const [lost] = t.boxes.keys();
+      if (found === "expired, own copy broken") t.provider.resume = id => id === lost ? "expired" : undefined;
+      else if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
       else for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
     }
     const [old] = t.boxes.keys(), saved = await save();
@@ -246,13 +254,11 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectSameConversation();
   }, 280_000);
 
-  boxIt.each([["refused", "refuses to give out"], ["gone", "the storage itself probably has a fault"]] as const)(
+  boxIt.each([["refused", "refuses to give out"], ["no answer", "can't be reached at the moment"]] as const)(
     "does the same when this server's own copy of the conversation is broken too, with this answer of the store: %s", async (status, reason) => {
-    if (status === "gone") await neighbour();
     await open();
     await sendWith(status, false, "expired, own copy broken");
-    // Said to be expired once, that sandbox answers the next start, and holds the conversation of a lost save (earlier-save.fork.ts).
-    if (status !== "gone") await expectWaiting(reason);
+    await expectWaiting(reason);
     fault = null;
     await expectSameConversation();
   }, 280_000);
@@ -363,6 +369,28 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
       await expectSameConversation();
       return;
     }
+    fault = null;
+    await t.say("The store is back.");
+    await t.drain();
+    await expectSameConversation();
+  }, 280_000);
+
+  // The next try would go on with other words than the start was let in with. It isn't allowed, and the card says so: it was one try, not 36.
+  boxIt("says that it isn't tried again when the message was changed meanwhile, and goes on at the next one", async () => {
+    await open();
+    await sendWith("refused");
+    await t.db.update(heartbeatRuns).set({ scheduledRetryAttempt: 36 }).where(eq(heartbeatRuns.id, (await t.runs()).at(-1)!.id));
+    await rounds(async () => (await t.holds()).length > 0);
+    const before = (await t.runs()).length;
+    meanwhile = () => t.db.update(issueComments).set({ body: "Are you there? I mean April.", updatedAt: new Date() }).where(sql`${issueComments.issueId} = ${t.issueId} and ${issueComments.body} = 'Are you there?'`);
+    await t.say("Are you there?");
+    await expect.poll(async () => { await t.drain(); return (await t.runs())[before]?.errorCode; }, { timeout: 60_000 }).toBe("storage_unavailable");
+    const runs = await story("CHANGED");
+    expect((await t.runs()).length, runs).toBe(before + 1);
+    expect((await t.runs()).at(-1)!.error, runs).toContain("not retrying it automatically");
+    await rounds(async () => (await t.holds()).some(hold => hold.status === "active"));
+    expect((await t.holds()).find(hold => hold.status === "active")?.nextAction, runs).toBe("The agent's saved conversation could not be read, and this start is not tried again by itself. "
+      + "No new conversation was started. Press Retry or send a message, and Paperclip tries again.");
     fault = null;
     await t.say("The store is back.");
     await t.drain();

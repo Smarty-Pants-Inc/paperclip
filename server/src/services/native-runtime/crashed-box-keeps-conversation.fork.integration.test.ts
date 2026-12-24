@@ -15,8 +15,11 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { getStorageService } from "../../storage/index.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { LOST_SAVE } from "./unread-saved-conversation.fork.js";
 
 const WORDS = "Please go on.", CUT = "Your last turn was cut off when the sandbox stopped, and you don't remember it.";
 const ELSEWHERE = "it may already have acted elsewhere: comments, pull requests, messages.";
@@ -37,8 +40,9 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
 
   /** One finished turn, saved; then a turn that has begun when every process in the sandbox is gone at once. */
   async function crash(inTheSilence?: () => Promise<unknown>, cold = false, /** Answered after that turn, and in no save. */ unsaved: string[] = []) {
+    const had = (await t.runs()).length;
     await t.say("Check March.");
-    const [first] = await t.drain();
+    const first = (await t.drain()).at(-1);
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status),
       { timeout: 15_000 }).toContain("current");
@@ -55,11 +59,11 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     await t.endlessNextTurn();
     void t.say("Check April too.").catch(() => undefined);
     await expect.poll(async () => {
-      const run = (await t.runs())[1 + unsaved.length];
+      const run = (await t.runs())[had + 1 + unsaved.length];
       return run ? (await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
         .where(and(eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "turn.started")))).length : 0;
     }, { timeout: 60_000 }).toBeGreaterThan(0);
-    const [box] = [...t.boxes.values()], cut = async () => (await t.runs())[1 + unsaved.length]!;
+    const [box] = [...t.boxes.values()], cut = async () => (await t.runs())[had + 1 + unsaved.length]!;
     t.provider.outage = true;
     box!.halt();
     box!.cut();
@@ -99,7 +103,7 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
       payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
   };
-  const retry = async () => t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: (await t.runs())[1]!.id,
+  const retry = async (failedRunId?: string) => t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: failedRunId ?? (await t.runs())[1]!.id,
     requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } } as never);
 
   boxIt.each(["the person writes", "the person wrote in the silence", "the person presses Retry", "nobody writes", "the turn that was cut had begun after a pause", "nobody writes, and the turn that was cut had begun after a pause"])("goes on in the same conversation from the last saved turn when %s", async who => {
@@ -279,19 +283,103 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     }
   }, 480_000);
 
-  boxIt("answers the message in a new conversation when the save can't be opened", async () => {
-    await crash();
-    // Every copy of the save arrives damaged: in the store and on this server.
-    await t.db.update(nativeHarnessBackups).set({ manifestSha256: `sha256:${"0".repeat(64)}` }).where(eq(nativeHarnessBackups.issueId, t.issueId));
+  const looks = { ...LOST_SAVE }, DAMAGED = `sha256:${"0".repeat(64)}`;
+  afterEach(() => { Object.assign(LOST_SAVE, looks); });
+  const unread = async () => (await t.runs()).filter(run => run.errorCode === "storage_unavailable");
+  /** Another task has a save that opens, so the storage is sound. The second look comes when the server's clock is put forward to it. */
+  async function neighbour() {
+    // The cases share one database: what an earlier one damaged is no save that this server would open to compare.
+    await t.db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.manifestSha256, DAMAGED));
+    await answeredAndSaved("Check May.");
+    await t.close();
+    t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
+    resetBacklogContinuationPacingForTests(t.db);
+    Object.assign(LOST_SAVE, { secondLookMs: 0, atOnce: 100 });
+  }
+  async function answeredAndSaved(words: string) {
+    await t.say(words);
+    const run = (await t.drain()).at(-1)!;
+    expect(run.status, run.error ?? words).toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.runId, run.id), eq(nativeHarnessBackups.status, "current")))).length, { timeout: 15_000 }).toBe(1);
+  }
+  /** The last save arrives damaged, from the store and on this server. */
+  async function damage() {
+    const last = and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")), [save] = await t.db.select().from(nativeHarnessBackups).where(last);
+    await t.db.update(nativeHarnessBackups).set({ manifestSha256: DAMAGED }).where(last);
     for (const name of readdirSync(t.controller, { recursive: true }).map(String)) {
       if (name.includes("failover-backups") && name.endsWith("runner-state.json")) writeFileSync(join(t.controller, name), "{}");
     }
-    await t.say(WORDS);
+    return () => t.db.update(nativeHarnessBackups).set({ manifestSha256: save!.manifestSha256 }).where(eq(nativeHarnessBackups.id, save!.id));
+  }
+  const PEOPLE = ["the person writes", "the person presses Retry of the run", "the person presses Retry on the task", "nobody writes"] as const;
+  async function act(who: typeof PEOPLE[number]) {
+    if (who === "the person writes") await t.say(WORDS);
+    if (who === "the person presses Retry of the run") await retry((await t.runs()).at(-1)!.id);
+    if (who !== "the person presses Retry on the task") return;
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] }; next(); });
+    app.use("/api", issueRoutes(t.db, getStorageService(), { pluginWorkerManager: t.pluginWorkerManager }));
+    const answer = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
+    expect(answer.status, JSON.stringify(answer.body)).toBeLessThan(300);
+  }
+  /** No start that could not read the save was left without a next one, and the page names its hour. */
+  async function eachWaitIsPlanned(seen: string) {
+    const runs = await t.runs();
+    for (const run of await unread()) {
+      const after = runs.find(next => next.retryOfRunId === run.id);
+      expect(after?.scheduledRetryReason, seen).toBe("storage_unavailable_wait");
+      if (run.error!.includes("60 seconds later")) expect(after!.scheduledRetryAt!.getTime() - run.finishedAt!.getTime(), seen).toBeGreaterThan(55_000);
+    }
+  }
+
+  boxIt.each(PEOPLE)("answers in a new conversation at the second look when no copy of the save opens and %s", async who => {
+    await neighbour();
+    const { first } = await crash();
+    await damage();
+    await act(who);
     const { opens, last, seen } = await next(240_000);
     expect(last.status, seen).toBe("succeeded");
-    expect(await t.heard(WORDS), seen).toBe(1);
+    expect(last.nativeSessionId, seen).not.toBe(first.nativeSessionId);
+    if (who === "the person writes") expect(await t.heard(WORDS), seen).toBe(1);
     expect(opens.map(open => open.event), seen).toEqual(["start", "start"]);
-  }, 420_000);
+    expect((await unread()).length, seen).toBe(1);
+    await eachWaitIsPlanned(seen);
+  }, 480_000);
+
+  // The storage says "gone" about too many saves, so it has a fault itself. However long that lasts, the conversation isn't given up for it.
+  boxIt.each(PEOPLE)("waits for the storage as long as it has a fault, and goes on in the same conversation, when %s", async who => {
+    await neighbour();
+    LOST_SAVE.atOnce = 1;
+    const { first, box } = await crash(), mend = await damage();
+    await act(who);
+    await serverWorksUntil(t, async () => (await unread()).length >= 4, 240_000);
+    await mend();
+    const { opens, last, said, seen } = await next(240_000);
+    expect(last.status, seen).toBe("succeeded");
+    expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+    if (who === "the person writes") expect(await t.heard(WORDS), seen).toBe(1);
+    expect(opens.map(open => open.event), seen).toEqual(["start", "resume"]);
+    expect(said.before, "it knows the saved turn").toBe(1);
+    expect.soft(said.text).toContain(CUT);
+    expect([...t.boxes.values()], "in the same sandbox").toEqual([box]);
+    await eachWaitIsPlanned(seen);
+  }, 600_000);
+
+  boxIt.each(["the person writes", "the person presses Retry on the task"] as const)("goes on from the save before when the last one is lost and %s", async who => {
+    await neighbour();
+    await answeredAndSaved("Check February.");
+    const { first } = await crash();
+    await damage();
+    await act(who);
+    const { opens, last, said, seen } = await next(240_000);
+    expect(last.status, seen).toBe("succeeded");
+    expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+    if (who === "the person writes") expect(await t.heard(WORDS), seen).toBe(1);
+    expect(opens.map(open => open.event), seen).toEqual(["start", "resume"]);
+    expect(said.before, "the turn of the earlier save").toBe(1);
+  }, 480_000);
 
   boxIt.each(["this server still has its own copy", "no copy of a turn is left"])("%s, and the store has none", async copies => {
     const { first } = await crash(), own = copies === "this server still has its own copy";

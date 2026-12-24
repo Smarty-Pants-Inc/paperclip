@@ -112,6 +112,19 @@ function missingHours(turns: Runs): { missingFrom?: string; missingTo?: string }
 
 const storeWasAway = (detail: unknown) => ["away", "refused"].includes(String(record(detail).savedConversationUnread));
 
+/** What the starts since the newest answer decided, the last one first. */
+function decidedSave(runs: Runs): Partial<EarlierSave> {
+  // Only starts that failed before a turn stand between the decision and this one.
+  const newest = runs.findIndex(run => run.resultId), decision = (run: Runs[number] | undefined) => record(run?.detail).earlierSave ?? record(run?.detail).wayOn;
+  // Or the last try asked a person, and named this save on the card. This start is his answer.
+  return record(decision(runs.slice(0, Math.max(newest, 0)).find(decision))) as Partial<EarlierSave>;
+}
+
+/** Whether this start is to go on from an earlier save (goOnFromEarlierSave). */
+export async function earlierSaveIsDecided(db: Db, session: Session): Promise<boolean> {
+  return typeof decidedSave(await runsBefore(db, session)).backupId === "string";
+}
+
 /** Called by a start before it chooses the run it follows. It takes up what the starts right before it decided, if that is still so. */
 export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentRunId"> & { runId: string }): Promise<boolean> {
   const { companyId, agentId, issueId, sessionId, runId } = input;
@@ -121,10 +134,7 @@ export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentR
     return pin.sandbox === "save_lost";
   }
   const runs = await runsBefore(db, { companyId, agentId, issueId, sessionId, currentRunId: runId });
-  // Only starts that failed before a turn stand between the decision and this one.
-  const newest = runs.findIndex(run => run.resultId), decision = (run: Runs[number] | undefined) => record(run?.detail).earlierSave ?? record(run?.detail).wayOn;
-  // Or the last try asked a person, and named this save on the card. This start is his answer.
-  const save = record(decision(runs.slice(0, Math.max(newest, 0)).find(decision))) as Partial<EarlierSave>;
+  const newest = runs.findIndex(run => run.resultId), save = decidedSave(runs);
   if (typeof save.backupId !== "string" || typeof save.savedRunId !== "string" || typeof save.savedAt !== "string" || save.lostRunId !== runs[newest]?.id) return false;
   if (!goesOnFrom(runs, save.savedRunId) || runs.filter(run => run.wentBackTo === save.backupId && !storeWasAway(run.detail)).length >= MOST_TRIES) return false;
   // A save that came in meanwhile, late, from the server of the lost turn, is newer than both.
