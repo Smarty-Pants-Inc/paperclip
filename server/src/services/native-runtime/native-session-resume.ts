@@ -23,6 +23,7 @@ import {
 import { nativeSha256 } from "./canonical.js";
 import { sameModelRoute } from "../heartbeat/model-route.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -463,6 +464,12 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
       warnNativeCheckpointNotAccepted("resume_session_id_valid", input.currentRunId, input.normalizedSessionId, true, false);
     } catch { /* measuring only */ }
     return null;
+  }
+  // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
+  const back = input.currentRunId ? await readLastSavedTurnPin(db, input.currentRunId) : null;
+  if (back) {
+    const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
+    return saved?.id === back.savedRunId ? saved : null;
   }
   const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
   // Fork: only this decision's successor may use the pin. An upload
