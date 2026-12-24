@@ -9,11 +9,13 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { authUsers, companyMemberships, environmentLeases, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { authUsers, companyMemberships, createDb, environmentLeases, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { fasterSandboxClock } from "../../__tests__/helpers/faster-sandbox-clock.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
+import { logger } from "../../middleware/logger.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -35,6 +37,15 @@ vi.mock("../../modules/wake-queue/index.js", async importOriginal => {
   } };
 });
 
+/** While true, this server hasn't got round to taking the process number off an ended run. */
+const processNumbers = vi.hoisted(() => ({ stay: false }));
+vi.mock("../native-local-process-stop.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../native-local-process-stop.js")>();
+  return { ...real, settleNativeRunProcess: async (...args: Parameters<typeof real.settleNativeRunProcess>) => processNumbers.stay ? "pending" as const : real.settleNativeRunProcess(...args),
+    inspectSettledNativeRunProcess: async (...args: Parameters<typeof real.inspectSettledNativeRunProcess>) => processNumbers.stay ? { outcome: "pending" as const, remoteStop: false } : real.inspectSettledNativeRunProcess(...args),
+    discoverSettledNativeRunProcesses: async (...args: Parameters<typeof real.discoverSettledNativeRunProcesses>) => processNumbers.stay ? { released: 0 } : real.discoverSettledNativeRunProcesses(...args) };
+});
+
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a message after a person's Stop during a slow start", () => {
@@ -42,10 +53,16 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task, endWork = async () => {}, working: Promise<unknown> = Promise.resolve();
+  let clockBack = () => {};
   afterEach(async () => {
+    clockBack();
+    clockBack = () => {};
+    vi.restoreAllMocks();
+    vi.stubEnv("SERVER_PROCESS_SANDBOX_CLOCK", undefined);
     for (const box of t?.boxes.values() ?? []) box.signalRunners("SIGCONT");
     t.provider.refuseStop = false;
     beforeRelease.wait = null;
+    processNumbers.stay = false;
     await endWork();
     await t?.close();
     await working;
@@ -72,8 +89,9 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     holds: (await t.holds()).map(hold => [hold.cause, hold.status, hold.outcome]) });
 
   /** One turn is done and its session has ended. The next message starts Pi again, and Pi doesn't answer the opening of the conversation. With `held`
-   * the start stands still where that says, earlier. */
-  async function slowStart(where: "another" | "the same", disk: "is whole" | "is still coming back", held?: () => () => boolean) {
+   * the start stands still where that says, earlier. `beside`: a second server shares the work as soon as Pi is asked. It is up before that: the
+   * Runner gives Pi 25 seconds, and on a busy machine a server takes as long to come up. */
+  async function slowStart(where: "another" | "the same", disk: "is whole" | "is still coming back", held?: () => () => boolean, beside = false) {
     t = await refusingSandboxTask(fixture);
     // Only now: a queue that is made in this mode first waits for the table of plug-ins that index.ts keeps.
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
@@ -94,7 +112,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       return async () => { await end(); await signals.stop(); };
     };
     const other = where === "another" ? await t.otherServer({ sharesWork: true }) : null;
-    second = other;
+    second = other ?? (beside ? await t.otherServer({ sharesWork: "later" }) : null);
     if (!other) endWork = await work();
     const reached = held?.();
     if (!reached) await t.holdNextResume();
@@ -103,6 +121,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     if (reached) await expect.poll(reached, { timeout: 90_000, interval: 100 }).toBe(true);
     else await expect.poll(async () => (await t.opens()).map(open => open.event), { timeout: 90_000, interval: 100 }).toContain("resume");
     if (other) endWork = await work();
+    if (beside) await second!.beginSharing();
     slow = (await t.runs()).at(-1)!.id;
   }
 
@@ -135,10 +154,17 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   // Which of them takes the message is chance otherwise. Each knows something else of the conversation: one ran its last turn, the other the stopped start.
   boxIt.each(["the server of the first turn", "the other server"] as const)("goes on in the same conversation when %s takes the message", async who => {
     await slowStart("another", "is whole");
-    await as(t.owner).stop();
-    await as(t.owner).write("Only April, please.");
-    expect(await t.heard("Only April, please.")).toBe(0);
-    if (who === "the other server") { const end = endWork; endWork = async () => {}; await end(); } else await second!.endSharing();
+    expect((await as(t.owner).stop()).status).toBe(200);
+    // The other server takes no more of the shared work, and is through with the start that it ran: at the end of a run a server starts the next one
+    // itself. Both before the message is written, or on a busy machine it can still take it.
+    if (who === "the server of the first turn") { await second!.endSharing(); await working; }
+    if (who === "the other server") {
+      const end = endWork;
+      endWork = async () => {};
+      await end();
+      await t.heartbeat.drainActiveRunExecutions();
+      void t.say("Only April, please.", {}, second!.wakeup).catch(() => undefined);
+    } else await as(t.owner).write("Only April, please.");
     expect(await heardOnce("Only April, please.", "the same")).toBe(who);
   }, 400_000);
 
@@ -146,8 +172,8 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   // database and in the sandbox. The first run answers: none fails on the way.
   const outcome = async () => (await t.runs()).map(run => run.status);
   boxIt.each([["was started after the Stop", "at once"], ["was started after the Stop", "when all has ended"], ["ran already when it was pressed", "when all has ended"]] as const)("goes on in the same conversation when a server without files takes the message: it %s, the message comes %s", async (since, when) => {
-    await slowStart("the same", "is whole");
-    const early = since.startsWith("ran") ? await t.otherServer({ sharesWork: true }) : null;
+    await slowStart("the same", "is whole", undefined, since.startsWith("ran"));
+    const early = second;
     await as(t.owner).stop();
     // The first server is through with the stopped run and takes no more work. The message is written on the other one.
     const end = endWork;
@@ -163,9 +189,8 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
 
   // As usual with two servers: both work on when the Stop is pressed and the message comes. Which of them takes it is chance.
   boxIt("goes on in the same conversation when two servers work and the message comes at once", async () => {
-    await slowStart("the same", "is whole");
-    await t.otherServer({ sharesWork: true });
-    await as(t.owner).stop();
+    await slowStart("the same", "is whole", undefined, true);
+    expect((await as(t.owner).stop()).status).toBe(200);
     await as(t.owner).write("Only April, please.");
     await heardOnce("Only April, please.", "the same");
     expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
@@ -179,18 +204,22 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       && holds.some(hold => hold.fingerprint === `native-workspace:${slow}` && (hold.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete");
   }, { timeout: 120_000, interval: 250 }).toBe(true).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
 
-  // Two servers see the stopped run at the same moment. One has begun to take in its files before the other gives the task back: then the task keeps
-  // a second hold, which nothing but a message ends. The page asks for one.
-  // On a busy machine the second server can take longer to start than the 45 seconds that Pi's opening may last. The start then fails before the Stop.
-  boxIt("goes on in the same conversation when the other server begins to take in the files before the task is given back", async () => {
-    await slowStart("the same", "is whole");
-    await t.otherServer({ sharesWork: true });
+  /** The other server begins to take in the files of the stopped start before the first one gives the task back. */
+  function otherTakesFilesInFirst() {
     const begun = async () => (await t.holds()).some(hold => hold.fingerprint === `native-workspace:${slow}` && hold.evidence.systemRecovery !== undefined);
     beforeRelease.wait = async () => { await expect.poll(begun, { timeout: 30_000, interval: 20 }).toBe(true); };
+  }
+  const holdsOfItsOwn = async () => (await t.holds()).map(hold => [hold.fingerprint, hold.status]).sort();
+
+  // Two servers see the stopped run at the same moment. One has begun to take in its files before the other gives the task back: then the task keeps
+  // a second hold, which nothing but a message ends. The page asks for one.
+  boxIt("goes on in the same conversation when the other server begins to take in the files before the task is given back", async () => {
+    await slowStart("the same", "is whole", undefined, true);
+    otherTakesFilesInFirst();
     expect((await as(t.owner).stop()).status).toBe(200);
     beforeRelease.wait = null;
     await allEnded();
-    expect((await t.holds()).map(hold => [hold.fingerprint, hold.status]).sort(), await report()).toEqual([[`native-continuation:${slow}`, "active"], [`native-workspace:${slow}`, "resolved"]]);
+    expect(await holdsOfItsOwn(), await report()).toEqual([[`native-continuation:${slow}`, "active"], [`native-workspace:${slow}`, "resolved"]]);
     await as(t.owner).write("Only April, please.");
     await heardOnce("Only April, please.", "the same");
     expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
@@ -340,11 +369,153 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
     }, 500_000);
 
-  // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes
-  // in between waits for that. A server that never lets go, because it died, keeps nobody waiting for long.
-  boxIt.each([["after three seconds", "the same"], ["never", "a new"]] as const)("is heard when the message comes before the stopped start's server lets go of it, which it does %s", async (letsGo, conversation) => {
-    await stopAtTheMove(held => slowStart("the same", "is whole", held));
+  /** Why a new conversation began, as the person reads it. */
+  const toldWhy = async () => (await t.db.select({ metadata: issueComments.metadata }).from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+    .flatMap(({ metadata }) => metadata?.sections ?? []).filter(section => section.title === "Conversation").flatMap(section => section.rows).flatMap(row => row.type === "key_value" && row.label === "Reason" ? [row.value] : []);
+
+  /** The time in which the server asks a silent sandbox again runs this much faster in these cases, in both servers. */
+  const FASTER = 20;
+  function askFaster() {
+    clockBack = fasterSandboxClock(FASTER);
+    vi.stubEnv("SERVER_PROCESS_SANDBOX_CLOCK", String(FASTER));
+    const warned = vi.spyOn(logger, "warn");
+    return { /** What the log of this server says about such waits. */
+      waits: () => warned.mock.calls.map(([about]) => about as unknown as { waitedMs?: number; questions: string[] }).filter(about => about?.waitedMs !== undefined) };
+  }
+  /** No answer: the command runs into its limit of ten seconds. */
+  const noAnswer = async () => { await new Promise(done => setTimeout(done, 10_000 / FASTER)); return { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: true }; };
+
+  // A sandbox can leave the server without an answer: its disk is still coming back, or it is busy. It is asked for two minutes. When it stays silent
+  // nobody knows what lies there, and a start that went on with the conversation would fail and leave the message unheard. So a new one answers it.
+  // With a note it is on record that the Runner stopped in order. Without one, nothing but the state put aside is left of the conversation there.
+  const looksAt = { "the Runner's state": (args: string[]) => args.length === 3 && args[2]!.endsWith("/runner/runner-state.json"),
+    "the state put aside": (args: string[]) => args.length === 3 && args[2]!.includes("/authority-epochs/"),
+    "the place where it puts that state back": (args: string[]) => args.some(arg => arg.startsWith("runner-state.put-back-")) };
+  boxIt.each([
+    ["a note", "the Runner's state", "is silent once", "the server that has the files", "the same"],
+    ["a note", "the Runner's state", "is silent for a minute", "the server that has the files", "the same"],
+    ["a note", "the state put aside", "is silent for a minute", "a server without files", "the same"],
+    ["no note", "the Runner's state", "is silent for a minute", "a server without files", "the same"],
+    ["no note", "the Runner's state", "leaves each question open for fifty seconds", "the server that has the files", "a new"],
+    ["a note", "the Runner's state", "stays silent", "the server that has the files", "a new"],
+    ["a note", "the Runner's state", "stays silent", "a server without files", "a new"],
+    ["a note", "the Runner's state", "fails each time", "a server without files", "a new"],
+    ["a note", "the state put aside", "stays silent", "a server without files", "a new"],
+    ["no note", "the Runner's state", "is silent once", "a server without files", "the same"],
+    ["no note", "the Runner's state", "stays silent", "the server that has the files", "a new"],
+    ["no note", "the Runner's state", "stays silent", "a server without files", "a new"],
+    ["no note", "the Runner's state", "fails each time", "the server that has the files", "a new"],
+    ["no note", "the state put aside", "is silent once", "the server that has the files", "the same"],
+    ["no note", "the state put aside", "stays silent", "a server without files", "a new"],
+    ["no note", "the place where it puts that state back", "is silent once", "a server without files", "the same"],
+    ["no note", "the place where it puts that state back", "does it, and only the answer is lost", "the server that has the files", "the same"],
+  ] as const)("is heard behind a stopped start with %s when the server asks for %s and the sandbox %s: %s takes the message", async (note, what, how, who, conversation) => {
+    const { waits } = askFaster();
+    if (note === "a note") { await slowStart("the same", "is whole"); await as(t.owner).stop(); }
+    else await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    let other: Awaited<ReturnType<Task["otherServer"]>> | null = null;
+    if (who === "a server without files") {
+      const end = endWork;
+      endWork = async () => {};
+      await end();
+      other = await t.otherServer({ sharesWork: true });
+    }
     await allEnded();
+    expect((await t.runs()).find(run => run.id === slow)!.resultJson?.providerStartEndedByStop === true).toBe(note === "a note");
+    let asked = 0, folder: string | undefined, last = 0;
+    /** When each question was first asked. */
+    const first: Partial<Record<keyof typeof looksAt, number>> = {}, since = (at: number) => (Date.now() - at) * FASTER / 1000;
+    t.provider.around = async (args, run) => {
+      // From that question on, whatever is asked about the states of the old conversation's Runner, also by the start itself. A new conversation has
+      // a folder of its own in the same sandbox.
+      if (folder === undefined && args[0] === "-e" && looksAt[what](args)) folder = args.join(" ").match(/\S*\/sessions\/[0-9a-f]{64}\//)![0];
+      if (folder === undefined || !args.some(arg => arg.startsWith(folder!) && /\/runner-state\.json$|\/authority-epochs\//.test(arg))) return run();
+      const question = (Object.keys(looksAt) as (keyof typeof looksAt)[]).find(name => looksAt[name](args));
+      if (question) { first[question] ??= Date.now(); if (question === what) last = Date.now(); }
+      if (how === "is silent for a minute" ? asked++ > 0 && since(first[what]!) > 60
+        : how.startsWith("leaves") ? asked++ > 0 && question && since(first[question]!) > 50 : asked++ > 0 && conversation === "the same") return run();
+      if (how.startsWith("does it")) await run();
+      if (how === "fails each time") throw new Error("the sandbox can't be reached");
+      return noAnswer();
+    };
+    if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", conversation);
+    expect(asked, "the server asked again").toBeGreaterThan(1);
+    if (how === "stays silent" || how === "fails each time") {
+      const seconds = (last - first[what]!) * FASTER / 1000;
+      expect(seconds, "it asked for two minutes").toBeGreaterThan(60);
+      expect(seconds, "and no longer").toBeLessThan(130);
+    }
+    if (how.startsWith("leaves")) expect(Object.keys(first).sort(), "all questions share the two minutes").toEqual(Object.keys(looksAt).sort());
+    if (!other) expect(waits(), "one line in the log says how long, and for what").toEqual([expect.objectContaining({ questions: how.startsWith("leaves") ? expect.arrayContaining(["the Runner's state", "the state put aside"])
+      : [what === "the Runner's state" ? what : "the state put aside"] })]);
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+    await expect.poll(toldWhy, { timeout: 30_000 }).toEqual(conversation === "the same" ? [] : ["the saved conversation could not be continued"]);
+  }, 500_000);
+
+  /** The next start waits for a sandbox that gives no answer. After thirty seconds a question doesn't even come back until `lets.go` is called. */
+  async function waitForSilentSandbox() {
+    const { waits } = askFaster();
+    await slowStart("the same", "is whole");
+    await as(t.owner).stop();
+    await allEnded();
+    let folder: string | undefined, began = 0;
+    const lets = { answer: false, go: () => {}, open: 0 }, gone = new Promise<void>(done => { lets.go = done; });
+    t.provider.around = async (args, run) => {
+      if (folder === undefined && args[0] === "-e" && looksAt["the Runner's state"](args)) { folder = args[2]!.match(/\S*\/sessions\/[0-9a-f]{64}\//)![0]; began = Date.now(); }
+      if (lets.answer || folder === undefined || !args.some(arg => arg.startsWith(folder!) && /\/runner-state\.json$|\/authority-epochs\//.test(arg))) return run();
+      if ((Date.now() - began) * FASTER > 30_000 && !lets.open++) await gone;
+      return noAnswer();
+    };
+    await as(t.owner).write("Only April, please.");
+    await expect.poll(() => lets.open, { timeout: 90_000, interval: 20 }).toBeGreaterThan(0);
+    slow = (await t.runs()).at(-1)!.id;
+    expect(await statusOf(slow)).toBe("running");
+    return { lets, waits };
+  }
+
+  // A person can press Stop while the start waits. That is no answer of the sandbox: the start ends, and nothing begins anew for it.
+  boxIt.each([["answers again", "the same"], ["is still silent", "a new"]] as const)("a Stop ends the wait for a silent sandbox at once, and the next message is heard when the sandbox %s", async (then, conversation) => {
+    const { lets, waits } = await waitForSilentSandbox();
+    try {
+      const pressed = Date.now();
+      expect((await as(t.owner).stop()).status).toBe(200);
+      await expect.poll(() => statusOf(slow), { timeout: 60_000, interval: 50 }).not.toBe("running");
+      const seconds = (Date.now() - pressed) / 1000;
+      expect(await statusOf(slow)).toBe("cancelled");
+      expect(seconds, "stopped at once").toBeLessThan(8);
+      expect(waits(), "the log names the Stop, not a silent sandbox").toEqual([expect.objectContaining({ stopped: true })]);
+      if (then === "answers again") lets.answer = true;
+      await as(t.owner).write("And June, please.");
+      await heardOnce("And June, please.", conversation);
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "cancelled", "succeeded"]);
+    } finally { lets.go(); }
+  }, 500_000);
+
+  boxIt("a second message that comes while the start waits for a silent sandbox is heard too, both once and in the same conversation", async () => {
+    const { lets } = await waitForSilentSandbox();
+    await as(t.owner).write("And June, please.");
+    lets.answer = true;
+    lets.go();
+    for (const words of ["Only April, please.", "And June, please."])
+      await expect.poll(() => t.heard(words), { timeout: 120_000, interval: 250 }).toBe(1).catch(async error => { throw new Error(`${words}: ${error.message}\n${await report()}`); });
+    await expect.poll(async () => (await t.runs()).map(run => run.status).filter(status => ["queued", "running"].includes(status)), { timeout: 60_000 }).toEqual([]);
+    expect(new Set((await t.turns()).map(turn => turn.thread)).size, await report()).toBe(1);
+    expect(await t.heard("Only April, please.")).toBe(1);
+    expect(await t.heard("And June, please.")).toBe(1);
+  }, 500_000);
+
+  // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes
+  // in between waits for that. A server that never lets go, because it died, keeps nobody waiting for long. When the task has kept a hold of its own,
+  // the message goes on from the stopped start by name, and what that start did is asked once more, before anybody waits.
+  boxIt.each([["after three seconds", "no hold of its own", "the same"], ["after three seconds", "a hold of its own", "the same"], ["never", "no hold of its own", "a new"]] as const)("is heard when the message comes before the stopped start's server lets go of it, which it does %s, and the task has kept %s", async (letsGo, own, conversation) => {
+    await stopAtTheMove(async held => {
+      await slowStart("the same", "is whole", held, own === "a hold of its own");
+      if (own === "a hold of its own") otherTakesFilesInFirst();
+    });
+    beforeRelease.wait = null;
+    await allEnded();
+    if (own === "a hold of its own") expect(await holdsOfItsOwn(), await report()).toContainEqual([`native-continuation:${slow}`, "active"]);
     const held = (leaseOwner: string | null) => t.db.update(nativeRunFinalizations).set({ leaseOwner, leaseExpiresAt: leaseOwner ? new Date(Date.now() + 300_000) : null })
       .where(eq(nativeRunFinalizations.runId, slow)).then(() => undefined);
     await held("the server that ran it");
@@ -352,6 +523,49 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     await as(t.owner).write("Only April, please.");
     await heardOnce("Only April, please.", conversation);
     await released;
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
+
+  // The same without a hand in the hold: the server that ran the start is slow to write that it lets go of it. For the task the run can be over by then.
+  boxIt("goes on in the same conversation when the message comes while the stopped start's own server is still about to let go of it", async () => {
+    let letGo = () => {}, holds = () => {};
+    const told = new Promise<void>(done => { letGo = done; }), holding = new Promise<void>(done => { holds = done; });
+    const barrier = createDb(fixture.current.temporary.connectionString);
+    await barrier.execute(sql`create function lets_go_late() returns trigger language plpgsql as $$ begin
+      if old.lease_owner is not null and new.lease_owner is null and new.failure_code = 'native_retry_cancelled' then perform pg_advisory_xact_lock(4711); end if; return new; end $$`);
+    await barrier.execute(sql`create trigger lets_go_late before update on native_run_finalizations for each row execute function lets_go_late()`);
+    const held = barrier.transaction(async tx => { await tx.execute(sql`select pg_advisory_xact_lock(4711)`); holds(); await told; });
+    await holding;
+    let stopped: Promise<unknown> = Promise.resolve();
+    try {
+      stopped = stopAtTheMove(start => slowStart("the same", "is whole", start));
+      const lettingGo = async () => (await barrier.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = 4711 and not granted`)).length > 0;
+      await expect.poll(lettingGo, { timeout: 120_000, interval: 20 }).toBe(true);
+      await as(t.owner).write("Only April, please.");
+      const later = new Promise(done => setTimeout(done, 3_000)).then(letGo);
+      await heardOnce("Only April, please.", "the same");
+      await later;
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+    } finally {
+      letGo();
+      await stopped;
+      await held;
+      await barrier.execute(sql`drop trigger lets_go_late on native_run_finalizations`);
+      await barrier.execute(sql`drop function lets_go_late()`);
+      await barrier.$client.end();
+    }
+  }, 500_000);
+
+  // A start in the same session is given the process number of the turn before it. The server takes that number off some time after the start has ended:
+  // at once, or only at a later sweep. A message that comes before finds it there, and no process of the stopped start ever had it.
+  boxIt("goes on in the same conversation when the message comes while the stopped start still has the process number of the turn before it", async () => {
+    processNumbers.stay = true;
+    await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    await allEnded();
+    const [first, stopped] = await t.runs();
+    expect({ number: typeof stopped!.processPid, from: stopped!.runnerProfileJson?.inheritedProcessIdentityRunId }).toEqual({ number: "number", from: first!.id });
+    await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", "the same");
     expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
   }, 500_000);
 
