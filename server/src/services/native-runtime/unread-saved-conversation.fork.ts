@@ -1,0 +1,169 @@
+// Fork: a start that can't READ the saved conversation says nothing against that conversation. It waits for the file storage and tries
+// again (the storage wait), and the next start opens the same conversation. Only a save that is gone or damaged at a second look, while
+// the storage is shown to be sound, lets the task go on in a new conversation, which says so.
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import { join } from "node:path";
+import { and, desc, DrizzleQueryError, eq, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { HttpError } from "../../errors.js";
+import { logger } from "../../middleware/logger.js";
+import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
+import type { StorageService } from "../../storage/types.js";
+
+const WORDS = {
+  away: "The agent's saved conversation can't be reached at the moment. Paperclip tries again by itself.",
+  refused: "The file storage refuses to give out the agent's saved conversation at the moment. Paperclip tries again by itself.",
+  gone: "The agent's saved conversation is missing or damaged in the file storage. Paperclip looks again by itself, 60 seconds later.",
+  doubted: "The file storage says that the agent's saved conversation is missing or damaged. Other conversations are affected too, or none could be "
+    + "opened to compare, so the storage itself probably has a fault. No new conversation was started. Paperclip tries again by itself.",
+};
+export const MOST_TRIES = 36;
+/** What the task says once the last try has failed. A Retry or a message is one of these tries, so it needn't have taken the whole day. */
+export const SAVED_CONVERSATION_UNREAD_ACTION = "The agent's saved conversation could not be read in " + MOST_TRIES + " tries, so Paperclip stopped trying "
+  + "instead of starting a new one. Check the file storage, then press Retry or send a message: the agent goes on in the same conversation.";
+/** Beside the "New session" line of the page, inside a sentence, and for the agent. */
+export const SAVED_CONVERSATION_LOST_REASON = "the saved copy of the earlier conversation is missing or damaged in the file storage";
+export const SAVED_CONVERSATION_LOST_HANDOFF = "Why this conversation is new: the saved copy of the one before is missing or damaged. The person has been told so. "
+  + "The task and its files are the same; the history below is what is left of that conversation.";
+
+/** When a save that is gone is believed: at a look this long after the first, with fewer than `atOnce` conversations gone in `within`. */
+export const LOST_SAVE = { secondLookMs: 60_000, atOnce: 3, withinMs: 10 * 60_000 };
+
+/** The failed read of a saved conversation, in the words the task shows. */
+export class SavedConversationUnreadError extends Error { override name = "SavedConversationUnreadError"; }
+/** Behind the sentence when a restart had cut the start: the code by which this failure was known before. The page leaves it out. */
+export const UNREAD_AFTER_RESTART = " (runner_harness_state_mismatch: resumed_unavailable)";
+export const isUnreadSave = (error: unknown): error is SavedConversationUnreadError => error instanceof SavedConversationUnreadError;
+
+const LOCAL_FILE_FAILED = /^(?:ENOSPC|EDQUOT|EROFS|EACCES|EPERM|EIO|EMFILE|ENFILE|ENOMEM)$/, DATABASE_FAILED = /^CONNECT(?:ION)?_/;
+/** This server's own disk is full or fails, or it has no memory or no file handles left. Or its database failed. */
+function ownTrouble(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause instanceof Error && depth < 6; cause = cause.cause, depth++) {
+    const code = String((cause as { code?: unknown }).code);
+    if (cause instanceof DrizzleQueryError || cause.name === "PostgresError" || LOCAL_FILE_FAILED.test(code) || DATABASE_FAILED.test(code)) return true;
+  }
+  return false;
+}
+
+/** `away`: the storage gave no answer, or too slowly, or this server couldn't take it in. `refused`: it answered, and refuses for now. Neither says anything against the save.
+ * `gone`: everything else. There is no such file, or not the one that was saved, or nobody can open it, whatever the reason: every start
+ * after this one would end the same way. So a reason that nobody has thought of yet ends in a new conversation, and not in a task that never answers. */
+export function unreadSave(error: unknown): "away" | "refused" | "gone" {
+  if (isStorageUnavailableError(error) || ownTrouble(error) || error instanceof Error && /^native_harness_storage_(?:download_stalled|restore_deadline_exceeded)$/.test(error.message)) return "away";
+  return !(error instanceof HttpError) && recordedStorageFailureDiagnostics(error) ? "refused" : "gone";
+}
+
+/** Somebody else looked at the save, and couldn't read it. That says nothing yet: the start that needs it reads it itself, waits, and judges (unreadSaveError). */
+export const saveIsReadByStart = (error: unknown): boolean => !(error instanceof DrizzleQueryError);
+
+/** For a look back over the runs of a conversation: leaves such starts out. None of them used it (unreadSaveError), and a day of them is longer than
+ * such a look. `run` is the table or alias that the look reads. */
+export const notUnreadStart = (run: SQL = sql`${heartbeatRuns}`) => sql`not exists (select 1 from ${nativeRunFinalizations} unread_start
+  where unread_start.company_id = ${run}.company_id and unread_start.run_id = ${run}.id and unread_start.phase = 'terminal_failure'
+    and unread_start.failure_detail->>'savedConversationUnread' in ('away', 'refused', 'gone'))`;
+
+const mark = sql<string | null>`${nativeRunFinalizations.failureDetail}->>'savedConversationUnread'`;
+const runOf = and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id));
+
+/** Whether an earlier start of this conversation, with nothing but such starts since, already found its save gone long enough ago. */
+async function secondLook(db: Db, run: { companyId: string; runId: string }): Promise<boolean> {
+  const [own] = await db.select({ session: heartbeatRuns.nativeSessionId, at: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+  if (!own?.session) return false;
+  // By the end of the run: a person's message or Retry writes into the row of the start before it, and must not begin the minute anew.
+  const before = await db.select({ mark, at: nativeRunFinalizations.updatedAt, ended: heartbeatRuns.finishedAt }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, runOf)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, own.session), lt(heartbeatRuns.createdAt, own.at)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(20);
+  // A start after one that was given up for good has nothing to wait for.
+  if (before[0]?.mark === "lost") return true;
+  const since = before.findIndex(row => row.mark !== "gone"), first = before[(since < 0 ? before.length : since) - 1];
+  return !!first?.at && Date.now() - (first.ended ?? first.at).getTime() >= LOST_SAVE.secondLookMs;
+}
+
+/** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone. */
+async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
+  const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
+      gte(nativeRunFinalizations.updatedAt, new Date(Date.now() - LOST_SAVE.withinMs))));
+  if (gone!.others + 1 >= LOST_SAVE.atOnce) return false;
+  const others = await db.select({ companyId: nativeHarnessBackups.companyId, scopeDigest: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups)
+    .where(and(eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId)))
+    .orderBy(sql`(${nativeHarnessBackups.companyId} = ${run.companyId}) desc`, sql`(${nativeHarnessBackups.reference}->>'byteSize')::bigint`).limit(3);
+  const { restoreDurableNativeHarnessBackup } = await import("./native-harness-backup-storage.js");
+  for (const other of others) {
+    const root = await mkdtemp(join(os.tmpdir(), "pc-other-save-"));
+    try {
+      if (await restoreDurableNativeHarnessBackup({ db, storage, ...other, backupRoot: root, downloadIdleTimeoutMs: 10_000, restoreMaxMs: 60_000 })) return true;
+    } catch { /* It doesn't open either. */ } finally { await rm(root, { recursive: true, force: true }); }
+  }
+  return false;
+}
+
+const lostSaves = new WeakSet<object>();
+/** Whether this very error is the one that ended its conversation. */
+export const isLostSave = (error: unknown): boolean => typeof error === "object" && error !== null && lostSaves.has(error);
+
+/** Who holds the start: its own lease, or the claim of a server that took it over from one that died. */
+export type UnreadStart = { leaseOwner?: string | null; restartRecovery?: { kind: string; leaseOwner: string } };
+
+/** The error to throw when the saved conversation of a start can't be read. Its coordinator ends here with the proof that this start never used
+ * the conversation (preTurnFailure), so the next one opens that same one. A run that already had a turn is left to its own recovery. */
+export async function unreadSaveError(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }, start: UnreadStart,
+  error: unknown): Promise<unknown> {
+  const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.leaseOwner;
+  const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
+    isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : eq(nativeRunFinalizations.attempt, 0),
+    or(isNull(nativeRunFinalizations.leaseOwner), owner ? eq(nativeRunFinalizations.leaseOwner, owner) : undefined));
+  let words = WORDS[kind];
+  if (kind === "gone" && await secondLook(db, run)) {
+    if (await storageIsSound(db, storage, run)) {
+      // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.
+      const [lost] = await db.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
+        .returning({ runId: nativeRunFinalizations.runId });
+      if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
+      if (lost && typeof error === "object" && error !== null) lostSaves.add(error);
+      return error;
+    }
+    words = WORDS.doubted;
+    logger.error({ err: error, ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
+  }
+  const [ended] = await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", recoveryState: "blocked", failureCode: STORAGE_UNAVAILABLE_CODE,
+    failureDetail: { originalFailureCode: STORAGE_UNAVAILABLE_CODE, savedConversationUnread: kind, beforeFirstTurn: true, providerEventsExist: false },
+    leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, updatedAt: new Date() }).where(own)
+    .returning({ runId: nativeRunFinalizations.runId });
+  return ended ? new SavedConversationUnreadError(words, { cause: error }) : error;
+}
+
+const PAUSES_AFTER_TEN = [5, 15, 30];
+/** The storage wait of such a start: ten tries a minute apart, then after 5, 15, 30 and each 60 minutes, about a day in all. A person's Retry or message is one of them. */
+export async function savedConversationRetry(run: typeof heartbeatRuns.$inferSelect) {
+  const { executionRetryAttemptCount } = await import("../execution-recovery-attempt.js"); // It takes part in the server's import order.
+  const tried = executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON);
+  return { ...STORAGE_UNAVAILABLE_RETRY, maxAttempts: MOST_TRIES, delayMs: 60_000 * (tried < 10 ? 1 : PAUSES_AFTER_TEN[tried - 10] ?? 60) };
+}
+
+/** For a failed run that is such a start: `waits` while its next try is scheduled, else `stopped`. */
+export async function unreadSaveOf(db: Pick<Db, "select">, run: { id: string; companyId: string; errorCode?: string | null }): Promise<"waits" | "stopped" | null> {
+  if (run.errorCode !== STORAGE_UNAVAILABLE_CODE) return null;
+  const [start] = await db.select({ wait: heartbeatRuns.id }).from(nativeRunFinalizations).leftJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.status, "scheduled_retry"),
+    eq(heartbeatRuns.scheduledRetryReason, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON))).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), inArray(mark, ["away", "refused", "gone"]))).limit(1);
+  return start ? start.wait ? "waits" : "stopped" : null;
+}
+
+/** Whether the task's run before `before` found the saved conversation lost, so that this one begins anew. */
+export async function savedConversationWasLost(db: Db, input: { companyId: string; agentId: string; issueId: string; before: Date }): Promise<boolean> {
+  const [run] = await db.select({ mark }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, runOf).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId)),
+    lt(heartbeatRuns.createdAt, input.before))).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return run?.mark === "lost";
+}
+
+/** Whether this run's start couldn't read the saved conversation. Then all it did in the folder was to restore and to compare. */
+export async function startCouldNotReadSave(db: Pick<Db, "select">, run: { id: string; companyId: string }): Promise<boolean> {
+  const [start] = await db.select({ mark }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  return !!start?.mark;
+}
