@@ -406,6 +406,7 @@ import {
   assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
+  assertInstanceAdmin,
   getAccessibleResource,
   getActorInfo,
   hasCompanyAccess,
@@ -20054,6 +20055,19 @@ export function issueRoutes(
     });
 
     res.json(stripIssueClaimTokenHash(released));
+  });
+
+  // Fork: an operator orders a task back into the conversation of an earlier run (ordered-way-back.fork.ts). It starts nothing.
+  router.post("/issues/:id/conversation/go-back", async (req, res) => {
+    assertInstanceAdmin(req);
+    if (!req.actor.userId) throw forbidden("User context required");
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    const { runId } = (req.body ?? {}) as { runId?: unknown };
+    if (typeof runId !== "string" || !isUuidLike(runId)) throw badRequest("Name the run whose conversation the task goes back to: { \"runId\": \"<id>\" }.");
+    const { orderWayBack, WAY_BACK_REFUSALS } = await import("../services/native-runtime/ordered-way-back.fork.js");
+    const order = await orderWayBack(db, { companyId: issue.companyId, issueId: issue.id, goodRunId: runId, orderedBy: req.actor.userId });
+    res.status(order.ready ? 200 : 409).json(order.ready ? order : { ...order, error: `Not ready. ${WAY_BACK_REFUSALS[order.reason]}` });
   });
 
   router.post("/issues/:id/admin/force-release", async (req, res) => {

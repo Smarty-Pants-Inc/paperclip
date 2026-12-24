@@ -6,6 +6,7 @@ import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
+import { ORDERED_NOT_ACCEPTED, readLastSavedTurnPin } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -1487,6 +1488,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         });
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
+      }
+      // Fork: somebody ordered the task back into this conversation. It opens, or the start falls. It is never answered by a new one.
+      if (!nativeResumeCheckpoint && taskResumeSessionId && (await readLastSavedTurnPin(db, run.id))?.sandbox === "ordered") {
+        throw new Error(`${ORDERED_NOT_ACCEPTED}: the earlier conversation does not go on with the agent's present settings`);
       }
       // Fork (pi_rpc): a kept session that takes a changed runtime prompt from this launch (a release) is recorded on the run, once its
       // checkpoint was selected: the run it came from and the two prompt revisions, never the text.

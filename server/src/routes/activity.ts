@@ -24,6 +24,7 @@ import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentF
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { actsForThePerson } from "../services/responsibility-privacy.js";
 import { skillAccessService } from "../services/skill-access.js";
+import { WAY_BACK_ORDERED } from "../services/native-runtime/ordered-way-back.fork.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -417,6 +418,10 @@ export function activityRoutes(db: Db) {
     // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
     if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
       throw forbidden("Connection content deletion case events cannot be submitted directly");
+    }
+    // Fork: the order's entry is the server's own record (native-runtime/ordered-way-back.fork.ts).
+    if (normalizedAction === WAY_BACK_ORDERED) {
+      throw forbidden("An order back into an earlier conversation cannot be submitted directly");
     }
     const event = await svc.create({
       companyId,

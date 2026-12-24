@@ -1,4 +1,5 @@
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
+import { fellOnWayBack } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
@@ -827,6 +828,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         taskKey,
         adapterType: agent.adapterType,
       })) return;
+      // Fork: an ordered start that was stopped before its turn is in no conversation either.
+      if (await fellOnWayBack(db, finalizedRun)) return;
       if (
         adapterResult.clearSession ||
         (!nextSessionState.params && !nextSessionState.displayId)
@@ -2434,7 +2437,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
             && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
           // Fork: a rejected model never wrote the inherited thread or its settings.
-          const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
+          // Fork: an ordered start that fell never opened that conversation. The task stays in the one it is in.
+          const sessionUntouched = unpublishedReplacement || await fellOnWayBack(db, livenessRun) || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));

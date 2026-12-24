@@ -3538,9 +3538,17 @@ export function heartbeatService(
         delete context.executionContinuation;
         delete context.paperclipContinuationSummary;
       }
-      const taskSessionDecodedParams = normalizeSessionParams(
+      let wayBack: Awaited<ReturnType<typeof import("./native-runtime/ordered-way-back.fork.js").takeUpWayBack>> = null;
+      // Fork: an operator can have ordered this task back into its earlier conversation (native-runtime/ordered-way-back.fork.ts).
+      if (issueId && taskSession && agent.adapterType === "paperclip_runner" && !run.nativeSessionId && !context.requireSameSession && !context.resumeSessionParams) {
+        const { takeUpWayBack } = await import("./native-runtime/ordered-way-back.fork.js");
+        wayBack = await takeUpWayBack(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, person: run.responsibleUserId, context, taskSession });
+        taskSession = wayBack?.taskSession ?? taskSession;
+      }
+      const decodeTaskSession = () => normalizeSessionParams(
         sessionCodec.deserialize(context.workspaceSelectionChanged ? null : taskSession?.sessionParamsJson ?? null),
       );
+      let taskSessionDecodedParams = decodeTaskSession();
       const explicitResumeSessionParams = normalizeResumeParamsForAdapter(
         agent.adapterType,
         sessionCodec.deserialize(parseObject(context.resumeSessionParams)),
@@ -3786,6 +3794,12 @@ export function heartbeatService(
         return prepared;
       };
       let preparedSession = await prepareSession();
+      // Fork: the earlier conversation doesn't go on with the agent's account or settings of now. So the task stays in the one it is in.
+      if (wayBack && (preparedSession.resetTaskSession || !preparedSession.taskSessionCredentialCompatible)) {
+        taskSession = await wayBack.leave(preparedSession.taskSessionCredentialCompatible ? "settings" : "account");
+        taskSessionDecodedParams = decodeTaskSession();
+        preparedSession = await prepareSession();
+      }
       // Fork: which conversation this start opens, and over which account, is known only now. That account's limit counts.
       if (modelAfterRefusal && await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,

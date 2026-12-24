@@ -51,7 +51,8 @@ async function leftBox(db: Db, companyId: string, { sandbox, missingRunIds }: La
  */
 export async function continueHistoryAfterSave(db: Db, input: { companyId: string; runId: string; normalizedSessionId: string; backupRoot: string }): Promise<void> {
   const pin = await readLastSavedTurnPin(db, input.runId);
-  if (!pin || !await historyStoreIsOn(db, and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)))) return;
+  // Nobody has had a turn in a conversation that somebody ordered back: its store ends where its save does.
+  if (!pin || pin.sandbox === "ordered" || !await historyStoreIsOn(db, and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)))) return;
   const place = await stampOf(input.backupRoot, input.normalizedSessionId);
   if (!place) throw new Error("runner_harness_state_mismatch: the save does not say where it ends in the history store");
   const field = { [HISTORY_CONTINUE_AFTER_KEY]: { ...place, ...await leftBox(db, input.companyId, pin) } };

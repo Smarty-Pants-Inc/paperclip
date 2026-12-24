@@ -9804,6 +9804,15 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/issues/{id}/conversation/go-back",
+  tags: ["issues"],
+  summary: "Order a task back into the conversation of an earlier run (instance admin). Starts nothing; the next message goes on there",
+  request: { params: z.object({ id: z.string() }), body: { required: true, content: { "application/json": { schema: z.object({ runId: z.string().uuid() }) } } } },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/issues/{id}/admin/force-release",
   tags: ["issues"],
   summary: "Force-release an issue (admin)",
