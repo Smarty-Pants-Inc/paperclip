@@ -7,7 +7,7 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
-import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
+import { isUnstartedAttempt } from "../../../services/unstarted-run-permission.fork.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
@@ -1318,12 +1318,7 @@ export function createPostgresRunDispatchAdapter(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
       )).for("update");
       if (!parent?.wakeupRequestId) return null;
-      const recovery = parseObject(parent.resultJson?.executionRecovery);
-      const unstarted = parent.errorCode === WORKSPACE_BUSY_RETRY_REASON
-        ? recovery.kind === "workspace_wait" && recovery.providerWorkStarted === false
-        : isAgentDirectoryPreparationWait(parent)
-        || (parent.errorCode === "execution_reconciliation_required" && await isPreDispatchExecutionWaitVerified(tx, parent));
-      if (!unstarted) return null;
+      if (!await isUnstartedAttempt(tx, parent)) return null;
       const [wake] = await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
         eq(agentWakeupRequests.id, parent.wakeupRequestId), eq(agentWakeupRequests.runId, parent.id),
@@ -1420,12 +1415,9 @@ export function createPostgresRunDispatchAdapter(
     }));
     if (commentIds.some(id => !recordedCommentIds.has(id))) return null;
     await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: wake.id });
-    // Fork: the permission to go on after a stopped run names the run that was admitted with it. Saved here, the next run would look for it
-    // under its own number, and fail its setup once the hold is closed. The next admission decides that anew.
-    const { explicitUserContinuation: _spent, ...savedContext } = context;
     const [deferred] = await tx.update(agentWakeupRequests).set({
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
-      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: savedContext,
+      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
         executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
           message: "Waiting for execution recovery. Your message is saved." } }, commentIds), updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),

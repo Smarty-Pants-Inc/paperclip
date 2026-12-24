@@ -57,6 +57,7 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { carryPermissionToNextRun } from "../../../services/unstarted-run-permission.fork.js";
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
@@ -953,6 +954,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             isNull(agentWakeupRequests.runId),
           ),
         );
+      await carryPermissionToNextRun(tx, { companyId: input.companyId, issueId: input.issue.id, runId: newRun.id });
 
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
@@ -2478,6 +2480,7 @@ export function createFreshIssueRunStore(
         }).where(and(inCompany, inArray(agentWakeupRequests.id, adopted.wakeIds)));
         await tx.update(agentWakeupRequests).set({ payload: preserveWakeDispatchSlot(adopted.payload) }).where(primaryReceipt);
       }
+      if (primary?.issueId) await carryPermissionToNextRun(tx, { companyId, issueId: primary.issueId, runId });
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
     },
     orderCommentIds(issueId, commentIds) {
