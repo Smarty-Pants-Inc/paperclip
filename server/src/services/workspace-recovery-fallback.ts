@@ -3,19 +3,21 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
-  issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
+  issueAttachments, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
+import { isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { getStorageService } from "../storage/index.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
-import { persistActivity, publishActivity } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { writeDeferredExecutionWait } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
@@ -36,6 +38,8 @@ import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
+import { userStopBoundaryAt } from "./run-cancellation.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -338,6 +342,28 @@ const STOPPED_RUN_MESSAGE_ROUTE =
 const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
 
+/** Fork: the messages of people that wait for the task's agent and came after the last Stop, by the same rule as the queue that starts them. Such a
+ * message is the person's word to go on. One from before the Stop is not, and neither is input that only a later start may take along. */
+async function messagesAfterStop(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<string[]> {
+  const stoppedAt = userStopBoundaryAt(run);
+  if (!stoppedAt || issue.assigneeAgentId !== run.agentId) return [];
+  const waiting = await tx.select({ id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`, gt(agentWakeupRequests.requestedAt, stoppedAt),
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`)).orderBy(asc(agentWakeupRequests.requestedAt));
+  const after: string[] = [];
+  for (const { id, requestedAt, payload } of waiting) {
+    // What was written before the Stop came before it, also when its request was saved a moment later.
+    const ids = queuedCommentIdsFromWakePayload(payload).filter(isUuidLike);
+    const [newest] = ids.length ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, issue.companyId),
+      eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids), isNull(issueComments.deletedAt))).orderBy(desc(issueComments.createdAt)).limit(1) : [{ at: requestedAt }];
+    const saidAt = newest && newest.at < requestedAt ? newest.at : requestedAt;
+    if (newest && saidAt > stoppedAt && await savedInputFollowsStops(tx, issue, run.agentId, saidAt, run.id)) after.push(id);
+  }
+  return after;
+}
+
 /**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
@@ -397,14 +423,18 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
     // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
     const stopped = isStoppedOnRequest(run);
-    const heldForPerson = supersededReview || stopped;
+    // Fork: unless their message from after the Stop already waits. It is the word to go on, and the queue starts it. The Stop stands.
+    const answers = stopped ? await messagesAfterStop(tx as unknown as Db, issue, run) : [], answered = answers.length > 0;
+    const heldForPerson = supersededReview || (stopped && !answered);
     // Settling the files cannot turn a withdrawn cap attempt into a new
     // instruction, even when the legacy timing rule attributes the block to it.
-    const withdrawn = !heldForPerson && await refuseCapRetry(tx as unknown as Db, run);
+    const withdrawn = !stopped && !supersededReview && await refuseCapRetry(tx as unknown as Db, run);
     const dispatchable = !heldForPerson && !withdrawn && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
-    const continues = stopped
+    const continues = answered && dispatchable
+      ? `Paperclip ${could} the stopped run's unsaved files, so your message continues the task from the last saved version.`
+      : stopped
       ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
       : supersededReview
       ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
@@ -436,6 +466,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
     }
+    // Fork: the message names this ended hold as what it waited for. Then the queue's own pass starts it, also when this server ends before it can.
+    const waits: ActivityPublication[] = [];
+    if (dispatchable) for (const requestId of answers) await writeDeferredExecutionWait(tx as unknown as Db, { companyId: input.companyId, requestId },
+      { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved.", recoveryActionId: action.id }, { replace: true, publications: waits });
     // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
     // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
     // route); a newer status decision keeps its own block and route.
@@ -455,10 +489,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       actorId: "workspace-recovery", action: "issue.workspace_recovery_continued_from_last_saved", entityType: "issue",
       entityId: issue.id, runId: run.id, details: { recoveryActionId: action.id, failureCode: current.system.failure?.code ?? null,
         ...fallback } });
-    return { result: { kind: "continued" as const }, publication };
+    return { result: { kind: "continued" as const }, publication, waits };
   });
   if (outcome.publication) {
-    try { publishActivity(outcome.publication.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+    try { for (const activity of [outcome.publication.publication, ...outcome.waits ?? []]) publishActivity(activity); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return outcome.result;
 }
