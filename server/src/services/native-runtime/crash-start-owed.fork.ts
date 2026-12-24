@@ -58,12 +58,14 @@ export async function crashStartStillToCome(db: Db, run: { id: string; companyId
 }
 
 /** Whether this person stopped the task's fallen opening after `at`: what they had saved before that Stop does not start by itself. */
-export async function crashStoppedAfter(db: Db, input: { companyId: string; issueId: string; userId: string | null }, at: Date): Promise<boolean> {
+export async function crashStoppedAfter(db: Db, input: { companyId: string; issueId: string; userId: string | null; commentIds?: string[] }, at: Date): Promise<boolean> {
   const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: personStopRecords }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.status !== "failed" || latest.errorCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return false;
   // The last press counts, and one without a readable time (NaN) keeps every message.
-  return ownStopHolds(latest, input.userId, at);
+  if (await ownStopHolds(latest, input.userId, at)) return true;
+  const { stoppersWordsAmong } = await import("../saved-receipt-authority.js");
+  return stoppersWordsAmong(db, { id: latest.id, companyId: input.companyId }, input.issueId, input.userId, input.commentIds ?? []);
 }

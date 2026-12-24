@@ -369,7 +369,8 @@ export async function admitExplicitNativeContinuation(input: {
   // Fork: the server still owes this task a start in its saved conversation. This message or Retry waits for it, and goes with it.
   if (agentIsNative && !input.newConversation && !retry && !input.durableChatRequest && !queuedInterrupt && !taskRetry?.modelCorrection
       && await crashStartOwed(db, { companyId, issueId, agentId })) return blocked(CRASH_START_OWED, CRASH_START_OWED_TEXT);
-  if (agentIsNative && (queuedRequest || taskRetry) && !queuedInterrupt && await crashStoppedAfter(db, { companyId, issueId, userId: input.actorId ?? null }, authorizedAt))
+  if (agentIsNative && (queuedRequest || taskRetry) && !queuedInterrupt && await crashStoppedAfter(db, { companyId, issueId, userId: input.actorId ?? null,
+    commentIds: queuedCommentIdsFromWakePayload(savedQueue?.payload) }, authorizedAt))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   const [boundary] = await db.select({ createdAt: issueComments.createdAt }).from(issues).innerJoin(issueComments, and(
     eq(issueComments.companyId, issues.companyId), eq(issueComments.issueId, issues.id),
@@ -844,7 +845,7 @@ export async function admitExplicitNativeContinuation(input: {
     sources.push(run);
   }
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
-  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
+  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt, null, input.actorId, queuedCommentIdsFromWakePayload(savedQueue?.payload)))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is

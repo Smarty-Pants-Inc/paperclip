@@ -278,12 +278,13 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
   }, 180_000);
 
   /** A person's Stop, as the page sends it. */
-  async function pressStop(t: Task, runId: string, userId = t.owner) {
+  async function pressStop(t: Task, runId: string, userId: string = t.owner) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [t.companyId], source: "local_implicit" }; next(); });
     app.use("/api", agentRoutes(t.db as never, {} as never));
-    await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).expect(200);
+    // As a person does: once more when the run has just changed.
+    await expect.poll(async () => (await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({})).status, { timeout: 10_000, interval: 200 }).toBe(200);
   }
   realProcessIt.each([["during the wait", "message"], ["during the wait", "Retry"], ["while the server's own start opens the conversation", "message"]])("a person's Stop %s wins (%s)", async (when, who) => {
     const t = await task();
@@ -624,5 +625,69 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.passes();
     await answered(t, 1, 2);
     await onePersonEach(t);
+  }, 180_000);
+
+  /** Another person stops the server's own start while it opens the conversation. */
+  async function stoppedByOther(t: Task, second: string, then?: () => void) {
+    let pressed: Promise<void> | undefined;
+    t.edits.beforeResume = async execution => {
+      if (pressed) return;
+      pressed = pressStop(t, execution.binding.runId, second);
+      await expect.poll(async () => (await t.runs()).find(run => run.id === execution.binding.runId)!.resultJson, { timeout: 20_000 })
+        .toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
+      then?.();
+    };
+    await t.recover("ok");
+    await pressed;
+    t.edits.beforeResume = undefined;
+  }
+
+  realProcessIt.each(["and the run is cancelled", "and the run falls first"])("another person stops again before the message's own first turn, %s: it does not start a third time", async how => {
+    const t = await task();
+    const second = await t.person();
+    await t.write(VIOLET);
+    let pressed: Promise<void> | undefined;
+    t.edits.duringSetup = async () => {
+      const run = (await t.runs())[3];
+      if (!run || pressed) return;
+      // The press is recorded first and the cancellation after it: the run can fall in between.
+      pressed = how === "and the run is cancelled" ? pressStop(t, run.id, second) : t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+        personStop: { requestedAt: new Date().toISOString(), userId: second } })}::jsonb` }).where(eq(heartbeatRuns.id, run.id)).then(() => undefined);
+      await expect.poll(async () => (await t.runs())[3]!.resultJson, { timeout: 20_000 }).toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
+    };
+    await stoppedByOther(t, second);
+    await t.passes();
+    expect(pressed, "the message had started").toBeDefined();
+    await pressed;
+    await t.passes();
+    // Nor by the server's own clock.
+    const again = (await t.runs())[3]!;
+    await t.heartbeat.recoverNativeRunsAfterRestart(new Date(Date.now() + 600_000), [again.id]);
+    await t.passes();
+    const runs = await t.runs();
+    expect(runs).toHaveLength(4);
+    expect(["cancelled", "failed"]).toContain(runs[3]!.status);
+    expect(sum((await t.heard()).violet)).toBe(0);
+  }, 180_000);
+
+  realProcessIt.each(["during the wait", "as it goes by itself after another person's Stop"])("'Send now' %s: the message is answered once", async when => {
+    const t = await task();
+    await t.write(VIOLET);
+    await writeFile(t.mode, "ok");
+    const wake = (await t.waiting())[0]!;
+    // What the route saves for a queue without a live run, and then does.
+    const sendNow = async () => {
+      await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(), payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({
+        queuedCommentInterrupt: { actorId: t.owner, requestedAt: new Date().toISOString() } })}::jsonb` }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await t.heartbeat.resumeQueuedCommentInterrupt(t.companyId, wake.id, { retryCleanup: true });
+    };
+    if (when === "during the wait") await Promise.all([t.passes(), sendNow()]);
+    else {
+      let sent: Promise<void> | undefined;
+      await stoppedByOther(t, await t.person(), () => { sent = (async () => { for (let press = 0; press < 10; press++) { await sendNow(); await new Promise(resolve => setTimeout(resolve, 100)); } })(); });
+      await sent;
+    }
+    await t.passes();
+    await answered(t, 1);
   }, 180_000);
 });

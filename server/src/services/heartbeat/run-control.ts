@@ -880,6 +880,9 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
       issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
       errorCode: heartbeatRuns.errorCode,
       livenessState: heartbeatRuns.livenessState,
+      // Fork: the server's own start after a crash did not end well (native-runtime/crash-start-returned.fork.ts).
+      fallenCrashStart: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
+        and ${heartbeatRuns.retryOfRunId} is not null and ${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null`,
       resultJson: sql<Record<string, unknown>>`jsonb_build_object(
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
         'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
@@ -1371,7 +1374,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (returned && run.status !== "cancelled") context = { ...context, forceFreshSession: true, previousRunId: run.id };
       // Fork: a Stop holds back only the words of the person who pressed it.
       const ownStop = (legacyContinuation || stoppedNativeContinuation) && !returned && commentId && requestedByActorId && isUserCommentContinuationReason(reason)
-        ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId) : null;
+        ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId, queuedCommentIdsFromWakePayload(payload)) : null;
       if (ownStop === "held") continue;
       if ((legacyContinuation || stoppedNativeContinuation) && !returned && !ownStop) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
@@ -1397,7 +1400,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
         // and nothing would look at the message again: ordinary admission decides, on an open task this agent still has. A Stop still needs a
         // message written after it, and a hold that ended in any other way than restored keeps the message.
-        const settledBefore = !admitted && !waitNamed && commentId && await messageMayFollowSettledHold(db, run, issueId, commentId)
+        const settledBefore = !admitted && !waitNamed && commentId && await messageMayFollowSettledHold(db, run, issueId, commentId, queuedCommentIdsFromWakePayload(payload))
           && !(await getExecutionBlocker(db, run.companyId, issueId))
           && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
             eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
@@ -1712,7 +1715,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       });
       if (isUuidLike(source?.issueId)) {
         await requeueNativePreDispatchInput(db, run);
-        await returnInputOfFallenCrashStart(db, run);
+        if (source.fallenCrashStart) await returnInputOfFallenCrashStart(db, run);
       }
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,

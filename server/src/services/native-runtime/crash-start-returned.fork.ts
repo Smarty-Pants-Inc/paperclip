@@ -5,6 +5,7 @@ import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, 
 import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
@@ -25,6 +26,10 @@ const saidAt = sql<string>`coalesce((select max(said.created_at) from issue_comm
  * have read them they come back to the queue, once, and go the same way, so nobody has to write or press again. A person's Stop holds back
  * their own words, and nobody else's. Called when the task is released, before anything new is let in.
  */
+/** Loaded when it is asked: that file reads much of the server. */
+const stoppersWordsAmong = async (...asked: Parameters<typeof import("../saved-receipt-authority.js").stoppersWordsAmong>) =>
+  (await import("../saved-receipt-authority.js")).stoppersWordsAmong(...asked);
+
 export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string; companyId: string }): Promise<void> {
   const { companyId } = scope;
   const [start] = await db.select({ status: heartbeatRuns.status, sourceId: heartbeatRuns.retryOfRunId,
@@ -64,7 +69,8 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
     for (const wake of waiting) {
       // Once: a message that is kept for another reason after this is not woken again and again.
       if (wake.type !== "user" || wake.key?.startsWith("chat-inbound:") || !queuedCommentIdsFromWakePayload(wake.payload).length
-        || wake.payload?.crashStartReturned === scope.id || await held(wake.person, new Date(wake.at))) continue;
+        || wake.payload?.crashStartReturned === scope.id || await held(wake.person, new Date(wake.at))
+        || await stoppersWordsAmong(tx as unknown as Db, scope, issueId, wake.person, queuedCommentIdsFromWakePayload(wake.payload))) continue;
       await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...wake.payload, crashStartReturned: scope.id,
         executionWait: run.status === "cancelled" ? { ...executionWait, message: STOPPED_BY_OTHER_TEXT } : executionWait } }).where(eq(agentWakeupRequests.id, wake.id));
       going = true;
@@ -135,7 +141,8 @@ export async function returnedMessageMayStart(db: Db, run: { id: string; company
       and decided.resolved_at >= ${heartbeatRuns.createdAt})`)).limit(1);
   const [said] = open ? await db.select({ at: saidAt }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)) : [];
   const at = said ? new Date(said.at) : new Date(0);
-  return !!open && !await personDecidedSince(db, open.task, open.run, at) && !await ownStopHolds({ id: run.id, resultJson: open.resultJson }, wake.requestedByActorId, at);
+  return !!open && !await personDecidedSince(db, open.task, open.run, at) && !await ownStopHolds({ id: run.id, resultJson: open.resultJson }, wake.requestedByActorId, at)
+    && !await stoppersWordsAmong(db, run, issueId, wake.requestedByActorId, queuedCommentIdsFromWakePayload(wake.payload as Record<string, unknown>));
 }
 
 /** The message or Retry that came back has been answered in a new conversation, by a run that ended well. The fallen start's hold asks a person for
@@ -149,7 +156,7 @@ export async function settleAnsweredCrashStarts(db: Db, now: Date): Promise<void
       where back.company_id = ${issueRecoveryActions.companyId} and back.agent_id = ${issueRecoveryActions.returnOwnerAgentId}
         and back.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
         and back.payload->>'crashStartReturned' = ${issueRecoveryActions.evidence}->>'runId' and answer.status = 'succeeded')`,
-    sql`exists (select 1 from ${heartbeatRuns} fallen where fallen.id::text = ${issueRecoveryActions.evidence}->>'runId' and fallen.company_id = ${issueRecoveryActions.companyId}
+    sql`exists (select 1 from ${heartbeatRuns} fallen where fallen.id = ${canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)} and fallen.company_id = ${issueRecoveryActions.companyId}
       and (fallen.result_json->'crashInputReturned' = 'true'::jsonb or fallen.context_snapshot->>'wakeCommentId' is null
         and jsonb_array_length(coalesce(fallen.context_snapshot->'wakeCommentIds', '[]'::jsonb)) = 0))`));
 }

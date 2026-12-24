@@ -31,9 +31,9 @@ describe("saved-work recovery stop time", () => {
   it("says nothing of a reply being prepared while the server still owes the start after a crash", async () => {
     const words = "Your message is waiting until the last turn is saved. This can take up to 20 minutes. Your agent answers after that. You don't need to do anything.";
     const blocker = recovering(inMinutes(20), { cause: "native_provider_process_crashed", nextAction: words, workspaceRecovery: undefined });
-    await render({ blocker, presentation: { ...pausedConversation, state: "working", observedRunStatus: "failed", observedRunStartOwed: true } });
+    await render({ conversationMode: true, observedStatus: "failed", blocker, presentation: { ...pausedConversation, state: "working", observedRunStatus: "failed", observedRunStartOwed: true } });
     expect(status()).toBe(words);
-    await render({ blocker, presentation: { ...pausedConversation, state: "working", observedRunStatus: "failed" } });
+    await render({ conversationMode: true, observedStatus: "failed", blocker, presentation: { ...pausedConversation, state: "working", observedRunStatus: "failed" } });
     expect(status(), "as before elsewhere").toContain("Preparing your reply…");
   });
 

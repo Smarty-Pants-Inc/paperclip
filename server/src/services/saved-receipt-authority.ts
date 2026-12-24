@@ -1,6 +1,7 @@
 import { and, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -115,10 +116,11 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
 // Fork: a saved answer awaiting an earlier run's files must also respect a
 // Stop on an intervening run even when that run left no recovery hold.
 export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId" | "id">, agentId: string,
-  cutoff: Date, sourceRunId?: string | null): Promise<boolean> {
-  const stops = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+  cutoff: Date, sourceRunId?: string | null, by?: string | null, commentIds: string[] = []): Promise<boolean> {
+  const stops = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
-      'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(heartbeatRuns).where(and(
+      'personStop', ${heartbeatRuns.resultJson}->'personStop', 'personStopHeld', ${heartbeatRuns.resultJson}->'personStopHeld',
+      'personStopPresses', ${heartbeatRuns.resultJson}->'personStopPresses', 'personStopAttempts', ${heartbeatRuns.resultJson}->'personStopAttempts')` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id),
     eq(heartbeatRuns.agentId, agentId),
     or(sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined,
@@ -126,6 +128,11 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
     sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
   ));
   for (const run of stops) {
+    // Fork: with `by`, a Stop holds back only the words of the person who pressed it.
+    const own = by ? personStopPressedAt(run, by) : null, stopper = recordedUserStop(run)?.initiator.id ?? parseObject(run.resultJson.personStop).userId;
+    if (own !== null && Number.isFinite(own)) { if (cutoff.getTime() > own) continue; return false; }
+    if (by && own === null && typeof stopper === "string" && stopper !== by
+        && !await stoppersWordsAmong(tx, { id: run.id, companyId: task.companyId }, task.id, by, commentIds)) continue;
     if (recordedUserStop(run) && (!run.finishedAt || cutoff <= userStopBoundaryAt(run)!)) return false;
     if (!personStopOutcome(run.resultJson)) continue;
     const pressed = parseObject(run.resultJson.personStop).requestedAt;
@@ -148,10 +155,27 @@ export function personStopPressedAt(run: Pick<typeof heartbeatRuns.$inferSelect,
   return personStopOutcome(run.resultJson) && parseObject(mark.interrupt).state !== "no_turn" ? Date.parse(String(mark.requestedAt ?? "")) : null;
 }
 
+/** Fork: whether words that somebody else said before their own Stop of this run stand among these messages. Input of several people goes as a
+ * whole: somebody else's Stop does not hold back the person it is asked for, but the stopper's own older words may not go along. */
+export async function stoppersWordsAmong(db: Db, run: { id: string; companyId: string }, issueId: string, userId: string | null, commentIds: string[]): Promise<boolean> {
+  const ids = commentIds.filter(isUuidLike);
+  if (ids.length < 2) return false;
+  const marks = sql.join(["personStop", "personStopHeld", "personStopPresses", "personStopAttempts", "cancelledByUserId"].map(key => sql`${key}::text, ${heartbeatRuns.resultJson}->${key}`), sql`, `);
+  const rows = await db.select({ at: issueComments.createdAt, author: issueComments.authorUserId, result: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${marks}))` })
+    .from(issueComments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).where(and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids), isNull(issueComments.deletedAt)));
+  return rows.some(({ at, author, result }) => {
+    if (!author || author === userId) return false;
+    const pressedAt = personStopPressedAt({ id: run.id, resultJson: result }, author);
+    // Without a recorded press only the name of who stopped it is known, and no time to compare with.
+    return pressedAt !== null ? !(at.getTime() > pressedAt) : result.cancelledByUserId === author;
+  });
+}
+
 /** Fork: whether a Stop of this run holds a person's message back. Only their own last press can: "free" after it, or when only somebody else
  * pressed; "held" before it. Null when the run doesn't tell who pressed, or there is no such message: then the run's own boundary decides.
  * The run is read here: a caller can hold a shortened row without the presses. */
-export async function ownStopOnMessage(db: Db, run: { id: string; companyId: string }, issueId: string, userId: string, commentId: string): Promise<"free" | "held" | null> {
+export async function ownStopOnMessage(db: Db, run: { id: string; companyId: string }, issueId: string, userId: string, commentId: string, commentIds: string[] = []): Promise<"free" | "held" | null> {
   const marks = sql.join(["personStop", "personStopHeld", "personStopPresses", "personStopAttempts", "cancelledByUserId"].map(key => sql`${key}::text, ${heartbeatRuns.resultJson}->${key}`), sql`, `);
   const [found] = await db.select({ at: issueComments.createdAt, body: issueComments.body, result: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${marks}))` })
     .from(issueComments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).where(and(
@@ -161,7 +185,8 @@ export async function ownStopOnMessage(db: Db, run: { id: string; companyId: str
   const stop = { id: run.id, resultJson: found.result }, own = personStopPressedAt(stop, userId);
   if (own !== null) return found.at.getTime() > own ? "free" : "held";
   const stopper = found.result.cancelledByUserId;
-  return stopper === userId || personStopPressedAt(stop) === null && !stopper ? null : "free";
+  if (stopper === userId || personStopPressedAt(stop) === null && !stopper) return null;
+  return await stoppersWordsAmong(db, run, issueId, userId, commentIds) ? null : "free";
 }
 
 /** Fork: no hold of this run was ended with "blocked", nor any hold of the task since the message. The server's own evidence of a blocked
@@ -175,7 +200,7 @@ export function noBlockedDecisionSql(input: { companyId: SQLWrapper | string; is
 /** Fork: this run's hold ended with its work restored, so a message that waited behind the run may start by itself: it came after its
  * author's own Stop, if they pressed one, and nobody has decided "blocked". The Stop is read here: the run that the caller holds can be a shortened row without it. */
 export async function messageMayFollowSettledHold(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "resultJson">,
-  issueId: string, commentId: string): Promise<boolean> {
+  issueId: string, commentId: string, commentIds: string[] = []): Promise<boolean> {
   if (run.status === "cancelled" || recordedUserStop(run)) return false;
   const stopMarks = sql.join(["personStop", "personStopHeld", "personStopPresses", "personStopAttempts"].map(key => sql`${key}::text, ${heartbeatRuns.resultJson}->${key}`), sql`, `);
   const [found] = await db.select({ at: issueComments.createdAt, author: issueComments.authorUserId, stop: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${stopMarks}))` })
@@ -187,7 +212,7 @@ export async function messageMayFollowSettledHold(db: Db, run: Pick<typeof heart
       eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
       noBlockedDecisionSql({ companyId: run.companyId, issueId, runId: run.id, messageAt: issueComments.createdAt }))).limit(1);
   const pressedAt = found ? personStopPressedAt({ id: run.id, resultJson: found.stop }, found.author) : null;
-  return Boolean(found && (pressedAt === null || found.at.getTime() > pressedAt));
+  return Boolean(found && (pressedAt === null || found.at.getTime() > pressedAt)) && !await stoppersWordsAmong(db, run, issueId, found!.author, commentIds);
 }
 
 // Fork: an owner reply can supersede a hand-back, not a later Stop or completion.
