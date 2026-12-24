@@ -114,7 +114,9 @@ async function replacementAlreadyMissed(db: Db, run: Pick<typeof heartbeatRuns.$
  * marked sandbox is never replaced.
  */
 export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
-  nativeCandidate?: { issueId: string; fallback: PredecessorRetirementFallback }): Promise<boolean> {
+  nativeCandidate?: { issueId: string; fallback: PredecessorRetirementFallback },
+  /** Wait for a concurrent write of the run's row as a candidate does, without the candidate's own checks. */
+  waitForWriter = false): Promise<boolean> {
   const runScope = and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id));
   const [current] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(runScope);
   if (!current || current.profile?.nativeWorkspaceSync != null) return false;
@@ -123,11 +125,13 @@ export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
   if (!reference.success) return false;
   if (reference.data.state !== "prepared") return true;
   return db.transaction(async tx => {
-    if (nativeCandidate) {
+    if (nativeCandidate || waitForWriter) {
       // A concurrent accounting write can hold the writer row without settling its workspace.
       // Wait only in parent order; the shared release below keeps its SKIP LOCKED default.
       await tx.execute(sql`set local lock_timeout = '1s'`);
-      await lockWorkspaceRunParents(tx, run.companyId, run.id, nativeCandidate.issueId);
+      await lockWorkspaceRunParents(tx, run.companyId, run.id, nativeCandidate?.issueId);
+    }
+    if (nativeCandidate) {
       const [lockedRun] = await tx.select().from(heartbeatRuns).where(runScope);
       const profile = lockedRun?.runnerProfileJson;
       const lockedReference = remoteWorkspaceRunReferenceSchema.safeParse(profile?.remoteWorkspace);
@@ -141,6 +145,8 @@ export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
     let authority: ReturnType<typeof readRemoteWorkspaceAuthority>;
     try { authority = readRemoteWorkspaceAuthority(workspace?.metadata); } catch { return false; }
     if (!workspace || !authority) return false;
+    // The write waited for can be the hand-over itself: this run's own epoch is clean, and no run has reserved the workspace since.
+    if (waitForWriter && authority.epoch === reference.data.epoch && !authority.dirty && authority.writerRunId === null) return true;
     // Another writer took the workspace on, so another run already continues
     // the task. Do not queue a second attempt beside it.
     if (authority.writerRunId !== run.id) return false;

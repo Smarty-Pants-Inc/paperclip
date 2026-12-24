@@ -1178,7 +1178,7 @@ function isShutdownInterruptedPreparation(run: typeof heartbeatRuns.$inferSelect
  * and failed run are already locked; take the coordinator without waiting on
  * a native owner that may have taken that lock before the run lock. */
 async function canRenewNativeRetirementFallback(db: Db, parent: typeof heartbeatRuns.$inferSelect,
-  issueId: string, previousRunId: unknown): Promise<boolean> {
+  issueId: string, previousRunId: unknown, renewal: "settled" | "cleanup_may_follow"): Promise<boolean> {
   const fallback = readPredecessorRetirementFallback(parent.resultJson);
   const leaseIds = fallback?.replacedProviderLeaseIds;
   const result = parent.resultJson;
@@ -1209,7 +1209,7 @@ async function canRenewNativeRetirementFallback(db: Db, parent: typeof heartbeat
     leases.every(lease => {
       const marker = readReplaceBeforeReuseMarker(lease.metadata);
       return marker?.runId === parent.id && marker.predecessorRunId === previousRunId;
-    }) && !await hasPendingRunCleanup(db, parent.companyId, parent.id);
+    }) && (renewal === "cleanup_may_follow" || !await hasPendingRunCleanup(db, parent.companyId, parent.id));
 }
 
 async function nativeRetirementDependenciesReady(db: Db, companyId: string, issueId: string): Promise<boolean> {
@@ -1228,8 +1228,8 @@ async function nativeRetirementDependenciesReady(db: Db, companyId: string, issu
  * Unchanged user messages and plain task Retries are renewable; Interrupt and
  * failed-run retry intents keep their separate one-run contracts. The native
  * exception renews only the original Task Retry after settled retirement
- * refusal, in the interrupted-preparation lane. The scheduler still owns
- * retry and cleanup policy.
+ * refusal, in the interrupted-preparation lane or, when the file store was the
+ * reason, in the storage wait. The scheduler still owns retry and cleanup policy.
  *
  * A failed or timed-out parent must still hold the task's claim. A parent that
  * a graceful shutdown stopped before provider work may also find the claim
@@ -1241,7 +1241,8 @@ async function nativeRetirementDependenciesReady(db: Db, companyId: string, issu
 export async function admitExplicitContinuationRetry(input: {
   db: Db; companyId: string; issueId: string; agentId: string;
   parentRunId: string; successorRunId: string; now: Date;
-  allowNativeRetirementRenewal?: true;
+  /** `cleanup_may_follow`: the caller's successor stays queued until this run's lease cleanup is done (the claim checks it). */
+  allowNativeRetirementRenewal?: "settled" | "cleanup_may_follow";
 }): Promise<{ previousRunId: string; commentId: string | null; taskRetryRequestId?: string } | null> {
   const { db, companyId, issueId, agentId } = input;
   const [task] = await db.select().from(issues).where(and(
@@ -1266,11 +1267,11 @@ export async function admitExplicitContinuationRetry(input: {
   const explicit = context.explicitUserContinuation as Record<string, unknown> | undefined;
   if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
   if (nativeRetirementRenewal && (task.assigneeUserId || explicit.commentId !== null ||
-      !await canRenewNativeRetirementFallback(db, parent, issueId, explicit.previousRunId) ||
+      !await canRenewNativeRetirementFallback(db, parent, issueId, explicit.previousRunId, nativeRetirementRenewal) ||
       !await nativeRetirementDependenciesReady(db, companyId, issueId))) return null;
   const authority = explicit.commentId === null
     ? await readTaskRetryRetryAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit,
-      workspaceSelectionRenewable: shutdownInterrupted || nativeRetirementRenewal === true,
+      workspaceSelectionRenewable: shutdownInterrupted || Boolean(nativeRetirementRenewal),
       ...(nativeRetirementRenewal ? { nativeRetirementTask: task } : {}) })
     : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit });
   if (!authority) return null;

@@ -1295,7 +1295,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,
-            ...(interruptedPreparationLane ? { allowNativeRetirementRenewal: true } : {}),
+            ...(interruptedPreparationLane ? { allowNativeRetirementRenewal: "settled" }
+              // The store that is down is also what the sandbox needs to save and close the previous session, so its lease
+              // cleanup outlasts this decision. The queue holds the successor until that cleanup is done.
+              : retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON ? { allowNativeRetirementRenewal: "cleanup_may_follow" } : {}),
           }) : null;
           if (!continuation) return {
             outcome: "not_scheduled", issueId,
