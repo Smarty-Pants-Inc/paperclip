@@ -1374,7 +1374,8 @@ export function createPostgresRunDispatchAdapter(
     const runIds = [run.id, ...(origin?.chainRunIds ?? [])];
     // A retry's context names the retry reason. Save the user's original wake
     // context together with every message the retry carried.
-    const context = origin ? withQueuedCommentIdsInRunContext(parseObject(origin.run.contextSnapshot), commentIds) : runContext;
+    // Fork: not the permission to go on after another run. It belongs to the run that never started, and the next one is asked anew.
+    const { explicitUserContinuation: _permission, ...context } = origin ? withQueuedCommentIdsInRunContext(parseObject(origin.run.contextSnapshot), commentIds) : runContext;
     if (!isUserCommentContinuationReason(readNonEmptyString(context.wakeReason))) return null;
     const payload = parseObject(wake.payload);
     const originalCommentId = readNonEmptyString(payload.commentId);

@@ -5,6 +5,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { grokBotApi } from "@/api/grokBot";
+import { issuesApi } from "@/api/issues";
 import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
 import {
   STARTING_RUN_NOT_FOUND_MESSAGE,
@@ -129,6 +130,53 @@ describe("useStopStartingRun", () => {
       await expect(stopStarting()).rejects.toThrow(STARTING_RUN_NOT_FOUND_MESSAGE);
       expect(stopRun).not.toHaveBeenCalled();
       expect(invalidateIssueRunState).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("stops the start the server owes after a crash, by the run that fell, only while the task says so", async () => {
+    const queryClient = new QueryClient();
+    const stopRun = vi.fn(async () => undefined);
+    const invalidateIssueRunState = vi.fn();
+    vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockResolvedValue([]);
+    vi.spyOn(heartbeatsApi, "activeRunForIssue").mockResolvedValue(null);
+
+    const fallen = { state: "working", observedRunId: "fallen", observedRunStatus: "failed" };
+    const read = vi.spyOn(issuesApi, "get").mockResolvedValue({ interruption: { ...fallen, observedRunStartOwed: true } } as never);
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    let stopStarting!: () => Promise<void>;
+
+    function Harness() {
+      const pendingSubRef = useRef<Promise<unknown> | null>(null);
+      const pendingIssueIdRef = useRef<string | null>("real-issue-uuid");
+      stopStarting = useStopStartingRun({
+        queryClient,
+        issue: { id: "real-issue-uuid", executionRunId: null, interruption: fallen as never },
+        issueId: "real-issue-uuid",
+        issueCacheRefs: ["real-issue-uuid"],
+        agentMap: new Map(),
+        pendingCommentSubmissionRef: pendingSubRef,
+        pendingCommentIssueIdRef: pendingIssueIdRef,
+        stopRun,
+        invalidateIssueRunState,
+        pollIntervalMs: 10,
+        timeoutMs: 35,
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await stopStarting();
+      expect(stopRun.mock.calls).toEqual([["fallen"]]);
+      read.mockResolvedValue({ interruption: fallen } as never);
+      await expect(stopStarting()).rejects.toThrow(STARTING_RUN_NOT_FOUND_MESSAGE);
+      expect(stopRun).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => root.unmount());
       container.remove();

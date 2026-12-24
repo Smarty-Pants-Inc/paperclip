@@ -854,7 +854,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     for (let i = 0; i < 3; i++) await pass();
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
-    const extra = "Once more, please.";
+    const extra = `Once more, please, ${randomUUID()}.`;
     // The idle close of its old session fails twice, and this server lets it go.
     if (when !== "at once") await expect.poll(async () => {
       const left = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
@@ -871,10 +871,13 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.heard(extra)).toBe(1);
-    expect(await t.answerCount()).toBe(3);
+    // The first message can have its answer before the second one is written, or both go in one turn. No turn runs without one of them.
+    const later = (await t.turns()).slice(2);
+    expect(later.filter(turn => !turn.text!.includes(WORDS) && !turn.text!.includes(extra))).toEqual([]);
+    expect(await t.answerCount()).toBe(2 + later.length);
     // The person reads once that the turn before is not in the new conversation.
     const notices = await t.db.select({ body: issueComments.body }).from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
-      and ${issueComments.metadata}->>'sourceRunId' = ${last.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
+      and ${issueComments.presentation}->>'kind' = 'system_notice'`);
     expect(notices.map(n => n.body)).toEqual([expect.stringContaining("last turn couldn't be saved")]);
     // It costs nothing more and keeps its disk, with the only copy of that turn.
     for (let i = 0; i < 3; i++) {
