@@ -7,6 +7,9 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 
+/** The save waits for the proof of the stop. A look that comes too early is repeated after 30 seconds, then after 60 more. */
+const SAVED_MS = 180_000;
+
 describeEmbeddedPostgres("a person's message on the task of a replaced review", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
@@ -44,23 +47,23 @@ describeEmbeddedPostgres("a person's message on the task of a replaced review", 
       { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true });
     if (when.startsWith("after")) await t.say("Look at April too.");
     await expect.poll(async () => { await passes(); return [await saved(), await t.heard("Look at April too."), (await t.runs()).at(-1)!.status]; },
-      { timeout: 90_000, interval: 1_000 }).toEqual([true, 1, "succeeded"]);
+      { timeout: SAVED_MS, interval: 1_000 }).toEqual([true, 1, "succeeded"]);
     const [box] = t.boxes.values();
     expect(t.boxes.size).toBe(1);
     expect(readdirSync(box!.outside("/box"), { recursive: true }).filter(name => String(name).endsWith("/month.txt"))).toHaveLength(1);
     await passes();
     expect((await t.runs()).map(({ status }) => status)).toEqual(["cancelled", "succeeded"]);
-  }, 200_000);
+  }, 300_000);
 
   boxIt.each([false, true])("control: waits when a person stopped the run after it was written, shared work: %s", async shared => {
     const run = await review(shared);
     await t.say("Look at April too.");
     await t.heartbeat.cancelRun(run.id, "Stopped", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
-    await expect.poll(async () => { await passes(); return saved(); }, { timeout: 90_000, interval: 1_000 }).toBe(true);
+    await expect.poll(async () => { await passes(); return saved(); }, { timeout: SAVED_MS, interval: 1_000 }).toBe(true);
     // The pass that follows the save is where the message would start.
     await t.heartbeat.resumeRemoteStopComments((await t.runs())[0] as never);
     await passes();
     expect((await t.runs()).map(({ status }) => status)).toEqual(["cancelled"]);
     expect(await t.heard("Look at April too.")).toBe(0);
-  }, 200_000);
+  }, 300_000);
 });
