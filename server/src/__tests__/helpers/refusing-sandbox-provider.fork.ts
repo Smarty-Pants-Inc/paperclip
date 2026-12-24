@@ -76,6 +76,10 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
 let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (existsSync(shared + "/never-end") && ["item/tool/call", "turn/completed"].includes(frame.method)) {
+    appendFileSync(shared + "/ends-held", frame.method + "\\n");
+    return;
+  }
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -493,6 +497,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** Every turn is answered and at work, and none ends, until told otherwise. */
+    neverEnd: async (never: boolean) => { await (never ? writeFile(join(shared, "never-end"), "") : rm(join(shared, "never-end"))); },
+    turnIsAtWork: () => existsSync(join(shared, "ends-held")),
+    /** The Runner's saved state of the conversation in every box. */
+    providerStates: async () => (await Promise.all([...boxes.keys()].map(async (_, n) => {
+      const files = join(root, `b${n}`, "files");
+      return (await readdir(files, { recursive: true })).filter(name => name.endsWith("codex-provider-state.json")).map(name => join(files, name));
+    }))).flat(),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
