@@ -28,7 +28,7 @@ import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
+import { ensureFreshContinuation, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 /** Each case its own words: a late run of the case before can write into this case's list. */
@@ -641,6 +641,99 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
   }, 300_000);
+
+  boxIt.each(["before", "after"] as const)("hears an answered card once when its cut-off start is settled while the rescued box still stops, blocked %s that", async blocked => {
+    const first = await firstTurn();
+    const [box] = t.boxes.keys();
+    const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId,
+      kind: "ask_user_questions", status: "pending", sourceRunId: first.id, createdByAgentId: t.agentId, continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "ledger", prompt: "Which ledger?", selectionMode: "single", required: true,
+        options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning();
+    let refused = false;
+    t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
+    await t.say(WORDS, { refreshTools: true });
+    const failed = (await t.drain())[1]!;
+    expect(failed.status).toBe("failed");
+    const settled = async () => (await t.holds()).some(h =>
+      (h.evidence.freshContinuation as { sourceRunId?: string } | undefined)?.sourceRunId === failed.id);
+    // The rescue wakes the box, commits its files and asks for its stop. That stop answers only after the start is settled.
+    let release!: () => void, asked!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; }), stopping = new Promise<void>(resolve => { asked = resolve; });
+    const manager = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: any, ...rest: unknown[]) => Promise<any> };
+    const call = manager.call, workspaceId = (failed.runnerProfileJson!.remoteWorkspace as { workspaceId: string }).workspaceId;
+    const committed = async () => (await t.db.select({ dirty: sql<string>`${executionWorkspaces.metadata}#>>'{remoteWorkspace,dirty}'` })
+      .from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0]?.dirty !== "true";
+    manager.call = async (plugin, method, params, ...rest) => {
+      if (method === "environmentStopLease" && params.providerLeaseId === box && await committed() && !await settled()) {
+        asked();
+        await released;
+      }
+      const answer = await call.call(manager, plugin, method, params, ...rest);
+      // A reopened box keeps the folder it is asked for.
+      return method === "environmentResumeLease" && params.requestedCwd && answer.providerLeaseId
+        ? { ...answer, metadata: { ...answer.metadata, remoteCwd: params.requestedCwd } } : answer;
+    };
+    try {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] };
+        next();
+      });
+      const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
+      app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
+      app.use(errorHandler);
+      const response = await request(app).post(`/api/issues/${t.issueId}/interactions/${card!.id}/respond`)
+        .send({ answers: [{ questionId: "ledger", optionIds: ["plum"] }] });
+      expect(response.status, response.body.error).toBe(200);
+      await t.drain();
+      const { environmentRuntimeService } = await import("../environment-runtime.js");
+      const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+      const status = async () => (await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId)))[0]!.status;
+      for (const minute of [2, 5, 12, 18, 32, 45]) {
+        // Every wait the server recorded is over: the rescue's own next try as well.
+        await t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+          '{systemRecovery,nextAttemptAt}', to_jsonb(${Date.now() - 1}::bigint))` }).where(sql`${issueRecoveryActions.sourceIssueId} = ${t.issueId}
+            and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'scheduled'`);
+        await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
+          .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+        await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+        await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        await Promise.race([stopping, reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true)
+          .then(work => Promise.all(work ?? []))]);
+        const now = new Date(Date.now() + minute * 60_000);
+        await expect.poll(status, { timeout: 10_000 }).toBe("blocked");
+        await settleUnrecoverableExecutions(t.db, now);
+        if (!await settled()) continue;
+        expect(await status()).toBe("in_progress");
+        if (blocked === "after") {
+          // The failure's own block can be recorded after the decision. It is lifted for the same answer.
+          const [task] = await t.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date() }).where(eq(issues.id, t.issueId)).returning();
+          await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog",
+            status: "active", ownerType: "system", returnOwnerAgentId: t.agentId, cause: "native_continuation_requires_reconciliation",
+            fingerprint: `late:${failed.id}`, nextAction: "Waiting for recovery.",
+            evidence: { runId: failed.id, nativeFailureBlock: { runId: failed.id, statusVersion: Number(task!.statusVersion) } } });
+          await ensureFreshContinuation(t.db, { companyId: t.companyId, runId: failed.id, trigger: "held_recovery", now });
+          expect(await status()).toBe("in_progress");
+        }
+        release();
+        await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
+          .where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+        await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+        await t.heartbeat.promoteDueScheduledRetries(now);
+        if ((await t.drain()).at(-1)?.status === "succeeded") break;
+      }
+    } finally { release(); manager.call = call; }
+    const last = (await t.runs()).at(-1)!;
+    expect(last.status, last.error ?? "card answer").toBe("succeeded");
+    expect(last.contextSnapshot?.interactionId).toBe(card!.id);
+    expect(await t.heard("Plum ledger")).toBe(1);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.answerCount()).toBe(2);
+  }, 120_000);
 
   function wordPath(run: Awaited<ReturnType<typeof firstTurn>>) {
     const path = run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
