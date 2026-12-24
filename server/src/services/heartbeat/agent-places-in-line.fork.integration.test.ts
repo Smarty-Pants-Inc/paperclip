@@ -214,6 +214,48 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     expect(started.filter(id => ofLine.has(id))).toEqual(line.slice(0, 40).map(run => run.id));
   }, 180_000);
 
+  it("what a person asked for in a task goes before critical runs, and the line keeps its place between them", async () => {
+    const f = await server({ limit: 6, free: 4 }), one = await f.agent("One"), two = await f.agent("Two"), idle = await f.agent("Idle");
+    const critical = async (minutes: number) => f.run(one.id, { createdAt: minutesAgo(minutes) }, await f.task(one.id, { priority: "critical" }));
+    const asked = async (minutes: number) => {
+      const on = await f.task(two.id), [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: two.id, source: "on_demand", status: "queued", requestedByActorType: "user", requestedByActorId: "person" }).returning();
+      return f.run(two.id, { createdAt: minutesAgo(minutes), wakeupRequestId: wake!.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_commented" } }, on);
+    };
+    const urgent = [await critical(40), await critical(30)], person = [await asked(2), await asked(1)];
+    const waits = [await f.run(idle.id, { createdAt: minutesAgo(50) }), await f.run(idle.id, { createdAt: minutesAgo(45) }), await f.run(idle.id, { createdAt: minutesAgo(44) })];
+    await f.drain();
+    expect(await f.statuses(...person, ...urgent, ...waits)).toEqual(["running", "running", "queued", "queued", "running", "running", "queued"]);
+  }, 60_000);
+
+  // Such a run goes before the line only when it can start. Until then it is the last one in the line, and not forgotten.
+  it.each([["critical", { priority: "critical" }, {}], ["broken-off", { priority: "medium" }, { continuationAttempt: 1 }]] as const)("a %s run whose task waits for another one starts once when that one is done, also if its agent is woken as well", async (_what, task, run) => {
+    const f = await server(), one = await f.agent("One"), idle = await f.agent("Idle"), { run: blocked, blocker } = await f.waiting(one.id, minutesAgo(60));
+    await db.update(issues).set(task).where(eq(issues.id, blocked.issueId!)); if ("continuationAttempt" in run) await db.update(heartbeatRuns).set(run).where(eq(heartbeatRuns.id, blocked.id));
+    const waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
+    await f.drain();
+    expect(await f.statuses(blocked, waits), "the place is the line's").toEqual(["queued", "running"]);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker.id));
+    await f.end(waits.id);
+    // The server wakes the task's agent when the awaited task is done, as it does for every task.
+    const wake = f.queue.enqueueWakeup(one.id, { source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved", requestedByActorType: "system",
+      payload: { issueId: blocked.issueId, mutation: "blocker_done" }, contextSnapshot: { issueId: blocked.issueId, taskId: blocked.issueId, wakeReason: "issue_blockers_resolved" } });
+    await Promise.all([wake, f.drain(), f.drain()]); await f.settle(); await f.drain();
+    expect(await f.statuses(blocked)).toEqual(["running"]);
+    expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.issueId, blocked.issueId!))).toEqual([{ status: "running" }]);
+  }, 60_000);
+
+  it.each([["critical", { priority: "critical" }, {}], ["broken-off", { priority: "medium" }, { continuationAttempt: 1 }]] as const)("a %s run whose task waits for a cancelled one doesn't stand in the line for good", async (_what, task, run) => {
+    const f = await server(), one = await f.agent("One"), idle = await f.agent("Idle"), { run: blocked, blocker } = await f.waiting(one.id, minutesAgo(60));
+    await db.update(issues).set(task).where(eq(issues.id, blocked.issueId!)); if ("continuationAttempt" in run) await db.update(heartbeatRuns).set(run).where(eq(heartbeatRuns.id, blocked.id));
+    await db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, blocker.id));
+    const waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
+    await f.drain();
+    expect(await f.statuses(blocked, waits), "it takes no place from anybody").toEqual(["queued", "running"]);
+    await f.end(waits.id);
+    await f.drain();
+    expect(await f.statuses(blocked)).toEqual(["cancelled"]);
+  }, 60_000);
+
   it("takes every place when nobody waits in the line", async () => {
     const f = await server({ limit: 5, free: 4 }), one = await f.agent("One"), two = await f.agent("Two");
     const critical = async (agentId: string, minutes: number) => f.run(agentId, { createdAt: minutesAgo(minutes) }, await f.task(agentId, { priority: "critical" }));

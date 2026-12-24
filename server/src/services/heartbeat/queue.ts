@@ -4085,7 +4085,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           : sql<Record<string, unknown>>`'{}'::jsonb`,
         id: heartbeatRuns.id, beforeLine: inLine ? sql<boolean>`(${heartbeatRuns.retryOfRunId} is not null or ${heartbeatRuns.continuationAttempt} > 0
           or exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
-            and ${issues.priority} = 'critical') or ${askedInTask()})` : sql<boolean>`false` })
+            and ${issues.priority} = 'critical'))` : sql<boolean>`false`, asked: inLine ? askedInTask() : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4118,11 +4118,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: before the line come the runs of critical tasks, the runs that carry a broken-off one on, and the runs that a person asked
     // for in the task, if they can start: the oldest first and each alone, whatever its agent's place. A comment starts its run also
     // while the task waits for another one.
-    // They get every second place at most while somebody waits in the line: there is no end to what may go before it.
-    const early = inLine ? others.filter(run => run.beforeLine) : [], ready = new Set(await thatCanStart(early));
-    const before = early.filter(run => ready.has(run) || allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
-    const exceptRunIds = new Set(early.map(run => run.id)); // Also those that can't start yet: at the claim they would be cancelled.
-    const line = inLine ? await agentsInLine(others.filter(run => !exceptRunIds.has(run.id))) : [...agentsOf(others)];
+    // A person's come first among them. Together they get every second place at most while somebody waits in the line: there is no end
+    // to what may go before it.
+    const early = inLine ? others.filter(run => run.beforeLine || run.asked) : [], ready = new Set(await thatCanStart(early));
+    const before = early.filter(run => ready.has(run) || allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS))
+      .sort((a, b) => Number(b.asked) - Number(a.asked));
+    const exceptRunIds = new Set(before.map(run => run.id)), isEarly = new Set(early);
+    // One whose task still waits goes last in the line: the claim closes it, or starts it when that has changed.
+    const line = inLine ? [...new Set([...await agentsInLine(others.filter(run => !isEarly.has(run))), ...agentsOf(early.filter(run => !exceptRunIds.has(run.id)))])]
+      : [...agentsOf(others)];
     while (before.length + line.length > 0) {
       if (inLine && await serverRunAtCapacity(db)) break;
       const run = lineIsNext && line.length > 0 ? undefined : before.shift(), agentId = run?.agentId ?? line.shift()!;
