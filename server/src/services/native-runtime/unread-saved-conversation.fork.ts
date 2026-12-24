@@ -52,6 +52,8 @@ export class SavedConversationUnreadError extends Error {
   /** The next start goes on from an earlier save. There is nothing to wait for. */
   atOnce = false;
 }
+/** Behind the sentence when a restart had cut the start: the code by which this failure was known before. The page leaves it out. */
+export const UNREAD_AFTER_RESTART = " (runner_harness_state_mismatch: resumed_unavailable)";
 export const isUnreadSave = (error: unknown): error is SavedConversationUnreadError => error instanceof SavedConversationUnreadError;
 
 const LOCAL_FILE_FAILED = /^(?:ENOSPC|EDQUOT|EROFS|EACCES|EPERM|EIO|EMFILE|ENFILE|ENOMEM)$/, DATABASE_FAILED = /^CONNECT(?:ION)?_/;
@@ -137,6 +139,10 @@ async function storageIsSound(db: Db, storage: StorageService, run: { companyId:
   return false;
 }
 
+const lostSaves = new WeakSet<object>();
+/** Whether this very error is the one that ended its conversation. */
+export const isLostSave = (error: unknown): boolean => typeof error === "object" && error !== null && lostSaves.has(error);
+
 /** Who holds the start: its own lease, or the claim of a server that took it over from one that died. */
 export type UnreadStart = { leaseOwner?: string | null; restartRecovery?: { kind: string; leaseOwner: string } };
 
@@ -170,6 +176,7 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
       const [lost] = await db.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
         .returning({ runId: nativeRunFinalizations.runId });
       if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
+      if (lost && typeof error === "object" && error !== null) lostSaves.add(error);
       return error;
     }
   }

@@ -10,6 +10,7 @@ import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
+import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { startCouldNotReadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { startNeverClaimed } from "./native-runtime/never-claimed-start.fork.js";
@@ -146,6 +147,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const [commanded] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, workspace.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(1);
   if (commanded && !beforeProviderTurn) return { proven: false, reason: "runner_commanded" };
+  // Fork: a start that a Stop ended before it asked for a Runner did nothing after its own first save either.
+  const stoppedBeforeRunner = run.status === "cancelled" && await nativeRunAskedForNoRunner(tx, { companyId: workspace.companyId, runId });
   // Provisioning and saves record their operation before they touch files.
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
@@ -154,12 +157,18 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
     ...(input.retiredAttachmentOnly || await startCouldNotReadSave(tx, run) ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
       and ${workspaceOperations.status} = 'succeeded')`] : []),
+    // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
+    // Only an explicit false says so. Without it the comparison is null, and the record would drop out of the search.
+    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_recovery_quarantine'
+      and ${workspaceOperations.status} = 'succeeded' and coalesce(${workspaceOperations.metadata}->'applied' = 'false'::jsonb, false))`] : []),
     // A writer whose provider refused its session before any turn changed no file after its own first save,
     // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
-    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
+    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE || stoppedBeforeRunner ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
-      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
+      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []),
+    // Fork: the first save of a folder whose save was missing only reads it, whether it was finished or not.
+    ...(baseline.snapshotId === null ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot' and ${workspaceOperations.metadata}->>'boundary' = 'initial')`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
   // Fork: another run's save or set-up can still be writing. That this start had no Runner says nothing about it.
   if (beforeProviderTurn || neverClaimed) {

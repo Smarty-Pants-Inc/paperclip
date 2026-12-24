@@ -316,7 +316,7 @@ export async function loadLatestInterruptionRuns(
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       // Fork: why the try before this one could not read the saved conversation (unread-saved-conversation.fork.ts).
       savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
-        select left(tried.error, 600) from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
+        select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
         where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,

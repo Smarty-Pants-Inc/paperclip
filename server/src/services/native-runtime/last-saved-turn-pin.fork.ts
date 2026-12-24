@@ -48,8 +48,12 @@ export async function leavesSandboxStateBehind(db: Pick<Db, "select">, runId: st
 export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string): Promise<string | null> {
   const pin = await readLastSavedTurnPin(db, runId);
   if (!pin) return null;
-  if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
-    + "its files are in your folder and may be half done. Look at them before you go on.";
+  if (pin.sandbox === "restarted") {
+    const before = !pin.answers ? "" : pin.answers === 1 ? " You don't remember the answer before it either."
+      : ` You don't remember the ${pin.answers} answers before it either.`;
+    return `Your last turn was cut off when the sandbox stopped, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
+      + "The files of the turn that was cut off are in your folder and may be half done, and it may already have acted elsewhere: comments, pull requests, messages. Check both before you do any of it again.";
+  }
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
   if (pin.sandbox === "save_lost") return `You go on from the saved copy of this conversation from ${pin.savedAt}: the last copy is missing or damaged in the file storage. `
     + (pin.answers ? `Your ${missingTurns(pin)} ${one ? "is" : "are"} missing from this conversation, and you don't remember ${one ? "it" : "them"}. The files and comments of ${one ? "that turn" : "those turns"} are there: `
@@ -68,7 +72,8 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
 export function lastSavedTurnPersonNotice({ answers, sandbox, savedAt, ...hours }: Pick<LastSavedTurnPin, "answers" | "sandbox" | "savedAt" | "missingFrom" | "missingTo">, answeredAt: Date | null = null): string {
   if (sandbox === "save_lost") return `The last saved copy of this conversation is missing or damaged in the file storage. Your agent goes on with its memory from ${savedAt}.`
     + (answers ? ` The ${missingTurns({ answers, ...hours })} ${answers === 1 ? "is" : "are"} missing from it; the files and comments are there, and your agent reads them first.` : "");
-  if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+  if (sandbox === "restarted") return "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there"
+    + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. The files are still in place, but some may be half done.`;
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
 }
