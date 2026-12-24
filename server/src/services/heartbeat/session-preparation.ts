@@ -8,7 +8,7 @@ import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, pr
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { managedAiTaskSessionCompatible, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
+import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -76,6 +76,8 @@ export interface HeartbeatSessionPreparationInput {
     routineEnvContext: { env: unknown };
     /** Connections whose guidance this run's identity cannot use (resolveConnectionInstructionsForRun). */
     connectionInstructionOmissions?: ReadonlyArray<ConnectionInstructionOmission>;
+    /** Fork: the server moved this conversation to another connection after a refusal; the grants it ran on before. */
+    movedFromGrants?: readonly string[];
   };
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
@@ -154,7 +156,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
     sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
     portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
-    readsCounted: readsAreCounted(agent.adapterType),
+    readsCounted: readsAreCounted(agent.adapterType), movedFromGrants: input.config.movedFromGrants,
     // Every run that ran the session this row resumes is checked, not only the row's record (nativeSessionLineage).
     agentId: agent.id, nativeSessionId: readNonEmptyString(taskSessionDecodedParams?.sessionId),
   }) : null;
@@ -340,6 +342,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     credentialCompatible: taskSessionCredentialCompatible,
     savedIdentity: taskSession.sessionParamsJson?.[SESSION_CONVERSATION_IDENTITY_KEY],
     storedManagedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity != null,
+    movedByServer: movedByServer(taskSession.sessionParamsJson?.paperclipAiCredentialIdentity, input.config.movedFromGrants, input.config.responsibleUserId ?? null),
     current: sessionConfigMetadata.conversationIdentity!, ...account, agentEnv: parseObjectValue(agent.adapterConfig).env,
   }) : null;
   const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, comparedMetadata) : [];

@@ -33,6 +33,8 @@ import { sameModelRoute } from "./model-route.fork.js";
  * 3. Another AI account: another login, key, address or route.
  *    WHY: the provider keeps the thread for the account and the program that wrote it. Another model or effort on the same
  *    route and login continues it: Pi opens the saved file and switches before the turn starts.
+ *    ONE EXCEPTION: after a refusal the server itself moves a task's conversation to another connection that the company
+ *    shares, by the company's own list (model-after-refusal.fork.ts). A person's change of account ends it as before.
  *    WHERE: the account and sameModelRoute below, taskSessionCredentialCompatible, the category `adapter`, and the model
  *    rule in session-preparation.ts (a name Pi cannot switch to).
  * 4. Another working folder or another environment.
@@ -250,13 +252,15 @@ export async function decideConversationKeep(db: Db, input: {
   /** taskSessionCredentialCompatible: the saved conversation may continue for this person on this managed account. */
   credentialCompatible: boolean; savedIdentity: unknown; storedManagedIdentity: boolean; current: SavedConversationIdentity;
   managed: boolean; env: unknown; manifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined; agentEnv: unknown;
+  /** The server's own step to another connection after a refusal: the one exception of no. 3. */
+  movedByServer?: boolean;
 }): Promise<ConversationKeepDecision> {
   if (!ruleIsOn) return { keptCategories: CATEGORIES_THAT_KEPT_BEFORE, lastRun: null, trustReset: false, providerReset: false, samePerson: true, lowTrust: false, sameAccount: true, sameProvider: true };
   const saved = readSavedIdentity(input.savedIdentity, input.lastRunId);
   const lastRun = input.lastRunId && (!saved || input.settingsDiffer)
     ? await readLastRun(db, { companyId: input.companyId, agentId: input.agentId, runId: input.lastRunId }) : null;
   const savedTrust = saved?.trust ?? (lastRun ? trustOfRunContext(lastRun) : null);
-  const sameAccount = saved ? saved.account === input.current.account : lastRun && await sameAccountByRecord(db, input, lastRun);
+  const sameAccount = input.movedByServer || (saved ? saved.account === input.current.account : lastRun && await sameAccountByRecord(db, input, lastRun));
   const sameProvider = lastRun === null || lastRun.provider === null || lastRun.provider === "pi_rpc";
   const lowTrust = savedTrust === "low" || input.current.trust === "low";
   // The run's own record goes first: somebody can have steered into it after the row's field was written. Two runs for nobody

@@ -2380,6 +2380,8 @@ export function renderPaperclipWakePrompt(
     asString(parseObject(value).settingsChangeNotice, "").trim(),
     // Fork: server-rendered while the agent hasn't read yet that its saved folder was missing.
     asString(parseObject(value).savedFolderNotice, "").trim(),
+    // Fork: server-rendered once, after a refused turn: the calls it had finished.
+    asString(parseObject(value).finishedCalls, "").trim(),
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.
