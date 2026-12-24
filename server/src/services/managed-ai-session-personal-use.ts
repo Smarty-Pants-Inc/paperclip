@@ -183,6 +183,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
+  "finishedCalls", // Fork: names of the calls that this task's own refused turns had finished (native-provider-failure-evidence.ts).
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "questionResponse",
 ]);
@@ -517,6 +518,11 @@ export function readsAreCounted(adapterType: string): boolean {
  *   accepted, and every turn after it acted for them alone (steeredInAndAloneSince). Only their own credential history is
  *   then set aside; every other condition above still holds, for everyone else the conversation was for too.
  */
+/** Fork: the saved conversation belongs to an account that the server moved it away from, for the same person. */
+export function movedByServer(stored: unknown, movedFromGrants: readonly string[] | undefined, person: string | null) {
+  return typeof stored === "string" && (movedFromGrants ?? []).some(grantId => stored.startsWith(`${grantId}:${person ?? "shared"}:`));
+}
+
 export async function managedAiTaskSessionCompatible(db: Db, input: {
   companyId: string;
   responsibleUserId: string | null;
@@ -532,13 +538,16 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
    * adapter reads Paperclip and other sources its own way, so its conversation continues only for its writer.
    */
   readsCounted: boolean;
+  /** Fork: the server moved this conversation to another connection after a refusal; the grants it ran on before (model-after-refusal.fork.ts). */
+  movedFromGrants?: readonly string[];
   /** The agent and the native session the row resumes (its session id), whose every run is checked. */
   agentId?: string;
   nativeSessionId?: string | null;
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
-  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) {
+  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)
+    || movedByServer(stored, input.movedFromGrants, input.responsibleUserId)) {
     return { compatible: await writerMayResume(db, input), sharedGrantMigration: false };
   }
   if (!runtime.sharedIdentity || input.explicitResume || !input.responsibleUserId || input.portableTask !== false
