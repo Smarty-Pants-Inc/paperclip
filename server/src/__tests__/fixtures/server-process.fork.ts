@@ -61,5 +61,6 @@ process.on("message", (message: { beginSharing: boolean } | { endSharing: boolea
     await heartbeat.drainActiveRunExecutions();
   })().then(() => process.send!({ asked: message.ask }), error => process.send!({ asked: message.ask, error: String(error?.stack ?? error) }));
 });
+if (process.env.SERVER_PROCESS_SANDBOX_CLOCK) (await import("../helpers/faster-sandbox-clock.fork.js")).fasterSandboxClock(Number(process.env.SERVER_PROCESS_SANDBOX_CLOCK));
 process.on("disconnect", () => process.exit(0));
 process.send!({ ready: true });

@@ -3860,7 +3860,8 @@ export function heartbeatService(
       if (acquired && issueId && openedSessionId && !run.nativeSessionId && !context.requireSameSession && !context.forceFreshSession) {
         const { sandboxKeptConversation } = await import("./native-runtime/stopped-start-sandbox.fork.js");
         if (await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,
-          createdAt: run.createdAt, target: preparedWorkspace.executionTarget }).catch(err => {
+          createdAt: run.createdAt, target: preparedWorkspace.executionTarget, signal: executionControl.controller.signal }).catch(err => {
+          executionControl.controller.signal.throwIfAborted();
           logger.warn({ err, runId: run.id }, "could not tell whether the sandbox kept the conversation behind a stopped start");
           return null;
         }) === false) {

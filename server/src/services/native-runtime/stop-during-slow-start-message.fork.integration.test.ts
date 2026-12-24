@@ -12,8 +12,10 @@ import { afterEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, createDb, environmentLeases, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { fasterSandboxClock } from "../../__tests__/helpers/faster-sandbox-clock.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
+import { logger } from "../../middleware/logger.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -51,7 +53,12 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task, endWork = async () => {}, working: Promise<unknown> = Promise.resolve();
+  let clockBack = () => {};
   afterEach(async () => {
+    clockBack();
+    clockBack = () => {};
+    vi.restoreAllMocks();
+    vi.stubEnv("SERVER_PROCESS_SANDBOX_CLOCK", undefined);
     for (const box of t?.boxes.values() ?? []) box.signalRunners("SIGCONT");
     t.provider.refuseStop = false;
     beforeRelease.wait = null;
@@ -314,7 +321,19 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   const toldWhy = async () => (await t.db.select({ metadata: issueComments.metadata }).from(issueComments).where(eq(issueComments.issueId, t.issueId)))
     .flatMap(({ metadata }) => metadata?.sections ?? []).filter(section => section.title === "Conversation").flatMap(section => section.rows).flatMap(row => row.type === "key_value" && row.label === "Reason" ? [row.value] : []);
 
-  // A sandbox can leave the server without an answer: its disk is still coming back, or it is busy. It is asked a second time. When it stays silent
+  /** The time in which the server asks a silent sandbox again runs this much faster in these cases, in both servers. */
+  const FASTER = 20;
+  function askFaster() {
+    clockBack = fasterSandboxClock(FASTER);
+    vi.stubEnv("SERVER_PROCESS_SANDBOX_CLOCK", String(FASTER));
+    const warned = vi.spyOn(logger, "warn");
+    return { /** What the log of this server says about such waits. */
+      waits: () => warned.mock.calls.map(([about]) => about as unknown as { waitedMs?: number; questions: string[] }).filter(about => about?.waitedMs !== undefined) };
+  }
+  /** No answer: the command runs into its limit of ten seconds. */
+  const noAnswer = async () => { await new Promise(done => setTimeout(done, 10_000 / FASTER)); return { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: true }; };
+
+  // A sandbox can leave the server without an answer: its disk is still coming back, or it is busy. It is asked for two minutes. When it stays silent
   // nobody knows what lies there, and a start that went on with the conversation would fail and leave the message unheard. So a new one answers it.
   // With a note it is on record that the Runner stopped in order. Without one, nothing but the state put aside is left of the conversation there.
   const looksAt = { "the Runner's state": (args: string[]) => args.length === 3 && args[2]!.endsWith("/runner/runner-state.json"),
@@ -322,6 +341,10 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     "the place where it puts that state back": (args: string[]) => args.some(arg => arg.startsWith("runner-state.put-back-")) };
   boxIt.each([
     ["a note", "the Runner's state", "is silent once", "the server that has the files", "the same"],
+    ["a note", "the Runner's state", "is silent for a minute", "the server that has the files", "the same"],
+    ["a note", "the state put aside", "is silent for a minute", "a server without files", "the same"],
+    ["no note", "the Runner's state", "is silent for a minute", "a server without files", "the same"],
+    ["no note", "the Runner's state", "leaves each question open for fifty seconds", "the server that has the files", "a new"],
     ["a note", "the Runner's state", "stays silent", "the server that has the files", "a new"],
     ["a note", "the Runner's state", "stays silent", "a server without files", "a new"],
     ["a note", "the Runner's state", "fails each time", "a server without files", "a new"],
@@ -335,6 +358,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     ["no note", "the place where it puts that state back", "is silent once", "a server without files", "the same"],
     ["no note", "the place where it puts that state back", "does it, and only the answer is lost", "the server that has the files", "the same"],
   ] as const)("is heard behind a stopped start with %s when the server asks for %s and the sandbox %s: %s takes the message", async (note, what, how, who, conversation) => {
+    const { waits } = askFaster();
     if (note === "a note") { await slowStart("the same", "is whole"); await as(t.owner).stop(); }
     else await stopAtTheMove(held => slowStart("the same", "is whole", held));
     let other: Awaited<ReturnType<Task["otherServer"]>> | null = null;
@@ -346,22 +370,87 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     }
     await allEnded();
     expect((await t.runs()).find(run => run.id === slow)!.resultJson?.providerStartEndedByStop === true).toBe(note === "a note");
-    let asked = 0, folder: string | undefined;
+    let asked = 0, folder: string | undefined, last = 0;
+    /** When each question was first asked. */
+    const first: Partial<Record<keyof typeof looksAt, number>> = {}, since = (at: number) => (Date.now() - at) * FASTER / 1000;
     t.provider.around = async (args, run) => {
       // From that question on, whatever is asked about the states of the old conversation's Runner, also by the start itself. A new conversation has
       // a folder of its own in the same sandbox.
       if (folder === undefined && args[0] === "-e" && looksAt[what](args)) folder = args.join(" ").match(/\S*\/sessions\/[0-9a-f]{64}\//)![0];
       if (folder === undefined || !args.some(arg => arg.startsWith(folder!) && /\/runner-state\.json$|\/authority-epochs\//.test(arg))) return run();
-      if (asked++ > 0 && conversation === "the same") return run();
+      const question = (Object.keys(looksAt) as (keyof typeof looksAt)[]).find(name => looksAt[name](args));
+      if (question) { first[question] ??= Date.now(); if (question === what) last = Date.now(); }
+      if (how === "is silent for a minute" ? asked++ > 0 && since(first[what]!) > 60
+        : how.startsWith("leaves") ? asked++ > 0 && question && since(first[question]!) > 50 : asked++ > 0 && conversation === "the same") return run();
       if (how.startsWith("does it")) await run();
       if (how === "fails each time") throw new Error("the sandbox can't be reached");
-      return { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: true };
+      return noAnswer();
     };
     if (other) void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); else await as(t.owner).write("Only April, please.");
     await heardOnce("Only April, please.", conversation);
     expect(asked, "the server asked again").toBeGreaterThan(1);
+    if (how === "stays silent" || how === "fails each time") {
+      const seconds = (last - first[what]!) * FASTER / 1000;
+      expect(seconds, "it asked for two minutes").toBeGreaterThan(60);
+      expect(seconds, "and no longer").toBeLessThan(130);
+    }
+    if (how.startsWith("leaves")) expect(Object.keys(first).sort(), "all questions share the two minutes").toEqual(Object.keys(looksAt).sort());
+    if (!other) expect(waits(), "one line in the log says how long, and for what").toEqual([expect.objectContaining({ questions: how.startsWith("leaves") ? expect.arrayContaining(["the Runner's state", "the state put aside"])
+      : [what === "the Runner's state" ? what : "the state put aside"] })]);
     expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
     await expect.poll(toldWhy, { timeout: 30_000 }).toEqual(conversation === "the same" ? [] : ["the saved conversation could not be continued"]);
+  }, 500_000);
+
+  /** The next start waits for a sandbox that gives no answer. After thirty seconds a question doesn't even come back until `lets.go` is called. */
+  async function waitForSilentSandbox() {
+    const { waits } = askFaster();
+    await slowStart("the same", "is whole");
+    await as(t.owner).stop();
+    await allEnded();
+    let folder: string | undefined, began = 0;
+    const lets = { answer: false, go: () => {}, open: 0 }, gone = new Promise<void>(done => { lets.go = done; });
+    t.provider.around = async (args, run) => {
+      if (folder === undefined && args[0] === "-e" && looksAt["the Runner's state"](args)) { folder = args[2]!.match(/\S*\/sessions\/[0-9a-f]{64}\//)![0]; began = Date.now(); }
+      if (lets.answer || folder === undefined || !args.some(arg => arg.startsWith(folder!) && /\/runner-state\.json$|\/authority-epochs\//.test(arg))) return run();
+      if ((Date.now() - began) * FASTER > 30_000 && !lets.open++) await gone;
+      return noAnswer();
+    };
+    await as(t.owner).write("Only April, please.");
+    await expect.poll(() => lets.open, { timeout: 90_000, interval: 20 }).toBeGreaterThan(0);
+    slow = (await t.runs()).at(-1)!.id;
+    expect(await statusOf(slow)).toBe("running");
+    return { lets, waits };
+  }
+
+  // A person can press Stop while the start waits. That is no answer of the sandbox: the start ends, and nothing begins anew for it.
+  boxIt.each([["answers again", "the same"], ["is still silent", "a new"]] as const)("a Stop ends the wait for a silent sandbox at once, and the next message is heard when the sandbox %s", async (then, conversation) => {
+    const { lets, waits } = await waitForSilentSandbox();
+    try {
+      const pressed = Date.now();
+      expect((await as(t.owner).stop()).status).toBe(200);
+      await expect.poll(() => statusOf(slow), { timeout: 60_000, interval: 50 }).not.toBe("running");
+      const seconds = (Date.now() - pressed) / 1000;
+      expect(await statusOf(slow)).toBe("cancelled");
+      expect(seconds, "stopped at once").toBeLessThan(8);
+      expect(waits(), "the log names the Stop, not a silent sandbox").toEqual([expect.objectContaining({ stopped: true })]);
+      if (then === "answers again") lets.answer = true;
+      await as(t.owner).write("And June, please.");
+      await heardOnce("And June, please.", conversation);
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "cancelled", "succeeded"]);
+    } finally { lets.go(); }
+  }, 500_000);
+
+  boxIt("a second message that comes while the start waits for a silent sandbox is heard too, both once and in the same conversation", async () => {
+    const { lets } = await waitForSilentSandbox();
+    await as(t.owner).write("And June, please.");
+    lets.answer = true;
+    lets.go();
+    for (const words of ["Only April, please.", "And June, please."])
+      await expect.poll(() => t.heard(words), { timeout: 120_000, interval: 250 }).toBe(1).catch(async error => { throw new Error(`${words}: ${error.message}\n${await report()}`); });
+    await expect.poll(async () => (await t.runs()).map(run => run.status).filter(status => ["queued", "running"].includes(status)), { timeout: 60_000 }).toEqual([]);
+    expect(new Set((await t.turns()).map(turn => turn.thread)).size, await report()).toBe(1);
+    expect(await t.heard("Only April, please.")).toBe(1);
+    expect(await t.heard("And June, please.")).toBe(1);
   }, 500_000);
 
   // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes
