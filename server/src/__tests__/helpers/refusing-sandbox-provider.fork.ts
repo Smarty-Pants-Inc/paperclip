@@ -188,7 +188,7 @@ function runnersOf(pid: number): number {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number, cutOff: () => boolean, bootsAnew: () => boolean) {
   const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
   await writeFile(bootId, readFileSync(kernelBootId));
@@ -208,7 +208,13 @@ createServer(outer => {
   });
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
-    if (!answers()) {
+    const answer = answers();
+    if (typeof answer === "number") {
+      // The provider's edge turns the dial away itself and asks for a wait longer than a start has.
+      outer.on("error", () => outer.destroy()).once("data", () => outer.end(`HTTP/1.1 ${answer} Refused\r\nRetry-After: 180\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`));
+      return;
+    }
+    if (!answer) {
       // The connection stands and nothing behind it speaks, as while the Runner still waits for its files.
       sockets.add(outer.on("error", () => outer.destroy()).on("close", () => sockets.delete(outer)).resume());
       return;
@@ -301,8 +307,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
-    /** Whether a Runner in a box answers a new connection. */
-    answers: (providerLeaseId: string) => boolean;
+    /** Whether a Runner in a box answers a new connection. A number: the provider's edge refuses it with that HTTP status. */
+    answers: (providerLeaseId: string) => boolean | number;
     /** Asked at each word of a Runner. True: from then on nothing of the server reaches it. */
     cutOff?: () => boolean;
     /** A stopped box comes back with a new boot, as a real one does. */
