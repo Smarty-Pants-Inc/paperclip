@@ -2,16 +2,18 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { afterEach, expect } from "vitest";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
 import { fakeCodexAppServer, nativeRestartFixture, processAlive, waitForCondition } from "./native-restart.js";
+import { joinSplitServers } from "./split-server.fork.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { attentionService } from "../../services/attention.js";
+import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { closeWarmNativeSessionsForEnvironment, idleWarmNativeSessionOwners } from "../../services/native-runtime/native-session-executor.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
@@ -28,9 +30,13 @@ type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<
 
 /** `beforeFirstRun` is what the server of the test does at its start. */
 export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>, fixture = nativeRestartFixture()) {
+  // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+  let leave: (() => Promise<void>) | null = null;
+  afterEach(async () => { await leave?.(); leave = null; });
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
+    if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), mode = join(root, "mode"), turns = join(root, "turns"), asked = join(root, "asked-models"), refusal = join(root, "refusal.json"), inputs = join(root, "inputs");
