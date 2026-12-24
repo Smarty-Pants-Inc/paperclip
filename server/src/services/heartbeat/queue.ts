@@ -6774,9 +6774,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     updatedAt: new Date(),
                   })
                   .where(
-                    eq(
-                      agentWakeupRequests.id,
-                      holder.wakeupRequestId,
+                    and(
+                      eq(agentWakeupRequests.companyId, issue.companyId),
+                      eq(agentWakeupRequests.id, holder.wakeupRequestId),
                     ),
                   );
               }
