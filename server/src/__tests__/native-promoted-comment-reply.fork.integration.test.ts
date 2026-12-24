@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issues,
+import { and, desc, eq } from "drizzle-orm";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   assets, companies, issueAttachments, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -24,7 +24,7 @@ function gate() {
 }
 
 /** The scripted provider: one turn with this final message (none: only a progress message) and an accepted report. */
-function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, failing: () => boolean, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
     let sourceInstanceId = "";
@@ -55,6 +55,11 @@ function completingBackend(db: ReturnType<typeof createDb>, final: () => string 
           schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload,
         });
         yield event(1, "turn.started", {});
+        if (failing()) {
+          turn = Promise.withResolvers<string>();
+          yield event(2, "turn.failed", { status: "failed", error: { code: "provider_error", message: "Provider stopped" } });
+          return;
+        }
         let seq = 2;
         const text = final();
         const answer = () => event(seq++, "item.completed", { kind: "agentMessage", channel: text === null ? "progress" : "final",
@@ -110,12 +115,13 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let final: string | null;
   let summary: string;
   let evidence: Array<{ ref: string }>;
-  let steer: Parameters<typeof completingBackend>[2];
+  let failTurn: boolean;
+  let steer: Parameters<typeof completingBackend>[3];
   // The provider no longer has the session of a run that was cut off.
   let sessionGone: boolean;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
-    const scripted = completingBackend(db, () => final, steer)(execution, context);
+    const scripted = completingBackend(db, () => final, () => failTurn, steer)(execution, context);
     // A warm session serves the next run too, so the run is the one attached now.
     const script = (session: Awaited<ReturnType<typeof scripted.openSession>>) => ({
       ...session,
@@ -127,6 +133,11 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         const { runId } = session.identity();
         await beforeReport(runId);
         const turn = (await session.result())!;
+        if (failTurn) return { ...turn,
+          terminal: { ...turn.terminal, runTerminalState: "failed" as const, turnTerminalState: "failed" as const,
+            reportedWorkDisposition: "needs_review" as const },
+          result: { ...turn.result, reportedWorkDisposition: "needs_review" as const, summary: "Provider stopped",
+            evidence: [], verification: [], attentionRequests: [] } };
         return { ...turn,
           terminal: { ...turn.terminal, reportedWorkDisposition: "yielded" as const },
           result: { ...turn.result, reportedWorkDisposition: "yielded" as const, summary, evidence, verification: [],
@@ -154,6 +165,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     final = summary = "Done.";
     evidence = [];
     steer = undefined;
+    failTurn = false;
     sessionGone = false;
     userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
@@ -370,6 +382,53 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
 
   const answered = { status: "succeeded", phase: "committed", decision: "response_wake_waiting_for_input", replies: ["Done."] };
   const quietly = { ...answered, replies: [] };
+
+  it.each(["unanswered", "progress", "answered", "history only", "edited", "newer", "posted on Retry"] as const)(
+    "shows the Retry answer after a provider failure only for an unanswered message (%s)", async scenario => {
+      const issueId = await task();
+      await configure("openai-codex/gpt-5.6");
+      const commentId = await write(issueId);
+      failTurn = true;
+      beforeReport = async runId => {
+        if (!(await openingOf(runId)).includes(commentId)) return;
+        if (scenario === "answered") await issueService(db).addComment(issueId, "Already sent.", { agentId, runId });
+        if (scenario === "progress") await reportProgress(issueId, runId, "Checking.");
+      };
+      const failed = scenario === "history only"
+        ? await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          payload: { issueId }, contextSnapshot: { issueId, taskKey: issueId } })
+        : await wake(issueId, commentId);
+      await quiet();
+      const starts = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.runId, failed!.id), eq(heartbeatRunEvents.eventType, "turn.started")));
+      expect(starts.length).toBeGreaterThan(0);
+      expect(await openingOf(failed!.id)).toEqual(scenario === "history only" ? [] : [commentId]);
+      expect((await outcome(failed!.id)).status).toBe("failed");
+      if (scenario === "answered") expect(await agentReplies(issueId)).toContain("Already sent.");
+      if (scenario === "progress") expect(await agentReplies(issueId)).toContain("Checking.");
+      // Press Retry on the latest failed attempt after automatic recovery has settled.
+      const [last] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, issueId))
+        .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+      expect(last!.status).toBe("failed");
+      if (scenario === "unanswered") expect(last!.id).not.toBe(failed!.id);
+      failTurn = false;
+      if (scenario === "edited") await db.update(issueComments).set({ body: "Different request", updatedAt: new Date() })
+        .where(eq(issueComments.id, commentId));
+      beforeReport = async runId => {
+        if (scenario === "newer") await write(issueId, "And the appendix?");
+        if (scenario === "posted on Retry") await issueService(db).addComment(issueId, "Report:\nDone.", { agentId, runId });
+      };
+      if (scenario === "posted on Retry") summary = "Which format?";
+      const runId = await retry(issueId, last!.id);
+      expect(runId).toBeTruthy();
+      // Restore presentation only. The message must not start another delivery.
+      expect(await carriedBy(runId)).toEqual([]);
+      expect(await openingOf(runId)).toEqual([]);
+      const replies = scenario === "posted on Retry" ? ["Report:\nDone.", "Which format?"]
+        : scenario === "unanswered" || scenario === "progress" ? ["Done."] : [];
+      expect(await outcome(runId)).toEqual({ ...answered, replies });
+      if (scenario === "unanswered") expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+    }, 60_000);
 
   it("shows the answer to a saved message that a Retry brings", async () => {
     const issueId = await task();
