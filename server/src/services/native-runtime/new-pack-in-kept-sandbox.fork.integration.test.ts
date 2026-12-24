@@ -1,6 +1,8 @@
 // Fork: a conversation goes on in the sandbox it had, and the server has a newer provider pack for it. The sandbox deletes the old
 // pack, unpacks the new one and then reads the saved conversation, all on one slow disk. Real queue, PostgreSQL, executor, Runner,
 // tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
+import { cp, mkdir, readdir, readlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -10,6 +12,8 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 import { stopToCome, untilStopped } from "./remote-provider-pack.js";
 
 const WORDS = "Check April too.";
+/** Where the server looks for a pack that lies ready, in the sandbox's own names. */
+const READY = "/box/.local/share/paperclip-runner/provider-pack";
 const isUnpacking = (command: string) => /tar --zstd .* -xf \S+\/provider-pack\.upload-/.test(command);
 const isDelete = (command: string) => /^sh -c rm -rf -- \S+\/provider-pack.$/.test(command);
 /** A read that checks the pack: its files, or their identity since the last check. */
@@ -136,6 +140,28 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     expect([await t.heard("And May."), (await t.opens()).length], "no new start of the provider").toEqual([1, 2]);
     expect(limits(command => isStateRead(command) || isLook(command) || isStateMove(command)).filter(limit => limit > 10_000)).toEqual([]);
+  }, 240_000);
+
+  boxIt("takes the new pack that lies ready in the sandbox, although the old one can't be deleted in the command's time", async () => {
+    const [box] = [...t.boxes.values()], ready = box!.outside(READY);
+    await cp(process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH!, ready, { recursive: true });
+    // The sandbox's own `rm` needs 12 seconds for a pack, as on a disk that is still coming back.
+    const tools = join(fixture.current.runtimeRoot, "slow-rm");
+    await mkdir(tools, { recursive: true });
+    await writeFile(join(tools, "rm"), `#!/bin/sh\ncase "$*" in *provider-pack*) sleep 12;; esac\nexec /usr/bin/rm "$@"\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${tools}:${path}`;
+    try {
+      await t.say(WORDS, {});
+      const runs = await t.drain();
+      expect(runs.at(-1)!.status, runs.at(-1)!.error ?? "second turn").toBe("succeeded");
+      expect([limits(isProbe), limits(isUnpacking), limits(isDelete)], "nothing is uploaded, unpacked or waited for").toEqual([[], [], []]);
+      expect([runs.length, await t.heard(WORDS), (await t.opens()).map(open => open.event), t.boxes.size]).toEqual([2, 1, ["start", "resume"], 1]);
+      // It works from the ready one, and nothing of the old one stays.
+      const kept = orders.map(order => /(\/\S+\/paperclip-runner)\/provider-pack\//.exec(order.command)?.[1]).find(Boolean)!;
+      expect(await readlink(box!.outside(`${kept}/provider-pack`))).toBe(READY);
+      await expect.poll(async () => (await readdir(box!.outside(kept))).filter(name => name.startsWith("provider-pack")), { timeout: 30_000 }).toEqual(["provider-pack"]);
+    } finally { process.env.PATH = path; }
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
