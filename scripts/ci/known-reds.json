@@ -40,6 +40,16 @@
    "never": true
   },
   {
+   "title": "@paperclipai/server src/__tests__/last-blocker-removal.fork.integration.test.ts > removing the last dependency of a blocked task > still backs off on failures with an unchanged, already completed blocker",
+   "at": "expect(await wakes()).toEqual([]);",
+   "never": true
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts > the next run after setup failed > the server's own next run answers in a new conversation when the unsaved folder stays behind",
+   "at": "expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id);",
+   "never": true
+  },
+  {
    "title": "[fork-parallel] › tests/e2e/chat-messages-stay-in-log.fork.journey.ts › a waiting message moves at once also while messages wait behind a new session",
    "at": "expect(await stored(), \"the server has not been asked yet\").toEqual([first, second, third, after]);"
   },
@@ -82,6 +92,18 @@
   {
    "title": "[fork-parallel] › tests/e2e/chat-messages-stay-in-log.fork.journey.ts › a card answered during a reply stands as the answer, not as the text for the agent",
    "at": "await expect.poll(async () => (await queue())[0]?.source?.kind, { timeout: 15_000 }).toBe(\"interaction\");"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a conversation lost only when the program starts: the person reads that the last turn could not be saved, where that is so (true)",
+   "at": "expect(next!.row.status, JSON.stringify([next!.row.error, next!.…"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/photon/channel.integration.test.ts > iMessage Photon channel control plane > a lost active-reconnect retirement reply preserves queued Photon admission and idempotent retry",
+   "at": "if (!(await runtimeCallbackEndpoint(tx, endpointId, context, [\"v…"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/streamed-text.fork-restart.integration.test.ts > streamed text on the native controller > keeps the pending provider FIFO exactly once on stop",
+   "at": "expect(spec.environment[setting]).toBe(interval);"
   }
  ],
  "byDesign": [
@@ -90,7 +112,7 @@
    "file": "packages/paperclip-runner/src/drivers/acpx/runtime-sandbox.test.ts",
    "error": "AssertionError: expected { useG#Credits: false } to deeply equal { useG1Credits: true }",
    "at": "expect(JSON.parse(await readFile(defaultCliSettings, \"utf8\"))).toE…",
-   "twin": "packages/paperclip-runner/src/drivers/acpx/antigravity-managed-credits.fork.integration.test.ts > into a managed sign-in home for missing credential facts",
+   "twin": "packages/paperclip-runner/src/drivers/acpx/antigravity-managed-credits.fork.integration.test.ts > missing credential facts",
    "since": "2026-12-24",
    "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
   },
@@ -99,7 +121,7 @@
    "file": "server/src/__tests__/antigravity-managed-subscription.test.ts",
    "error": "AssertionError: expected { …(#) } to deeply equal { auth: { type: 'oauth-personal' } }",
    "at": "expect(JSON.parse(await readFile(join(provider, \"antigravity-acp\",…",
-   "twin": "server/src/__tests__/antigravity-managed-credits-transfer.fork.integration.test.ts > when the connection's setting is missing",
+   "twin": "server/src/__tests__/antigravity-managed-credits-transfer.fork.integration.test.ts > when the connection's setting is > missing",
    "since": "2026-12-24",
    "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
   },
@@ -117,7 +139,7 @@
    "file": "server/src/__tests__/ai-connections.test.ts",
    "error": "AssertionError: expected { …(#) } to match object { provider: 'google', …(4) }",
    "at": "expect(savedConnection).toMatchObject({",
-   "twin": "server/src/__tests__/antigravity-paid-credits-subscription-only.fork.integration.test.ts > lists a sign-in saved without a paid-credits choice",
+   "twin": "server/src/__tests__/antigravity-paid-credits-subscription-only.fork.integration.test.ts > a sign-in saved without a paid-credits choice",
    "since": "2026-12-24",
    "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
   },
@@ -126,7 +148,7 @@
    "file": "ui/src/components/ai-connections/AiConnectionAccountControls.test.tsx",
    "error": "AssertionError: expected 'false' to be 'true' // Object.is equality",
    "at": "expect(toggle?.getAttribute(\"aria-checked\")).toBe(\"true\");",
-   "twin": "server/src/__tests__/antigravity-paid-credits-subscription-only.fork.integration.test.ts > lists a sign-in saved without a paid-credits choice",
+   "twin": "server/src/__tests__/antigravity-paid-credits-subscription-only.fork.integration.test.ts > a sign-in saved without a paid-credits choice",
    "since": "2026-12-24",
    "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
   },
@@ -153,7 +175,7 @@
    "file": "server/src/__tests__/heartbeat-same-run-retry-release.test.ts",
    "error": "AssertionError: expected false to be true // Object.is equality",
    "at": "expect(notices.some(notice => notice.nextAction?.includes(\"Press R…",
-   "twin": "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts > is started once more by the server by itself (workspace_selection)",
+   "twin": "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts > the server by itself > workspace_selection",
    "since": "2026-12-24",
    "why": "#3844, #3845: after a failed start the server starts the run once more by itself; upstream's test expects that a person is asked to press Retry."
   },
@@ -162,7 +184,7 @@
    "file": "server/src/__tests__/heartbeat-same-run-retry-release.test.ts",
    "error": "AssertionError: expected false to be true // Object.is equality",
    "at": "expect(notices.some(notice => notice.nextAction?.includes(\"Press R…",
-   "twin": "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts > is started once more by the server by itself (run_output)",
+   "twin": "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts > the server by itself > run_output",
    "since": "2026-12-24",
    "why": "#3844, #3845: after a failed start the server starts the run once more by itself; upstream's test expects that a person is asked to press Retry."
   },

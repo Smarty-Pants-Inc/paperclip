@@ -2211,7 +2211,7 @@ jobs:
           NODE
 
   # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what the line's last
-  # three finished runs of this workflow show too, and says what is left in the run's summary. Only for a run that a person
+  # fifteen finished runs of this workflow show too, and says what is left in the run's summary. Only for a run that a person
   # started. A run from count-start.yml is counted by count-sign.yml on `master` when it has ended, with the line's script.
   count_own_reds:
     name: Count of own reds
