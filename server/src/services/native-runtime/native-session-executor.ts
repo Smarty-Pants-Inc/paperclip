@@ -1,3 +1,4 @@
+import { endRunSandboxUse } from "../run-sandbox-use.fork.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
@@ -129,7 +130,7 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -249,6 +250,7 @@ import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { recordStartupRefusalBeforeProviderTurn } from "./startup-refusal-follower.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { remoteWorkspaceReleasedUnchanged } from "../remote-workspace-unchanged-release.js";
 import {
   boundedExecutionCleanup,
   EXECUTION_CONTROL_DEADLINE_MS,
@@ -393,6 +395,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueDocuments,
+  issueRecoveryActions,
   issueThreadInteractions,
   issues,
   nativeHarnessBackups,
@@ -802,7 +805,10 @@ export async function detachNativeSessionsForRestart(
       inactiveRunIds.push(runId);
       continue;
     }
-    if (options.ownerLost) quietRunGitHub(nativeSessionStartups.get(runId), "lost");
+    if (options.ownerLost) {
+      quietRunGitHub(nativeSessionStartups.get(runId), "lost");
+      endRunSandboxUse(runId);
+    }
     nativeRunsDetachingForRestart.set(runId, Symbol("native controller detach"));
     try { nativeRunRecoveryFlushers.get(runId)?.(); } catch { /* Diagnostics cannot change detach. */ }
     let active = activeNativeSessions.get(runId);
@@ -12734,12 +12740,16 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
   /** Only a first crash with a saved Pi checkpoint can be continued. */
   sessionKeptOnContinuation?: boolean;
+  /** The same failure transaction records the system's own save of this run's workspace. */
+  systemSavedWorkspace?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
   // Only the saved Pi session continues without blocking. An ambiguous interruption
   // still blocks the task while the system recovers its saved work.
   const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
-  const terminalOwner = systemContinues || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode)
+  const systemSavedWorkContinues = exhausted && input.systemSavedWorkspace === true
+    && (NATIVE_SAVED_WORK_HOLD_CAUSES as readonly string[]).includes(input.failureCode);
+  const terminalOwner = systemContinues || systemSavedWorkContinues || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode)
     ? "system" as const : "board" as const;
   return {
     exhausted,
@@ -14390,6 +14400,7 @@ async function performNativeCancellation(
   }
   const execution = retiredRunnerExit ? undefined : nativeSessionStartups.get(runId);
   quietRunGitHub(execution, "stopped");
+  endRunSandboxUse(runId);
   try {
     const active = activeNativeSessions.get(runId) ??
       (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
@@ -14434,6 +14445,7 @@ async function performNativeCancellation(
           // Fork: the Stop was not delivered, so the run goes on, and with it its bridge.
           if (execution?.githubEnded === "stopped") execution.githubEnded = undefined;
           wakeRunGitHub(execution);
+          if (execution?.githubEnded !== "lost") endRunSandboxUse(runId, false);
           throw error;
         }
       }
@@ -19762,7 +19774,7 @@ async function executePaperclipNativeSessionAttempt(
         };
         const stripRunnerIngressSignIn = runnerIngressSignIn
           ? sql` - 'runnerIngressSignIn'` : sql``;
-        const recoveryProjection = nativeSessionRecoveryProjection({
+        let recoveryProjection = nativeSessionRecoveryProjection({
           phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
           agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
         });
@@ -20063,6 +20075,31 @@ async function executePaperclipNativeSessionAttempt(
         if (exhausted && !ownershipUnverified && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
         }
+        let workspaceUnchanged = false;
+        if (exhausted && (NATIVE_SAVED_WORK_HOLD_CAUSES as readonly string[]).includes(failureCode)) {
+          const [savedWorkspace] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+            eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`),
+            eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.ownerType, "system"),
+            sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+          )).limit(1);
+          // Fork: a run proven not to have changed a file has no save, and the fresh continuation can act all the same.
+          workspaceUnchanged = !savedWorkspace && failureCode === "native_session_retry_exhausted"
+            && await remoteWorkspaceReleasedUnchanged(tx as unknown as Db, updatedRun);
+          if (savedWorkspace || workspaceUnchanged) {
+            recoveryProjection = nativeSessionRecoveryProjection({
+              phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
+              agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
+              systemSavedWorkspace: true,
+            });
+            await tx.update(nativeRunFinalizations).set({
+              failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({
+                recoveryOwner: recoveryProjection.recoveryOwner })}::jsonb`,
+            }).where(and(eq(nativeRunFinalizations.runId, runId),
+              eq(nativeRunFinalizations.companyId, companyId),
+              eq(nativeRunFinalizations.issueId, issueId)));
+          }
+        }
         if (
           updatedRun &&
           runBeforeWrite &&
@@ -20168,6 +20205,7 @@ async function executePaperclipNativeSessionAttempt(
             } } : {}),
             coordinatorAttempt: attempt,
             ...(piSignInWait ? { piSignInWait } : {}),
+            ...(workspaceUnchanged ? { [WORKSPACE_UNCHANGED_KEY]: true } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
               crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             sourceFailureCode,
