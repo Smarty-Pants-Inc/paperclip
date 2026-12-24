@@ -24,7 +24,7 @@ export type Controller = {
   serve(): Promise<string>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
-type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
+type Port = { send?(message: Message, sent?: (error: Error | null) => void): unknown; on(event: "message", listener: (message: any) => void): unknown };
 
 /** Calls in both directions between the two processes. */
 export function channel(port: Port, handle: (name: string, args: any[]) => Promise<unknown>) {
@@ -33,7 +33,8 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
     if (message.name) {
       const answer = await handle(message.name, message.args).then(result => ({ result }),
         error => ({ error: redactSensitiveText(error instanceof Error ? error.message : String(error)) }));
-      port.send!({ id: message.id, args: [], ...answer });
+      // A test can end a server in the middle of its work. Nobody hears the answer then.
+      port.send!({ id: message.id, args: [], ...answer }, () => undefined);
       return;
     }
     const { resolve, reject } = asked.get(message.id)!;
