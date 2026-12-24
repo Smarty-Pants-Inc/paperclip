@@ -616,6 +616,7 @@ type RecoveryWakeupOptions = {
     statuses: string[];
     assigneeAgentId: string | null;
     withoutSuccessorOfRunId?: string;
+    firstRunOnly?: boolean;
     workspaceWait?: StrandedWorkspaceRetry;
   };
   allowRunCoalescing?: boolean;
@@ -1032,6 +1033,9 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 // item. Treat an accepted interaction as stranded only once its accept-time
 // wake has had time to appear.
 const INTERACTION_CONTINUATION_RECOVERY_GRACE_MS = 2 * 60_000;
+// How long a changed todo that never ran is left to its assigner's own wake. On a busy server the slowest of 294
+// ordinary assignment wakes took 2.4 s. Shorter than SETTLING_GRACE_MS, so the assigned-work sweep still looks later.
+const ASSIGNER_WAKE_GRACE_MS = 15_000;
 const SOURCE_BLOCK_UPDATE_RETRY_MS = 5 * 60_000;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
@@ -2842,7 +2846,7 @@ export function recoveryService(
       triggerDetail: "system",
       reason: "issue_assigned",
       // A new wait can commit after the sweep selected this todo.
-      issueStateGuard: { statuses: ["todo"], assigneeAgentId: agentId },
+      issueStateGuard: { statuses: ["todo"], assigneeAgentId: agentId, firstRunOnly: true },
       payload: withRecoveryContext(
         {
           issueId: issue.id,
@@ -6649,6 +6653,16 @@ export function recoveryService(
           }
 
           if (await hasQueuedIssueWake(issue.companyId, issue.id)) {
+            result.skipped += 1;
+            continue;
+          }
+
+          // The assigner sends its own wake right after the assignment commits.
+          // Start the task here only when that wake had its time and was lost.
+          // A pass that cannot look again starts it now, or nobody would.
+          const assignerWakeDueBy = issue.updatedAt.getTime() + ASSIGNER_WAKE_GRACE_MS;
+          if (opts?.onDeferredDeadline && Date.now() < assignerWakeDueBy) {
+            opts.onDeferredDeadline(assignerWakeDueBy);
             result.skipped += 1;
             continue;
           }

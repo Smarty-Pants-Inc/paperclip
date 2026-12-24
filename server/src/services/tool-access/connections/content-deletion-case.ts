@@ -296,7 +296,7 @@ export function createContentDeletionCaseDelivery(db: Db) {
         createdByUserId: requestedBy === "user" ? requestedById : null,
         createdByAgentId: requestedBy === "agent" ? requestedById : null,
       }, tx as never);
-      // Wakes the assignee once this transaction commits.
+      // No assigner sends a wake here: once this commits, the recovery sweep starts the assignee after its short wait for one.
       await notifyIssueRecovery(tx, { companyId: row.companyId, issueId: issue.id });
       const publications: ActivityPublication[] = [];
       await logActivity(tx, {

@@ -6589,6 +6589,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
             )).limit(1).then(rows => rows.length > 0)
           )) return { kind: "skipped" as const };
+          // Fork: a sweep starts a task that never ran. Every server sweeps it at the same moment, and its assigner's
+          // wake can land after the sweep's last read, so what the sweep read is asked again under the issue lock.
+          if (issueStateGuard?.firstRunOnly && (
+            await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+            )).limit(1).then(rows => rows.length > 0) ||
+            await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), sql`${agentWakeupRequests.status} = 'queued'`,
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+            )).limit(1).then(rows => rows.length > 0)
+          )) return { kind: "skipped" as const };
           if (
             issueStateGuard &&
             (!issueStateGuard.statuses.includes(issue.status) ||

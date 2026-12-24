@@ -955,6 +955,8 @@ export interface WakeupOptions {
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
+    /** Skip when the task already has a run or a queued wake: this wake may only start its first run. */
+    firstRunOnly?: boolean;
     workspaceWait?: StrandedWorkspaceRetry;
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;

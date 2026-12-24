@@ -1165,11 +1165,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       source: facts.latestRun ? "automation" : "assignment", triggerDetail: "system",
       reason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
       payload: { issueId: issue.id, mutation: "assigned_work_invariant" },
-      // A scheduled retry may win between the claim and wake admission.
+      // A scheduled retry, or the first run of a task that never ran, may win
+      // between the claim and wake admission.
       // Fork: and a person may block or close the task there: their decision stands.
       issueStateGuard: {
         companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
         ...(facts.latestRun?.workspaceWait ? { withoutSuccessorOfRunId: facts.latestRun.id } : {}),
+        ...(facts.latestRun ? {} : { firstRunOnly: true }),
       },
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
