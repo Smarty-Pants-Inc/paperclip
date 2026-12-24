@@ -80,13 +80,32 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
     expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000, 60_000], [60_000]]);
-    // The next message in the same sandbox finds its pack there. Only the check of it and the very first read keep the longer limit.
+    // The next message in the same sandbox finds its pack there. Its disk has to come back all the same, so what is read before the
+    // Runner is launched keeps the longer limit; the reads that watch the new Runner have the short one.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
-    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
-    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [10_000]]);
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[], [], [120_000], 60_000]);
+    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[], [60_000, 60_000], [60_000]]);
+  }, 240_000);
+
+  boxIt.each([
+    ["the look at the saved conversation", isLook],
+    ["the move of the last Runner's state", isStateMove],
+  ] as const)("goes on in the same conversation without a new pack when %s needs 30 seconds", async (_name, which) => {
+    await t.say(WORDS, {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    orders.length = 0;
+    let met = 0;
+    slow = command => which(command) && ++met === 1 ? 30 : 0;
+    await t.say("And May.", {});
+    const runs = await t.drain(), last = runs.at(-1)!;
+    expect(last.status, last.error ?? "third turn").toBe("succeeded");
+    expect([met > 0, limits(isUnpacking), runs.length, await t.heard("And May.")]).toEqual([true, [], 3, 1]);
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "resume", "resume"]);
+    expect(t.boxes.size).toBe(1);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
