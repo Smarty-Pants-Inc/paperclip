@@ -30,8 +30,9 @@ describe("PF-4 shouldResetTaskSessionForWake", () => {
     ).toBe(false);
   });
 
-  it("keeps approval and review-participant recovery as fresh boundaries", () => {
+  it("keeps assignment, approval, and review-participant recovery as fresh boundaries", () => {
     for (const wakeReason of [
+      // Fork design difference (Ruling C, signed): an assignment alone continues the agent's saved conversation, so "issue_assigned" is not a fresh boundary here.
       "execution_approval_requested",
       "execution_review_participant_recovery",
     ] as const) {
@@ -84,6 +85,7 @@ describe("PF-4 describeSessionResetReason", () => {
   });
 
   it("returns reasons for wake reasons that still force a fresh task session", () => {
+    expect(describeSessionResetReason({ wakeReason: "issue_assigned" })).toBeNull(); // Fork design difference (Ruling C, signed): an assignment alone continues the saved conversation.
     expect(describeSessionResetReason({ wakeReason: "execution_approval_requested" })).toBe(
       "wake reason is execution_approval_requested",
     );
@@ -104,7 +106,6 @@ describe("PF-4 describeSessionResetReason", () => {
   });
 
   it("returns null for non-resetting wake reasons", () => {
-    expect(describeSessionResetReason({ wakeReason: "issue_assigned" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "issue_commented" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "transient_failure_retry" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "unknown_reason" })).toBeNull();

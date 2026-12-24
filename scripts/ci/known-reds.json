@@ -1673,7 +1673,17 @@
    "seen": "51153308749, 51180232337, 51322872218"
   }
  ],
- "byDesign": [],
+ "byDesign": [
+  {
+   "title": "@paperclipai/server src/__tests__/heartbeat-workspace-session.test.ts > shouldResetTaskSessionForWake > resets session context on assignment wake",
+   "file": "server/src/__tests__/heartbeat-workspace-session.test.ts",
+   "error": "AssertionError: expected false to be true // Object.is equality",
+   "at": "expect(shouldResetTaskSessionForWake({ wakeReason: \"issue_assigned…",
+   "since": "2026-12-24",
+   "by": "6ece0c0fceda4636c1924178d1818d9773417cd8: a task given back to its agent goes on in the same conversation",
+   "twin": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a task given back to its agent goes on in the same conversation, and the agent reads what was written meanwhile"
+  }
+ ],
  "jobs": [],
  "unhandled": [
   "TypeError: db.select(...).from(...).where(...).orderBy(...).limit(...).as is not a function",
