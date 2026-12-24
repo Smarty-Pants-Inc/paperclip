@@ -25735,7 +25735,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // A lease created for this run holds no runtime bundle until its first
   // launch stages one, so that launch skips the on-box presence probe.
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
-  // Fork: this start is in a kept sandbox, so its disk may still be coming back. It ends with the launch of the Runner.
+  // Fork: this start is in a kept sandbox, so its disk may still be coming back. It ends with the launch of the Runner, or with a live one.
   let startsInKeptSandbox = remoteTarget !== null && isKeptSandbox(remoteTarget);
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
@@ -28166,6 +28166,7 @@ async function createRunnerdBackendWithinSessionClaim(
   if (adoptedProcess && remoteTarget) {
     const markSpawned = resolveRemoteRunnerProcessSpawned as (() => void) | null;
     markSpawned?.();
+    startsInKeptSandbox = false; // Fork: nothing is launched here, the Runner is at work and its reads watch it.
   }
   const executeCurrentToolAuthority = (
     call: Parameters<SessionAuthorityEpoch["execute"]>[0],
