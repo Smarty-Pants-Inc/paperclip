@@ -169,6 +169,8 @@ export const blockerWakeupsStatements = preparedStatements((db: Db, shape: Singl
       wakeCommentIds: sql<unknown>`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}'`,
       taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
       executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
+      recoveryActionId: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`,
+      requestedByActorType: agentWakeupRequests.requestedByActorType,
     })
     .from(agentWakeupRequests)
     .where(and(

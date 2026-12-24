@@ -560,12 +560,12 @@ function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
   workspaceRecoveryState: ExecutionBlocker["workspaceRecovery"]; canReconstructWorkspace: boolean;
-  reconstructionPending: boolean; savedMessageCount: number; eligibleContinuation: boolean;
+  reconstructionPending: boolean; savedMessageCount: number; parkedWakeCount: number; eligibleContinuation: boolean;
   recoveredFailure: boolean; canRetry: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
 }): ExecutionBlocker {
   const {
     action, restoreHold, conversation, run, runId, withoutWorkspace, workspaceRepairRequired,
-    workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, savedMessageCount,
+    workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, savedMessageCount, parkedWakeCount,
     eligibleContinuation, recoveredFailure, canRetry, chatBinding, heldRefusal,
   } = input;
   const cancellation = run ? readRunCancellation(run.resultJson) : null;
@@ -608,9 +608,12 @@ function projectExecutionBlocker(input: {
     nextAction = "Verify the Grok connection, then send a new message to continue. The stopped work will not be replayed.";
   }
   const shownAction = workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
+  const baseNextAction = retryOffered ? shownAction : withoutRetryAdvice(shownAction);
+  const parkedWakeNote = parkedWakeCount > 0
+    ? ` ${parkedWakeCount} saved ${parkedWakeCount === 1 ? "wake is" : "wakes are"} waiting for this task.` : "";
   return {
     recoveryActionId: action.id, runId, agentId: run?.agentId ?? null, cause: action.cause,
-    nextAction: retryOffered ? shownAction : withoutRetryAdvice(shownAction),
+    nextAction: `${baseNextAction}${parkedWakeNote}`,
     ...(workspaceRecovery ? { workspaceRecovery } : {}),
     runStatus: run?.status ?? null, runError: (runError && !retryOffered ? withoutRetryAdvice(runError) : runError)?.slice(0, 1024) ?? null,
     canContinue: eligibleContinuation && !chatBinding, canRetry: retryOffered,
@@ -1026,6 +1029,16 @@ export async function listExecutionBlockersForIssues(
   for (const row of savedCommentRows) {
     if (savedIdsByIssue.get(row.issueId)?.has(row.id)) savedCountByIssue.set(row.issueId, (savedCountByIssue.get(row.issueId) ?? 0) + 1);
   }
+  // A deferred automatic wake with no person comment still needs a visible place
+  // on the person's card while its resolved hold keeps the task waiting for Retry.
+  const parkedWakeCountByIssue = new Map<string, number>();
+  for (const entry of wakeupRows) {
+    const action = actionByIssue.get(entry.issueId);
+    if (!action || entry.recoveryActionId !== action.id || entry.requestedByActorType === "user") continue;
+    const hasComment = Boolean(entry.commentId || entry.wakeCommentId
+      || (Array.isArray(entry.wakeCommentIds) && entry.wakeCommentIds.length > 0));
+    if (!hasComment) parkedWakeCountByIssue.set(entry.issueId, (parkedWakeCountByIssue.get(entry.issueId) ?? 0) + 1);
+  }
 
   const chatBindingByIssue = new Map<string, BlockerChatBinding>();
   for (const row of chatBindingRows) {
@@ -1060,6 +1073,7 @@ export async function listExecutionBlockersForIssues(
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired,
       workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace,
       reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
+      parkedWakeCount: parkedWakeCountByIssue.get(ctx.issueId) ?? 0,
       eligibleContinuation, recoveredFailure,
       canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
     }));
