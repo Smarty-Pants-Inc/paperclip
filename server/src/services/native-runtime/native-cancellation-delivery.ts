@@ -13,6 +13,17 @@ import { effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseTtlMs, fe
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
 
+/** An acknowledgement that proves the provider turn was dispatched, or was
+ * fenced before any provider turn could start. A bare no-op ack does not prove
+ * a remote execution ended and must not finish the run or its delivery. */
+export function isAcceptedNativeStopAcknowledgement(result: unknown): boolean {
+  const intent = object(object(result).nativeCancellation);
+  return intent.dispatchState === "acknowledged"
+    && (intent.dispatched === true || intent.beforeProviderTurn === true)
+    && typeof intent.acknowledgementAuditId === "string"
+    && intent.acknowledgementAuditId.length > 0;
+}
+
 /** The run names a controller that can still acknowledge: this boot, or one
  * that is neither fenced nor stopped. Fenced and stopped cannot change back. */
 export function nativeCancellationOwnerCondition(bootId: string) {
@@ -93,10 +104,10 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
         throw new Error("native_cancellation_run_settled");
       throw new Error("native_cancellation_intent_conflict");
     }
-    if (intent.dispatchState === "acknowledged" && (intent.dispatched === true || intent.beforeProviderTurn === true)
-      && typeof intent.acknowledgementAuditId === "string") {
+    const auditId = intent.acknowledgementAuditId;
+    if (isAcceptedNativeStopAcknowledgement(run?.result) && typeof auditId === "string") {
       return { dispatched: intent.dispatched === true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
-        auditId: intent.acknowledgementAuditId };
+        auditId };
     }
   };
   if (timeoutMs <= 0) return read().then(result => { if (!result) throw pending(); return result; });
