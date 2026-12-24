@@ -97,6 +97,7 @@ import {
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
+import { filesNotBroughtOver } from "../last-save-notice.fork.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -3160,6 +3161,7 @@ export async function buildPaperclipWakePayload(input: {
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
+    filesNotBroughtOver: issueId ? await filesNotBroughtOver(input.db, { companyId: input.companyId, issueId, context: input.contextSnapshot }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,

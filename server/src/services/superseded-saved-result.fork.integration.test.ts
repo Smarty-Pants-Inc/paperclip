@@ -1,10 +1,12 @@
 // Fork: a later attempt prevents applying an accepted result, not preserving its files.
 import { randomUUID } from "node:crypto";
+import { matchesUnrecoveredFilesNotice, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
   environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, issueQuestionResponseDeliveries, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { getStorageService } from "../storage/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -14,6 +16,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { createHeartbeatRunPreparation, type WakeupOptions } from "./heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "./heartbeat/run-state.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
+import { sayWhatFilesTheTurnHas } from "./last-save-notice.fork.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
@@ -120,6 +123,9 @@ describe("continuing a chat after its saved result was overtaken", () => {
         sourceRunId: id, sourceOperationId: saveId, generation, epoch, status: first && options.advanced ? "superseded" : "committed",
         objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, sha256, byteSize: 100,
         key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+      // The store has it: a Retry is promised the last save only then.
+      if (first || options.advanced) await getStorageService().putFile({ companyId, namespace: "workspace-snapshots", originalFilename: null,
+        objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, contentType: "application/octet-stream", body: Buffer.alloc(100) });
       await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch,
         dirty: false, source: { kind: "empty" }, location: null, snapshotId, writerRunId: null },
         ...(!first && !options.advanced && !options.noBaseline && !pending ? { remoteWorkspaceUnchangedBaseline: {
@@ -288,7 +294,8 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await f.successors(), JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
   });
 
-  it.each([true, false])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s)", async held => {
+  /** The later writer C has spent its tries to save its files and still holds the task's folder. */
+  async function laterWriterSpent(held: boolean, place: boolean) {
     const f = await seed();
     if (!held) await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
       evidence: { ...f.source.evidence, executionReconciliation: { state: "complete" } } }).where(eq(issueRecoveryActions.id, f.source.actionId));
@@ -304,13 +311,87 @@ describe("continuing a chat after its saved result was overtaken", () => {
     await db.update(workspaceOperations).set({ status: "failed" }).where(eq(workspaceOperations.heartbeatRunId, f.c));
     await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(jsonb_set(${executionWorkspaces.metadata} - 'remoteWorkspaceUnchangedBaseline',
       '{remoteWorkspace,dirty}', 'true'::jsonb), '{remoteWorkspace,writerRunId}', to_jsonb(${f.c}::text))` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    if (place) {
+      const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.c));
+      const { leaseId, providerLeaseId, remoteCwd } = writer!.profile!.remoteWorkspace as Record<string, string>;
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,location}',
+        ${JSON.stringify({ environmentId: randomUUID(), leaseId, providerLeaseId, remoteCwd })}::jsonb)` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    }
+    return f;
+  }
+
+  it.each([[true, false], [false, false], [true, true], [false, true]])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s, its box is known: %s)", async (held, place) => {
+    const f = await laterWriterSpent(held, place);
     await f.retry();
     const runs = await f.successors();
     expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-    expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
-    const [old] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
-    expect(old?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+    const [folder] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    if (place) {
+      // The Retry goes on in the task's own folder, from its last save. The later writer's files are given up and stay in their box.
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
+      expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: false, writerRunId: null });
+      expect(folder?.metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({ runId: f.c })]);
+    } else {
+      // Files whose box nobody can name cannot be given up: the folder stays theirs.
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
+      expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+    }
   });
+
+  // One failed start still holds the task's folder, and its save was given up. Its own late save lands between Retry's look at the folder and
+  // the step that gives the files up. That step then gives nothing up. The Retry must not go on in a folder that the writer still holds: it
+  // looks again, and gives up what is left after that save. (With an earlier result, as in the other cases, the folder is locked before the look.)
+  it("lets Retry go only once the failed start's hold on the folder has ended", async () => {
+    const f = await seed({ newest: true, missing: true });
+    await db.update(nativeRunFinalizations).set({ resultId: null }).where(eq(nativeRunFinalizations.runId, f.a));
+    await db.delete(nativeRunResults).where(eq(nativeRunResults.runId, f.a));
+    await db.update(issueRecoveryActions).set({ evidence: { ...f.source.evidence, systemRecovery: { ...f.source.evidence.systemRecovery, state: "exhausted",
+      phase: "preserve_files", attempts: 6, retriesUsed: 5, preservationOperationIds: [],
+      failure: { code: "export_interrupted", retryClass: "retry_transient", evidenceFingerprint: "e".repeat(64) } },
+      workspaceRecovery: { ...f.source.evidence.workspaceRecovery, status: "blocked" } } }).where(eq(issueRecoveryActions.id, f.source.actionId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{remoteWorkspace,state}', '"prepared"'::jsonb)` }).where(eq(heartbeatRuns.id, f.a));
+    const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.a));
+    const { leaseId, providerLeaseId, remoteCwd } = writer!.profile!.remoteWorkspace as Record<string, string>;
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace}', (${executionWorkspaces.metadata}->'remoteWorkspace')
+      || ${JSON.stringify({ dirty: true, writerRunId: f.a, location: { environmentId: randomUUID(), leaseId, providerLeaseId, remoteCwd } })}::jsonb)` })
+      .where(eq(executionWorkspaces.id, f.workspaceId));
+    const folder = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId)))[0]!;
+    const { remoteWorkspace } = (await folder()).metadata as { remoteWorkspace: { snapshotId: string } };
+    const [old] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, remoteWorkspace.snapshotId));
+    const [work] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, old!.sourceOperationId!));
+    const snapshotId = randomUUID(), operationId = randomUUID(), objectKey = old!.objectKey!.replace(old!.id, snapshotId);
+    await getStorageService().putFile({ companyId: f.companyId, namespace: "workspace-snapshots", originalFilename: null, objectKey,
+      contentType: "application/octet-stream", body: Buffer.alloc(100) });
+    // Its rows stand already, so that what is left to write locks nothing but the folder.
+    await db.insert(workspaceOperations).values({ ...work!, id: operationId, heartbeatRunId: f.a, metadata: { ...work!.metadata, snapshotId } });
+    await db.insert(executionWorkspaceSnapshots).values({ ...old!, id: snapshotId, sourceRunId: f.a, sourceOperationId: operationId,
+      generation: old!.generation + 1, objectKey, status: "uploaded" });
+    let commit!: () => void, wrote!: () => void;
+    const written = new Promise<void>(resolve => { wrote = resolve; }), landed = new Promise<void>(resolve => { commit = resolve; });
+    const late = db.transaction(async tx => {
+      await tx.update(executionWorkspaceSnapshots).set({ status: "superseded" }).where(eq(executionWorkspaceSnapshots.id, old!.id));
+      await tx.update(executionWorkspaceSnapshots).set({ status: "committed" }).where(eq(executionWorkspaceSnapshots.id, snapshotId));
+      await tx.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}',
+        to_jsonb(${snapshotId}::text))` }).where(eq(executionWorkspaces.id, f.workspaceId));
+      wrote();
+      await landed;
+    });
+    await written;
+    const retry = f.retry();
+    // The Retry has looked, and now waits for that row. Then the save lands.
+    await expect.poll(async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks
+      where locktype = 'tuple' and relation = 'execution_workspaces'::regclass`))[0]!.n, { timeout: 30_000 }).toBeGreaterThan(0);
+    commit();
+    await late; await retry;
+    await f.sweep();
+    const runs = await f.successors(), waits = JSON.stringify((await f.wakes()).map(wake => wake.payload?.executionWait));
+    expect(runs, waits).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.explicitUserContinuation, "in the task's own folder").not.toHaveProperty("readiness");
+    expect((await folder()).metadata?.remoteWorkspace, "nobody holds the folder that this Retry goes on in").toMatchObject({ dirty: false, writerRunId: null, snapshotId });
+    expect((await folder()).metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({ runId: f.a, snapshotId })]);
+  }, 60_000);
 
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
     "an overtaken save preserves the existing way out: %s", async situation => {
@@ -334,7 +415,19 @@ describe("continuing a chat after its saved result was overtaken", () => {
         await f.retry();
         const runs = await f.successors();
         expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace" } });
+        // The task's own saved folder holds nothing unsaved, so the Retry goes on there, and the person reads from where.
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
+        const said = async () => (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+          .filter(comment => comment.metadata?.kind === UNRECOVERED_FILES_NOTICE_KIND);
+        expect(await said(), "not before that start has the folder").toEqual([]);
+        // Two starts can come to that point. It is said once.
+        for (let n = 0; n < 2; n++) await sayWhatFilesTheTurnHas(db as never, { companyId: f.companyId, issueId: f.issueId, runId: runs[0]!.id, workspaceId: f.workspaceId });
+        const notices = await said();
+        expect(notices.map(notice => notice.body)).toEqual(["Your agent is continuing from the last save. Files changed since then may be missing."]);
+        expect(matchesUnrecoveredFilesNotice(notices[0]!.body, notices[0]!.presentation?.kind)).toBe(true);
+        const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.source.actionId));
+        expect(action?.nextAction).toBe("Continued from the last save. Files changed since then may be missing.");
       } else {
         await f.send("Keep the existing recovery option.");
         const [wake] = await f.wakes();

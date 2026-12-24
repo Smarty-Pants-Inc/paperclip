@@ -1,3 +1,4 @@
+import { leavesSaveNextAction } from "../last-save-notice.fork.js";
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
@@ -3262,8 +3263,13 @@ export function recoveryService(
     if (isAssignmentRefusal(recoveryCause) && !refusal) return null;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const leavesSave = isProviderQuotaWait ? null : await leavesSaveNextAction(database, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }); // Fork
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const shown = leavesSave || input.latestRun?.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE ? await actions.getActiveForIssue(input.issue.companyId, input.issue.id) : null; // Fork
+    // The card of an earlier run makes room when it is about a cut run that Retry has gone on from, or doesn't say yet that Retry leaves the save.
+    const makesRoom = shown && ![shown.evidence.runId, shown.evidence.latestRunId].includes(input.latestRun?.id)
+      && (shown.cause === "native_session_interrupted" || leavesSave !== null && shown.cause === recoveryCause && shown.nextAction !== leavesSave);
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -3272,6 +3278,7 @@ export function recoveryService(
       // distinct blocker, so it must get a new recovery action and notify the
       // operator, not overwrite the active action of the prior ref.
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
+      ...(makesRoom ? { supersedes: shown.id } : {}), // Fork
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
@@ -3300,6 +3307,7 @@ export function recoveryService(
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
+        : leavesSave ? leavesSave
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -5004,6 +5012,7 @@ export function recoveryService(
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
+      nextAction: await leavesSaveNextAction(tx, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }), // Fork
       retryOffered,
       continuesAutomatically: deliveryOwned && Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && recoveryAction.ownerType === "board" && input.latestRun?.agentId === input.issue.assigneeAgentId
