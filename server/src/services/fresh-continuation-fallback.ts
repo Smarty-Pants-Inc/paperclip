@@ -1216,7 +1216,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: the end of the last task that this one waited for is new work. A failure that says something about that one run
   // only doesn't keep it from starting, and until then the task waits for those tasks, not for a person. A record that is
   // still open does, unless it only tells that this run stopped, or how the saving of its files ended.
-  const awaited = issue.status === "blocked" && !failureOwnsBlock(holds, issue, run) ? await awaitedTasks(tx, issue, run) : null;
+  // Fork: the note of this run's own block can stand on another run's hold: one that was still open on the task when this run fell.
+  const ownBlock = issue.status === "blocked" && (failureOwnsBlock(holds, issue, run) || (await tx.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`))).some(hold => holdOwnsBlockedStatus(hold, issue, run)));
+  const awaited = issue.status === "blocked" && !ownBlock ? await awaitedTasks(tx, issue, run) : null;
   const newWork = awaited !== null && (awaited === "open" || awaited.finishedAt > run.createdAt) && FAILURES_OF_ONE_RUN.includes(run.errorCode)
     && !holds.some(hold => {
       if (!["active", "escalated"].includes(hold.status)) return false;
@@ -1243,7 +1247,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (issue.status === "blocked") {
     // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
     // is nobody's decision against going on: it ends when those tasks are done.
-    if (failureOwnsBlock(holds, issue, run)) {
+    if (ownBlock) {
       const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
       if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
     } else if (awaited === null) return { kind: "person_owned", reason: "blocked_by_another_decision" };
