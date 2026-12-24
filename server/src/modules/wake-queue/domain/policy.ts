@@ -168,6 +168,8 @@ export type DeferredWakeAgentFacts = {
   /** True when the agent is invokable (status, org chain). Meaningless when agentFound is false. */
   invokable: boolean;
   paused?: boolean;
+  /** The agent's on-demand wakes are turned off and this wake is not a timer wake: admission would refuse it. */
+  onDemandWakesOff?: boolean;
 };
 
 export type DeferredWakePauseHoldFacts = {
@@ -185,6 +187,7 @@ export type DeferredWakeOutcomeFacts = {
 export type DeferredWakeOutcomeDecision =
   | { kind: "fail_not_invokable" }
   | { kind: "defer_agent_pause" }
+  | { kind: "defer_wakes_off" }
   | { kind: "cancel_pause_hold" }
   | { kind: "promote" };
 
@@ -219,6 +222,10 @@ export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWake
   }
 
   if (agent.paused) return { kind: "defer_agent_pause" };
+
+  // Ordinary admission refuses a non-timer wake while the agent's on-demand wakes are off
+  // (`heartbeat.wakeOnDemand.disabled`). The saved request waits until they are on again.
+  if (agent.onDemandWakesOff) return { kind: "defer_wakes_off" };
 
   return { kind: "promote" };
 }

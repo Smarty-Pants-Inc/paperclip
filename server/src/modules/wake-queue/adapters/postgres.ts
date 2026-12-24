@@ -83,6 +83,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
+import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
@@ -378,7 +379,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (!agent) return null;
       const invokability = await evaluateAgentInvokabilityFromDb(tx, agent);
       return { id: agent.id, companyId: agent.companyId, name: agent.name, invokable: invokability.invokable,
-        paused: !invokability.invokable && invokability.reason === "paused" };
+        paused: !invokability.invokable && invokability.reason === "paused", wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent) };
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
