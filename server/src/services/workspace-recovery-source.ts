@@ -124,7 +124,7 @@ export async function ownedWorkspaceRecoveryLease(db: Db, input: WorkspaceRecove
 /** Resolve only the immutable source recorded by the failed run. Never discover
  * a candidate by recency, mutable adapter configuration, or a provider search. */
 export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRecoverySourceIdentity,
-  options: { maximumSources?: number; prepareNativeRetention?: boolean } = {}) {
+  options: { maximumSources?: number; prepareNativeRetention?: boolean; savedInThisPass?: boolean } = {}) {
   const invalid = workspaceSourceBindingFailure;
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const [action] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
@@ -136,7 +136,7 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
   // recovery receipt completes (see getExecutionBlocker).
   const restoreRecovery = action.evidence.workspaceRestoreRecovery as { schema?: unknown } | undefined;
   const automaticRecovery = action.evidence.automaticRecovery as { replay?: unknown } | undefined;
-  const holdGatesTaskDispatch = restoreRecovery?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
+  const restoreHoldGatesTaskDispatch = restoreRecovery?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
     && action.evidence.workspaceRestoreFailure !== "restore_unsafe_archive"
     && (EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(action.cause)
     && (["active", "escalated"].includes(action.status) || automaticRecovery?.replay === "blocked");
@@ -150,6 +150,17 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
   const remoteReference = parsedRemote.success ? parsedRemote.data : null;
   if ((rawRemoteReference != null && !remoteReference) || (reference && remoteReference)) throw invalid("native_reference_invalid");
   const recoveryReference = reference ?? remoteReference;
+  // So does a finished turn's failed save, until its files are saved: the same
+  // terms as unreconciledNativeExportPredicate. The pass that saved them reads
+  // its own source back before a start that waited can have begun.
+  const reconciliation = action.evidence.executionReconciliation as { workspaceReconstruction?: unknown } | undefined;
+  const saveHoldGatesTaskDispatch = workspaceExportCauses.includes(action.cause)
+    && run.runtimeMode === "native" && run.status === "failed" && run.nativeIssueId === input.issueId
+    && (recoveryReference?.state === "prepared" || options.savedInThisPass === true)
+    && reconciliation?.workspaceReconstruction == null
+    && (["active", "escalated"].includes(action.status)
+      || (action.status === "resolved" && action.resolutionNote === "new_source_execution_path"));
+  const holdGatesTaskDispatch = restoreHoldGatesTaskDispatch || saveHoldGatesTaskDispatch;
   const [remoteWorkspace] = remoteReference ? await db.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, remoteReference.workspaceId),
   )) : [];
@@ -274,10 +285,13 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
           and a.evidence#>>'{explicitUserContinuation,readiness,mode}' = 'fresh_isolated_workspace')`,
         // A never-started queued turn for this task cannot write: this hold
         // gates its dispatch until recovery completes. Counting it as a writer
-        // would leave both waiting for each other.
+        // would leave both waiting for each other. A claim in progress holds the
+        // run's row until it commits the start, so a locked row still counts.
         holdGatesTaskDispatch ? sql`not coalesce(${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null
           and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
-          and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}, false)` : undefined,
+          and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}
+          and exists (select 1 from ${heartbeatRuns} unclaimed where unclaimed.id = ${heartbeatRuns.id}
+            and unclaimed.status = 'queued' for share of unclaimed skip locked), false)` : undefined,
         or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
           sql`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${descriptor.workspaceId}`))).limit(1);
