@@ -1,3 +1,4 @@
+import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
@@ -30,7 +31,7 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -249,7 +250,9 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
- * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
+ * the run has ended, only an event its Runner sent proves one. A run that fell while Pi opened the conversation has such events
+ * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
+ * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
  * that held the closed session is looked at again as well, once it was claimed anew after that close.
  */
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
@@ -258,9 +261,12 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
-  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  const { runFellOpeningConversation } = await import("./fallen-start.fork.js");
+  // A start that fell names its crash in this very record. Nobody else is asked about.
+  const fell = async (run: { runId: string; companyId: string; failureDetail?: unknown }) =>
+    (run.failureDetail as { providerCrash?: unknown } | null | undefined)?.providerCrash != null && await runFellOpeningConversation(db, run);
+  if (!warmSessionOwnerClosed(owner) && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
@@ -285,7 +291,7 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
     const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
-    if (at) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+    if (at && !await fell(run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
   }
   return null;
 }
@@ -1177,7 +1183,8 @@ export async function carriesSettledPredecessorSession(
   if (typeof providerSessionId !== "string" || !providerSessionId || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
   )).limit(1);
@@ -1193,7 +1200,8 @@ export async function carriesSettledPredecessorSessionLineage(
   if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
     or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
@@ -1949,14 +1957,11 @@ export async function claimNativeRestartRecoveries(input: {
       // the ownership checks below resolve its controller.
       let supersededByRunId: string | null = null;
       if (failedRemoteRetry || lockLostBootstrapRetry) {
-        const source = alias(heartbeatRuns, "native_retry_source");
         const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .innerJoin(source, and(eq(source.companyId, row.run.companyId), eq(source.id, row.run.id)))
           .where(and(
-            eq(heartbeatRuns.companyId, row.run.companyId),
-            or(gt(heartbeatRuns.createdAt, source.createdAt), and(
-              eq(heartbeatRuns.createdAt, source.createdAt), gt(heartbeatRuns.id, source.id),
-            )),
+            eq(heartbeatRuns.companyId, row.run.companyId), ne(heartbeatRuns.id, row.run.id),
+            // Fork: a run made later can have worked before this one, while this one waited.
+            cameAfter(row.run.id),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,

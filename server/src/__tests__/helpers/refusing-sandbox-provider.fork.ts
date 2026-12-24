@@ -6,6 +6,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -73,7 +74,7 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, stoppable;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
@@ -89,9 +90,17 @@ createInterface({ input: process.stdin }).on("line", line => {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
+    if (existsSync(shared + "/hold-next-start")) {
+      renameSync(shared + "/hold-next-start", shared + "/held");
+      return;
+    }
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/crash-next-resume")) {
+      renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
+      process.exit(1);
+    }
     if (existsSync(shared + "/hold-next-resume")) {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
@@ -112,10 +121,24 @@ createInterface({ input: process.stdin }).on("line", line => {
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
       appendFileSync("month.txt", "March");
     }
+    if (existsSync(shared + "/hold-next-answer")) {
+      renameSync(shared + "/hold-next-answer", shared + "/answer-held");
+      stoppable = "turn-" + randomUUID();
+      const turn = { id: stoppable, status: "inProgress", items: [] };
+      for (const frame of [{ id, result: { turn } }, { method: "turn/started", params: { threadId: thread, turn } }]) process.stdout.write(JSON.stringify(frame) + "\\n");
+      return;
+    }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
       return;
     }
+  }
+  if (method === "turn/interrupt" && stoppable) {
+    // Pi says of a stopped turn that it has completed.
+    for (const frame of [{ id, result: {} }, { method: "turn/completed", params: { threadId: thread, turn: { id: stoppable, status: "completed", items: [] } } }])
+      process.stdout.write(JSON.stringify(frame) + "\\n");
+    stoppable = undefined;
+    return;
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -224,6 +247,15 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
   const storage = createMaintenanceS3Boundary();
+  /** True: this request to the storage gets no answer of use. A number is the answer: 404 for a file that is gone. */
+  const control: { refuse?: (method: string, path: string) => boolean | number } = {};
+  const [answer] = storage.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
+  storage.server.removeAllListeners("request").on("request", (req: IncomingMessage, res: ServerResponse) => {
+    const refused = control.refuse?.(req.method!, req.url!);
+    if (!refused) return answer!(req, res);
+    res.statusCode = refused === true ? 503 : refused;
+    res.end();
+  });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -238,6 +270,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
+  return control;
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
@@ -273,9 +306,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
+    /** True: the provider gives no answer to this command, and it never ran. */
+    loseCommand?: (args: string[]) => boolean;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
+    resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | undefined } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -311,6 +346,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    if (provider.loseCommand?.(args)) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command got no answer" });
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
@@ -360,7 +396,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
-      const unavailable = provider.resume?.();
+      const unavailable = provider.resume?.(id);
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
@@ -489,7 +525,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
+    /** Pi's own process ends while it opens the saved conversation, once. */
+    crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** The turn begins and gives no answer until it is stopped. */
+    holdNextAnswer: () => writeFile(join(shared, "hold-next-answer"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
