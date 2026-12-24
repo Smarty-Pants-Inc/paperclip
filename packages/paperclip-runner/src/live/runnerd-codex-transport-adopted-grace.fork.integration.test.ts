@@ -23,6 +23,7 @@ async function createAdoptedRunnerFixture(...codexFlags: string[]) {
   let holdAdoptedReady = false;
   let readyGate: Promise<void> | undefined;
   let releaseReadyGate: (() => void) | undefined;
+  let liveness: { intervalMs: number; timeoutMs: number } | undefined;
   server.on("upgrade", (request, socket, head) => {
     if (!acceptUpgrades || authority === null) {
       socket.destroy();
@@ -30,7 +31,7 @@ async function createAdoptedRunnerFixture(...codexFlags: string[]) {
     }
     sockets.add(socket as Duplex);
     socket.once("close", () => sockets.delete(socket as Duplex));
-    authority.handleUpgrade(request, socket, "/runner", head);
+    authority.handleUpgrade(request, socket, "/runner", head, liveness);
   });
   await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   const address = server.address();
@@ -137,6 +138,8 @@ async function createAdoptedRunnerFixture(...codexFlags: string[]) {
     get runnerPid() { return runnerPid; },
     holdAdoptedReady: () => { holdAdoptedReady = true; },
     denyUpgrades: () => { acceptUpgrades = false; },
+    /** How soon the next connections are closed when the Runner says nothing. */
+    closeSilentConnections: (after: { intervalMs: number; timeoutMs: number }) => { liveness = after; },
     allowUpgrades: () => { acceptUpgrades = true; },
     releaseReady: () => { releaseReadyGate?.(); },
     dropConnections: () => { for (const socket of [...sockets]) socket.destroy(); },
@@ -397,6 +400,7 @@ it("probes a Runner it cannot verify only at the monitor's pace, however many re
 async function longConnectedUnprobedRunner(graceMs: number) {
   const fixture = await createAdoptedRunnerFixture();
   const probe = { mode: "error" as "error" | "exited", errors: 0 };
+  fixture.closeSilentConnections({ intervalMs: 1_000, timeoutMs: 4_000 });
   fixture.denyUpgrades();
   fixture.holdAdoptedReady();
   const adopted = fixture.createAdopted({
@@ -471,6 +475,26 @@ it("does not wait for a long connected Runner that is proven exited at its first
     const brokeAt = await breakConnection();
     await vi.waitFor(() => expect(adopted.evidence().runnerExited).toBe(true), { timeout: 5_000 });
     expect(Date.now() - brokeAt).toBeLessThan(3_000);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
+
+it("gives up a long connected Runner that froze, when the grace after its connection was closed is over", async () => {
+  const graceMs = 5_000, { fixture, adopted, probe, authority } = await longConnectedUnprobedRunner(graceMs);
+  try {
+    // The process stands still. Nobody closes its connection but the server's own ping, and it could dial again at any time.
+    probe.errors = 0;
+    process.kill(fixture.runnerPid!, "SIGSTOP");
+    await vi.waitFor(() => expect(authority.activeRunnerConnectionCount()).toBe(0), { timeout: 10_000, interval: 50 });
+    const closedAt = Date.now();
+    expect(probe.errors).toBeLessThanOrEqual(1);
+    const edit = follow(adopted.transport.request("thread/goal/set", { objective: "Never applied", status: "paused" }));
+    await edit.done;
+    const took = Date.now() - closedAt;
+    expect(edit.state.message).toContain("native_adopted_runner_identity_unverifiable");
+    expect(took).toBeGreaterThanOrEqual(graceMs - 2 * ADOPTED_RUNNER_POLL_MS);
+    expect(took).toBeLessThan(graceMs + 5_000);
   } finally {
     await fixture.cleanup();
   }
