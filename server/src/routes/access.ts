@@ -2670,6 +2670,9 @@ export function accessRoutes(
   async function assertInstanceAdmin(req: Request) {
     if (req.actor.type !== "board") throw unauthorized();
     if (isLocalImplicit(req)) return;
+    if (req.actor.ignoreInstanceAdmin || req.actor.isInstanceAdmin === false) {
+      throw forbidden("Instance admin required");
+    }
     const allowed = await access.isInstanceAdmin(req.actor.userId);
     if (!allowed) throw forbidden("Instance admin required");
   }
