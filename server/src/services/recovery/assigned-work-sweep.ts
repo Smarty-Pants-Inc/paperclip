@@ -477,17 +477,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
       agentIds.length ? database.select(sweepAgentColumns).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
-      // Fork: a repeat of the status is not the block, and a person can block the held task at any later time.
+      // Fork: a repeat of the status is not the block, and a person or the task's agent can block the held task at any later time.
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`
         select requested.id as "issueId", latest.actor_type as "actorType", latest.actor_id as "actorId",
           latest.agent_id as "agentId", latest.details
-        from jsonb_to_recordset(${JSON.stringify(blockedRows.map(issue => ({ id: issue.id,
-          blocked_at: (issue.blockedTransitionAt ?? issue.updatedAt).toISOString() })))}::jsonb) as requested(id text, blocked_at timestamptz)
+        from jsonb_to_recordset(${JSON.stringify(blockedRows.map(issue => ({ id: issue.id, assignee: issue.assigneeAgentId,
+          blocked_at: (issue.blockedTransitionAt ?? issue.updatedAt).toISOString() })))}::jsonb) as requested(id text, assignee text, blocked_at timestamptz)
         cross join lateral (
           select a.actor_type, a.actor_id, a.agent_id, a.details from activity_log a
           where a.company_id = ${companyId} and a.entity_type = 'issue' and a.entity_id = requested.id
             and a.created_at >= requested.blocked_at - make_interval(secs => ${BLOCK_ATTRIBUTION_WINDOW_MS / 1000})
-            and (a.actor_type = 'user' or a.created_at <= requested.blocked_at + make_interval(secs => ${BLOCK_ATTRIBUTION_WINDOW_MS / 1000}))
+            and (a.actor_type = 'user' or (a.actor_type = 'agent' and a.agent_id::text = requested.assignee)
+              or a.created_at <= requested.blocked_at + make_interval(secs => ${BLOCK_ATTRIBUTION_WINDOW_MS / 1000}))
             and ${blockDecisionSql({ action: sql`a.action`, actorType: sql`a.actor_type`, details: sql`a.details` })}
           order by a.created_at desc limit 1
         ) latest`) : [],
