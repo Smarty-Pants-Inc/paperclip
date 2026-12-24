@@ -1917,6 +1917,7 @@ const issueAdmissionFields = {
   status: issues.status,
   statusVersion: issues.statusVersion,
   blockedTransitionAt: issues.blockedTransitionAt,
+  unblockDescriptor: issues.unblockDescriptor,
   lastStatusDecisionId: issues.lastStatusDecisionId,
   projectId: issues.projectId,
   projectWorkspaceId: issues.projectWorkspaceId,
