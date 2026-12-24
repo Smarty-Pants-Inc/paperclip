@@ -24,6 +24,21 @@ export function nativeHarnessBackupManifestSha256(manifestBytes: Buffer | string
   return `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
 }
 
+/** Fork: whether another run of this session recorded provider work after its save. Then the save lacks the last turn. */
+export async function providerWorkAfterBackup(db: Db, input: { companyId: string; normalizedSessionId: string; currentRunId: string; completedAt: string }) {
+  const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
+    .where(and(
+      eq(heartbeatRunEvents.companyId, input.companyId),
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+      ne(heartbeatRuns.id, input.currentRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
+      gt(heartbeatRunEvents.createdAt, new Date(input.completedAt)),
+    )).limit(1);
+  return later.length > 0;
+}
+
 /**
  * A created sandbox normally refuses a per-turn backup that has no recorded
  * reusable lease, because the backup's source sandbox may still hold newer
@@ -115,17 +130,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input)) return false;
     // Provider work recorded after the checkpoint means the destroyed sandbox
     // held newer state than this backup. Restoring would silently rewind it.
-    const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
-      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
-      .where(and(
-        eq(heartbeatRunEvents.companyId, input.companyId),
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-        ne(heartbeatRuns.id, input.currentRunId),
-        inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
-        gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
-      )).limit(1);
-    if (later.length) return false;
+    if (await providerWorkAfterBackup(db, { ...input, completedAt: stamp.completedAt })) return false;
     if (!idleSource) return true;
     if (await supersedeIdleWarmSource(db, lease, input)) return true;
     // Retry once only if a background stop-only settlement (pending_cleanup ->

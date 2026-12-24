@@ -101,10 +101,11 @@ function assertCanManageInstanceSettings(req: Request) {
   if (!canManageInstanceSettings(req)) throw forbidden("Instance admin access required");
 }
 
-// The operator's list spans companies. Never send it to members or copy it to company activity.
+// The operator's lists span companies. Never send them to members or copy them to company activity.
+const OPERATOR_LISTS = ["principalAgentIds", "lowTrustCloneRepositories"] as const;
 function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, req?: Request) {
   if (req && canManageInstanceSettings(req)) return settings;
-  const { principalAgentIds: _privateIds, ...visible } = settings;
+  const { principalAgentIds: _privateIds, lowTrustCloneRepositories: _privateRepositories, ...visible } = settings;
   return visible;
 }
 
@@ -297,7 +298,7 @@ export function instanceSettingsRoutes(
           });
         }
       }
-      if ("principalAgentIds" in req.body) assertCanManageInstanceSettings(req);
+      if (OPERATOR_LISTS.some(key => key in req.body)) assertCanManageInstanceSettings(req);
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();

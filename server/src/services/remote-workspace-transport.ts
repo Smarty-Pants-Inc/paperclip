@@ -14,7 +14,7 @@ import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWor
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import type { GitRemoteAuthProvider } from "./git-credentials.js";
+import type { GitAuthInvocation, GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import {
   MAX_SANDBOX_SYNC_TIMEOUT_MS,
@@ -24,6 +24,7 @@ import {
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
+import { HttpError } from "../errors.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
   | (Extract<AdapterExecutionTarget, { transport: "ssh" }> & { runner: CommandManagedRuntimeRunner });
@@ -188,6 +189,8 @@ export function pendingRepositoryCause(error: unknown): Error | undefined {
   if (findPluginWorkerUnavailableError(error)) {
     return new PluginWorkerUnavailableError({ pluginId: "environment", workerStatus: null, message: "Plugin worker unavailable" });
   }
+  // Paperclip's own refusal of the clone's login. Its text is fixed, and its code says that a retry is refused too.
+  if (error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === "low_trust_clone_login_refused") return error;
   const status = findTransientEnvironmentRpcUnavailableError(error)?.httpStatus;
   if (status != null) {
     return new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -632,6 +635,15 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  }finally{if(!published)await fs.rm(staged,{recursive:true,force:true}).catch(()=>{});}
 })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_prepare_failed',stage,error));process.exitCode=1});`;
 
+/** Runs one clone, then ends a login made for that clone alone, also when the clone fails. */
+async function endingCloneLogin<T>(auth: GitAuthInvocation | null, clone: () => Promise<T>): Promise<T> {
+  try {
+    return await clone();
+  } finally {
+    await auth?.release?.();
+  }
+}
+
 /** Returns true only when `reportCreated` was asked and this call made the standard empty folder. */
 export async function prepareRemoteWorkspaceDirectory(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; source: RemoteWorkspaceSource; resolveGitAuth: GitRemoteAuthProvider;
@@ -645,11 +657,11 @@ export async function prepareRemoteWorkspaceDirectory(input: {
     if (prior.cloneRequired !== true) throw new Error("remote_workspace_root_changed");
   }
   const auth = input.source.kind === "git" ? await input.resolveGitAuth(input.source.repoUrl) : null;
-  const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
+  const output = await endingCloneLogin(auth, () => command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}),
-      ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env);
+      ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env));
   const result = JSON.parse(output) as { cwd: string; created?: unknown };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
   return input.reportCreated && input.source.kind === "empty" && result.created === true ? true : undefined;
@@ -805,9 +817,9 @@ export async function prepareRemoteRepository(input: {
     return { cwd: prior.cwd, pinnedCommit: prior.pinnedCommit!, branchName: prior.branchName ?? null };
   }
   const auth = await input.resolveGitAuth(input.repoUrl);
-  const output = await command(input.target, "repository", ["-e", script, input.remoteCwd,
+  const output = await endingCloneLogin(auth, () => command(input.target, "repository", ["-e", script, input.remoteCwd,
     JSON.stringify({ ...payload, blobless: bloblessCloneSource(input.repoUrl),
-      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env));
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;

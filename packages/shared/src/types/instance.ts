@@ -208,6 +208,13 @@ export interface InstanceExperimentalSettings {
    */
   principalAgentIds?: string[] | null;
   /**
+   * Not a flag. The GitHub repositories (owner/name) that the clone into a
+   * low-trust run's sandbox may get a login for, set by the instance operator
+   * (no product UI). The run's trust boundary must allow the repository too.
+   * Unset (absent, null or empty) means none.
+   */
+  lowTrustCloneRepositories?: string[] | null;
+  /**
    * Allow agents to attach sandboxed interactive HTML/JS review and decision
    * surfaces (`request_decision_view`) to task decisions. Agents only receive
    * the decision view tool when enabled.

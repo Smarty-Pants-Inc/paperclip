@@ -321,8 +321,9 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
       enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
-      // Absent while unset, so the settings object stays as it was before the key existed.
+      // Absent while unset, so the settings object stays as it was before each key existed.
       ...(parsed.data.principalAgentIds ? { principalAgentIds: parsed.data.principalAgentIds } : {}),
+      ...(parsed.data.lowTrustCloneRepositories ? { lowTrustCloneRepositories: parsed.data.lowTrustCloneRepositories } : {}),
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,

@@ -65,7 +65,7 @@ export const AUTOMATIC_CONTINUATION_WAKE_REASONS = [
 export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
-  "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied", "low_trust_clone_login_refused",
   "binding_not_allowed",
   "ephemeral_execution_configuration_required",
   "task_workspace_binding_unavailable",

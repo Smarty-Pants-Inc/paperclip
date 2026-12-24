@@ -8347,7 +8347,7 @@ registry.registerPath({
   path: "/api/instance/settings",
   tags: ["instance"],
   summary: "Get instance settings",
-  description: "Only instance admins receive experimental.principalAgentIds, which can span companies.",
+  description: "Only instance admins receive experimental.principalAgentIds and experimental.lowTrustCloneRepositories, which can span companies.",
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -8382,7 +8382,7 @@ registry.registerPath({
   path: "/api/instance/settings/experimental",
   tags: ["instance"],
   summary: "Get experimental instance settings",
-  description: `${EXPERIMENTAL_SETTINGS_PAGE} Only instance admins receive principalAgentIds. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
+  description: `${EXPERIMENTAL_SETTINGS_PAGE} Only instance admins receive principalAgentIds and lowTrustCloneRepositories. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -8391,7 +8391,7 @@ registry.registerPath({
   path: "/api/instance/settings/experimental",
   tags: ["instance"],
   summary: "Update experimental instance settings",
-  description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
+  description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds and lowTrustCloneRepositories. lowTrustCloneRepositories lists the GitHub repositories (owner/name) that the clone into a low-trust run's sandbox may get a login for; unset means none. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   request: { body: jsonBody(patchInstanceExperimentalSettingsSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });

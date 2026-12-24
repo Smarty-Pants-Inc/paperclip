@@ -160,6 +160,14 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Remove that secret from the settings, allow it in the low-trust boundary, or change the trust preset, then retry the task.",
     tone: "danger",
   },
+  low_trust_clone_login_refused: {
+    title: "Repository not available under the low-trust boundary",
+    body: "This task runs under a low-trust boundary, and Paperclip could not make a GitHub login that only reads the task's repository, "
+      + "so the agent was not started. Running it again with the same settings is refused again.",
+    nextAction: "The low-trust boundary must allow git.read and hold the repository's project, the instance setting lowTrustCloneRepositories "
+      + "must list the repository, and a GitHub App connection must serve it. Correct these, or give the task to another agent.",
+    tone: "danger",
+  },
 };
 
 export const NO_RUNNING_EXECUTION_NOTICE_TITLE = "Task could not continue";
