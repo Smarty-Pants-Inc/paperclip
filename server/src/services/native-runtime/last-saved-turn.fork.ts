@@ -15,7 +15,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { savesBehindRun } from "../lost-sandbox.fork.js";
+import { givenUpByPerson, savesBehindRun, workspaceWithoutLostFiles } from "../lost-sandbox.fork.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
@@ -159,7 +159,9 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   const cut = ending?.phase === "terminal_failure" && !ending.resultId;
   const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id, cut });
   if (cut ? left.length : !await look()) return;
-  for (const lease of leases) if (!left.includes(lease) && !await isDestroyed(db, lease, input.inspect)) return;
+  // A person who went on without that sandbox has answered what the provider does not say. Nobody uses it any more.
+  const leftByPerson = cut && await givenUpByPerson(db, { companyId, issueId, runId: newest.id });
+  for (const lease of leases) if (!left.includes(lease) && !leftByPerson && !await isDestroyed(db, lease, input.inspect)) return;
   if (cut && !await actsForTheSamePerson(db, { companyId, runId, context: input.context ?? {} }, ending.actedFor)) return "lost";
   if (left.length) {
     if (await anotherServerHoldsWarmSession(db, companyId, newest.id)) return;
@@ -223,6 +225,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
       eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  // Somebody ended the newest run, or it failed, and its files are given up because its sandbox no longer exists: goBackToLastSavedTurn decides, as for a
+  // message that waited. No event need tell of its turn.
+  const [newest] = earlier;
+  if (!kept && newest && ["cancelled", "failed"].includes(newest.status) && newest.driver === "pi_rpc" && await workspaceWithoutLostFiles(db, { companyId, issueId, runId: newest.id })
+    && await actsForTheSamePerson(db, input, newest.actedFor)) return "again";
   // A start that failed without a turn can stand between.
   const cut = earlier.find(run => run.turn !== null);
   if (!cut || cut.driver !== "pi_rpc") return null;

@@ -1,3 +1,4 @@
+import { onlySandboxLostText, sandboxDoubtEnded } from "./only-sandbox-lost.fork.js";
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -1049,18 +1050,22 @@ export async function listExecutionBlockersForIssues(
     const eligibleContinuation = Boolean(!ctx.restoreHold && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
     const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(ctx.workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
-    const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
+    // Fork: the only sandbox is reported gone and the page asks the person to decide, or the doubt about a sandbox lasted too long. A stopped run has a Retry then too,
+    // when a message waits for it; without a message a person writes one. A run that failed by itself goes on by itself, until the doubt has lasted too long.
+    const personDecides = Boolean(ctx.restoreHold && (sandboxDoubtEnded(ctx.action.evidence) ? ctx.run?.status === "failed" || ctx.run?.status === "cancelled" && savedCountByIssue.get(ctx.issueId)
+      : ctx.run?.status === "cancelled" && savedCountByIssue.get(ctx.issueId) && onlySandboxLostText(ctx.action.evidence)));
+    const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure || personDecides) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)
       // R53: after a refused Git-state Retry restored the saved files, only a message continues.
       && ctx.action.evidence.gitStateRestored === undefined);
-    const canRetry = canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
+    const canRetry = canRetryCandidate && Boolean(ctx.run && (personDecides || retryableRunIds.has(ctx.run.id)));
     const heldRefusal = canRetry ? heldRefusalByIssue.get(ctx.issueId) : undefined;
     result.set(ctx.issueId, projectExecutionBlocker({
       action: ctx.action, restoreHold: ctx.restoreHold, conversation: ctx.conversation, run: ctx.run, runId: ctx.runId,
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired,
       workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace,
       reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
-      eligibleContinuation, recoveredFailure,
+      eligibleContinuation, recoveredFailure: recoveredFailure || personDecides,
       canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
     }));
   }
