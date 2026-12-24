@@ -1,0 +1,44 @@
+// Fork: a person writes to a task's agent, and gives the task to another agent before the first one has read it. The message
+// is about the task, so it goes along with the next thing that the person asks of the task's agent.
+import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
+import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+
+/** The run context's list of the messages that only came along. A later Blocked of the person stops them as it stops the hand-over itself. */
+export const CAME_ALONG_KEY = "handedOverCommentIds";
+/** What a person does on the task's page that wakes its agent. */
+export const PERSON_TASK_WAKES = ["issue_assigned", "issue_status_changed", "issue_commented", "issue_reopened_via_comment"];
+
+const HANDED_OVER = "The task was given to somebody else before this request was taken up";
+/** What the queue writes when the next agent's wake ends the waiting run of the one before (`releaseReassignedHolder`). The same hand-over. */
+const RUN_RELEASED = "Execution lock released after issue reassigned to a different agent";
+
+/** Every change of the task's owner cancels what people asked of the old one. Only a request that still waited is named so. */
+export function handedOverRequestError(): SQL<string | null> {
+  return sql<string | null>`case when ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution') then ${HANDED_OVER} else ${agentWakeupRequests.error} end`;
+}
+
+/**
+ * The messages that the agent who gets the task now should hear: this person's own, which waited when the task changed hands
+ * and which no agent has received. Another person's message stays with its author: it must not work with this one's rights.
+ */
+export async function handedOverMessageIds(db: Db, input: { issueId: string; agentId: string; personId: string }): Promise<string[]> {
+  const requests = await db.select({ companyId: agentWakeupRequests.companyId, payload: agentWakeupRequests.payload }).from(issues)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, issues.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).where(and(
+    eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId), eq(agentWakeupRequests.status, "cancelled"),
+    inArray(agentWakeupRequests.error, [HANDED_OVER, RUN_RELEASED]), eq(agentWakeupRequests.requestedByActorType, "user"),
+    eq(agentWakeupRequests.requestedByActorId, input.personId)));
+  const waited = [...new Set(requests.flatMap(request => queuedCommentIdsFromWakePayload(request.payload)))];
+  if (!waited.length) return [];
+  const companyId = requests[0]!.companyId;
+  const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, input.issueId), inArray(issueComments.id, waited), eq(issueComments.authorUserId, input.personId),
+    isNull(issueComments.deletedAt))).orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  const agents = await db.selectDistinct({ id: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`, eq(heartbeatRuns.nativeIssueId, input.issueId))));
+  let left = own.map(comment => comment.id);
+  for (const agentId of new Set([input.agentId, ...agents.map(agent => agent.id)]))
+    left = await undeliveredLegacyUserCommentIds(db, companyId, input.issueId, agentId, left);
+  return left;
+}

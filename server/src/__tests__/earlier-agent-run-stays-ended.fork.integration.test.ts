@@ -16,13 +16,14 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 describe("a queued run of the agent that had the task before", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
-  const userId = "task-owner";
+  const userId = "task-owner", colleagueId = "colleague";
   let companyCount = 0;
   let stop: (() => Promise<void>) | null = null;
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("earlier-agent-run-");
     db = createDb(temporary.connectionString, { maxConnections: 6 });
-    await db.insert(authUsers).values({ id: userId, name: "Task owner", email: "owner@example.invalid", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(authUsers).values([[userId, "Task owner"], [colleagueId, "Colleague"]].map(([id, name]) => (
+      { id: id!, name: name!, email: `${id}@example.invalid`, createdAt: new Date(), updatedAt: new Date() })));
     if (!crossProcessWorkEnabled()) return;
     // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that holds the dispatch lease starts runs.
     const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => { throw error; } });
@@ -43,7 +44,7 @@ describe("a queued run of the agent that had the task before", () => {
     const companyId = randomUUID(), issueId = randomUUID(), prefix = `EA${String.fromCharCode(65 + companyCount++)}`;
     const [first, second, third] = [randomUUID(), randomUUID(), randomUUID()];
     await db.insert(companies).values({ id: companyId, name: "Handed over", issuePrefix: prefix, defaultResponsibleUserId: userId });
-    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.insert(companyMemberships).values([userId, colleagueId].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "owner" })));
     await db.insert(agents).values([first, second, third].map((id, index) => ({ id, companyId, name: `Worker ${index + 1}`, status: "idle", adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('task-turn')"], cwd: process.cwd() },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } })));
@@ -54,11 +55,11 @@ describe("a queued run of the agent that had the task before", () => {
     const heartbeat = heartbeatService(db);
     const wake = (agentId: string) => heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
       requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, mutation: "update" }, contextSnapshot: { issueId, taskId: issueId, source: "issue.update" } });
-    /** The task's person writes to its agent. */
-    const write = async (agentId: string) => {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Please add April." }).returning();
+    /** A person, the task's own if nobody is named, writes to its agent. */
+    const write = async (agentId: string, body = "Please add April.", person = userId) => {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body }).returning();
       const about = { issueId, commentId: comment!.id };
-      return heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
+      return heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
         payload: { ...about, mutation: "comment" }, contextSnapshot: { ...about, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
     };
     /** The way every change of a task goes. It also cancels what a person had asked of the agent before. */
@@ -76,9 +77,14 @@ describe("a queued run of the agent that had the task before", () => {
     const runs = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.issueId)))
       .orderBy(asc(heartbeatRuns.createdAt))).map(run => ({ agent: ([first, second, third] as string[]).indexOf(run.agentId) + 1, status: run.status, errorCode: run.errorCode,
       started: run.startedAt !== null }));
+    /** What each run that started was told: whose it is, and the messages in its wake. The server's reminder of a missing report repeats them to
+     * the same agent and gives it no new work, so it doesn't count. */
+    const told = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.issueId), isNotNull(heartbeatRuns.startedAt)))
+      .orderBy(asc(heartbeatRuns.createdAt))).filter(run => run.contextSnapshot?.wakeReason !== "missing_issue_comment").map(run => [([first, second, third] as string[]).indexOf(run.agentId) + 1,
+      ...((run.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> } | undefined)?.comments ?? []).map(comment => comment.body)]);
     const wakes = () => db.select({ agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId));
-    return { companyId, issueId, first, second, third, wake, write, give, task, handOver, free, runs, wakes };
+    return { companyId, issueId, first, second, third, wake, write, give, task, handOver, free, runs, told, wakes };
   }
   const ENDED = { status: "cancelled", errorCode: "lock_released_on_reassignment", started: false };
 
@@ -204,5 +210,56 @@ describe("a queued run of the agent that had the task before", () => {
     expect(earlier).toEqual({ agent: 1, status: "cancelled", errorCode: "issue_assignee_changed", started: false });
     expect(present[0]).toEqual({ agent: next === "first" ? 1 : 2, status: "succeeded", errorCode: null, started: true });
     expect((await f.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  }, 120_000);
+
+  // The person told the task, not one agent. Whoever gets the task from that person next hears it, once.
+  it.each([["waited in the queue", false], ["waited behind the agent's own work on the task", true]] as const)("the next agent hears a message that %s", async (_where, working) => {
+    const f = await fixture();
+    const own = working ? (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.first, issueId: f.issueId, status: "running", startedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId } }).returning())[0]! : null;
+    if (own) await db.update(issues).set({ executionRunId: own.id }).where(eq(issues.id, f.issueId));
+    await f.write(f.first);
+    await f.write(f.first, "And May.");
+    // The page stops the agent's work before it gives the task away.
+    if (own) await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "issue_reassigned", finishedAt: new Date() }).where(eq(heartbeatRuns.id, own.id));
+    await f.give({ assigneeAgentId: f.second, assigneeUserId: null });
+    await f.wake(f.second);
+    await f.free();
+    await f.free();
+    const heard = (await f.told()).filter(([, ...messages]) => messages.length > 0);
+    expect(heard).toEqual([[2, "Please add April.", "And May."]]);
+    // Given on once more, it isn't told again.
+    await f.give({ assigneeAgentId: f.third, assigneeUserId: null });
+    await f.wake(f.third);
+    await f.free();
+    expect((await f.told()).filter(([agent]) => agent === 3)).toContainEqual([3]);
+    expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual(heard);
+  }, 120_000);
+
+  it("the third agent hears it when the second never started", async () => {
+    const f = await fixture();
+    await f.write(f.first);
+    for (const next of [f.second, f.third]) { await f.give({ assigneeAgentId: next, assigneeUserId: null }); await f.wake(next); }
+    await f.free();
+    await f.free();
+    expect((await f.told()).filter(([, ...messages]) => messages.length > 0)).toEqual([[3, "Please add April."]]);
+  }, 120_000);
+
+  it("a message of somebody else, a withdrawn one and one that was answered don't go along", async () => {
+    const f = await fixture();
+    await f.write(f.first, "Already answered.");
+    await f.free();
+    expect(await f.told()).toContainEqual([1, "Already answered."]);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.first, status: "running", startedAt: new Date() });
+    await f.write(f.first, "From a colleague.", colleagueId);
+    await f.write(f.first, "Never mind.");
+    await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.body, "Never mind."));
+    await f.give({ assigneeAgentId: f.second, assigneeUserId: null });
+    await f.wake(f.second);
+    await f.free();
+    await f.free();
+    const second = (await f.told()).filter(([agent]) => agent === 2);
+    expect(second.length).toBeGreaterThan(0);
+    expect(second.filter(([, ...messages]) => messages.length > 0)).toEqual([]);
   }, 120_000);
 });

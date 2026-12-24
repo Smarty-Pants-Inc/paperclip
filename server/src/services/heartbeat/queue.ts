@@ -29,6 +29,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { CAME_ALONG_KEY, handedOverMessageIds, PERSON_TASK_WAKES } from "./handed-over-messages.fork.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { blockedAfterContinuation, continuationDecisionCurrent, continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
@@ -209,6 +210,7 @@ import {
   queuedCommentIdsFromRunContext,
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
+  WAKE_COMMENT_IDS_KEY,
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
@@ -4719,6 +4721,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw new HttpError(403, "Manual wake requires an authenticated user");
       }
       payload = { ...payload, manualUserWake: true };
+    }
+    // Fork: the messages that waited for the task's earlier agent go along (handed-over-messages.fork.ts).
+    const givenIssueId = reason && PERSON_TASK_WAKES.includes(reason) && opts.requestedByActorType === "user"
+      ? readNonEmptyString(contextSnapshot.issueId) ?? readNonEmptyString(payload?.issueId) : null;
+    if (givenIssueId && opts.requestedByActorId) {
+      const messages = await handedOverMessageIds(db, { issueId: givenIssueId, agentId, personId: opts.requestedByActorId });
+      if (messages.length) Object.assign(contextSnapshot, { [CAME_ALONG_KEY]: messages,
+        [WAKE_COMMENT_IDS_KEY]: [...new Set([...messages, ...extractWakeCommentIds(contextSnapshot)])] });
     }
     const executionReconciliationWake =
       contextSnapshot.source === "execution.reconciled" ||
