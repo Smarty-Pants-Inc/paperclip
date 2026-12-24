@@ -157,7 +157,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
-        req.actor = { type: "board", userId: owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never;
+        // Signed in as the owner, unless a test says who else asks.
+        const byAgent = req.header("x-test-agent"), byPerson = req.header("x-test-user");
+        req.actor = (byAgent ? { type: "agent", agentId: byAgent, companyId, runId: req.header("x-test-run"), source: "agent_key" }
+          : { type: "board", userId: byPerson ?? owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] }) as never;
         next();
       });
       app.use("/api", agentRoutes(db, { pluginWorkerManager }), issueRoutes(db, getStorageService(), { pluginWorkerManager }));

@@ -71,7 +71,7 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const modelArgs = existsSync(shared + "/hold-next") ? ["--hold-turn", "--held-output", "--held-output-count", "20"] : ${JSON.stringify(modelArgs)};
 const heldBefore = Boolean(modelArgs?.includes("--hold-first-durable-turn")) && existsSync(shared + "/held-turn");
 const holds = !heldBefore && Boolean(modelArgs?.some(arg => arg.startsWith("--hold-")));
-let folder;
+let folder, pieces = 0;
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   ...(heldBefore ? null : modelArgs) ?? ["--terminal-result-file", shared + "/result.json"], "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
@@ -83,7 +83,15 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
-  process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
+  const give = sent => process.stdout.write(JSON.stringify(sent).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
+  give(frame);
+  // A held turn has said something and used a tool, both to the end, before it is held.
+  if (holds && frame.method === "item/agentMessage/delta" && ++pieces === 20) {
+    give({ method: "item/completed", params: { threadId: frame.params.threadId, turnId: frame.params.turnId, item: { id: "held-words", type: "agentMessage", phase: "commentary", text: "March looks right so far." } } });
+    const item = { id: "held-command", type: "commandExecution", command: "cat march.txt" };
+    for (const [method, more] of [["item/started", { status: "inProgress" }], ["item/completed", { status: "completed", aggregatedOutput: "Written before the Stop.", exitCode: 0 }]])
+      give({ method, params: { threadId: frame.params.threadId, turnId: frame.params.turnId, item: { ...item, ...more } } });
+  }
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
@@ -233,6 +241,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** When a sandbox was stopped, and when one that had been stopped was started again. */
   const stops: { box: string; at: number }[] = [], restarted = new Map<string, string>(), asleep = new Set<string>();
   let loseNextSave = false;
+  let toolLivesOn = false, filesLoadUntil = 0, silent = false, namesRestarts = true, saveTakes = 0, slowSaves = 0;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -245,6 +254,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     for (const { operationId, files, postUploadCommands } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
+        if (saveTakes && direction === "out" && file.kind === "directory") { slowSaves++; await new Promise(done => setTimeout(done, saveTakes)); }
         if (loseNextSave && direction === "out" && file.kind === "directory") {
           loseNextSave = false;
           throw new Error("Boat signed download failed");
@@ -291,6 +301,9 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     if (method === "environmentResumeLease") {
       asleep.delete(id);
       if (stops.some(stop => stop.box === id && stop.at > Date.parse(restarted.get(id) ?? "1970-01-01"))) restarted.set(id, new Date().toISOString());
+      // A sandbox can go on where it stood: a tool of the agent, which keeps the folder of its conversation in its environment, lives on.
+      if (toolLivesOn && boxes.has(id)) await execute(boxes.get(id)!, { command: "sh", args: ["-c",
+        'find /box -type d -path "*/paperclip-runner/sessions/*" -prune | while read -r folder; do LEFT="$folder" setsid sleep 600 > /dev/null 2>&1 < /dev/null & done'] });
       // As the real providers do it: the folder that was asked for, when one was.
       return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: params.requestedCwd ?? HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
@@ -300,14 +313,15 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       stops.push({ box: id, at: Date.now() });
       return { state: "stopped", providerLeaseId: id };
     }
-    if (method === "environmentInspectLease") return boxes.has(id) ? { state: asleep.has(id) ? "stopped" : "active", providerLeaseId: id, files: "whole",
-      ...(restarted.has(id) ? { lastReboot: { at: restarted.get(id), reason: "resume", observedAt: new Date().toISOString() } } : {}) } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentInspectLease") return boxes.has(id) ? { state: asleep.has(id) ? "stopped" : "active", providerLeaseId: id, files: Date.now() < filesLoadUntil ? "loading" : "whole",
+      ...(namesRestarts && restarted.has(id) ? { lastReboot: { at: restarted.get(id), reason: "resume", observedAt: new Date().toISOString() } } : {}) } : { state: "absent", providerLeaseId: id };
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);
       return { state: "destroyed", providerLeaseId: id };
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
+    if (method === "environmentExecute" && silent && params.args?.[0] === "/proc/uptime") throw new Error("boat_sandbox_does_not_answer");
     if (method === "environmentExecute") return execute(boxOf(id), params);
     if (method === "environmentSyncIn") return sync(boxOf(id), "in", params.operations);
     if (method === "environmentSyncOut") return sync(boxOf(id), "out", params.operations);
@@ -359,6 +373,14 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     openedAt: async () => (await model()).filter(e => e.event !== "turn").map(({ at }) => at),
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
+    /** The provider says for so long that the files of its sandboxes are still being loaded. It names no restart: a sandbox that rested goes on where it stood. Silent: the sandbox doesn't say how long it is up. */
+    letFilesLoad: (ms: number, says: "answers" | "silent") => { filesLoadUntil = Date.now() + ms; silent = says === "silent"; namesRestarts = false; },
+    /** Every saved folder takes so long to fetch from now on. */
+    slowSaves: (ms: number) => { saveTakes = ms; },
+    /** How many of them were begun. */
+    slowSavesBegun: () => slowSaves,
+    /** A tool outlives every stop of the sandbox from now on. */
+    letToolLiveOn: () => { toolLivesOn = true; },
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
     stopRunner: () => { for (const box of boxes.values()) box.halt(); },
     /** The sandboxes are shut down: nothing can start in one before it is resumed. They keep their files. */

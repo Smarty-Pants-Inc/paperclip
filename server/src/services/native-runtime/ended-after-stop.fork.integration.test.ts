@@ -1,6 +1,6 @@
 // Fork: a person's Stop isn't confirmed in time, and the server ends the run. The turn comes to its own end after that, and is saved. A Stop
 // ends the work, not the conversation: the next message goes on in it, with the stopped turn, and nobody is told that something is
-// missing. When that turn could not be saved, a new conversation answers, as before.
+// missing. When that turn could not be saved, it goes on from the last saved one.
 // Real queue, routes, workers, executor, Runner and store, with one server process and with several.
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
@@ -9,6 +9,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForC
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 const CUT = "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+const ENDED = "This turn was ended before it was finished, and it couldn’t be saved. Your agent goes on from your last saved turn.";
 
 describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
   let t: Awaited<ReturnType<typeof sandboxConversation>> | undefined;
@@ -106,11 +107,11 @@ describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
     expect(heard, seen).toHaveLength(earlier + 2);
     expect(last.text).toContain("Check April too.");
     expect(last.files, "the files of the stopped turn").toEqual(["march.txt"]);
-    // The same conversation, with the stopped turn in it. Not saved, it is not there.
+    // The same conversation, with the stopped turn in it. Not saved, that turn alone is missing, and the person is told.
     const opens = await t.opens(), told = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId)))).map(comment => comment.body);
-    expect.soft(opens.at(-1), seen).toEqual(how.saved ? { event: "resume", thread: opens[0]!.thread } : { event: "start", thread: expect.not.stringMatching(opens[0]!.thread) });
-    expect.soft(last.before, "what the conversation knows, the stopped turn as well").toBe(how.saved ? 2 : 0);
-    expect.soft(told.filter(body => body === CUT || body.startsWith("New session")), JSON.stringify(told)).toHaveLength(how.saved ? 0 : 1);
+    expect.soft(opens.at(-1), seen).toEqual({ event: "resume", thread: opens[0]!.thread });
+    expect.soft(last.before, "what the conversation knows, the stopped turn as well").toBe(how.saved ? 2 : 1);
+    expect.soft(told.filter(body => body === CUT || body === ENDED || body.startsWith("New session")), JSON.stringify(told)).toEqual(how.saved ? [] : [ENDED]);
     expect.soft(told.filter(body => body.includes("press Retry")), "nothing asks for a Retry that isn't needed").toEqual([]);
     // Never two at once: the old Runner's sandbox was stopped before the conversation opened again, and nothing of it is left.
     expect(t.stops[0]!.at).toBeLessThan((await t.openedAt()).at(-1)!);

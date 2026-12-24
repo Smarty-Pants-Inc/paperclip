@@ -29,7 +29,7 @@ export async function missingTurnsHandoff(db: Db, runId: string): Promise<string
     excludeCommentIds: messagesOf(run.context),
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}),
-    missing: { runIds: pin.missingRunIds, commentIds: missing.flatMap(turn => messagesOf(turn.context)),
+    missing: { runIds: pin.missingRunIds, unfinished: pin.ended !== undefined, commentIds: missing.flatMap(turn => messagesOf(turn.context)),
       since: new Date(Math.min(...missing.map(turn => turn.createdAt.getTime()))) } }) : null;
   if (run?.issueId) {
     const { tellPersonOfMissingTurns } = await import("./last-saved-turn.fork.js");

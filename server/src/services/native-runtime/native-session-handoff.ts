@@ -85,7 +85,7 @@ export async function buildNativeSessionHandoff(input: {
   throughCommentId?: string | null; excludeCommentIds?: string[];
   /** Fork: only what belongs to these runs: their messages, their answers and cards, and what was written from `since` on, up to
    * `throughCommentId`. What was written after that still waits for its own turn. The runs' own answers can be newer. */
-  missing?: { runIds: string[]; commentIds: string[]; since: Date };
+  missing?: { runIds: string[]; commentIds: string[]; since: Date; /** The newest of them was ended before it had an answer: what it had said until then counts as well. */ unfinished?: boolean };
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId, missing } = input;
   const [issue] = await db.select({
@@ -165,7 +165,8 @@ export async function buildNativeSessionHandoff(input: {
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
         runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
-        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`, sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
+        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
+        missing?.unfinished ? undefined : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
         missing ? inArray(heartbeatRuns.id, missing.runIds) : undefined,
         lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
