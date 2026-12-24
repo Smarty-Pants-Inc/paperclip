@@ -153,6 +153,8 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       const stopped = await read();
       expect(stopped).toMatchObject({ status: "cancelled", executionStage: "preparing", controllerBootId: legacyControllerBootId,
         resultJson: { executionCancellation: { state: "requested" } } });
+      // A card goes to the decision owner only when the task has neither an instigator nor a responsible member. The start names one.
+      if (escalation) await h.db.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, issueId));
       // Exercise the real watcher's next renewal. In the hung case, move the
       // Stop and its lease into the last minute of the live owner's grace.
       const limit = new Date(Date.now() + 40_000);
