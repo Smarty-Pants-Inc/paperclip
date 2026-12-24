@@ -17,7 +17,7 @@ import { attentionService } from "../services/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
-import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
+import { currentBlockerStall, wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -399,6 +399,29 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     expect(await failed()).toBe(3);
     await later(f, 6 * 60);
     expect(await failed()).toBe(3);
+  }, 60_000);
+
+  it("checks a waiting notice again when it is delivered", async () => {
+    const f = await seed();
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    const free = await busy(f);
+    await f.patch(f.issueB, { status: "cancelled" });
+    const [wake] = await f.stalledWakes();
+    const delivered = async () => {
+      const blockerStall = await currentBlockerStall(h.db as unknown as Db, f.companyId, f.issueA, f.workerId, wake!.payload);
+      return blockerStall ? renderPaperclipWakePrompt({ reason: wakeReason, issue: { id: f.issueA, title: "Waiting task" }, blockerStall }) : null;
+    };
+    // Given away and back: whoever has the task may read it.
+    await meddle(f, ["again", "other agent", "other agent"]);
+    expect(await delivered()).toMatch(new RegExp(`## Cancelled blocker[^]*C${seedCount}-2 Prerequisite`));
+    await h.db.update(issues).set({ visibility: "private", responsibleUserId: userId, createdByUserId: userId }).where(eq(issues.id, f.issueB));
+    const prompt = await delivered();
+    expect(prompt).toContain("## Cancelled blocker");
+    for (const named of ["Prerequisite", `C${seedCount}-2`]) expect(prompt).not.toContain(named);
+    await h.db.delete(issueRelations).where(eq(issueRelations.relatedIssueId, f.issueA));
+    expect(await delivered(), "no longer on the list").toBeNull();
+    await free();
+    await turnsOver(f);
   }, 60_000);
 
   it("spaces failed turns out and stops after three", async () => {

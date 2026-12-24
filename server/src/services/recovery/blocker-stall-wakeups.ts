@@ -288,14 +288,17 @@ async function readCancelledBlockers(db: Db, filter: { companyId?: string | null
         where r.company_id = ${issues.companyId} and r.issue_id = ${issues.id} and r.type = 'blocks' and w.hidden_at is null
           and w.assignee_agent_id is not null and w.status in ('todo', 'in_progress', 'in_review', 'blocked'))`,
     )).orderBy(issues.id).limit(limit);
-  return rows.map(({ cancelledAt, statusVersion, ...row }) => {
-    const at = cancelledAt!.toISOString(), label = row.identifier ?? row.issueId;
-    return { ...row, issueStatus: "cancelled", cancelledAt: at, actionId: cancellationId(statusVersion), kind: "blocker_cancelled", cause: "blocker_cancelled",
-      status: "cancelled", ownerType: "none", ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null,
-      // Only its dependents wait on it: a parent hears about its finished children elsewhere.
-      parentId: null,
-      nextAction: `${label} was cancelled. Remove it from this task's blockers if it is no longer needed, then continue the remaining work in this conversation.` };
-  });
+  return rows.map(row => cancelledStall({ ...row, cancelledAt: row.cancelledAt! }));
+}
+
+function cancelledStall({ companyId, issueId, identifier, title, projectId, assigneeAgentId, assigneeUserId, cancelledAt, statusVersion }:
+  Pick<StallRow, "companyId" | "issueId" | "identifier" | "title" | "projectId" | "assigneeAgentId" | "assigneeUserId"> & { cancelledAt: Date; statusVersion: number }): StallRow {
+  return { companyId, issueId, identifier, title, projectId, assigneeAgentId, assigneeUserId, issueStatus: "cancelled", cancelledAt: cancelledAt.toISOString(),
+    actionId: cancellationId(statusVersion), kind: "blocker_cancelled", cause: "blocker_cancelled",
+    status: "cancelled", ownerType: "none", ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null,
+    // Only its dependents wait on it: a parent hears about its finished children elsewhere.
+    parentId: null,
+    nextAction: `${identifier ?? issueId} was cancelled. Remove it from this task's blockers if it is no longer needed, then continue the remaining work in this conversation.` };
 }
 
 type Bound<Value> = Value | Placeholder;
@@ -546,7 +549,10 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
     const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
       .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks"),
         eq(issueRelations.issueId, stall.stalledIssueId), eq(issueRelations.relatedIssueId, issueId))).limit(1);
-    return edge ? snapshot ?? null : null;
+    if (!edge || !agentId) return null;
+    // What the agent may read of the task is asked now, not when the notice was written. It stays the notice of the same cancellation.
+    const now = cancelledStall({ ...blocker, issueId: blocker.id, cancelledAt: blocker.cancelledAt! });
+    return currentStallNotice(db, { ...now, actionId: stall.recoveryAction?.id ?? now.actionId }, "blocker", issueId, agentId);
   }
   const action = stall?.recoveryAction;
   // Maker references have just the two IDs. Also recheck older full snapshots.
