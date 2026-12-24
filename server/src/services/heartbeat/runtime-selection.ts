@@ -955,12 +955,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     ]);
     // Fork: before anything is chosen from the newest turn, be sure that it can still be opened.
     const savedSessionId = run.nativeSessionId ?? taskResumeSessionId;
+    let conversationLost = false;
     if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
       const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
       const { goOnFromEarlierSave } = await import("../native-runtime/earlier-save.fork.js");
       const earlier = await goOnFromEarlierSave(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id });
-      if (!earlier) await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
-        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
+      if (!earlier) conversationLost = await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id,
+        createdAt: run.createdAt, target: executionTarget, context, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise }) === "lost";
     }
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
@@ -1439,7 +1440,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         allowPiConnectionNotice,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
-        assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
+        assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null, conversationLost,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
