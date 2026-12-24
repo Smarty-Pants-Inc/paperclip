@@ -107,7 +107,8 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   /** The server's own repeat falls too, and its files are saved. From here the person has to act. */
   async function secondFall(cutOff: boolean, live: () => string | undefined) {
-    const second = await fall(async () => { await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3); }, cutOff, live);
+    // A Runner that starts anew has 60 seconds to open the saved conversation. This start uses them up, and then it falls.
+    const second = await fall(async () => { await expect.poll(async () => (await pass()).length, { timeout: 120_000 }).toBe(3); }, cutOff, live);
     await filesSaved();
     expect((await t.runs()).at(-1)!.id).toBe(second.id);
   }
