@@ -434,7 +434,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       child.on("message", (message: any) => {
         if (message.ready) return resolve();
         if (message.asked) return asked.get(message.asked)?.(message.error);
-        void call(message.plugin, message.method, message.params).then(value => ({ value }),
+        void pluginWorkerManager.call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
