@@ -28,6 +28,8 @@ export const SEARCH_TRACES = "search_traces";
  * continuation that never ends; reaching it counts as incomplete coverage.
  */
 const MAX_PAGES = 200;
+/** How many withheld entries one search names in the server's log. The rest are only counted. */
+const MAX_WITHHELD_NAMED = 50;
 /**
  * Told to the agent when a search stopped at a bound (the candidate budget or
  * MAX_PAGES) before its limit was met. It says nothing of what was withheld.
@@ -261,6 +263,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const isDenied = (id: string) => denied.has(id) || denied.has(id.toLowerCase());
     const seen = new Set<string>();
     let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
+    const packageWithheldKeys: string[] = [], examined: string[] = [];
     let registered: ScreenValues | null = null;
     let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
@@ -280,6 +283,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       pages++;
       returned += page.returned;
       packageWithheld += page.withheld;
+      packageWithheldKeys.push(...page.withheldKeys);
       next = page.next;
       const fresh = page.hits.filter(hit => !seen.has(hit.key));
       for (const hit of fresh) seen.add(hit.key);
@@ -300,6 +304,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         // The resolved fields (redacted text, run link, agent name) are screened again:
         // a hit with a credential in any of them is withheld whole, with no marker.
         if (results.length >= args.limit) return;
+        examined.push(hit.key);
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
         if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }
@@ -314,8 +319,15 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     // Short of the limit, the search covered every candidate only if the index ran out before the budget (or the
     // page guard) did: a ranked list that filled the budget may go on beyond it.
     const incomplete = results.length < args.limit && (next !== null || returned >= budget);
-    // The counts go to the server log only; the agent's result never mentions them.
-    if (withheld || packageWithheld) logger.warn({ runId: binding.runId, withheld, packageWithheld }, "search_traces withheld hits whose resolved fields carry a credential");
+    // The counts and the entries go to the server log only; the agent's result never mentions them. The entries are for whoever looks
+    // after the index, to take them out of it. Each is named by the hash the ingest's own reports use, never by its key or its text.
+    if (withheld || packageWithheld) {
+      const shown = new Set(results.map(result => result.entry_id));
+      const entries = [...packageWithheldKeys, ...examined.filter(key => !shown.has(key))].slice(0, MAX_WITHHELD_NAMED)
+        .map(id => search.passageIdHash({ id }));
+      logger.warn({ companyId: binding.companyId, runId: binding.runId, withheld, packageWithheld, entries },
+        "search_traces withheld hits whose resolved fields carry a credential");
+    }
     return { mode: args.mode, results, ...(incomplete ? { note: INCOMPLETE_NOTE } : {}) };
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;
