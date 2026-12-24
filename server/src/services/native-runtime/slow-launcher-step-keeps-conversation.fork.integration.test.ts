@@ -2,6 +2,8 @@
 // the conversation: the next start, which the server makes by itself, goes on in it. Real queue, PostgreSQL, executor, Runner and sandbox files; the
 // sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
@@ -34,12 +36,14 @@ describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
 
   /** That step is carried out, but its answer comes late: by so many milliseconds, or after the server's limit, whatever the limit is. */
   function answerLate(t: Task, times: number, after?: number) {
-    const call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager), late = { steps: 0 };
+    const call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager), late = { steps: 0, over: Promise.resolve() as Promise<unknown> };
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, any>, ...rest: never[]) => {
       const isStep = method === "environmentExecute" && params.command === "sh" && params.args?.[1] === "exec sh -s" && String(params.stdin ?? "").includes("github");
       if (isStep && late.steps < times) {
         late.steps++;
-        await new Promise(resolve => setTimeout(resolve, after ?? params.timeoutMs + 5_000));
+        late.over = new Promise(resolve => setTimeout(resolve, after ?? params.timeoutMs + 5_000))
+          .then(() => (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest));
+        return await late.over;
       }
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;
@@ -107,6 +111,16 @@ describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
       expect(new Set(turns.map(turn => turn.thread)).size, told).toBe(1);
       expect(turns.at(-1)!.before, "the model knows the turn before").toBe(1);
       expect([await t.heard("Only April, please."), turns.length], told).toEqual([1, 2]);
+      // The sandbox carries out the stopped start's command after all. The address and the key of the start after it stay as they are.
+      const home = [...t.boxes.values()].at(-1)!.outside("/box");
+      const brokers = () => readdirSync(home, { recursive: true }).map(String).filter(name => name.endsWith("/broker.json")).sort()
+        .map(name => [name, readFileSync(join(home, name), "utf8")]);
+      const living = brokers();
+      expect(living.length).toBeGreaterThan(0);
+      if (answerAfter > 30_000) {
+        await late.over.catch(() => undefined);
+        expect(brokers()).toEqual(living);
+      }
     } finally { await t.close(); }
   }, 400_000);
 
