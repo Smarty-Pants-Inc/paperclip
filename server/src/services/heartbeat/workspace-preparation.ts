@@ -213,6 +213,11 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+// Preparation can wait for a slow source writer. Use the maximum lock wait so Stop can interrupt it.
+function preparationLockWait(signal?: AbortSignal) {
+  return { waitMs: 2_147_483_647, signal };
+}
+
 const PREDECESSOR_STOP_DEFERRAL = Symbol("predecessorStopDeferral");
 /** Preparation stopped at its acquisition boundary: the plan, the source scope it held, and how it resumes. */
 type PredecessorStopDeferral = {
@@ -232,7 +237,7 @@ async function finishPredecessorStopDeferral<T>(db: Db, prepared: T): Promise<Ex
   const fence = <R>(action: () => Promise<R>) => withIndependentWorkspaceSourceLocks(db, deferral.sourceScope, async () => {
     await deferral.revalidate();
     return action();
-  });
+  }, false, preparationLockWait(deferral.signal));
   const arbitration = await deferral.arbitrate(deferral.plan, { signal: deferral.signal, claimFence: fence });
   return fence(() => deferral.resume(arbitration)) as Promise<Exclude<T, PredecessorStopDeferral>>;
 }
@@ -251,8 +256,9 @@ async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorksp
   if (input.reuse.isDotRun || resolveProviderApiPlacement(input)) return finishPredecessorStopDeferral(db, await prepareHeartbeatWorkspaceLocked(db, input));
   // A run can be dispatched from inside another operation's source scope, for
   // example by a recovery timer. Its preparation owns its own locks.
+  const wait = preparationLockWait(input.signal);
   if (!sourceIssueId) return finishPredecessorStopDeferral(db, await withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId },
-    () => prepareHeartbeatWorkspaceLocked(db, input)));
+    () => prepareHeartbeatWorkspaceLocked(db, input), false, wait));
   return finishPredecessorStopDeferral(db, await withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
     issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async () => {
     const reuse = { ...input.reuse };
@@ -281,7 +287,7 @@ async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorksp
       }
     }
     return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse }, lockedWorkspaceMetadata);
-  }));
+  }, false, wait));
 }
 
 async function prepareHeartbeatWorkspaceLocked(
