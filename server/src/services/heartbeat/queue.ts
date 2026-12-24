@@ -15,7 +15,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, W
   waitedOnSettledHoldSql, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
-import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { BLOCKER_CANCELLED_WAKE_ACTOR, cancellationStillOwed, verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
@@ -6877,6 +6877,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await removalOwnsDependencyWake(tx, issue.companyId, opts.idempotencyKey)) {
             return { kind: "skipped" as const };
           }
+
+          // Fork: the same for the notice of a cancelled blocker, which overlapping sweeps can both be about to send.
+          if (opts.requestedByActorType === "system" && opts.requestedByActorId === BLOCKER_CANCELLED_WAKE_ACTOR && !opts.executionWaitRequestId &&
+              !await cancellationStillOwed(tx as unknown as Db, { companyId: issue.companyId, waiterId: issue.id, payload })) return { kind: "skipped" as const };
 
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
