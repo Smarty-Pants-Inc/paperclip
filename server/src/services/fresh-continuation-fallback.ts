@@ -52,7 +52,7 @@ import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-ru
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
-import { failedAtRunnerStageUpload, pinKeptRestart } from "./native-runtime/kept-restart-source.fork.js";
+import { failedAtRunnerStageUpload, pinKeptRestart, RUN_STALLED_CODE } from "./native-runtime/kept-restart-source.fork.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode, isRecoveryRun }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
@@ -1020,6 +1020,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     }
     return { kind: "person_owned", reason: CAP_START_REFUSED };
   }
+  // Fork: a stalled run's conversation waits for a person's message (stalled-turn.fork.ts). Nothing here starts it afresh.
+  if (run.errorCode === RUN_STALLED_CODE) return { kind: "person_owned", reason: RUN_STALLED_CODE };
   // A sibling can settle the files, not override the board's decision about the session.
   const crash = holds.find(hold => hold.kind === "active_run_watchdog" && hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
     && hold.evidence.runId === run.id && blocksExecution(hold));

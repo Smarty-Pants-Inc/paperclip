@@ -13,6 +13,8 @@ import { notifyDeferredExecutionWork } from "../../../services/deferred-executio
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
+import { hasRunAfterStalledRun, heldAfterSecondStall, stalledTurnContinuationSource } from "../../../services/stalled-turn.fork.js";
+import { returnedByPersonStop } from "../../../services/steered-wake-release.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
@@ -330,6 +332,8 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || !run.nativeIssueId || !run.wakeupRequestId ||
     cancellation?.source !== "unknown" || cancellation.expected || cancellation.initiator.type !== "system" ||
     nativeRunHasStopRequest(run.resultJson) || run.resultJson?.personStop || run.resultJson?.pauseTurnStop ||
+    // Fork: the end of a stalled turn owes its own next run.
+    run.resultJson?.stallTurnStop ||
     run.resultJson?.startupCancellation || run.resultJson?.reassignmentStopRequested) return false;
 
   const sources = await tx.select({ id: chatActions.id, automatic: sql<boolean>`
@@ -375,6 +379,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+      // Fork: after a second stall in a row only a person's message starts a run. The other saved wakes wait on.
+      const onlyPersonsWakes = await heldAfterSecondStall(tx, companyId, issueId) !== null;
       while (true) {
         const row = await tx
           .select()
@@ -387,6 +393,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              onlyPersonsWakes ? eq(agentWakeupRequests.requestedByActorType, "user") : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -401,6 +408,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
+        // Fork: the run that a stalled turn owed is not started once another run went on with the task.
+        const stalledRunId = stalledTurnContinuationSource(row.payload);
+        if (stalledRunId && await hasRunAfterStalledRun(tx, companyId, issueId, stalledRunId)) {
+          await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+            error: "Another run already went on with the task" }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
+          continue;
+        }
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
@@ -544,9 +558,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, queryableCommentIds), currentConversationCommentCondition()));
       const targetsFinishingRunAgent = wakeAgentId === finishingRunAgentId;
+      // Fork: a message that a person's Stop gave back to their input box after its wake was saved is theirs to send again.
+      const returned = await returnedByPersonStop(tx, companyId, queryableCommentIds);
       const liveAndUnauthored = queryableCommentIds.filter((commentId) => {
         const row = rows.find((candidate) => candidate.id === commentId);
-        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
+        return Boolean(row && !row.deletedAt && !returned.has(commentId.toLowerCase()) && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
       });
       // Promoting a saved wake whose comments a completed run already
       // received would deliver them twice and can reopen finished work.
@@ -2421,7 +2437,14 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      // Fork: a run that takes saved messages with it leaves out those that a person's Stop gave back since.
+      const returned = blocked ? new Set<string>() : await returnedByPersonStop(tx, companyId,
+        candidates.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike));
+      const kept = returned.size === 0 ? candidates : candidates.flatMap(wake => {
+        const ids = queuedCommentIdsFromWakePayload(wake.payload), left = ids.filter(id => !returned.has(id.toLowerCase()));
+        return left.length === ids.length ? [wake] : left.length ? [{ ...wake, payload: withQueuedCommentIdsInWakePayload(wake.payload, left) }] : [];
+      });
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : kept };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);

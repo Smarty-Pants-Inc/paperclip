@@ -260,6 +260,7 @@ import {
 } from "./disposition-repair.js";
 import {
   createActiveRunWatchdog,
+  stalledTurnLimits,
   WatchdogDecisionApplicationError,
   type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
@@ -3007,6 +3008,8 @@ export function recoveryService(
     suspicionThresholdMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
     criticalThresholdMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
     continueRearmMs: ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
+    // Fork: how long a turn may make no progress before the watchdog stops it (stalled-turn.fork.ts).
+    stalledTurnLimits: stalledTurnLimits(process.env),
   });
 
   async function buildRunOutputSilence(
