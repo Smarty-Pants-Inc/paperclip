@@ -5,6 +5,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import tar from "tar-stream";
 import { readNativeHarnessBackupSourceInput } from "./native-harness-backup-source.js";
+import { noteWarmCloseFailure, type WarmCloseFailureCode } from "./warm-close-failure-names.fork.js";
 
 export const MAX_NATIVE_HARNESS_BYTES = 4 * 1024 * 1024 * 1024;
 export const MAX_NATIVE_HARNESS_OBJECT_BYTES = MAX_NATIVE_HARNESS_BYTES + 768 * 1024 * 1024;
@@ -15,7 +16,8 @@ export const MAX_NATIVE_HARNESS_PATH_BYTES = 4096;
 // two zero blocks terminate the archive. Keep this separate from content size.
 export const MAX_NATIVE_HARNESS_TAR_OVERHEAD_BYTES = MAX_NATIVE_HARNESS_ENTRIES
   * (2 * MAX_NATIVE_HARNESS_PATH_BYTES + 2048) + 1024;
-const fail = () => new Error("native_harness_archive_invalid");
+/** Fork: the report of a failed close names which of the many checks it was; the message is one for all. */
+const fail = (code?: WarmCloseFailureCode) => noteWarmCloseFailure(new Error("native_harness_archive_invalid"), code ? { code } : {});
 // Langfuse's Pi plug-in reads its secret from <Pi agent dir>/langfuse.json once at load; our Pi driver writes it right
 // before Pi starts and removes it once Pi answers. A run killed inside that window leaves it (or its temp) on disk:
 // it never enters a saved archive (rf-5, 2026-11-28).
@@ -36,7 +38,7 @@ const validateLinks = (links: Map<string, string>) => {
   for (const [name, target] of links) {
     const resolved = posix.normalize(posix.join(posix.dirname(name), target)).split("/");
     for (let index = 1; index <= resolved.length; index++) {
-      if (links.has(resolved.slice(0, index).join("/"))) throw fail();
+      if (links.has(resolved.slice(0, index).join("/"))) throw fail("native_harness_archive_link_refused");
     }
   }
 };
@@ -44,7 +46,7 @@ export const boundedNativeHarnessArchive = (limit = MAX_NATIVE_HARNESS_OBJECT_BY
   let bytes = 0;
   return new Transform({ transform(chunk, _encoding, callback) {
     bytes += chunk.length;
-    callback(bytes > limit ? fail() : null, chunk);
+    callback(bytes > limit ? fail("native_harness_archive_too_large") : null, chunk);
   } });
 };
 
@@ -64,7 +66,8 @@ export async function captureNativeHarnessArchive(root: string, target: string, 
       if (!relative && excludeRootEntries.includes(name)) continue;
       signal?.throwIfAborted();
       const entry = relative ? `${relative}/${name}` : name;
-      if (!safeName(entry) || ++count > MAX_NATIVE_HARNESS_ENTRIES) throw fail();
+      if (!safeName(entry)) throw fail("native_harness_archive_path_refused");
+      if (++count > MAX_NATIVE_HARNESS_ENTRIES) throw fail("native_harness_archive_too_many_files");
       const file = join(root, entry), stat = await readNativeHarnessBackupSourceInput(() => lstat(file));
       if (stat.isFile() && PI_LANGFUSE_SECRET_FILE.test(entry)) { count--; continue; }
       if (stat.isDirectory()) {
@@ -73,23 +76,23 @@ export async function captureNativeHarnessArchive(root: string, target: string, 
         await visit(entry);
       } else if (stat.isFile()) {
         bytes += stat.size;
-        if (bytes > MAX_NATIVE_HARNESS_BYTES) throw fail();
+        if (bytes > MAX_NATIVE_HARNESS_BYTES) throw fail("native_harness_archive_too_large");
         const handle = await readNativeHarnessBackupSourceInput(() => open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
         try {
           const before = await readNativeHarnessBackupSourceInput(() => handle.stat());
-          if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev || before.size !== stat.size) throw fail();
+          if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev || before.size !== stat.size) throw fail("native_harness_archive_source_changed");
           const stream = archive.entry({ name: entry, size: stat.size, type: "file", mode: stat.mode & 0o777 });
           await pipeline(handle.createReadStream({ autoClose: false }), stream, { signal });
           const after = await readNativeHarnessBackupSourceInput(() => handle.stat());
-          if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw fail();
+          if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw fail("native_harness_archive_source_changed");
         } finally { await handle.close(); }
       } else if (stat.isSymbolicLink()) {
         const linkname = await readNativeHarnessBackupSourceInput(() => readlink(file));
-        if (!safeLink(entry, linkname)) throw fail();
+        if (!safeLink(entry, linkname)) throw fail("native_harness_archive_link_refused");
         links.set(entry, linkname);
         await new Promise<void>((resolve, reject) => archive.entry({ name: entry, type: "symlink", linkname },
           error => error ? reject(error) : resolve()));
-      } else throw fail();
+      } else throw fail("native_harness_archive_file_kind_refused");
     }
   };
   try { await visit(""); validateLinks(links); archive.finalize(); await output; }

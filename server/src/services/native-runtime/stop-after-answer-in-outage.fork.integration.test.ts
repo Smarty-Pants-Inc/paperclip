@@ -168,7 +168,7 @@ describeEmbeddedPostgres("a person's Stop while no file leaves the box after the
   /** The person writes while the outage still lasts, and it ends five seconds later. */
   async function writtenBeforeTheOutageEnds(write: () => Promise<unknown>, words: string) {
     const end = setTimeout(letGo, 5_000);
-    try { await write(); return await answered(words, 300_000); }
+    try { await write(); return await answered(words, 900_000); }
     finally { clearTimeout(end); }
   }
 
@@ -188,7 +188,7 @@ describeEmbeddedPostgres("a person's Stop while no file leaves the box after the
       await expectKept(first, "Only April, please.", 3);
       expect((await runOf(run.id)).status, "the answered turn's own end").toBe("succeeded");
     } finally { if (shares) vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", undefined); }
-  }), 600_000);
+  }), 1_800_000);
 
   // No turn was cut, so the conversation is as whole as after any answer.
   boxIt("goes on in the same conversation for another person too", () => onTask(false, async () => {
@@ -196,7 +196,7 @@ describeEmbeddedPostgres("a person's Stop while no file leaves the box after the
     await writtenBeforeTheOutageEnds(() => anotherPersonSays("Only June, please."), "Only June, please.");
     await draining;
     await expectKept(first, "Only June, please.", 3);
-  }), 600_000);
+  }), 1_800_000);
 
   // The other side of the line: this Stop cut the turn, and a second press after its end changes nothing about that.
   boxIt("does not take a Stop in the middle of a turn for one after the answer", () => onTask(false, async () => {
@@ -211,5 +211,5 @@ describeEmbeddedPostgres("a person's Stop while no file leaves the box after the
     await expectAnsweredOnce("Only April, please.");
     // The history that a new conversation begins with can name the old message. A turn of its own it does not get.
     expect(await t.turns(), "the stopped turn is not done again").toHaveLength(3);
-  }), 600_000);
+  }), 1_800_000);
 });

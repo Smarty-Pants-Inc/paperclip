@@ -39,6 +39,9 @@ const workspacePreferenceSnapshotSchema = z.object({
   reasoningDisplay: z.record(z.string(), z.enum(["inline", "folded"])).optional(),
   // Fork: this server's default for "Show reasoning".
   reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
+  // Fork: what this server's message boxes leave out.
+  planModeHidden: z.literal(true).optional(),
+  skillCommandsHidden: z.literal(true).optional(),
   updatedAt: z.string().nullable().default(null),
 });
 
