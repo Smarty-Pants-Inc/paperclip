@@ -35,4 +35,8 @@ it("scores only finished runs and uses grey for small samples only today", ({ on
   expect.soft(bar(6).style.backgroundColor).toBe("var(--hex-737373)");
   chart.innerHTML = renderToStaticMarkup(<SuccessRateChart activity={[day("2026-04-16", 4, 0, 6, 0)]} />);
   expect(chart.querySelector<HTMLElement>("[title] > div")!.style.backgroundColor).toBe("var(--status-task-icon-blocked)");
+  // Both pages always hand over fourteen days, also when nothing has ever run.
+  chart.innerHTML = renderToStaticMarkup(<SuccessRateChart activity={Array.from({ length: 14 }, (_, index) =>
+    day(`2026-04-${String(index + 3).padStart(2, "0")}`, 0, 0, 0, 0))} />);
+  expect(chart.textContent).toBe("No runs yet");
 });

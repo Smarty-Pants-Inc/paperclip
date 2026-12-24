@@ -304,7 +304,7 @@ function successRateTooltip({ date, recovered, other }: DashboardRunActivityDay,
 
 export function SuccessRateChart(props: RunChartProps) {
   const activity = resolveRunActivity(props);
-  if (!activity.length) return <p className="text-xs text-muted-foreground">No runs yet</p>;
+  if (!activity.some(day => day.total > 0)) return <p className="text-xs text-muted-foreground">No runs yet</p>;
   // Dashboard buckets and the agent's run list both use UTC dates.
   const today = new Date().toISOString().slice(0, 10);
   const days = activity.map(day => day.date);
