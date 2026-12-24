@@ -23,15 +23,18 @@ export async function startEndedByStop(db: Db, start: Start): Promise<typeof hea
  * `mayBeHeld` is for a caller that opens nothing itself: the server that ran the start may not have let go of it yet. */
 export async function startStoppedBeforeRunner(db: Db, start: Start, mayBeHeld = false): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const run = await stoppedWithoutWork(db, start, mayBeHeld);
-  if (!run || run.processPid || run.processGroupId) return null;
-  const [heard] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, start.companyId),
+  if (!run || run.processPid || run.processGroupId) { zq(`beforeRunner run=${start.runId.slice(0, 8)} found=${!!run} pid=${run?.processPid} group=${run?.processGroupId}`); return null; }
+  const [heard] = await db.select({ id: heartbeatRunEvents.id, type: heartbeatRunEvents.eventType, at: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, start.companyId),
     eq(heartbeatRunEvents.runId, start.runId), executionStartedEventPredicate(), ne(heartbeatRunEvents.eventType, PROCESS_START_REQUESTED))).limit(1);
-  if (heard) return null;
+  if (heard) { zq(`beforeRunner run=${start.runId.slice(0, 8)} HEARD ${heard.type} ${heard.at?.toISOString?.()}`); return null; }
   const journal = await loadNativeRunnerCheckpoint(db, { companyId: start.companyId, issueId: start.issueId, runId: start.runId });
+  if (journal?.workCommandIds.length) zq(`beforeRunner run=${start.runId.slice(0, 8)} JOURNAL ${JSON.stringify(journal.workCommandIds).slice(0, 200)}`);
   return journal?.workCommandIds.length ? null : run;
 }
 
 type Start = { companyId: string; agentId: string; issueId: string; normalizedSessionId: string; runId: string };
+
+const zq = (text: string): void => console.log(`ZZ p${process.pid} ${text} ${Date.now()}`);
 
 async function stoppedWithoutWork(db: Db, { companyId, agentId, issueId, normalizedSessionId, runId }: Start, mayBeHeld = false) {
   const [found] = await db.select({ run: heartbeatRuns, phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
@@ -41,11 +44,15 @@ async function stoppedWithoutWork(db: Db, { companyId, agentId, issueId, normali
       eq(heartbeatRuns.id, runId))).limit(1);
   if (!found || !personStoppedStart(found.run)
     || found.run.runtimeMode !== "native" || found.run.driverKind !== "pi_rpc" || found.run.nativeSessionId !== normalizedSessionId
-    || found.phase !== "terminal_failure" || found.resultId || found.leaseOwner && !mayBeHeld) return null;
+    || found.phase !== "terminal_failure" || found.resultId || found.leaseOwner && !mayBeHeld) {
+    zq(`withoutWork run=${runId.slice(0, 8)} NO found=${!!found} person=${found ? personStoppedStart(found.run) : null} mode=${found?.run.runtimeMode} driver=${found?.run.driverKind} session=${found?.run.nativeSessionId === normalizedSessionId} phase=${found?.phase} result=${found?.resultId} owner=${found?.leaseOwner} mayBeHeld=${mayBeHeld} status=${found?.run.status}`);
+    return null;
+  }
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
+  if (event || result) zq(`withoutWork run=${runId.slice(0, 8)} NO event=${!!event} result=${!!result}`);
   return event || result ? null : found.run;
 }
 

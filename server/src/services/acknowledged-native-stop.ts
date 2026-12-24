@@ -184,6 +184,7 @@ export async function nativeExecutionHasStopped(db: Db, run: Pick<typeof heartbe
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
   ));
+  console.log(`ZZ p${process.pid} hasStopped run=${run.id.slice(0, 8)} leases=${JSON.stringify(leases.map(lease => [lease.provider, lease.status, lease.releasedAt, lease.cleanupStatus, hasRemoteTerminationReceipt(lease), hasRecoveredCleanupStopReceipt(lease)]))} ${Date.now()}`);
   // Provider PIDs are meaningful only on their own host. A recovered sandbox
   // queued for destroy keeps its verified stop; the destroy is only cleanup.
   if (leases.some(lease => lease.provider !== "local"))
