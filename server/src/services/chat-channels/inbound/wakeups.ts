@@ -431,6 +431,18 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         error.message === "chat_inbound_wakeup_receipt_conflict";
       const durable = request && !conflictingReceipt ? await receipt() : null;
       if (durable) {
+        // The work is already durable, so this attempt settles without a retry.
+        // Name what failed after the receipt was written (for example GitHub
+        // steering into the running review), which would otherwise be lost.
+        const details = error instanceof Error && "details" in error && error.details && typeof error.details === "object"
+          ? error.details as { code?: unknown } : undefined;
+        logger.warn({
+          actionId: claimed.id, deliveryId: claimed.deliveryId, issueId: claimed.payload.issueId,
+          wakeupRequestId: durable.id, receiptStatus: durable.status, runId: durable.runId,
+          errorName: error instanceof Error ? error.name : typeof error,
+          errorMessage: error instanceof Error ? error.message.slice(0, 300) : undefined,
+          errorCode: typeof details?.code === "string" ? details.code : undefined,
+        }, "inbound chat wakeup failed after its receipt was written");
         await settle(receiptDeclined(durable) ? "failed" : "processed", {
           code: receiptDeclined(durable)
             ? `inbound_wakeup_${durable.status}`
