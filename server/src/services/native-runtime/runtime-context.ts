@@ -826,7 +826,8 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
   }));
 }
 
-export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
+/** Fork: the snapshot's own list, before it becomes a digest: the usable connections and their allowed actions. */
+export async function usableAppAssignment(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
   const [effective, githubBotConnectionIds] = await Promise.all([
     toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
     // App access is optional runtime context. Keep usable assignments pinned, but
@@ -882,7 +883,7 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
     // Keep this transport list equal to buildPaperclipRuntimeMcpServers.
     && (["mcp_remote", "local_stdio", "plugin"].includes(connection.transport) || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id))
   ).map((connection) => connection.id));
-  const assignment = {
+  return {
     version: 1,
     agentId: input.agent.id,
     connections: [...availableConnectionIds].sort(),
@@ -891,6 +892,10 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
       .map((tool) => tool.id)
       .sort(),
   };
+}
+
+export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
+  const assignment = await usableAppAssignment(input);
   const assignmentDigest = sha256(JSON.stringify(assignment));
   return { assignmentSetId: `sha256:${assignmentDigest}`, digest: assignmentDigest, bindingId: assignment.connections.length ? `native-mcp:${input.runId}` : null };
 }
