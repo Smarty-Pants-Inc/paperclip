@@ -1256,7 +1256,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
 
   // (c) Hard consecutive non-progressing cap across hours and cadences.
-  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE);
+  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, now);
   if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
     logger.warn(
       { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
