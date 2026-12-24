@@ -3,7 +3,7 @@ import { expect, test, type APIRequestContext, type APIResponse, type Page, type
 // The three cases of disconnect-resilience.spec.ts that read or edit the task's title and text, with the steps of the
 // title card: the text is read on its own page, and a restored title draft is found in the field there. That spec stays
 // as upstream wrote it, so these cases fail there on purpose and keep their checks here (scripts/ci/known-reds.json).
-// A few names and keys are spelled another way here than there, with the same effect.
+// Two names are spelled another way here than there, with the same effect.
 test.describe.configure({ timeout: 90_000 });
 test.use({ actionTimeout: 10_000 });
 
@@ -93,7 +93,7 @@ async function expectReconnecting(page: Page) {
 
 async function expectCachedTask(page: Page, issue: { id: string; title: string }) {
   await expect.poll(() => page.evaluate(task => Object.entries(localStorage).some(([key, value]) => {
-    if (!/^paperclip:query-cache:v[1]:/.test(key)) return false;
+    if (!key.startsWith("paperclip:query-cache:v1:")) return false;
     try {
       const record = JSON.parse(value) as { state?: { queries?: Array<{ state?: { data?: { id?: string; title?: string } } }> } };
       return record.state?.queries?.some(query => query.state?.data?.id === task.id && query.state.data.title === task.title) ?? false;
@@ -148,7 +148,7 @@ test("a reload during a 20-second outage restores settings, sidebar and a recent
     await page.getByRole("link", { name: "Settings", exact: true }).click();
     await expect(page.getByRole("heading", { name: "General", exact: true })).toBeVisible();
     await expect(page.locator('input[type="text"]').first()).toHaveValue(data.company.name);
-    await expect.poll(() => page.evaluate(() => Object.keys(localStorage).some(key => /^paperclip:query-cache:v[1]:.*:root$/.test(key)))).toBe(true);
+    await expect.poll(() => page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith("paperclip:query-cache:v1:") && key.endsWith(":root")))).toBe(true);
     const interruption = await outage(page);
     await page.reload();
     await expect(page.getByRole("heading", { name: "General", exact: true })).toBeVisible();
@@ -182,7 +182,7 @@ test("a restored title draft cannot overwrite an edit made after its cached base
     await expectCachedTask(page, data.issue);
     const session = await json(await request.get("/api/auth/get-session"));
     const owner = session.user.id as string;
-    const key = `paperclip:inline-draft:v${2}:${owner}:issue:${data.issue.id}:title`;
+    const key = `paperclip:inline-draft:v2:${owner}:issue:${data.issue.id}:title`;
     await page.evaluate(({ key, draft, base }) => localStorage.setItem(key, JSON.stringify({ version: 1, draft, base })), { key, draft, base: data.issue.title });
     const paths = new Set([data.issue.id, data.issue.identifier].map(ref => `/api/issues/${ref}`.toLowerCase()));
     await page.route("**/api/issues/**", async route => {

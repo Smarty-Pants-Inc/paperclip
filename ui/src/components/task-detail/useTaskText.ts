@@ -52,9 +52,8 @@ function isChanged(field: TextField, draft: Draft | undefined): boolean {
 }
 
 /** The key and format the task page has always kept unsaved text under: see InlineEditor. */
-const DRAFT_KEY_FORMAT = 2;
 function storageKey(owner: string, issueId: string, field: TextField) {
-  return `paperclip:inline-draft:v${DRAFT_KEY_FORMAT}:${owner}:issue:${issueId}:${field}`;
+  return `paperclip:inline-draft:v2:${owner}:issue:${issueId}:${field}`;
 }
 
 function removeStored(key: string) {
