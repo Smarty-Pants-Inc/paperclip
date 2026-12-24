@@ -3475,6 +3475,23 @@ describe("Daytona sandbox provider plugin", () => {
     expect(warnSpy).toHaveBeenCalled();
   });
 
+  it("does not delete a reusable lease with a saved conversation when stopping it fails", async () => {
+    process.env.DAYTONA_API_KEY = "host-key";
+    const sandbox = createMockSandbox({ id: "sandbox-running", state: "started" });
+    sandbox.stop.mockRejectedValueOnce(new Error("api timeout"));
+    mockGet.mockResolvedValue(sandbox);
+
+    await expect(plugin.definition.onEnvironmentReleaseLease?.({
+      driverKey: "daytona",
+      companyId: "company-1",
+      environmentId: "env-1",
+      providerLeaseId: "sandbox-running",
+      leaseMetadata: { nativeHarnessBackup: {} },
+      config: { timeoutMs: 300000, reuseLease: true },
+    })).rejects.toThrow("api timeout");
+    expect(sandbox.delete).not.toHaveBeenCalled();
+  });
+
   describe("session model lifecycle (per-lease session store)", () => {
     // A recording plugin tracer that captures every provider span the session
     // hooks open. It satisfies the structural plugin tracer contract.
