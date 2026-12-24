@@ -1408,8 +1408,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // else's message, the conversation is not opened from what that start left behind.
       if (stoppedStart && stoppedNativeContinuation && !(commentId && requestedByActorId
         && await personStartupStopDidNoProviderWork(db, { companyId: run.companyId, runId: run.id, userId: requestedByActorId, commentId })))
-        { console.log(`ZZ run-control asks for a new conversation ${Date.now()}`); context = { ...context, forceFreshSession: true }; }
-      console.log(`ZZ run-control re-enters stoppedStart=${stoppedStart} continuation=${stoppedNativeContinuation} ${Date.now()}`);
+        { console.log(`ZZ p${process.pid} run-control asks for a new conversation ${Date.now()}`); context = { ...context, forceFreshSession: true }; }
+      console.log(`ZZ p${process.pid} run-control re-enters stoppedStart=${stoppedStart} continuation=${stoppedNativeContinuation} ${Date.now()}`);
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],

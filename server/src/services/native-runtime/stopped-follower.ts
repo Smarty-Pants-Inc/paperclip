@@ -125,7 +125,7 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * claim. Or the executor itself recorded that this Stop ended the provider's start before there was a session (`providerStartEndedByStop`):
  * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
-const zz = (at: string, value: boolean): boolean => { console.log(`ZZ admission-proof return ${at} = ${value} ${Date.now()}`); return value; };
+const zz = (at: string, value: boolean): boolean => { console.log(`ZZ p${process.pid} admission-proof return ${at} = ${value} ${Date.now()}`); return value; };
 export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">, input: {
   companyId: string; runId: string; userId: string; commentId: string;
 }): Promise<boolean> {
@@ -162,7 +162,7 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
       normalizedSessionId: start.sessionId, runId: run.id }, true);
     return zz("10", stopped !== null && await nativeExecutionHasStopped(db as Db, stopped));
   } catch (zzerr) {
-    console.log(`ZZ admission-proof threw ${String(zzerr).slice(0, 200)}`);
+    console.log(`ZZ p${process.pid} admission-proof threw ${String(zzerr).slice(0, 200)}`);
     return zz("11", false);
   }
 }

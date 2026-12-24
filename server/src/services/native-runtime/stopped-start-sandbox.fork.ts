@@ -27,7 +27,7 @@ async function letGo(db: Db, companyId: string, runId: string): Promise<void> {
  * conversation's is put back there. Asked before the start chooses, so that a start that can't go on begins a new conversation at once and
  * doesn't fail first. Null: no such start, or the sandbox gave no answer, and the start itself asks again.
  */
-const zy = <T,>(at: string, value: T): T => { console.log(`ZZ sandbox return ${at} = ${value} ${Date.now()}`); return value; };
+const zy = <T,>(at: string, value: T): T => { console.log(`ZZ p${process.pid} sandbox return ${at} = ${value} ${Date.now()}`); return value; };
 export async function sandboxKeptConversation(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; sessionId: string;
   createdAt: Date; target: AdapterExecutionTarget | null | undefined }): Promise<boolean | null> {
   const { target, sessionId, createdAt, ...binding } = input, { companyId, issueId, runId } = binding;
@@ -38,7 +38,7 @@ export async function sandboxKeptConversation(db: Db, input: { companyId: string
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, issueId), ne(heartbeatRuns.id, runId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (before?.status !== "cancelled") return zy("2", null);
-  if (before.driverKind === "pi_rpc" && before.sessionId === sessionId && personStoppedStart(before)) { const zt = Date.now(); await letGo(db, companyId, before.id); console.log(`ZZ let go after ${Date.now() - zt} ms ${Date.now()}`); }
+  if (before.driverKind === "pi_rpc" && before.sessionId === sessionId && personStoppedStart(before)) { const zt = Date.now(); await letGo(db, companyId, before.id); console.log(`ZZ p${process.pid} let go after ${Date.now() - zt} ms ${Date.now()}`); }
   const selection = { companyId, agentId: binding.agentId, issueId, normalizedSessionId: sessionId, currentRunId: runId, beforeCreatedAt: createdAt };
   const didNothing = async (from: Db, start: Parameters<typeof startEndedByStop>[1]) => await startEndedByStop(from, start) ?? await startStoppedBeforeRunner(from, start);
   const stopped = await didNothing(db, { ...selection, runId: before.id }), noted = stopped?.resultJson?.providerStartEndedByStop === true;
@@ -63,12 +63,12 @@ const stat = fs.lstatSync(process.argv[1], { throwIfNoEntry: false });
 process.stdout.write(!stat ? 'none' : stat.isFile() && stat.size <= 16777216 ? fs.readFileSync(process.argv[1]).toString('base64') : '');
 `, `${stateDirectory}/runner-state.json`], bypassSession: true, timeoutMs: 10_000 }).then(read => read.exitCode === 0 && !read.timedOut ? read.stdout : null).catch(() => null);
   let read = await look();
-  console.log(`ZZ look 1 = ${read === null ? null : read.slice(0, 8)} stopped=${!!stopped} noted=${noted} proved=${!!proved} ${Date.now()}`);
+  console.log(`ZZ p${process.pid} look 1 = ${read === null ? null : read.slice(0, 8)} stopped=${!!stopped} noted=${noted} proved=${!!proved} ${Date.now()}`);
   if (read === null) return zy("7", null);
   if (read === "none") {
     // The start itself can't go on from an empty place. It fails, and the message would not be heard.
     const put = proved && await putBackStateSetAside({ runner, stateDirectory, prior: proved });
-    console.log(`ZZ put = ${put} ${Date.now()}`);
+    console.log(`ZZ p${process.pid} put = ${put} ${Date.now()}`);
     read = put === "taken" ? await look() : null;
     if (read === null || read === "none") return zy("8", put === "back");
   }
