@@ -85,6 +85,9 @@ Environment overrides:
   `native_harness_storage_save_fetched` with the reason and its counts since it started.
   Before a sandbox is removed, its backup is fetched once and decrypted. The same
   version is not fetched for that a second time.
+  Both leave a note in the backup's row (`storeCheck` and `fullRead` in `reference`).
+  The two notes speak about the store they were made in: when the backups are moved to
+  another store, the move itself has to open them, or take the two notes out.
   The time limits follow the same rule as a restore. The upload and, where there is
   one, its verifying read-back each have a five-minute idle
   limit instead of a fixed five-minute total, so a large backup or a slow store
