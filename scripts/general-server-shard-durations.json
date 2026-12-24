@@ -3271,6 +3271,9 @@
     "server/src/services/task-interruption-load-order.fork.test.ts": 10720,
     "server/src/services/tool-access/oauth/state.test.ts": 2212,
     "server/src/services/unsaved-files-waiting-start.fork.integration.test.ts": 22444,
-    "server/src/services/workspace-recovery-pending-cleanup-lease.test.ts": 15281
+    "server/src/services/workspace-recovery-pending-cleanup-lease.test.ts": 15281,
+    "server/src/services/native-runtime/stop-during-slow-start-message.fork.integration.test.ts": 1200000,
+    "server/src/services/native-runtime/stop-during-slow-start-message.part-2.fork.integration.test.ts": 1200000,
+    "server/src/services/native-runtime/stop-during-slow-start-message.part-3.fork.integration.test.ts": 1200000
   }
 }
