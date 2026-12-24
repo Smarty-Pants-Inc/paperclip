@@ -3856,6 +3856,7 @@ export function heartbeatService(
       }
       // Fork: the run before was a start that a person's Stop ended. The conversation goes on only from a sandbox that shows it whole.
       const openedSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+      console.log(`ZZ start run=${run.id} opened=${openedSessionId} acquired=${!!acquired} native=${run.nativeSessionId} same=${context.requireSameSession} fresh=${context.forceFreshSession} pin=${!!context.preTurnRetrySession} ${Date.now()}`);
       if (acquired && issueId && openedSessionId && !run.nativeSessionId && !context.requireSameSession && !context.forceFreshSession) {
         const { sandboxKeptConversation } = await import("./native-runtime/stopped-start-sandbox.fork.js");
         if (await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,

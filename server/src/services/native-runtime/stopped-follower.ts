@@ -125,6 +125,7 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * claim. Or the executor itself recorded that this Stop ended the provider's start before there was a session (`providerStartEndedByStop`):
  * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
+const zz = (at: string, value: boolean): boolean => { console.log(`ZZ admission-proof return ${at} = ${value} ${Date.now()}`); return value; };
 export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">, input: {
   companyId: string; runId: string; userId: string; commentId: string;
 }): Promise<boolean> {
@@ -132,35 +133,36 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
       nativeIssueId: heartbeatRuns.nativeIssueId, resultJson: heartbeatRuns.resultJson, runnerProfileJson: heartbeatRuns.runnerProfileJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
-    if (!run || run.status !== "cancelled" || !run.nativeIssueId || !hasAcknowledgedNativeRunStopRequest(run)) return false;
+    if (!run || run.status !== "cancelled" || !run.nativeIssueId || !hasAcknowledgedNativeRunStopRequest(run)) return zz("1", false);
     const result = object(run.resultJson), startup = result.startupCancellation;
     if (object(result.nativeCancellation).dispatched !== false || !startup || typeof startup !== "object" || Array.isArray(startup)
-      || result.firstTurnDispatchCommitted === true) return false;
-    if (result.cancelledByActorType !== "user" || result.cancelledByUserId !== input.userId) return false;
+      || result.firstTurnDispatchCommitted === true) return zz("2", false);
+    if (result.cancelledByActorType !== "user" || result.cancelledByUserId !== input.userId) return zz("3", false);
     const [comment] = await db.select({ authorType: issueComments.authorType, authorUserId: issueComments.authorUserId })
       .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, run.nativeIssueId),
         eq(issueComments.id, input.commentId), isNull(issueComments.deletedAt))).limit(1);
-    if (comment?.authorType !== "user" || comment.authorUserId !== input.userId) return false;
-    if (!checkpointWithoutTurn(object(run.runnerProfileJson), run.id) || await providerWorkOrResult(db, run)) return false;
-    if (result.providerStartEndedByStop === true) return true;
+    if (comment?.authorType !== "user" || comment.authorUserId !== input.userId) return zz("4", false);
+    if (!checkpointWithoutTurn(object(run.runnerProfileJson), run.id) || await providerWorkOrResult(db, run)) return zz("5", false);
+    if (result.providerStartEndedByStop === true) return zz("6", true);
     // The loader refuses an incomplete journal.
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
-    if (journal) return journal.workCommandIds.length === 0;
+    if (journal) return zz("7", journal.workCommandIds.length === 0);
     const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, bootId: nativeRunFinalizations.controllerBootId })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
-    if (coordinator?.attempt === 0 && coordinator.bootId == null) return true;
+    if (coordinator?.attempt === 0 && coordinator.bootId == null) return zz("8", true);
     // Fork: the start was claimed, and the Stop came before any Runner of it was heard from. One that was asked for may still come up, so its
     // sandbox has to be on record as stopped. The next start looks into it before it opens anything there. It also waits for the server that ran
     // this one to let go of it, so a run that is still held is no reason against it here, just as it is none above when there is a journal.
     const [start] = await db.select({ agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-    if (!start?.sessionId) return false;
+    if (!start?.sessionId) return zz("9", false);
     const { startStoppedBeforeRunner } = await import("./stopped-start-proof.fork.js");
     const stopped = await startStoppedBeforeRunner(db as Db, { companyId: run.companyId, agentId: start.agentId, issueId: run.nativeIssueId,
       normalizedSessionId: start.sessionId, runId: run.id }, true);
-    return stopped !== null && await nativeExecutionHasStopped(db as Db, stopped);
-  } catch {
-    return false;
+    return zz("10", stopped !== null && await nativeExecutionHasStopped(db as Db, stopped));
+  } catch (zzerr) {
+    console.log(`ZZ admission-proof threw ${String(zzerr).slice(0, 200)}`);
+    return zz("11", false);
   }
 }
