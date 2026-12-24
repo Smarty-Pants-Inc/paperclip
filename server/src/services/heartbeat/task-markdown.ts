@@ -6,6 +6,7 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { TASK_QUESTION_GUIDANCE } from "../issue-question-context.js";
+import { taskNotice } from "./task-notice.js";
 import { routineSuggestionAgentGuidance } from "@paperclipai/shared";
 import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
 
@@ -24,6 +25,8 @@ export function buildPaperclipTaskMarkdown(input: {
     title: string;
     titleNeedsGeneration?: boolean;
     workMode?: string | null;
+    visibility?: string | null;
+    originKind?: string | null;
     conversationAgentId?: string | null;
     description?: string | null;
     executionPolicy?: unknown;
@@ -171,6 +174,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // The woken agent only answers a question on another agent's issue. Owner-work
   // directives (title, mode, plan, review, question handling) would conflict.
   const addressedInteraction = input.addressedInteraction ?? null;
+  const notice = taskNotice(issue);
 
   const lines = [
     "Paperclip task context:",
@@ -266,6 +270,7 @@ export function buildPaperclipTaskMarkdown(input: {
     lines.push(
       `- Issue: ${quoteTaskScalar(issue.identifier || issue.id)}`,
       `- Title: ${quoteTaskScalar(issue.title)}`,
+      ...(notice ? [`- ${notice}`] : []),
     );
     const description = input.includeDescription === false || issue.conversationAgentId ? "" : issue.description?.trim();
     if (description) lines.push("", "Issue description:", fenceTaskText(description));
@@ -320,6 +325,7 @@ export function buildPaperclipTaskMarkdown(input: {
     lines.push(
       `- Issue: ${quoteTaskScalar(issue.identifier || issue.id)}`,
       `- Title: ${quoteTaskScalar(issue.title)}`,
+      ...(notice ? [`- ${notice}`] : []),
     );
     if (issue.titleNeedsGeneration && !issue.conversationAgentId) {
       lines.push(
