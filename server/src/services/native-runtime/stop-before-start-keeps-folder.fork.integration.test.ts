@@ -5,11 +5,11 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -160,6 +160,22 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     // The background pass over parked messages takes one after 30 seconds at the earliest. The person does not wait for it.
     expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
     await expectKept(first, "Only April, please.", 2);
+  }), 240_000);
+
+  boxIt("leaves no hold on the task when the person stops such a start and writes nothing more", () => onTask(false, async () => {
+    await firstTurn();
+    const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
+    expect((await stop(run.id)).status).toBe(200);
+    saved();
+    await draining;
+    await expect.poll(() => owner(run.id), { timeout: 60_000 }).toBeNull();
+    // The server's own passes come by meanwhile. None of them may start a run or ask anybody.
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+    const [task] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId));
+    expect.soft(task!.status).toBe("in_progress");
+    expect.soft(await t.db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), eq(issueRecoveryActions.status, "active")))).toEqual([]);
+    expect((await t.runs()).map(each => each.status)).toEqual(["succeeded", "cancelled"]);
   }), 240_000);
 
   boxIt.each([false, true])("keeps folder and conversation when that save got through before the person wrote on (agent files: %s)", agentFiles => onTask(agentFiles, async () => {
