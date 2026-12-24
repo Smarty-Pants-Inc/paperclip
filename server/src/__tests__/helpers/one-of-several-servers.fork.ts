@@ -17,10 +17,6 @@ export async function joinServers(db: Db, directDatabaseUrl: string): Promise<()
     undo.push(registerNativeCommandTopics(db), ...[DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.nativeWorkspaceFinalization,
       DELIVERY_QUEUES.nativeResultCommit].map(topic => registerCrossProcessWorkTopic(db, topic, { roles: ["controller"] })));
     undo.push(await startCrossProcessWork(db, directDatabaseUrl));
-    // It also sends what is steered into the runs it owns.
-    const steering = registerBoardQueuedCommentSteering(db, work);
-    undo.push(() => steering.stop());
-    await steering.ready;
   }
   const signals = deploymentNotifications(db, work, { directDatabaseUrl });
   undo.push(() => signals.stop());
