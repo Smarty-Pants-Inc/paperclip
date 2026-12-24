@@ -4538,7 +4538,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
           );
           noteDeclinedAgedClaim(candidate, err.message);
-          backOffClaim(candidate, dispatcher.personRun(candidate), await resolveBackoffTaskStamp(candidate, taskStamp));
+          const stamp = await resolveBackoffTaskStamp(candidate, taskStamp);
+          backOffClaim(candidate, dispatcher.personRun(candidate), stamp);
+          // A fresh refusal has neither a start nor a release to wake dispatch.
+          // Mark the first nudge before publishing it. Zero delay lets that pass
+          // claim immediately; a repeated refusal waits for ordinary recovery.
+          if (!claimBackoffs.has(candidate.id)) {
+            claimBackoffs.set(candidate.id, { agentId, issueId: queuedRun.issueId, attempts: 0, until: 0, taskStamp: stamp });
+            await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: queuedRun.companyId, runId: queuedRun.id }));
+          }
           continue;
         }
         if (!claimed) {
