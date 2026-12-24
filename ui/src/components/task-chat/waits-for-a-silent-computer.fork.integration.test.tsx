@@ -67,11 +67,15 @@ it("says it in the same words while the files are still prepared", async () => {
 
 // The zone is the machine's own, as in a browser: the expected words are made from local times.
 const answered = new Date(2026, 11, 23, 15, 40, 10), words = (when: string) => `Your agent goes on without its answer from ${when}: it couldn’t be saved.`;
+const lost = (saved: string, from: string, to: string) => `Your agent goes on with its memory from ${saved}. The last turn (from ${from} to ${to}) is missing from it.`;
+const copy = (when: string) => `Paperclip goes on by itself from the copy of ${when}. It goes on from the saved copy of ${when}.`;
 it.each([
   ["the time in the reader's zone when it was today", words(answered.toISOString()), new Date(2026, 11, 23, 23, 59), words("3:40 PM")],
   ["the day as well when it was not today", words(answered.toISOString()), new Date(2026, 11, 24, 0, 1), words("Dec 23, 3:40 PM")],
+  ["the saved copy and the hours of the turn that is missing from it", lost(answered.toISOString(), new Date(2026, 11, 23, 16, 5).toISOString(), new Date(2026, 11, 23, 16, 20).toISOString()), new Date(2026, 11, 23, 23, 59), lost("3:40 PM", "4:05 PM", "4:20 PM")],
+  ["the saved copy that a waiting task will go on from", copy(answered.toISOString()), new Date(2026, 11, 23, 23, 59), copy("3:40 PM")],
   ["every other text as it is", `Reopened at ${answered.toISOString()}.`, new Date(2026, 11, 24, 0, 1), `Reopened at ${answered.toISOString()}.`],
-])("names the answer that was given up: %s", async (_what, text, now, drawn) => {
+])("names a moment in a notice: %s", async (_what, text, now, drawn) => {
   vi.useFakeTimers({ toFake: ["Date"], now });
   await show(<TaskChatSystemNotice item={{ id: "notice", kind: "message", author: "system", text }} />);
   await act(async () => page.querySelector("button")!.click());

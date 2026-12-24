@@ -45,6 +45,7 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
   // the server would end the same way, one after the other without end. So it is with a save that is there and can't be opened, whatever is wrong with it.
   // That is believed when a second look finds the same, and the storage gives out the saved conversation of another task meanwhile
   // (unread-saved-conversation.fork.ts).
+  // Nor does its sandbox still stand, or an earlier save open: either would keep the conversation (earlier-save.fork.ts).
   // Trouble of the server itself says nothing against the save.
   boxIt.each([["is gone for good", "a new"], ["is not the one that was saved", "a new"], ["has a key that can't be opened", "a new"], ["can't be written to the server's disk", "the same"]] as const)(
     "when the saved conversation %s, the task goes on in %s one", async (how, goesOnIn) => {
@@ -68,8 +69,8 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
         return (await t.db.select().from(environmentLeases).where(lease)).some(row =>
           (row.metadata as { remoteExecutionTermination?: { state?: string } }).remoteExecutionTermination?.state === "stopped");
       }, { timeout: 60_000 }).toBe(true);
-      const saves = (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(row => row.status === "current");
-      expect(saves.map(row => row.runId)).toEqual([second.id]);
+      const saves = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId));
+      expect(saves.filter(row => row.status === "current").map(row => row.runId)).toEqual([second.id]);
       const open = goesOnIn === "the same" ? await closeOwnDisk() : null;
       if (!open) for (const { id, reference } of saves) {
         if (how === "is gone for good") await getStorageService().deleteObject(t.companyId, String(reference.objectKey));
@@ -82,6 +83,7 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       };
       await forgetOwnCopy();
       t.provider.beforeArchive = forgetOwnCopy;
+      if (!open) for (const [id, lost] of t.boxes) { t.boxes.delete(id); await lost.stop(); }
       await t.say("And May?");
       await t.drain();
       const fallen = (await t.runs())[2]!;
