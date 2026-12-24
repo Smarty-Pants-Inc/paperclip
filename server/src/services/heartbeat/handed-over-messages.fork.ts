@@ -17,9 +17,12 @@ const RUN_RELEASED = "Execution lock released after issue reassigned to a differ
  * hand-over before waits in such a run. A run that had started has received its messages, so they are not handed on. */
 const ENDED_FOR_HAND_OVER = "Cancelled before issue reassignment";
 
-/** Every change of the task's owner cancels what people asked of the old one. Only a request that still waited is named so. */
+/** Every change of the task's owner cancels what people asked of the old one. Only a request that still waited is named so: by itself, or as one
+ * that joined a run which waited, or which the page has just ended for the hand-over. What joined a run that a person stopped was withdrawn. */
 export function handedOverRequestError(): SQL<string | null> {
-  return sql<string | null>`case when ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution') then ${HANDED_OVER} else ${agentWakeupRequests.error} end`;
+  return sql<string | null>`case when ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution') or (${agentWakeupRequests.status} = 'coalesced'
+    and exists (select 1 from ${heartbeatRuns} joined where joined.id = ${agentWakeupRequests.runId} and joined.started_at is null
+      and (joined.status in ('queued', 'scheduled_retry') or joined.error_code = 'issue_reassigned'))) then ${HANDED_OVER} else ${agentWakeupRequests.error} end`;
 }
 
 /**

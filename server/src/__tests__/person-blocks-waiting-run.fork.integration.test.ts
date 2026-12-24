@@ -257,6 +257,19 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     expect((((await next())[1]!.contextSnapshot?.paperclipWake as { comments: Array<{ body: string }> }).comments).map(comment => comment.body)).toEqual([WORDS]);
   }, 90_000);
 
+  it.each([["goes along to another agent", false], ["doesn't, when the person stopped that run before", true]] as const)("a message that joined the waiting run of an assignment %s", async (_name, stopped) => {
+    const t = await setup(), id = await assigned(t), heartbeat = heartbeatService(db);
+    await say(t.person, id, WORDS);
+    await expect.poll(async () => (await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id}`)).map(wake => wake.status).sort(), { timeout: 15_000 }).toEqual(["coalesced", "queued"]);
+    if (stopped) { const r = await request(t.person).post(`/api/heartbeat-runs/${(await runsOf(id))[0]!.id}/cancel`).send({}); expect(r.status, JSON.stringify(r.body)).toBe(200); }
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
+    t.free();
+    const begun = async () => (await runsOf(id)).filter(run => run.agentId === t.otherAgentId && run.startedAt && run.contextSnapshot?.wakeReason !== "missing_issue_comment");
+    await expect.poll(async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); return (await begun())[0]?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    expect((((await begun())[0]!.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> } | undefined)?.comments ?? []).map(comment => comment.body)).toEqual(stopped ? [] : [WORDS]);
+    expect((await runsOf(id)).filter(run => run.agentId === t.workerId && run.startedAt)).toEqual([]);
+  }, 90_000);
+
   it("a note written with the hand-over reaches the agent that gets the task back", async () => {
     const t = await setup(), id = await message(t), heartbeat = heartbeatService(db);
     const [other] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.otherAgentId, status: "running", startedAt: new Date() }).returning();
