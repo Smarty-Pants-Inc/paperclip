@@ -1,3 +1,4 @@
+import { wakeOfNoUnknownAnswer } from "../../../services/answer-delivery-states.fork.js";
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
@@ -382,7 +383,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .where(
             and(
               eq(agentWakeupRequests.companyId, companyId),
-              eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), wakeOfNoUnknownAnswer,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
