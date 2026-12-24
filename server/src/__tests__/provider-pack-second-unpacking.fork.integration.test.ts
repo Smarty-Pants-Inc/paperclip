@@ -55,7 +55,7 @@ exec ${real} "$@"
     catch (error) { const e = error as { code: number; stdout: string; stderr: string }; return { ...base, exitCode: e.code, stdout: e.stdout, stderr: e.stderr }; }
   });
   const verifyUploaded = vi.fn(async () => {});
-  const upload = (extra: { signal?: AbortSignal } = {}) => uploadVerifiedProviderPack({ root: pack, sourceDigest: digest, expectedDigest: digest, runner: { syncIn, execute }, cwd: root,
+  const upload = (extra: { signal?: AbortSignal; replacementLimitMs?: number } = {}) => uploadVerifiedProviderPack({ root: pack, sourceDigest: digest, expectedDigest: digest, runner: { syncIn, execute }, cwd: root,
     targetPath, reuseRoots: [], verifyDirectory: () => {}, stageDirectory: async () => { throw Error("directory_was_uploaded"); }, verifyUploaded, ...extra });
   const tars = async () => (await fs.readFile(count, "utf8")).split("\n").length - 1;
   return { root, targetPath, syncIn, execute, verifyUploaded, upload, tars };
@@ -73,6 +73,15 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(waited).toEqual([PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]);
     expect((await fs.readdir(path.dirname(box.targetPath)))).toEqual(["provider-pack"]);
     expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it.each(["v1", "v2"] as const)("may take as long as the caller says for the delete and for the unpacking, and two minutes otherwise (%s)", async version => {
+    for (const replacementLimitMs of [undefined, 300_000]) {
+      const box = await sandbox(version, 0);
+      await box.upload({ replacementLimitMs });
+      const limits = (words: string) => box.execute.mock.calls.filter(([order]) => order.args?.[1]?.includes(words)).map(([order]) => order.timeoutMs);
+      expect([limits(`rm -rf -- '${box.targetPath}'`), limits(" -xf ")]).toEqual([[replacementLimitMs ?? 120_000], [replacementLimitMs ?? 120_000]]);
+    }
   });
 
   it("ends the run with the same stored text after three tries", async () => {
