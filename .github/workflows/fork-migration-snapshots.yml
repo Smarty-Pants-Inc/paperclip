@@ -3,7 +3,8 @@ name: Fork migration snapshots
 # Fork-only workflow: upstream has no file of this name, so upstream merges never conflict with it.
 # Checks migration snapshot preservation; see .github/scripts/check-pr-migration-snapshots.mjs.
 # Verified fork renumbers must also pass the migration snapshot chain check and the schema/snapshot drift test.
-# The label events re-run it when `upstream-merge` is added or removed.
+# Label events re-run it only when the label can change what it checks (`upstream-merge`); an unrelated
+# label event re-posts the head's previous conclusion instead (see the first step).
 # Pull requests: it runs only after review marks the exact head ready (see pr.yml).
 # It also runs the fork test-layout check (scripts/ci/fork-test-layout.mjs): an existing hosted job, so no new runner lane.
 on:
@@ -11,6 +12,7 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -21,8 +23,9 @@ jobs:
   snapshots:
     name: Migration snapshots kept
     # Drafts create no job here; ci-base/ and ci-tip/ baseline drafts keep it.
-    # On a ready PR every label event re-runs it, as before: a skipped run would
-    # replace the passing check that Mergify requires for migration PRs.
+    # On a ready PR an unrelated label event reuses the head's previous conclusion instead of re-running:
+    # a skipped run would be read as a new verdict, and a fresh run could replace a passing check that
+    # Mergify requires for migration PRs. A label that can change what this job checks still runs it.
     # A new head on a ready PR (synchronize) runs it too: Mergify's in-place branch update keeps the PR ready
     # (pr.yml's back-to-draft exempts it), and every fix-line/future-line PR needs this check on its head.
     if: >-
@@ -35,7 +38,76 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Mergify reads the newest check run for each check name on the head, so a label event that does not
+      # change what this job checks must re-post the head's previous conclusion rather than start a fresh
+      # verdict or a skipped check. Only labels in the case list below count as unrelated; `upstream-merge`
+      # is deliberately absent because it changes the migration snapshot exception in the script below, and
+      # `queued`/`dequeued` are absent because the check resolves the current base tip: a reused verdict on a
+      # queue label could miss a migration that landed after the earlier run.
+      # The job's own check run carries the same conclusion: exit 0 for success, exit 1 for failure, while
+      # every later step is skipped when `reuse` is true. Any other label, and any error, runs the job.
+      # A reused FAILURE stays until a job re-run or a new head (intended).
+      - name: Reuse the previous conclusion on an unrelated label event
+        id: reuse
+        if: github.event.action == 'labeled' || github.event.action == 'unlabeled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_LABEL" in
+            hold|v2-review|full-ci) ;;
+            *)
+              echo "Label '$EVENT_LABEL' is not an unrelated label; run the job."
+              echo "reuse=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          repo="$GITHUB_REPOSITORY"
+          # The newest earlier run of this workflow on the same head. Only a completed run whose
+          # `Migration snapshots kept` job concluded success or failure has a verdict to re-post; no run,
+          # a run still in progress, cancelled, skipped or timed_out runs the job normally.
+          runs="$(gh api --paginate \
+            "repos/$repo/actions/workflows/fork-migration-snapshots.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
+            --jq '.workflow_runs[] | [.id, .status, (.conclusion // "")] | @tsv' \
+            2>/dev/null || true)"
+          latest="$(printf '%s\n' "$runs" | awk -v current="$RUN_ID" -F '\t' 'NF==3 && $1 != current' | sort -k1,1nr | head -n 1)"
+          conclusion=""
+          previous_run=""
+          if [ -n "$latest" ]; then
+            read -r previous_run status prior_conclusion <<< "$latest"
+            if [ "$status" = "completed" ] && { [ "$prior_conclusion" = "success" ] || [ "$prior_conclusion" = "failure" ]; }; then
+              # Match the unchanged job name so the reused conclusion is this job's own verdict.
+              conclusion="$(gh api "repos/$repo/actions/runs/$previous_run/jobs?per_page=100&filter=latest" \
+                --jq '.jobs[] | select(.name == "Migration snapshots kept" and .status == "completed" and (.conclusion == "success" or .conclusion == "failure")) | .conclusion' \
+                2>/dev/null | head -n 1 || true)"
+            fi
+          fi
+          if [ -z "$conclusion" ]; then
+            echo "No previous completed Migration snapshots kept conclusion for head $HEAD_SHA; run the job."
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "reuse=true" >> "$GITHUB_OUTPUT"
+          echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
+          echo "Re-posting previous conclusion '$conclusion' for head $HEAD_SHA from run $previous_run."
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Migration snapshots kept"
+              echo "Unrelated label event \`$EVENT_LABEL\` on unchanged head \`$HEAD_SHA\`."
+              echo "Re-posted previous conclusion from run [$previous_run](https://github.com/$repo/actions/runs/$previous_run): **$conclusion**."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$conclusion" = "success" ]; then
+            exit 0
+          fi
+          echo "::error title=Migration snapshots kept::Previous conclusion on head $HEAD_SHA is failure (run $previous_run)."
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.reuse.outputs.reuse != 'true'
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -47,6 +119,7 @@ jobs:
       # that tip. Runs before the upstream fetch, whose FETCH_HEAD the later steps read.
       - name: Resolve the base
         id: base
+        if: steps.reuse.outputs.reuse != 'true'
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -59,9 +132,11 @@ jobs:
           echo "$BASE_REF tip $tip; merge base with the head $merge_base (the pull request's stored base is $STORED_BASE_SHA)."
 
       - name: Fetch upstream master
+        if: steps.reuse.outputs.reuse != 'true'
         run: git fetch --no-tags --quiet https://github.com/paperclipai/paperclip.git master
 
       - name: Fork test layout (no new unit-shaped test files)
+        if: steps.reuse.outputs.reuse != 'true'
         env:
           TIP_SHA: ${{ steps.base.outputs.tip }}
           BASE_SHA: ${{ steps.base.outputs.merge_base }}
@@ -98,6 +173,7 @@ jobs:
 
       - name: Check migration snapshot preservation
         id: preservation
+        if: steps.reuse.outputs.reuse != 'true'
         run: >-
           node .github/scripts/check-pr-migration-snapshots.mjs
           "${{ steps.base.outputs.merge_base }}"
@@ -105,14 +181,14 @@ jobs:
           "$(git rev-parse FETCH_HEAD)"
 
       - name: Setup Node.js
-        if: steps.preservation.outputs.fork_renumber == 'true'
+        if: steps.reuse.outputs.reuse != 'true' && steps.preservation.outputs.fork_renumber == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Setup pnpm
-        if: steps.preservation.outputs.fork_renumber == 'true'
+        if: steps.reuse.outputs.reuse != 'true' && steps.preservation.outputs.fork_renumber == 'true'
         uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
         env:
           NPM_CONFIG_AUDIT: "false"
@@ -123,13 +199,13 @@ jobs:
           run_install: false
 
       - name: Install database test dependencies
-        if: steps.preservation.outputs.fork_renumber == 'true'
+        if: steps.reuse.outputs.reuse != 'true' && steps.preservation.outputs.fork_renumber == 'true'
         run: pnpm --filter @paperclipai/db... --fail-if-no-match install --frozen-lockfile --ignore-scripts
 
       - name: Check migration snapshot chain
-        if: steps.preservation.outputs.fork_renumber == 'true'
+        if: steps.reuse.outputs.reuse != 'true' && steps.preservation.outputs.fork_renumber == 'true'
         run: pnpm --filter @paperclipai/db --fail-if-no-match exec drizzle-kit check
 
       - name: Check migration snapshot drift
-        if: steps.preservation.outputs.fork_renumber == 'true'
+        if: steps.reuse.outputs.reuse != 'true' && steps.preservation.outputs.fork_renumber == 'true'
         run: pnpm --filter @paperclipai/db --fail-if-no-match exec vitest run src/migration-snapshot-drift.test.ts
