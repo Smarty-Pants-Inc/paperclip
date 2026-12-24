@@ -106,7 +106,7 @@ async function settledPredecessorWithRunnerIdentity(tx: Pick<Db, "select">, run:
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
     eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), ne(heartbeatRuns.id, run.id),
     // Fork: the order of the starts, not of creation: a waiting run can take over what a later-made one left.
-    not(cameAfter(run.id)), inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
+    not(cameAfter(run.companyId, run.id)), inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
     run.processPid === null ? isNull(heartbeatRuns.processPid) : eq(heartbeatRuns.processPid, run.processPid),
     run.processGroupId === null ? isNull(heartbeatRuns.processGroupId) : eq(heartbeatRuns.processGroupId, run.processGroupId),
   )).orderBy(desc(lastStartedAt())).limit(1);

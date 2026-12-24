@@ -4,7 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerAttachedWithoutTurn } from "./native-runner-checkpoint.js";
 import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-recovery-wait-codes.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 /** Fork: a start whose Runner opened the saved conversation and then fell silent, before any turn. Its server gave it up, and

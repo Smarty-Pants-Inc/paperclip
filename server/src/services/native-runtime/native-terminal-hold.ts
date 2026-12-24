@@ -1,6 +1,7 @@
 import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-recovery-wait-codes.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
@@ -18,7 +19,7 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
  * it. The executor holds it for the system only for a driver whose saved session the continuation keeps (a Pi run);
  * any other driver's crash is the board's (native-session-executor.ts).
  */
-export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
+export { NATIVE_PROVIDER_CRASH_HOLD_CAUSE };
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE];
 
 export const SIGN_IN_HANDOFF = "The Runner could not resume the saved Pi conversation. Automatic retries stopped. Check the computer connection, then retry the task.";

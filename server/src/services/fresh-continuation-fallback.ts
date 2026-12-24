@@ -1110,7 +1110,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
     sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
     // Fork: a run made later can have worked before this one, while this one waited.
-    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), cameAfter(run.id)))).limit(1);
+    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), cameAfter(companyId, run.id)))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.

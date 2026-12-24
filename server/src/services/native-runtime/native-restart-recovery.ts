@@ -1184,7 +1184,7 @@ export async function carriesSettledPredecessorSession(
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
     // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
-    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.companyId, run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
   )).limit(1);
@@ -1201,7 +1201,7 @@ export async function carriesSettledPredecessorSessionLineage(
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
     // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
-    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.companyId, run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
     or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
@@ -1961,7 +1961,7 @@ export async function claimNativeRestartRecoveries(input: {
           .where(and(
             eq(heartbeatRuns.companyId, row.run.companyId), ne(heartbeatRuns.id, row.run.id),
             // Fork: a run made later can have worked before this one, while this one waited.
-            cameAfter(row.run.id),
+            cameAfter(row.run.companyId, row.run.id),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
