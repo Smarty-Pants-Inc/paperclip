@@ -282,6 +282,11 @@ export function buildNativeContinuationPrompt(input: {
   }
   if (framedWake) {
     Object.assign(events, { wake: { reason: wake.reason,
+      // Compact turns receive criterion IDs, not the requirements in the full prompt.
+      ...(continuation?.trigger?.reason === wake.reason &&
+        (wake.reason === "issue_monitor_due" || continuation.trigger.retriedReason === "issue_monitor_due")
+        ? { objective: continuation.objective, pendingCommentIds: wake.commentIds }
+        : {}),
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;

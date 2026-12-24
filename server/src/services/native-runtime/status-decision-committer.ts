@@ -2191,7 +2191,7 @@ export async function commitNativeStatusDecision(input: {
           const objective = typeof continuation.objective === "string" ? continuation.objective
             : [issue.title, issue.description].filter(Boolean).join("\n");
           await validateNativeDeliverableEvidence(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
-            runId: input.runId, objective, semanticToolReceipts: saved.receipts?.semanticToolReceipts, lockSources: true,
+            runId: input.runId, objective, contextSnapshot: saved.context, semanticToolReceipts: saved.receipts?.semanticToolReceipts, lockSources: true,
             authoritativeDone: true, verifiedMergedPullRequests,
             onResultSchemaBlock: (block) => { validatedResultSchemaBlock = block; } }, record(saved.envelope).result);
         } else if (enteringConfiguredReviewWithSchema) {
