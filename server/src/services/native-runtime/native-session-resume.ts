@@ -534,6 +534,11 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   return inherited ? selected : barrier;
 }
 
+/** Fork: the newest run of this session but these. The caller proves of each of them that it says nothing more than the run before it. */
+export function findNativeSessionRunBefore(db: Db, input: NativeSessionResumeSelection, runIds: string[]) {
+  return selectNativeSessionResumeBarrier(db, input, runIds);
+}
+
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,

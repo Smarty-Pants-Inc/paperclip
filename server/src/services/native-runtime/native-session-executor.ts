@@ -141,6 +141,7 @@ import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, saveIsGone, unreadSaveError, type UnreadStart } from "./unread-saved-conversation.fork.js";
+import { savedByFallenOpening, savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -10991,6 +10992,7 @@ async function restorePerTurnRunnerdController(input: {
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
     await restoreHarness();
+    await refuseSaveOfFallenOpening(input, root);
   }
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
@@ -11316,6 +11318,18 @@ function hasRetiredSessionContinuityBreak(
   return false;
 }
 
+/** Fork: a start that fell before its turn made the current save, of its own Runner's state, which fits no journal. In a new sandbox
+ * nothing else could be opened: this start falls as one whose save may not be opened there, and the task goes on in a new conversation. */
+async function refuseSaveOfFallenOpening(input: { db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null }, root: string): Promise<void> {
+  const target = input.runnerExecutionTarget, path = resolve(harnessBackupRoot(root), "current", "runner", "runner-state.json");
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome === "resumed" || !existsSync(path)) return;
+  let savedRunId: unknown;
+  try { savedRunId = record(JSON.parse(readBoundedNativeFile(path, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8"))).runId; } catch { return; }
+  if (typeof savedRunId === "string" && await savedByFallenOpening(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+    nativeSessionId: nativeSessionKey(input.execution), scopeDigest: createHash("sha256").update(nativeSessionScopeKey(input.execution)).digest("hex") }, savedRunId))
+    throw new Error("runner_harness_state_mismatch: backup_without_reusable_lease");
+}
+
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
@@ -11339,6 +11353,7 @@ async function restoreWarmRunnerdController(input: {
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root, undefined, input);
+    await refuseSaveOfFallenOpening(input, root);
   }
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
@@ -27575,6 +27590,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // sandbox or SSH host keeps the live state, so it keeps the resume path.
   // Fork: only this acquisition's own checkpoint (keepsSavedIdleTurn) may keep the recovered predecessor's
   // verified idle save; a later run that direct-attaches to the warm runner received a turn and must save it.
+  // Fork: while a start of its own opens a saved Pi conversation, and after it failed to. A new conversation is saved as always.
+  let openingSaved = false;
   const createRunCheckpointRemoteRunner = (runCtx: {
     execution: NativeExecutionInput;
     runnerInstanceId: string;
@@ -27610,6 +27627,13 @@ async function createRunnerdBackendWithinSessionClaim(
         if (settlement !== "settled") throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unsettled");
         await savedIdleProof.verifySuspension();
         await runCtx.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
+        return;
+      }
+      // Fork: this start never opened the conversation. Its Runner's state doesn't fit the journal that the next start goes on from,
+      // and holds nothing newer. The save of the run before it stays the one to open.
+      if (keepsSavedIdleTurn && openingSaved && await savedByRunBeforeOpening(input.db, { companyId: input.execution.binding.companyId,
+        runId: input.execution.binding.runId, nativeSessionId: nativeSessionKey(input.execution), scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex") })) {
+        await runCtx.onLog?.("stdout", "[paperclip-runner] Kept the saved conversation: this start did not open it.\n");
         return;
       }
       let saved: boolean;
@@ -29223,6 +29247,7 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     descriptor: () => (replacementBackend ?? backend).descriptor(),
     openSession: async (sessionInput) => {
+      openingSaved = false;
       await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register();
       try {
@@ -29242,7 +29267,10 @@ async function createRunnerdBackendWithinSessionClaim(
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
       try {
+        openingSaved = input.execution.provider.kind === "pi_rpc" && !input.restartRecovery && !input.remoteWarmRecovery && !input.unsentAttachAfterRetiredRunnerExit
+          && durableNativeHarnessStorage() !== null;
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        if (result.recovered) openingSaved = false;
         // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
         // the run here, before the runtime may archive the saved state and open a replacement.
         const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
@@ -29323,6 +29351,7 @@ async function createRunnerdBackendWithinSessionClaim(
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
     openReplacementSession: async (sessionInput, previous) => {
+      openingSaved = false;
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError();
       }
