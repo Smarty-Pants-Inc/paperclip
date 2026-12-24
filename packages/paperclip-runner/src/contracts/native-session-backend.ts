@@ -257,8 +257,40 @@ export class NativeSessionCleanupQuarantinedError extends Error {
   }
 }
 
+// Fork: box-command liveness probe contract (a lost box command ends the tool call by name).
+/**
+ * Probe request for one open tool execution. The turn and execution ids bind
+ * the question and its answer to this turn; a provider may abort the call when
+ * `signal` fires (probe timeout or turn teardown).
+ */
+export interface NativeBoxCommandProbeInput {
+  turnId: string;
+  executionId: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Answer to a live box-command existence probe for one open tool execution.
+ * "running" means the box still runs that command; "completed" means it finished
+ * between the idle check and the probe; "unknown" means the box is idle and the
+ * command is gone. Providers that cannot answer must leave the probe undefined;
+ * a slow, failed, timed-out, or differently-bound answer is never proof of loss.
+ */
+export type NativeBoxCommandProbeResult = "running" | "unknown" | "completed";
+
+export interface NativeSessionBoxCommandProbeAnswer {
+  turnId: string;
+  executionId: string;
+  result: NativeBoxCommandProbeResult;
+}
+
 export interface NativeSession {
   identity(): NativeRunIdentity;
+  /**
+   * Optional provider/box liveness probe for an open tool execution. With no
+   * probe implemented, the runtime keeps today's unbounded wait unchanged.
+   */
+  probeBoxCommand?(input: NativeBoxCommandProbeInput): Promise<NativeSessionBoxCommandProbeAnswer>;
   capabilities(): Promise<NativeSessionCapabilities>;
   downloadAttachment?: DownloadRunnerAttachment;
   /** Catalog and completion contract belong to the attaching run, not the retained session. */

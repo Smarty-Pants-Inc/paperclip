@@ -2,6 +2,10 @@ import type { NativeRunRuntimeGrant } from "./runtime-context.js";
 import type { ProviderFailure } from "./provider-failure.generated.js";
 import type { DurableRecoveryIdentity } from "./durable-recovery.js";
 import type {
+  NativeBoxCommandProbeInput,
+  NativeSessionBoxCommandProbeAnswer,
+} from "./native-session-backend.js";
+import type {
   PrpEvent,
   PrpStructuredRunResult,
 } from "../protocol/replay-contract.js";
@@ -800,6 +804,8 @@ export interface CancelledTurnSettlement {
 
 export interface HarnessSession {
   supportsTurnReasoning?(): boolean;
+  // Fork: optional box-command liveness probe forwarded by HarnessDriverBackend.
+  probeBoxCommand?(input: NativeBoxCommandProbeInput): Promise<NativeSessionBoxCommandProbeAnswer>;
   downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;
   ids(): {

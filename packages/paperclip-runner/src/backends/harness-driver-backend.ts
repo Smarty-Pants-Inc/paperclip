@@ -423,6 +423,8 @@ function assertProviderSessionIdentity(
 class HarnessNativeSession implements NativeSession {
   #input: OpenNativeSessionInput;
   readonly #session: HarnessSession;
+  // Fork: expose the optional provider probe only when the HarnessSession implements it.
+  readonly probeBoxCommand?: NativeSession["probeBoxCommand"];
   #terminal: PrpTerminalState | null = null;
   #explicitlyCancelled = false;
   #stopRequested = false;
@@ -479,6 +481,11 @@ class HarnessNativeSession implements NativeSession {
     this.#input = structuredClone(input);
     this.#session = session;
     this.#terminal = terminal === undefined ? null : structuredClone(terminal);
+    if (session.probeBoxCommand !== undefined) {
+      const probe = session.probeBoxCommand.bind(session);
+      this.probeBoxCommand = (probeInput) =>
+        this.#withProtocolIntegrity(() => probe(probeInput));
+    }
   }
 
   identity() {

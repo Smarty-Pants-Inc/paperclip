@@ -12674,6 +12674,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "runner_remote_artifact_verification_failed" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
     sourceFailureCode === "native_provider_terminal_failed" ||
+    // Fork: box_command_lost is a permanent, named failure.
+    sourceFailureCode === "box_command_lost" ||
     sourceFailureCode === "native_provider_output_without_result" ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
     sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING ||
@@ -13009,6 +13011,8 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
   | "native_provider_output_without_result"
   | "native_provider_terminal_failed"
+  // Fork: box-command liveness failure code.
+  | "box_command_lost"
   | "command_journal_full"
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
@@ -13102,6 +13106,8 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderProcessCrashedError) return NATIVE_PROVIDER_PROCESS_CRASHED;
   if (error instanceof NativeProviderTerminalFailure) {
+    // Fork: box_command_lost is a permanent, named failure.
+    if (error.providerCode === "box_command_lost") return "box_command_lost";
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
     // A /swarm turn the swarm route failed by its own closed code (no result,
     // helpers timed out, a blocked escape): each automatic attempt is a full,
