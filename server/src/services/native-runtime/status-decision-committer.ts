@@ -5,6 +5,7 @@ import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "
 import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
+import { writeModelAfterRefusal } from "./model-after-refusal.fork.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { redactSensitiveText } from "../../redaction.js";
@@ -15,7 +16,7 @@ import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
 import { planNativePersonReview } from "./native-review-person.js";
-import { withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
+import { retireNativeStatusRetriesContinuedBy, withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
@@ -698,6 +699,8 @@ async function materializeDecisionEffect(input: {
   preMaterializedEffects?: ReadonlyMap<string, NativeMaterializedStatusEffect>;
   /** Terminal heartbeat_runs rows this effect wrote. The caller emits agent.task_run for each, after its transaction commits. */
   terminalRunsToEmit?: (typeof heartbeatRuns.$inferSelect)[];
+  /** Fork: what this effect wrote into the task's history. Published after the commit. */
+  publications?: ActivityPublication[];
   /** Runs this effect took from running to terminal. The caller wakes their workspace-busy waiters after commit. */
   endedRunningRunIds?: string[];
 }): Promise<NativeMaterializedStatusEffect> {
@@ -1060,6 +1063,13 @@ async function materializeDecisionEffect(input: {
         retrySummary = reason ? Array.from(redactSensitiveText(reason).split(/\r?\n/)[0]!.trim()).slice(0, 1_500).join("")
           || "The failure reason was not recorded." : "The failure reason was not recorded.";
       } else retrySummary = "The failure reason was not recorded.";
+    }
+    // Fork: the change of model and the continuation are saved together. A task whose settings changed meanwhile is judged again.
+    if (effect.taskModel) {
+      const change = await writeModelAfterRefusal(input.tx, { issue: input.issue, runId: input.runId, change: effect.taskModel });
+      if (!change) throw new NativeStatusRaceError();
+      await input.tx.update(issues).set({ assigneeAdapterOverrides: change.overrides, updatedAt: new Date() }).where(eq(issues.id, input.issue.id));
+      input.publications?.push(...change.publications);
     }
     const wakeId = await enqueueWake({
       tx: input.tx,
@@ -1910,6 +1920,8 @@ export async function commitNativeStatusDecision(input: {
     gateId: string;
   };
   externalChatResponseTurn?: boolean;
+  /** Fork: the refused runs right before this refused one. What this decision says replaces the turn that they were still owed. */
+  refusedRunsBefore?: string[];
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -2760,6 +2772,8 @@ export async function commitNativeStatusDecision(input: {
         effect,
       ]),
     );
+    if (input.refusedRunsBefore?.length && originRun?.agentId) await retireNativeStatusRetriesContinuedBy(tx as unknown as Db,
+      { companyId: input.companyId, issueId: input.issueId, agentId: originRun.agentId, sourceRunIds: input.refusedRunsBefore, claimedToo: true });
     for (const effect of input.decision.effects) {
       materialized.push(
         await materializeDecisionEffect({
@@ -2773,6 +2787,7 @@ export async function commitNativeStatusDecision(input: {
           failpoint: input.failpoint,
           preMaterializedEffects,
           terminalRunsToEmit,
+          publications,
           endedRunningRunIds,
         }),
       );

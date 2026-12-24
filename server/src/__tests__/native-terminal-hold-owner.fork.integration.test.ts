@@ -27,6 +27,7 @@ import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/co
 import { executionControlSchedule } from "../services/execution-control-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/continuation-ledger.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 
@@ -168,22 +169,26 @@ suite("a native run's terminal hold while the system can still recover it", () =
     expect(await stallSweepWakesOf(companyId, leadId, parent.id)).toHaveLength(1);
   }, 60_000);
 
-  it("hands the hold to the board once the recovery window ends while the system is still backing off", async () => {
+  it("hands the hold to the board once the system's own check, set by the back-off, cannot continue the task", async () => {
     const { companyId, workerId, leadId } = await company();
     const parent = await waitingParent(companyId, leadId);
     const cut = await cutOffRun(companyId, workerId, { parentId: parent.id }, "process_lost");
-    // The task was already continued as often as an hour allows, so the system's next try is not yet due.
-    await db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId, actorType: "system",
+    // The task was already continued as often as this hour and the next one allow, so the system's next try is not yet
+    // due, and will not continue it.
+    await db.insert(activityLog).values(Array.from({ length: 12 }, (_, index) => ({ companyId, actorType: "system",
       actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: cut.issueId,
-      details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
+      details: { outcome: "queued" }, createdAt: new Date(Date.now() + (index < 6 ? -5 : 50) * 60_000) })));
     await settleUnrecoverableExecutions(db, new Date());
     const held = await holdOf(cut.issueId);
     expect(held).toMatchObject({ status: "active", ownerType: "system",
       evidence: expect.objectContaining({ freshContinuationCheck: expect.objectContaining({ kind: "backoff" }) }) });
-    const handOffAt = held.createdAt.getTime() + 30 * 60_000;
-    expect(await executionControlSchedule(db).disposition(), "the pass is due when the window ends").toBe(handOffAt);
+    // The recovery window ends first. The system's own check still comes after it, so nobody is asked before that.
+    const { nextCheckAt } = held.evidence.freshContinuationCheck as { nextCheckAt: number };
+    expect(nextCheckAt).toBeGreaterThan(held.createdAt.getTime() + 30 * 60_000);
+    const handOffAt = nextCheckAt + NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS;
+    expect(await executionControlSchedule(db).disposition(), "the pass is due for the check").toBe(nextCheckAt);
 
-    await settleUnrecoverableExecutions(db, new Date(handOffAt - 1_000));
+    await settleUnrecoverableExecutions(db, new Date(nextCheckAt - 1_000));
     expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "system" });
     expect(await inboxItemsAbout(companyId, cut.issueId)).toEqual([]);
     expect(await stallSweepWakesOf(companyId, leadId, parent.id)).toEqual([]);
@@ -343,9 +348,9 @@ suite("a native run's terminal hold while the system can still recover it", () =
     const { companyId, workerId, leadId } = await company();
     const parent = await waitingParent(companyId, leadId);
     const cut = await cutOffRun(companyId, workerId, { parentId: parent.id }, "process_lost");
-    await db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId, actorType: "system",
+    await db.insert(activityLog).values(Array.from({ length: 12 }, (_, index) => ({ companyId, actorType: "system",
       actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: cut.issueId,
-      details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
+      details: { outcome: "queued" }, createdAt: new Date(Date.now() + (index < 6 ? -5 : 50) * 60_000) })));
     await settleUnrecoverableExecutions(db, new Date());
     const held = await holdOf(cut.issueId);
     expect(held).toMatchObject({ status: "active", ownerType: "system" });
@@ -361,7 +366,8 @@ suite("a native run's terminal hold while the system can still recover it", () =
         eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
       expect(await parentWakes(), "nobody is woken while the system holds the task").toEqual([]);
 
-      await settleUnrecoverableExecutions(db, new Date(held.createdAt.getTime() + 30 * 60_000));
+      const { nextCheckAt } = held.evidence.freshContinuationCheck as { nextCheckAt: number };
+      await settleUnrecoverableExecutions(db, new Date(nextCheckAt + NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS));
 
       expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "board" });
       await vi.waitFor(async () => expect(await parentWakes()).toHaveLength(1), { timeout: 15_000, interval: 100 });

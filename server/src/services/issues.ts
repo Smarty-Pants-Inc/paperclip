@@ -76,7 +76,7 @@ import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { storedAssetKind } from "./tool-access/connections/stored-object-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
+import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply, reopenedReportNotice } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -102,7 +102,7 @@ import {
   pendingFileSaveIssueIds,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
-import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { invalidateDependencyBlock, recordUnblockAction, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -4495,11 +4495,18 @@ export type IssueBlockerAttentionRoot = Pick<IssueRow, keyof typeof blockerAtten
 type IssueBlockerAttentionEdge = {
   issueId: string;
   blockerIssueId: string;
+  /** Fork: an open child that has no `blocks` relation to this task. */
+  childOnly?: boolean;
 };
 type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
   executionWorkspaceId?: string | null;
   issueId: string | null;
   blockerIssueId: string;
+};
+type BlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
+  pendingFinalize: boolean;
+  /** Fork: 0 for a `blocks` relation, also when that blocker is a child. 1 for a child only. */
+  edgeKind: number;
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
@@ -4565,7 +4572,7 @@ export type PreloadedBlockerAttentionFacts = {
 };
 
 export type PreloadedBlockerAttentionGraph =
-  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
+  | { status: "loaded"; edges: BlockerGraphEdgeRow[] }
   | { status: "capped" };
 
 export type ListBlockerAttentionOptions = {
@@ -5099,8 +5106,7 @@ async function listIssueBlockerAttentionMap(
   return (await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options)).attention;
 }
 
-type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
-  pendingFinalize: boolean;
+type RecursiveBlockerGraphEdgeRow = BlockerGraphEdgeRow & {
   capped: boolean;
 };
 
@@ -5122,7 +5128,7 @@ async function readBlockerGraphSingleQuery(
   companyId: string,
   rootIds: string[],
   existingNodeIds?: ReadonlySet<string>,
-): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
+): Promise<BlockerGraphEdgeRow[] | null> {
   const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
   if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
   const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
@@ -5325,6 +5331,7 @@ async function readBlockerGraphSingleQuery(
         e."executionPolicy",
         e."executionState",
         e."pendingFinalize",
+        e."edgeKind",
         false as "capped"
       from deduped_edges e
       order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
@@ -5348,6 +5355,7 @@ async function readBlockerGraphSingleQuery(
         null::jsonb as "executionPolicy",
         null::jsonb as "executionState",
         false as "pendingFinalize",
+        0 as "edgeKind",
         true as "capped"
       where (select capped from edge_status)
     )
@@ -5494,7 +5502,7 @@ async function readIssueBlockerAttentionBatch(
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
       if (edges.some((edge) => edge.blockerIssueId === row.blockerIssueId)) continue;
-      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, childOnly: row.edgeKind === 1 });
       edgesByIssueId.set(row.issueId, edges);
       edgeCount += 1;
     }
@@ -5688,7 +5696,7 @@ async function readIssueBlockerAttentionBatch(
       const unresolvedExplicitBlockerRows = allUnresolvedExplicitRows.slice(0, rowLimit);
       fetchedRows += unresolvedExplicitBlockerRows.length + childRows.length;
       let complete = explicitComplete && childRows.length < rowLimit;
-      for (const row of [...unresolvedExplicitBlockerRows, ...childRows]) {
+      for (const [index, row] of [...unresolvedExplicitBlockerRows, ...childRows].entries()) {
         if (!row.issueId) continue;
         observedNodes.set(row.blockerIssueId, row);
         const observed = observedChildrenByParent.get(row.issueId) ?? new Set<string>();
@@ -5708,7 +5716,9 @@ async function readIssueBlockerAttentionBatch(
         const edges = edgesByIssueId.get(row.issueId) ?? [];
         if (edges.some(edge => edge.blockerIssueId === row.blockerIssueId)) continue;
         if (edgeCount >= BLOCKER_ATTENTION_MAX_NODES * 2) { complete = false; continue; }
-        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+        // Relations come first, so a child that is also a blocker keeps its relation.
+        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId,
+          childOnly: index >= unresolvedExplicitBlockerRows.length });
         edgesByIssueId.set(row.issueId, edges);
         edgeCount++;
       }
@@ -6211,6 +6221,12 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
+  // Fork: recovery blocked the task itself, not its children. While its own save or continuation check
+  // is pending, open children alone need no person. A `blocks` relation still counts, also to a child.
+  const saveCoversChildren = (issueId: string, edges: IssueBlockerAttentionEdge[]) =>
+    edges.length > 0 && savingFilesIssueIds.has(issueId) && expanded.has(issueId) &&
+    edges.every((edge) => edge.childOnly);
+
   type PathClassification = {
     covered: boolean;
     stalled: boolean;
@@ -6322,6 +6338,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    if (node.status === "blocked" && saveCoversChildren(node.id, downstream)) {
+      return { covered: true, stalled: false, sampleBlockerIdentifier: nodeSample, sampleStalledBlockerIdentifier: null };
+    }
     if (downstream.length > 0) {
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
@@ -6442,7 +6461,8 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
-    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id) ||
+      saveCoversChildren(root.id, topLevelEdges);
     if (topLevelEdges.length === 0) {
       // An empty edge list can also mean the graph ran out of budget. Only the
       // direct probe or a complete expansion proves the save is the only wait.
@@ -14412,6 +14432,10 @@ export function issueService(db: Db) {
         if (receiptExisting.status === "blocked" && issueData.status === "blocked" && !blockedByIssueIds?.length) {
           await invalidateDependencyBlock(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId });
         }
+        if (receiptExisting.status === "blocked" && issueData.unblockDescriptor &&
+            await recordUnblockAction(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId })) {
+          Object.assign(patch, { checkoutRunId: null, executionRunId: null, executionAgentNameKey: null, executionLockedAt: null });
+        }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior
         // status receipt without treating comment recency as blocking intent.
@@ -16388,7 +16412,8 @@ export function issueService(db: Db) {
           ? retryNativeChatReviewPresentation(append)
           : actor.agentId && actor.runId && !actor.userId
             ? retryTransientLockContention(append)
-            : append();
+            // Fork: a person's too. The end of the run before can hold what this write waits for, and PostgreSQL then ends one of the two.
+            : retryDeadlockVictim(append);
       }
       // For caller-owned transactions that have not locked the issue row yet,
       // acquire the privacy-tree lock before issueQuery.for("update") so all
@@ -16625,6 +16650,14 @@ export function issueService(db: Db) {
               ? { sections: [], ...options.metadata, version: 1, bodyFormat: "plain" }
               : (options?.metadata ?? null),
         );
+      // Fork: the answer to a report, new or in words the run had already written, and the server's line under it.
+      const acknowledgeReports = async (reply: typeof issueComments.$inferSelect) => {
+        if (!options?.completionReply || !actor.agentId || !createdByRunId) return;
+        const reopened = await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, reply.id);
+        if (!reopened.length) return;
+        const notice = reopenedReportNotice(createdByRunId, reopened, reply.createdAt);
+        await addComment(issueId, notice.body, {}, notice.options, dbOrTx);
+      };
       let comment: typeof issueComments.$inferSelect | null = null;
       if (createdByRunId && !options?.proactiveChatMessage && !options?.headlessPeerComment && !(actor.userId && options?.clientRequestId)) {
         const existing = await dbOrTx
@@ -16678,7 +16711,7 @@ export function issueService(db: Db) {
             !shouldUpgradeAttachmentAuthorization &&
             !shouldBindAttachments
           ) {
-            if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, existing.id);
+            await acknowledgeReports(existing);
             return redactIssueComment(
               existing,
               currentUserRedactionOptions.enabled,
@@ -16775,7 +16808,7 @@ export function issueService(db: Db) {
         const { recordSavedInputReply } = await import("./fresh-continuation-fallback.js");
         await recordSavedInputReply(dbOrTx, comment);
       }
-      if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
+      await acknowledgeReports(comment);
 
       const boundAttachments: Array<{
         id: string;

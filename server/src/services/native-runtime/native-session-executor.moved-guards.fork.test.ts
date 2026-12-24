@@ -2311,7 +2311,7 @@ describe("native session same-turn steering", () => {
     },
     {
       label: "provider rejection",
-      prepare: () => steer.mockRejectedValue(new Error("a person's Stop is ending this turn")),
+      prepare: () => steer.mockRejectedValue(new Error("turn/steer requires a message")),
       code: "steering_rejected",
     },
   ])("keeps $label retryable with a stable code", async ({ prepare, code }) => {
@@ -2330,16 +2330,19 @@ describe("native session same-turn steering", () => {
     await running;
   });
 
+  /** The Runner's own answer to the command, as the transport hands it on. */
+  const runnerFailure = (message: string, code = "command_execution_failed") => {
+    const result = { status: "failed", result: { code, message } };
+    return Object.defineProperty(new Error(`PRP command turn.steer failed: ${JSON.stringify(result)}`), "runnerCommandResult", { value: result, enumerable: false });
+  };
+  const refusal = (message: string) => runnerFailure(`Codex turn steer failed: Codex turn/steer failed: ${JSON.stringify({ code: -32600, message })}`);
   it.each(["codex", "opencode", "acpx"].flatMap(provider => [
-    { label: "rejection", detail: "Provider rejected the steering message", code: "steering_rejected" },
-    { label: "unsupported", detail: "unsupported capability", code: "steering_unsupported" },
-    { label: "stale", detail: "target turn is stale", code: "steering_stale_turn" },
-    { label: "unknown", detail: "Provider request failed", code: "steering_rejected" },
-    { label: "deadline", detail: "Provider deadline exceeded", code: "steering_rejected" },
-    { label: "transport", detail: "transport connection closed", code: "steering_rejected" },
-    { label: "indeterminate", detail: 'PRP command turn.steer failed: {"result":{"code":"execution_indeterminate","message":"not executed twice"},"status":"failed"}', code: "steering_rejected" },
-  ].map(row => ({ ...row, provider }))))("stock $provider steering keeps $label classification and permits retry", async ({ provider, detail, code }) => {
-    const failure = await wrappedControlFailure(new Error(detail));
+    { label: "rejection", error: refusal("the message was refused"), code: "steering_rejected" },
+    { label: "unsupported", error: refusal("unsupported capability"), code: "steering_unsupported" },
+    { label: "stale", error: refusal("no active turn to steer"), code: "steering_stale_turn" },
+    { label: "a turn that is over before the send", error: new Error("turn/steer named a stale turn"), code: "steering_stale_turn" },
+  ].map(row => ({ ...row, provider }))))("stock $provider steering keeps $label classification and permits retry", async ({ provider, error, code }) => {
+    const failure = await wrappedControlFailure(error);
     steer.mockRejectedValueOnce(failure);
     const stockExecution = { ...execution, provider: provider === "acpx"
       ? { kind: "acpx", agent: "claude", model: "fixture-model" }
@@ -2350,6 +2353,25 @@ describe("native session same-turn steering", () => {
       await expect(steerNativeSession(input)).rejects.toMatchObject({ code });
       await expect(steerNativeSession(input)).resolves.toEqual({ turnId: "provider-turn-1" });
       expect(steer).toHaveBeenCalledTimes(2);
+    } finally { state.release?.(); await running; }
+  });
+
+  it.each(["codex", "opencode", "acpx"].flatMap(provider => [
+    { label: "no answer in time", error: runnerFailure("Codex turn steer failed: Codex turn/steer response timed out") },
+    { label: "a closed stream", error: runnerFailure("Codex turn steer failed: Codex turn/steer process exited before responding (exitCode=Some(1), signal=None)") },
+    { label: "a Runner that does not know", error: runnerFailure("not executed twice", "execution_indeterminate") },
+    { label: "no answer from the Runner", error: new Error("provider_transport_failed: PRP command turn.steer timed out") },
+    { label: "a Runner that is gone", error: new Error("runnerd exited while waiting for turn.steer") },
+    { label: "an error without a reason", error: new Error("Provider request failed") },
+  ].map(row => ({ ...row, provider }))))("$provider steering counts $label as open and sends nothing twice", async ({ provider, error }) => {
+    steer.mockRejectedValueOnce(await wrappedControlFailure(error));
+    const { running } = await startActiveSession({ ...execution, provider: provider === "acpx"
+      ? { kind: "acpx", agent: "claude", model: "fixture-model" } : { kind: provider, model: "fixture-model" } } as NativeExecutionInputV1);
+    const input = { runId: execution.binding.runId, message: "Follow-up", correlationId: `open-${error.message.length}` };
+    try {
+      await expect(steerNativeSession(input)).rejects.toMatchObject({ code: "steering_timeout" });
+      await expect(steerNativeSession(input)).rejects.toMatchObject({ code: "steering_timeout" });
+      expect(steer).toHaveBeenCalledTimes(1);
     } finally { state.release?.(); await running; }
   });
 });
@@ -2695,14 +2717,15 @@ describe("native warm session supervision", () => {
   });
 
   function fakeRetainedRunnerSandbox(input: { runId: string; normalizedSessionId: string; remoteCwd: string;
-    lifecycle?: string; stopsOn?: "TERM" | "never"; runnerIdCarriers?: number[]; unreadableProcesses?: number }) {
+    lifecycle?: string; stopsOn?: "TERM" | "never"; runnerIdCarriers?: number[]; unreadableProcesses?: number;
+    settled?: boolean; stateRunId?: string; answers?: boolean }) {
     const runnerInstanceId = "runner-instance-retained";
     const sessionDirectory = createHash("sha256").update(input.normalizedSessionId).digest("hex");
     const stateDirectory = `${input.remoteCwd}/.paperclip-runtime/paperclip-runner/sessions/${sessionDirectory}/runner`;
     const identity = `retainednonce\n522\n2026-11-16T00:47:54.000Z\n${runnerInstanceId}\nlinux:abcd-1234:100\n`;
     const runnerState = { runnerInstanceId, runId: input.runId, normalizedSessionId: input.normalizedSessionId,
       lifecycle: input.lifecycle ?? "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null };
-    const sandbox = { alive: true, signals: [] as string[], labels: [] as string[] };
+    const sandbox = { alive: true, answers: input.answers ?? true, signals: [] as string[], labels: [] as string[] };
     const encode = (value: string) => Buffer.from(value).toString("base64");
     const runner = { execute: vi.fn(async (request: { args?: string[] }) => {
       const args = request.args ?? [];
@@ -2725,9 +2748,10 @@ describe("native warm session supervision", () => {
       }
       if (label === "paperclip-runner-session-inspect") {
         expect(args[4]).toBe(stateDirectory);
+        if (!sandbox.answers) return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
         return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
-          state: { lifecycle: runnerState.lifecycle, runId: input.runId, normalizedSessionId: input.normalizedSessionId,
-            runnerInstanceId, settled: true },
+          state: { lifecycle: runnerState.lifecycle, runId: input.stateRunId ?? input.runId, normalizedSessionId: input.normalizedSessionId,
+            runnerInstanceId, settled: input.settled ?? true },
           markerPid: 522, markerRunnerIdMatchesState: true, procfs: true, unreadableProcesses: input.unreadableProcesses ?? 0,
           processes: (input.runnerIdCarriers ?? (sandbox.alive && runnerState.lifecycle !== "suspended" ? [522] : []))
             .map(pid => ({ pid, state: "S", carriesRunnerId: true })),
@@ -2791,6 +2815,67 @@ describe("native warm session supervision", () => {
     expect(readNativeSessionIdleWork()).toBe("present");
     close.mockResolvedValue(undefined);
     expect(await closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "test cleanup" })).toMatchObject({ closed: 1 });
+  });
+
+  // Fork: the Runner's last events were confirmed too late, so the close failed; the Runner had suspended all the same.
+  const suspendedInFailedClose = () => new NativeSessionCloseUnrecoverableError({ runnerSuspended: true, runnerRetained: false,
+    providerDrained: false, suspensionState: null, proofWindowEnd: "proven" });
+
+  // Fork: the Runner suspended, but its answer to that never came.
+  const unansweredSuspend = (commandStatus = "pending") => new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, runnerRetained: false,
+    providerDrained: true, suspensionState: { commandStatus, runnerLifecycle: "suspended", runnerIdentityMatches: true }, proofWindowEnd: "suspend_not_completed" });
+
+  it.each([["its last events were confirmed too late", suspendedInFailedClose], ["its answer never came", unansweredSuspend]] as const)(
+    "releases at its first failed close a warm owner whose Runner suspended and is gone from the sandbox: %s", async (label, failure) => {
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure(); });
+    const { sandbox } = await startRetainedWarmOwner(`warm-suspended-in-failed-close-${label.replaceAll(" ", "-")}`, close, { lifecycle: "suspended" });
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+    expect(close).toHaveBeenCalledOnce();
+    expect(sandbox.signals).toEqual([]);
+    expect(readNativeSessionIdleWork()).toBe("none");
+  });
+
+  it("keeps a warm owner whose suspended Runner the next close can still save", async () => {
+    const close = vi.fn<() => Promise<void>>(async () => { throw unansweredSuspend("completed"); });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-saved-by-the-next-close", close, { lifecycle: "suspended" });
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks the sandbox again at a later close when it did not answer at the first", async () => {
+    const failure = suspendedInFailedClose();
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure; });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-asked-again", close, { lifecycle: "suspended", answers: false });
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(readNativeSessionIdleWork()).toBe("present");
+    sandbox.answers = true;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
+    expect(readNativeSessionIdleWork()).toBe("none");
+  });
+
+  it.each([
+    ["its state still holds unsent work", { settled: false }],
+    ["its state is another run's", { stateRunId: "another-run" }],
+    ["it is not suspended", { lifecycle: "ready", runnerIdCarriers: [] }],
+    ["a process of it is left", { runnerIdCarriers: [522] }],
+    ["a process could not be read", { unreadableProcesses: 1 }],
+    ["the sandbox does not answer", { answers: false }],
+  ] as const)("keeps a warm owner whose Runner suspended in a failed close while %s", async (label, sandboxInput) => {
+    const close = vi.fn<() => Promise<void>>(async () => { throw suspendedInFailedClose(); });
+    const { sandbox } = await startRetainedWarmOwner(`warm-suspended-not-over-${label.replaceAll(/[^a-z]+/g, "-")}`, close,
+      { lifecycle: "suspended", ...sandboxInput } as never);
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(await closeIdleWarmNativeSessionsForRestart(), "nor at the next try").toMatchObject({ closed: 0, failed: 1 });
+    expect(sandbox.signals).toEqual([]);
+    expect(readNativeSessionIdleWork()).toBe("present");
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
   });
 
   const refusedSuspend = () => new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, runnerRetained: true,
