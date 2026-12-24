@@ -72,16 +72,14 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     const taskService = issueService(db);
     deps.issuesSvc.listDependencyReadiness.mockImplementation((companyId, issueIds) => taskService.listDependencyReadiness(companyId, issueIds));
     const queue = createHeartbeatQueue(db, { ...deps, localDispatch: shared ? processRunDispatch(db) : undefined });
-    const drain = async () => {
-      await queue.resumeQueuedRunsAfterDrain();
-      while (deps.activeRunExecutionPromises.size > 0) await Promise.allSettled([...deps.activeRunExecutionPromises]);
-    };
+    const settle = async () => { while (deps.activeRunExecutionPromises.size > 0) await Promise.allSettled([...deps.activeRunExecutionPromises]); };
+    const drain = async () => { await queue.resumeQueuedRunsAfterDrain(); await settle(); };
     const end = (id: string) => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
     const statuses = async (...runs: Array<{ id: string }>) => {
       const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, runs.map(row => row.id)));
       return runs.map(row => rows.find(saved => saved.id === row.id)!.status);
     };
-    return { company: company!, agent, task, run, waiting, running, end, drain, statuses };
+    return { company: company!, agent, task, run, waiting, running, end, drain, settle, queue, statuses };
   }
 
   describe.each([["one server", false], ["several servers share the line", true]])("%s", (_name, shared) => {
@@ -133,6 +131,38 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
       await f.drain();
       expect(await f.statuses(message, waits, newer, old.run)).toEqual(["running", "running", "queued", "queued"]);
     }, 60_000);
+
+    // An ended run asks for its own agent's next run, and so does a new run for its agent. With several servers a hint that names the agent does the same.
+    const roads: Array<[string, (f: Awaited<ReturnType<typeof server>>, agentId: string) => Promise<unknown>]> = [
+      ["an ended or a new run", (f, agentId) => f.queue.startNextQueuedRunForAgent(agentId)],
+      ["a hint that names the agent", (f, agentId) => f.queue.resumeQueuedRunsAfterDrain({ companyId: f.company.id, agentId })]];
+
+    it.each(roads)("%s asks for its agent past the line: the free place stays for the run that waits longer", async (_road, ask) => {
+      const f = await server({ shared }), asks = await f.agent("Asks"), idle = await f.agent("Idle");
+      const old = await f.waiting(asks.id, minutesAgo(50), { comment: true });
+      const newer = await f.run(asks.id, { createdAt: minutesAgo(10) }), waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
+      await ask(f, asks.id); await f.settle();
+      expect(await f.statuses(old.run, newer, waits)).toEqual(["queued", "queued", "queued"].map((status, at) => shared || at < 2 || _road.startsWith("an") ? status : "running"));
+      await f.drain();
+      expect(await f.statuses(old.run, newer, waits)).toEqual(["queued", "queued", "running"]);
+    }, 60_000);
+
+    it.each(roads)("%s starts the agent's run at once when nobody waits longer", async (_road, ask) => {
+      const f = await server({ shared }), asks = await f.agent("Asks"), idle = await f.agent("Idle");
+      const first = await f.run(asks.id, { createdAt: minutesAgo(30) }), later = await f.run(idle.id, { createdAt: minutesAgo(10) });
+      await ask(f, asks.id); await f.settle();
+      expect(await f.statuses(first, later)).toEqual(["running", "queued"]);
+    }, 60_000);
+
+    it.each(roads)("%s starts a person's own chat at once, whoever waits longer", async (_road, ask) => {
+      const f = await server({ shared }), own = await f.agent("Own"), idle = await f.agent("Idle"), waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
+      const chat = await f.task(own.id, { status: "in_progress", conversationAgentId: own.id, conversationUserId: "person", conversationState: "active" });
+      const message = await f.run(own.id, { createdAt: minutesAgo(1), contextSnapshot: { issueId: chat.id, taskId: chat.id, wakeReason: "issue_commented" } }, chat);
+      const other = await f.run(own.id, { createdAt: minutesAgo(2) });
+      await ask(f, own.id); await f.settle();
+      expect((await f.statuses(message, other))).toEqual(["running", "queued"]);
+      expect(await f.statuses(waits)).toEqual([shared || _road.startsWith("an") ? "queued" : expect.any(String)]);
+    }, 60_000);
   });
 
   it.each([["one server", false], ["several servers share the line", true]])("without the setting the oldest run of all gives the place, as before: %s", async (_name, shared) => {
@@ -141,6 +171,20 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     const newer = await f.run(ahead.id, { createdAt: minutesAgo(10) }), waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
     await f.drain();
     expect(await f.statuses(old.run, newer, waits)).toEqual(["queued", "running", "queued"]);
+  }, 60_000);
+
+  it.each([["one server", false], ["several servers share the line", true]])("without the setting a new run starts past the line, as before: %s", async (_name, shared) => {
+    const f = await server({ shared, inLine: "" }), asks = await f.agent("Asks"), idle = await f.agent("Idle");
+    const waits = await f.run(idle.id, { createdAt: minutesAgo(30) }), newest = await f.run(asks.id, { createdAt: minutesAgo(1) });
+    await f.queue.startNextQueuedRunForAgent(asks.id); await f.settle();
+    expect(await f.statuses(newest, waits)).toEqual(["running", "queued"]);
+  }, 60_000);
+
+  it("with places free for everybody a new run starts at once, also while an older one waits for its task", async () => {
+    const f = await server({ limit: 10, free: 5 }), asks = await f.agent("Asks"), others = await f.agent("Others");
+    const first = await f.run(others.id, { createdAt: minutesAgo(5) }); await f.drain();
+    const newest = await f.run(asks.id); await f.queue.startNextQueuedRunForAgent(asks.id); await f.settle();
+    expect(await f.statuses(first, newest)).toEqual(["running", "running"]);
   }, 60_000);
 
   it("asks nothing more on a server without a limit", async () => {

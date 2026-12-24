@@ -810,6 +810,7 @@ type QueuedDispatchRequest = {
   // Claim only the agent's reserved runs (reservedRunSql): the drain's first pass.
   // Fork: and as many others as the agent has free reserved places (reservedPlaceFreeSql).
   reservedOnly: boolean;
+    inLine: boolean; // Fork: the line of waiting runs asked for this pass.
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -4105,13 +4106,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await startNextQueuedRunForAgent(agentId, true, true, undefined, { reservedOnly: true });
     }
     const others = queuedRuns.filter(run => !run.reserved);
+    // Fork: a pass for one agent only was not asked by the line. When the server is full the rest of the line has nothing to ask for.
+    const askedByLine = !(localDispatch && scope?.agentId);
     for (const agentId of inLine ? await agentsInLine(others) : agentsOf(others)) {
-      await startNextQueuedRunForAgent(agentId, true, true);
+      if (inLine && await serverRunAtCapacity(db)) break;
+      await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine });
     }
   }
 
   /** Fork: PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE=true, read at every pass. Off: the order and the starts are as they were before it. */
   const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
+
+  /** Fork: under a run limit, whether a run of another agent has waited longer than the place of this one in the line (agentsInLine). */
+  async function anotherAgentWaitsLonger(agent: { id: string; companyId: string }, own: QueuedRunCandidate[]) {
+    if (!runsWaitInLine() || serverRunLimit() === null || !own.length) return false;
+    const readiness = await listQueuedRunDependencyReadiness(agent.companyId, own);
+    const ready = own.filter(run => readiness.get(readNonEmptyString(parseObject(run.contextSnapshot).issueId) ?? "")?.isDependencyReady !== false);
+    const place = new Date(Math.min(...(ready.length ? ready : own).map(run => run.createdAt.getTime())));
+    const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .where(and(sql`${heartbeatRuns.status} = 'queued'`, eq(companies.status, "active"), ne(heartbeatRuns.agentId, agent.id),
+        lt(heartbeatRuns.createdAt, place))).limit(1);
+    return Boolean(other);
+  }
 
   /**
    * Fork: the agents of these runs (oldest first) in the order of their places under a run limit. An agent's place is its oldest
@@ -4306,7 +4322,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
-    { reservedOnly = false }: { reservedOnly?: boolean } = {},
+    { reservedOnly = false, inLine = false }: { reservedOnly?: boolean; inLine?: boolean } = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -4315,6 +4331,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       triedRunIds: new Set(),
       directHint,
       reservedOnly,
+      inLine,
     });
   }
 
@@ -4330,6 +4347,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? new Set([...current.triedRunIds, ...next.triedRunIds]) : new Set<string>(),
         directHint: undefined,
         reservedOnly: current.reservedOnly && next.reservedOnly,
+        inLine: current.inLine || next.inLine,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
       track: (pass) => {
@@ -4342,7 +4360,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -4454,7 +4472,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let reservedRunIds: Set<string> | null = null;
       // Fork: the agent's free reserved places. The claim counts again under the server's admission lock.
       let reservedPlaces = serverRunLimit() === null ? 0 : readReservedRuns(agent) - runningCountResult.value;
-      if (reservedOnly || await serverRunAtCapacity(db)) {
+      // Fork: an agent whose run has just ended, or that has just got a new run, asks here past the line. While a run of another agent
+      // waits longer, only its reserved runs start now, and the line gives the place.
+      const full = reservedOnly || await serverRunAtCapacity(db), leavesPlace = !full && !inLine && await anotherAgentWaitsLonger(agent, queuedRuns);
+      if (leavesPlace) await db.transaction(tx => notifyQueuedRunDispatch(tx));
+      if (full || leavesPlace) {
         const reservedIds = reservedRunIds = await readPassReservedRunIds();
         if (reservedPlaces <= 0) queuedRuns = queuedRuns.filter(run => reservedIds.has(run.id));
         if (queuedRuns.length === 0) return [];
@@ -4532,7 +4554,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
-          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly,
+          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly, inLine,
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
