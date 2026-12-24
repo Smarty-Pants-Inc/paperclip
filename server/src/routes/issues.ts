@@ -14244,6 +14244,15 @@ export function issueRoutes(
         });
         return;
       }
+      // Fork: only the board lifts a quarantine. The default agent grant tasks:manage_active_checkouts passes the
+      // mutation check above on any task, so without this any standard agent could promote another's quarantined output.
+      if (req.actor.type !== "board") {
+        res.status(403).json({
+          error: "Only the board can promote quarantined low-trust output",
+          code: "low_trust_promotion_board_only",
+        });
+        return;
+      }
       const sourceTrust = await lookupLowTrustSourceArtifact({
         issueId: issue.id,
         artifactKind: req.body.sourceArtifactKind,
