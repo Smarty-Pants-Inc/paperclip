@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
+import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -55,10 +55,12 @@ describe("native run whose environment refuses to resume its saved session", () 
     await db.insert(issues).values({ id: issueId, companyId, title: "Write the brief", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId, createdByUserId: "board-user", responsibleUserId: "board-user" });
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board-user",
+      body: "Write the brief." }).returning({ id: issueComments.id });
     const runId = randomUUID();
     const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: issueId, responsibleUserId: "board-user", invocationSource: "automation", triggerDetail: "system",
-      contextSnapshot: { issueId, wakeCommentId: "original-message" }, resultJson: input.resultJson ?? null,
+      contextSnapshot: { issueId, wakeCommentId: comment.id }, resultJson: input.resultJson ?? null,
       scheduledRetryReason: input.scheduledRetryReason ?? null, scheduledRetryAttempt: input.scheduledRetryAttempt ?? 0 }).returning();
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const native = await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
