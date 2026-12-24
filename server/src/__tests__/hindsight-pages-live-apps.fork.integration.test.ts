@@ -33,6 +33,7 @@ import * as runtimeContext from "../services/native-runtime/runtime-context.js";
 import { completingBackend } from "./helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { hindsightPagesBox, SILENT_DETAIL } from "./helpers/hindsight-pages-box.fork.js";
+import { shareWork } from "./helpers/shared-work.fork.js";
 import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -96,6 +97,8 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
   const cleanups: Array<() => unknown> = [];
   afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+  let share: Awaited<ReturnType<typeof shareWork>> | undefined;
+  const endShare = async () => { const end = share; share = undefined; await end?.(); };
   async function conversation() {
     const userId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -226,6 +229,13 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       await closeIdleWarmNativeSessionsForRestart();
       for (const spy of spies) spy.mockRestore();
     });
+
+    // Where several servers share the work, a run is started by the one that takes it from the queue.
+    if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") {
+      await endShare(); // one server process has one share: a case with a second agent goes on with that one's
+      share = await shareWork(db, temporary.connectionString, heartbeat);
+      cleanups.push(endShare);
+    }
 
     /** One message of the conversation starts a run; `say` follows it to its end. */
     const send = async () => {
