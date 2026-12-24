@@ -24,6 +24,7 @@ import { nativeSha256 } from "./canonical.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
+import { notUnreadStart } from "./unread-saved-conversation.fork.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
@@ -709,6 +710,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         eq(heartbeatRuns.agentId, input.agentId),
         eq(heartbeatRuns.nativeIssueId, input.issueId),
         eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+        notUnreadStart(), // Fork
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
