@@ -13,6 +13,8 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
+import { settleSupersededReviewHold } from "../superseded-review-stop.js";
+import { settleStoppedFilesHold } from "../fresh-continuation-fallback.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
@@ -1261,6 +1263,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         !(await recordedLocalExecutionStopped(db, run))) return;
     const issueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     if (!issueId) return;
+    // Fork: a files hold that was given up before this proof came is settled into the continuation that already moved on.
+    if (run.runtimeMode === "native" && run.status === "cancelled" && !activeRunExecutions.has(run.id))
+      await settleStoppedFilesHold(db, { companyId: run.companyId, issueId, runId: run.id });
+    // Fork: the cleanup that proves a native stop resumes the task here. The proof ends the system's hold of a superseded
+    // review, also when no saved request can be admitted now.
+    const reviewEnded = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
+      !activeRunExecutions.has(run.id) && await settleSupersededReviewHold(db, { companyId: run.companyId, issueId, runId: run.id }) &&
+      !(await getExecutionBlocker(db, run.companyId, issueId));
     const currentRun = run.runtimeMode === "native" ? await readNativeStopExecutionEvidence(db, run.companyId, run.id) : null;
     const [coordinator] = currentRun ? await db.select({ phase: nativeRunFinalizations.phase,
       resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
@@ -1333,8 +1343,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const chatWake = (wake: typeof pending[number]) => wake.idempotencyKey?.startsWith("chat-inbound:") === true;
     const newestReviewFirst = run.runtimeMode === "native" && run.status === "cancelled" &&
       run.errorCode === "github_review_superseded" && !run.resultJson?.cancelledByActorType && !run.resultJson?.cancelledByUserId;
-    const newestChat = newestReviewFirst ? pending.filter(chatWake).reverse() : [];
-    const ordered = newestReviewFirst ? pending.map(wake => chatWake(wake) ? newestChat.shift()! : wake) : pending;
+    // Fork: a person's comment follows the newest review, also when it was saved before that review's request.
+    const ordered = newestReviewFirst ? [...pending.filter(chatWake).reverse(), ...pending.filter(wake => !chatWake(wake))] : pending;
     for (const wake of ordered) {
       if (chatWake(wake)) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
@@ -1372,7 +1382,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         fromAgent = !author?.id && Boolean(author?.agentId);
         requestedByActorId = author?.id ?? author?.agentId ?? null;
       }
-      if (fromAgent && stoppedNativeContinuation) {
+      if (reviewEnded) {
+        // Fork: nobody stopped this task, so a comment from before the system's Stop is still input. No hold is left that
+        // could admit it, so it starts here. A later run of the task (the review admitted above) starts it when it ends.
+        const [later] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+          or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+          sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select source.created_at, source.id from heartbeat_runs source
+            where source.company_id = ${run.companyId} and source.id = ${run.id})`)).limit(1);
+        if (later) break;
+      } else if (fromAgent && stoppedNativeContinuation) {
         // Fork: nothing else holds the task, so this run's end alone lets the comment go on. It must be the end that the comment made, and no
         // person may have stopped the task since: their Stop is the newer word.
         const direction = commentId && requestedByActorId

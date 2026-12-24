@@ -36,7 +36,7 @@ import { currentConversationCommentCondition, isConversation, isConversationRese
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
-import { automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -60,6 +60,7 @@ import { freshContinuationIsolatesRun } from "../../../services/fresh-continuati
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
+import { isRefusedBeforeItStarted, isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -405,6 +406,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
+        // Fork: also when a run that a hold refused releases the queue. It can be newer than the stopped review.
+        if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
+          && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
@@ -1410,6 +1414,10 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
+  // Fork: the system stopped this review for a newer version. Once its Runner is proven stopped there is nothing to hold.
+  // Until then the hold is the system's and the task keeps its status (superseded-review-stop.ts clears the hold).
+  const supersededReview = isSupersededReviewStop(run);
+  if (supersededReview && await supersededReviewStopProven(tx, run)) return false;
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
@@ -1462,9 +1470,10 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   const pin = parseObject(run.contextSnapshot?.preTurnRetrySession);
   const refused = run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && pin.receivingRunId === run.id && !!pin.failedStartId;
   const cause = refused ? NATIVE_CHECKPOINT_RESUME_REFUSED : "native_continuation_requires_reconciliation";
-  const ownerType = committed || refused ? "board" : "system";
+  // Fork: a superseded review is never the board's.
+  const ownerType = refused || (committed && !supersededReview) ? "board" : "system";
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
-  if (issue.status !== "blocked") {
+  if (issue.status !== "blocked" && !supersededReview) { // Fork: a superseded review never sets Blocked.
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
     if (projected) {
       nativeFailureBlock = { runId: run.id, statusVersion: projected.statusVersion };
@@ -1514,7 +1523,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       returnOwnerAgentId: run.agentId,
       cause,
       fingerprint: `native-continuation:${run.id}`,
-      evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
+      evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
+        ...(supersededReview ? { [AWAITS_REVIEW_STOP_KEY]: true } : {}) }, // Fork: cleared by the proof of its stop.
       nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
