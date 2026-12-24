@@ -180,6 +180,22 @@ export function aiConnectionService(db: Db) {
       ];
     }).sort((a, b) => a.id.localeCompare(b.id) || a.grantId.localeCompare(b.grantId));
   }
+  /**
+   * Ours: the web addresses that `list` shows an agent working for `userId`, so they are no secret to it. Without a user:
+   * those of accounts shared with the whole company. The metadata schema refuses an address with a user name, a password, a
+   * query or a fragment, so one that carries a credential is never here.
+   */
+  async function shownAddresses(companyId: string, userId: string | null) {
+    const [accounts, audience] = await Promise.all([rows(companyId),
+      db.select().from(connectionGrantMembers).where(eq(connectionGrantMembers.companyId, companyId))]);
+    return accounts.flatMap(({ connection, grant }) => {
+      const members = audience.filter((member) => member.grantId === grant.id);
+      if (!(grant.kind === "organization" && members.length === 0) && !canUseCredential(grant, userId, members)) return [];
+      const address = aiConnectionMetadataSchema.safeParse(connection.config.ai).data?.routing?.baseUrl;
+      // A run gets the address without its trailing slashes (aiRoutingBaseUrl).
+      return address ? [address, address.replace(/\/+$/, "")] : [];
+    });
+  }
   async function setDefault(
     companyId: string,
     userId: string,
@@ -1508,5 +1524,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, shownAddresses, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }
