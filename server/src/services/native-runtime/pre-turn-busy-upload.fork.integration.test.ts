@@ -69,6 +69,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.heard(WORDS)).toBe(heard);
   }
 
+  async function reportOutcome(which: string) {
+    const opens = await t.opens(), turns = await t.turns(), runs = await t.runs();
+    console.info('PROBE264 outcome', JSON.stringify({which,boxes:t.boxes.size,runners:[...t.boxes.values()].map(b=>b.runners()),
+      runs:runs.length, same:runs.map(r=>r.nativeSessionId===runs[0]?.nativeSessionId),
+      opens:opens.map(o=>[o.event==='resume',o.thread===opens[0]?.thread]), before:turns.map(turn=>turn.before),
+      heard:await t.heard(WORDS),answers:await t.answerCount()}));
+  }
+
   /** The server's own periodic work, with every wait it recorded already over. */
   async function pass(due?: Map<string, number>, stopBeforeDelivery = false) {
     const last = (await t.runs()).at(-1)!;
@@ -209,6 +217,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const due = new Map<string, number>();
     for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(mode === undefined ? due : undefined);
     expect.soft(refusals).toBeGreaterThanOrEqual(2);
+    if (mode === "recovered folder") await reportOutcome('folder');
     if (mode === "recovered folder") expect([2, 3]).toContain(t.boxes.size);
     const [, failed, again] = await t.runs();
     for (const source of [failed!, again!]) {
@@ -279,6 +288,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       if (retry.requestId) await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId);
     }
     for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(due);
+    if (shape === "extract twice") await reportOutcome('extract');
     expect(failures).toBe(count);
     expect([...t.boxes.keys()]).toEqual([box]);
     expect(last.contextSnapshot?.wakeReason).toBe(retrying ? "task_retry" : "issue_recovery_action_restored");
