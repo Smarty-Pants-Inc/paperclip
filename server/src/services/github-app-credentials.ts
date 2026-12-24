@@ -4,6 +4,7 @@ import { unprocessable } from "../errors.js";
 import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import { resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { logger } from "../middleware/logger.js";
+import { listingInstallations } from "./github-run-listing.fork.js"; // Fork: share metadata only during listing.
 
 type Connection = typeof toolConnections.$inferSelect;
 type Grant = typeof connectionGrants.$inferSelect;
@@ -22,13 +23,24 @@ type Installation = { account?: { login?: string }; app_slug?: string; repositor
 const installations = new Map<string, { value: Installation; expiresAt: number }>();
 
 /** Reuse the installation account across selection and minting, not a saved repository snapshot. */
-export async function resolveGitHubAppInstallation(db: Db, connection: Connection, grant: Grant, jwt?: string) {
+export async function resolveGitHubAppInstallation(db: Db, connection: Connection, grant: Grant, jwt?: string): Promise<Installation> {
   const config = connection.config.methodConfig as Record<string, unknown> | undefined;
   if (!config || !/^[1-9]\d*$/.test(String(config.installationId ?? "")))
     throw unprocessable("The GitHub App installation configuration is invalid");
   const key = JSON.stringify([connection.companyId, connection.id, config, grant.id, grant.credentialSecretRefs]);
   const cached = installations.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
+  const listing = !jwt && listingInstallations.getStore();
+  if (!listing) return loadInstallation(db, connection, grant, config, key, jwt);
+  let lookup = listing.get(key);
+  if (!lookup) {
+    lookup = loadInstallation(db, connection, grant, config, key);
+    listing.set(key, lookup);
+  }
+  return lookup;
+}
+
+async function loadInstallation(db: Db, connection: Connection, grant: Grant, config: Record<string, unknown>, key: string, jwt?: string): Promise<Installation> {
   if (!jwt) {
     const ref = grant.credentialSecretRefs.find(ref => ref.configPath === "credentials.privateKey");
     if (!ref) throw unprocessable("The GitHub App private key is unavailable");

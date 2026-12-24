@@ -87,6 +87,7 @@ import { captureRunIdentityWithRetry } from "./run-identity.js";
 import { emitAggregatorAppRequestsFromToolCall, emitConnectionInvoked } from "./connector-telemetry.js";
 import { filterResolvedGitHubConnectionsForRun, gitHubRepositoryHint, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { isGitHubAppConnection, resolveGitHubAppCredential } from "./github-app-credentials.js";
+import { createGitHubRunListing, type GitHubRunListing } from "./github-run-listing.fork.js"; // Fork: one choice per repository.
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
 import {
   backgroundPollDelayMs,
@@ -4564,7 +4565,6 @@ export function createToolGatewayService(
     grantsByConnectionId: Map<string, Array<typeof connectionGrants.$inferSelect>>;
     orgGrantMembersByGrantId: Map<string, string[]>;
     delegatedGrantsByConnectionId?: Map<string, Array<typeof connectionGrants.$inferSelect>>;
-    managedGitHubSelection?: Promise<Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>>;
     activeMemberRolesByUserId: Map<string, string | null>;
   };
 
@@ -4960,9 +4960,10 @@ export function createToolGatewayService(
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
             }));
             const authorized = new Map<string, string | null>();
+            const listing = createGitHubRunListing(); // Fork: scoped to this run catalog batch.
             await Promise.all(eligible.map(async (connection) => {
               try {
-                const grant = await resolveConnectionGrant(session, connection, false, undefined, batchContext);
+                const grant = await resolveConnectionGrant(session, connection, false, listing, batchContext); // Fork: probe the saved repository.
                 resolvedGrants.set(connection.id, grant);
                 authorized.set(connection.id, connectionInstructionBlock({ connection, grantId: grant.id }));
               } catch (error) {
@@ -6919,10 +6920,10 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     allowInteraction = true,
-    repository?: string,
+    target?: string | GitHubRunListing, // Fork: a call names its repository; a listing probes each connection.
     batchContext?: BatchGrantResolutionContext,
   ): Promise<typeof connectionGrants.$inferSelect> {
-    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, repository, batchContext);
+    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, target, batchContext); // Fork: preserve the call or listing scope.
     if (session.createdByUserId && grant.subjectUserId && grant.subjectUserId !== session.createdByUserId) {
       throw new ToolGatewayHttpError(
         403,
@@ -6937,7 +6938,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     allowInteraction: boolean,
-    repository?: string,
+    target?: string | GitHubRunListing, // Fork: no listing state is carried on the session.
     batchContext?: BatchGrantResolutionContext,
   ): Promise<typeof connectionGrants.$inferSelect> {
     const pluginCatalog = batchContext?.pluginCatalog ?? await pluginAppCatalogFor(db, [connection]);
@@ -6984,20 +6985,15 @@ export function createToolGatewayService(
         connection.transportConfig?.sourceTemplateKey === "github")
     ) {
       const captured = githubOperationCredentials.get(session);
-      const selected = captured && !repository
+      const select = (repository?: string) => resolveManagedGitHubIdentitySelection(db, session.companyId, { // Fork: reuse the call's selector.
+        agentId: session.agentId, // Fork: same agent.
+        responsibleUserId: session.createdByUserId ?? session.responsibleUserId, // Fork: same principal.
+        allowStandingDelegation: false, // Fork: same delegation boundary.
+        repository, // Fork: undefined preserves the default.
+      }); // Fork: the matching grant and membership checks below still apply.
+      const selected = captured && !target // Fork: only calls reuse captured credentials.
         ? { grant: captured.grant, error: undefined }
-        : await (batchContext && !repository
-            ? (batchContext.managedGitHubSelection ??= resolveManagedGitHubIdentitySelection(db, session.companyId, {
-                agentId: session.agentId,
-                responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-                allowStandingDelegation: false,
-              }))
-            : resolveManagedGitHubIdentitySelection(db, session.companyId, {
-                agentId: session.agentId,
-                responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-                allowStandingDelegation: false,
-                repository,
-              }));
+        : await (typeof target === "function" ? target(connection, select) : select(target)); // Fork: cache listings only.
       if (!selected.grant || selected.grant.connectionId !== connection.id) {
         throw new ToolGatewayHttpError(
           409,
@@ -14707,12 +14703,13 @@ export function createToolGatewayService(
       const visible = new Set(decisions.flatMap(({ tool, decision }) =>
         (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
       ));
+      const listing = createGitHubRunListing(); // Fork: a fresh scope for this run's guidance.
       const grantResults = await Promise.all(
         candidates
           .filter((connection) => visible.has(connection.id))
           .map(async (connection) => {
             try {
-              const grant = await resolveConnectionGrant(session, connection, false);
+              const grant = await resolveConnectionGrant(session, connection, false, listing); // Fork: match catalog eligibility.
               return { source: { connection, grantId: grant.id } };
             } catch (error) {
               // A missing/revoked identity makes this connection unavailable, without
