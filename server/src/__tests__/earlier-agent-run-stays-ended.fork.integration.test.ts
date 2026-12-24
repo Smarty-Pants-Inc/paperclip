@@ -87,6 +87,22 @@ describe("a queued run of the agent that had the task before", () => {
     expect((await f.wakes()).filter(wake => wake.agentId === f.first || wake.status === "deferred_issue_execution")).toEqual([{ agentId: f.first, status: "cancelled" }]);
   }, 120_000);
 
+  it("ends only a request of its own company", async () => {
+    const f = await fixture(), other = await fixture();
+    await other.wake(other.first);
+    const [theirs] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, other.companyId));
+    await f.wake(f.first);
+    // The database lets a run name a request of another company.
+    expect(await db.update(heartbeatRuns).set({ wakeupRequestId: theirs!.id }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued"))).returning()).toHaveLength(1);
+    await f.handOver(f.second);
+    expect(await f.wake(f.second)).toMatchObject({ agentId: f.second, status: "queued" });
+    expect((await f.runs())[0]).toEqual({ agent: 1, ...ENDED });
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, theirs!.id)), "the other company's request is as it was").toEqual([theirs]);
+    await f.free();
+    await other.free();
+    expect((await other.runs())[0]).toEqual({ agent: 1, status: "succeeded", errorCode: null, started: true });
+  }, 120_000);
+
   it.each([["paused", true], ["free", false], ["free, but the server is full", true], ["free, the server is full, but a person's own agent doesn't wait for that", false],
   ] as const)("ends early only when its agent can't take it up now: %s", async (state, early) => {
     const f = await fixture();
