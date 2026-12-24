@@ -56,7 +56,7 @@ const heldStartState = (() => {
       ${latest("issue_tree_holds", "updated_at", sql`true`)}),
       (select jsonb_agg(jsonb_build_array(r.id, r.version, r.leased, r.process_pid, r.process_group_id)) from (
         select t.id, case when t.finished_at is not null then t.xmin::text end as version, t.controller_lease_expires_at > now() as leased, t.process_pid, t.process_group_id
-        from heartbeat_runs t where t.company_id = ${wake.companyId} and t.issue_id = ${task} order by t.created_at desc limit 20) r)) end from saved)`;
+        from heartbeat_runs t where t.company_id = ${wake.companyId} and t.issue_id = ${task} ORDER BY t.created_at DESC LIMIT 20) r)) end from saved)`;
   // Nested once: a select from one table drops the table's name from the columns of its own fields.
   return sql<[string, LastRun[] | null] | null>`${state}`;
 })();
