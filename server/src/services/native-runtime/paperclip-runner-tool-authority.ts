@@ -713,9 +713,10 @@ export class PaperclipRunnerToolAuthority {
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     // Fork: while it is open whose run it is, a read gets that as its answer, and a write is a call whose outcome the restart has cut off.
-    return asAgentCall(() => this.#recover(call)).catch(error => {
+    return asAgentCall(() => this.#recover(call)).catch(async error => {
       if (!isRunIdentityReconcilingError(error)) throw error;
-      return RECOVERABLE_READ_OPERATIONS.has(call.tool) ? { isError: true, result: { success: false,
+      const reads = RECOVERABLE_READ_OPERATIONS.has(call.tool) || call.tool === "call_api" && await this.#isScriptToolCallReadOnly(call.tool, call.arguments).catch(() => false);
+      return reads ? { isError: true, result: { success: false,
         contentItems: [{ type: "inputText", text: (error as Error).message }] } } : null;
     });
   }

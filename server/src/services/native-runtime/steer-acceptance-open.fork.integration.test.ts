@@ -23,10 +23,11 @@ import { issueRoutes } from "../../routes/issues.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
-import { awaitAcceptanceLeftOpen, settleAcceptanceLeftOpen } from "../open-steering-acceptance.fork.js";
+import { awaitAcceptanceLeftOpen, giveUpPlace, settleAcceptanceLeftOpen } from "../open-steering-acceptance.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { reserveSteeredIdentity } from "../run-identity.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { decryptNativeRunnerCheckpointParts } from "./native-runner-checkpoint.js";
 
@@ -158,7 +159,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       if ${condition} then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
     await holder.execute(sql.raw(`create trigger ${name} before ${on} on ${table} for each row execute function ${name}()`));
     const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where ${mine}`)).length;
-    return { waiting, async end() {
+    return { waiting, release: () => holder.execute(sql.raw(`select pg_advisory_unlock(${key})`)), async end() {
       await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where ${mine}`);
       await expect.poll(waiting).toBe(0);
       await holder.execute(sql.raw(`select pg_advisory_unlock(${key})`));
@@ -217,6 +218,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     const runs = await finish();
     expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
     expect(await delivered(), "the model has the words once").toEqual({ steered: 1, opened: 0 });
+    await logIsWhole(run);
   }, 200_000);
 
   boxIt("is a saved message again when the first server died before it sent it", async () => {
@@ -707,6 +709,133 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
   }, 200_000);
 
+  /** The same database through a handle of its own: the first write of an event, or the first transaction, waits there until `go`. */
+  function held(what: "event" | "transaction") {
+    let go!: () => void;
+    const opened = new Promise<void>(resolve => { go = resolve; }), state = { waits: false };
+    const wait = async () => { state.waits = true; await opened; };
+    const db = new Proxy(t.db, { get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (key === "$client" && what === "event") return new Proxy(value as typeof target.$client, { get: (client, name) => name !== "unsafe" ? Reflect.get(client, name)
+        : async (...query: Parameters<typeof client.unsafe>) => { await wait(); return client.unsafe(...query); } });
+      if (key === "transaction" && what === "transaction") return async (...work: Parameters<typeof target.transaction>) => { await wait(); return target.transaction(...work); };
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    return { db, go, untilHeld: () => expect.poll(() => state.waits, { timeout: 30_000 }).toBe(true) };
+  }
+
+  const onRecord = async (run: { id: string }) => (await t.db.execute(sql`select 1 from heartbeat_runs where id = ${run.id}
+      and result_json->'nativeSteeringCommands' @> '[{"state":"pending","reserved":true}]'
+    union all select 1 from agent_wakeup_requests where payload->>'issueId' = ${t.issueId} and payload->'queuedSteeringReservations' <> '{}'::jsonb`)).length > 0;
+  /** The run's saved log is finished: the server found each event of the run in order. */
+  async function logIsWhole(run: { id: string }) {
+    await expect.poll(async () => (await t.runs()).find(row => row.id === run.id)!.logSha256, { timeout: 15_000 }).toMatch(/^(sha256:)?[0-9a-f]{64}$/);
+    expect((await t.db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id))).map(event => event.message))
+      .not.toContain("Run log persistence is incomplete");
+  }
+
+  const orders = (shared: boolean) => {
+    boxIt("is taken once when a newer server gets the run while the older one still confirms it", async () => {
+      const first = await t.otherServer(), run = await annasTurn(first.wakeup), answer = await holdAnswer();
+      await writes(ben, WORDS, first.wakeup);
+      await answer.untilAnswered(run);
+      await dies(first);
+      await answer.end();
+      // The second server has begun to confirm the message, and hangs. The locks of the task and the run are free.
+      const second = held("event"), confirming = settleAcceptanceLeftOpen(second.db, run.id).catch(() => undefined);
+      await second.untilHeld();
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+      const third = await t.otherServer(), ownerOf = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]!.controllerGeneration;
+      const before = await ownerOf();
+      await t.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, run.id));
+      await dialled(async () => { void third.takesOver().catch(() => undefined); });
+      expect(await ownerOf(), "the run has a newer owner").toBeGreaterThan(before);
+      second.go();
+      await confirming;
+      await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+      expect(await asks(run, "April").answer).toMatchObject({ status: 201 });
+      expect(await madeFor()).toEqual([["April", "Ben"]]);
+      const receipts = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id), sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'`));
+      expect(receipts, "one receipt").toHaveLength(1);
+      expect((await finish()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+      expect(await delivered(), "the model has the words once").toEqual({ steered: 1, opened: 0 });
+      await logIsWhole(run);
+    }, 200_000);
+
+    boxIt("keeps the place of a later press when a call that waited for an earlier one gives up", async () => {
+      await untilPressed(true);
+      try {
+        const run = await annasTurn(), message = await writes(ben, WORDS), page = await bensPage(run);
+        const place = { companyId: t.companyId, runId: run.id, issueId: t.issueId, messageId: message.id };
+        const earlier = (await reserveSteeredIdentity(t.db, place))!, waiter = (await reserveSteeredIdentity(t.db, place))!;
+        // The waiter has read in the journal that the message was not sent, and hangs before it takes the locks.
+        const hung = held("transaction");
+        const givesUp = giveUpPlace(hung.db, waiter);
+        await hung.untilHeld();
+        await giveUpPlace(t.db, earlier);
+        expect(await steered()).toEqual([["Ben", "rejected"]]);
+        await t.hold("steer");
+        const pressed = page.press();
+        await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+        hung.go();
+        await givesUp;
+        expect(await steered(), "the place is the later press's").toEqual([["Ben", "pending"]]);
+        await refusedFor(run, "March");
+        await t.release("steer");
+        expect(await pressed).toBe("steered");
+        await becomesBens(run);
+      } finally { await untilPressed(false); }
+    }, 200_000);
+
+    boxIt("keeps the place of a later press that isn't on record yet when a call that waited for an earlier one gives up", async () => {
+      await untilPressed(true);
+      try {
+        const run = await annasTurn(), message = await writes(ben, WORDS), page = await bensPage(run);
+        const place = { companyId: t.companyId, runId: run.id, issueId: t.issueId, messageId: message.id };
+        const earlier = (await reserveSteeredIdentity(t.db, place))!, waiter = (await reserveSteeredIdentity(t.db, place))!;
+        const hung = held("transaction");
+        const givesUp = giveUpPlace(hung.db, waiter);
+        await hung.untilHeld();
+        await giveUpPlace(t.db, earlier);
+        // The later press makes its place, and hangs before it is on record: where servers share the work, the run's owner puts it there.
+        const makes = await holdWrites("run_identity_contexts", "new.status = 'pending'", "update"), pressed = page.press();
+        await expect.poll(makes.waiting, { timeout: 15_000 }).toBe(1);
+        const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+        await holder.execute(sql`begin`);
+        await holder.execute(shared ? sql`select 1 from native_run_finalizations where run_id = ${run.id} for update` : sql`lock table heartbeat_run_events in access exclusive mode`);
+        await makes.release();
+        try {
+          await expect.poll(steered, { timeout: 15_000 }).toEqual([["Ben", "pending"]]);
+          expect(await onRecord(run), "nobody can see yet that it is being sent").toBe(false);
+          hung.go();
+          await givesUp;
+          expect(await steered(), "the place is the later press's").toEqual([["Ben", "pending"]]);
+        } finally { await holder.execute(sql`commit`); await holder.$client.end(); }
+        await makes.end();
+        expect(await pressed).toBe("steered");
+        await becomesBens(run);
+      } finally { await untilPressed(false); }
+    }, 200_000);
+  };
+  orders(false);
+
+  boxIt("says of a read through the server's API too that it can be repeated, when its server left it behind", async () => {
+    const other = await t.otherServer();
+    await t.hold("steer");
+    const run = await annasTurn(other.wakeup);
+    await writes(ben, WORDS, other.wakeup);
+    await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+    await nobodyKnows(run);
+    await t.calls("call_api", { operationId: "GET /api/issues/{id}", pathParams: { id: t.issueId } });
+    await expect.poll(async () => (await journal(run, "event")).filter(entry => JSON.stringify(entry).includes("call_api")).length, { interval: 20 }).toBeGreaterThan(0);
+    await dies(other);
+    expect(await t.toolAnswers()).toEqual([]);
+    await dialled(() => takesOver(run));
+    await expect.poll(async () => (await t.toolAnswers()).length, { timeout: 40_000 }).toBe(1);
+    expect((await t.toolAnswers())[0]).toContain("being reconciled");
+    expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+  }, 200_000);
+
   // Servers that share the work: the message arrives here, the run lives on the other one, which sends it.
   describe("on servers that share the work", () => {
     let leave: () => Promise<void>;
@@ -716,6 +845,8 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
     });
     afterEach(async () => { await leave?.(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); });
+
+    orders(true);
 
     async function openSteerElsewhere() {
       const other = await t.otherServer();

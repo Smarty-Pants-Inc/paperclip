@@ -3,11 +3,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, runIdentityContexts, toolApplications, toolConnections } from "@paperclipai/db";
+import { agents, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, companies, companyMemberships, createDb, agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunnerCheckpoints, runIdentityContexts, toolApplications, toolConnections } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.js";
 import { initializeRunIdentity, rejectSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
+import { encryptNativeRunnerCheckpointParts } from "../services/native-runtime/native-runner-checkpoint.js";
 import { NativeSessionSteeringError } from "../services/native-runtime/native-session-executor.js";
 import { chatWakeAuthorityDenied } from "../services/chat-channels/inbound/wakeup-authorization-error.js";
 
@@ -24,6 +25,7 @@ describe("a GitHub comment whose first sender fails late", () => {
   let unregister: (() => void) | undefined;
 
   beforeAll(async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
     temporary = await startEmbeddedPostgresTestDatabase("github-steering-");
     db = createDb(temporary.connectionString);
     db.$client.options.onnotice = () => {};
@@ -35,7 +37,7 @@ describe("a GitHub comment whose first sender fails late", () => {
     vi.clearAllMocks();
     steer.mockReset();
   });
-  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+  afterAll(async () => { vi.unstubAllEnvs(); await db?.$client.end(); await temporary?.cleanup(); });
 
   async function fixture(provider: "github" | "slack" = "github") {
     const companyId = randomUUID(), userId = randomUUID();
@@ -82,10 +84,11 @@ describe("a GitHub comment whose first sender fails late", () => {
     const errors: string[] = [];
     let authorizationCount = 0;
     const authorization = { denyAfterAdmission: false };
-    const makeOwner = () => createInboundWakeups(db, {
+    const makeOwner = (before?: () => Promise<void>) => createInboundWakeups(db, {
       authorizeInboundWakeup: async () => { throw new Error("unused"); },
       authorizeInboundWorkStart: async (tx, source) => {
         authorizationCount += 1;
+        await before?.();
         if (authorization.denyAfterAdmission && authorizationCount > 2) throw chatWakeAuthorityDenied("runtime_fence");
         const [current] = await tx.select().from(issues).where(eq(issues.id, issue.id)).for("update");
         const [currentDelivery] = await tx.select().from(chatDeliveries).where(eq(chatDeliveries.id, source.deliveryId!));
@@ -104,7 +107,7 @@ describe("a GitHub comment whose first sender fails late", () => {
     };
     const owner = restart();
     steer.mockResolvedValue({ turnId: "review-turn" });
-    return { companyId, issue, run, action, followup, owner, errors, original, authorization, delivery, endpoint, conversation, userId, restart };
+    return { companyId, issue, run, action, followup, owner, errors, original, authorization, delivery, endpoint, conversation, userId, restart, makeOwner };
   }
 
   it("leaves the place alone that the comment was given anew meanwhile", async () => {
@@ -122,5 +125,79 @@ describe("a GitHub comment whose first sender fails late", () => {
     await f.owner.processInboundWakeup(f.action.deliveryId!);
     expect(steer).toHaveBeenCalledTimes(1);
     expect(await place()).toMatchObject({ id: first, status: "pending" });
+  });
+
+  /**
+   * Two senders work on the same comment: the second one takes the action over when the first one has shown no progress for 60 seconds. Each
+   * waits, with the comment's place in hand and before it writes down that it sends the comment, until it is told to `go` on.
+   */
+  async function twoSenders() {
+    const f = await fixture();
+    // The run's journal, as it is before the comment is sent.
+    const journal = await encryptNativeRunnerCheckpointParts({ companyId: f.companyId, issueId: f.issue.id, runId: f.run.id }, new Map([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", state: {} })],
+      ["command:41", JSON.stringify({ controllerSeq: 41, type: "turn.start", status: "completed", payload: {}, result: null })]]));
+    await db.insert(nativeRunnerCheckpoints).values(journal.map(({ part, material }) => ({ companyId: f.companyId, issueId: f.issue.id, runId: f.run.id, part, material })));
+    const place = async () => (await db.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.runId, f.run.id), eq(runIdentityContexts.messageId, f.followup.id))))[0]?.status;
+    const wake = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.action.id)))[0]!;
+    const sender = async () => {
+      const second = await place() !== undefined;
+      let asked = 0, waits = false, go!: () => void;
+      const opened = new Promise<void>(resolve => { go = resolve; });
+      if (second) await db.update(chatActions).set({ updatedAt: new Date(Date.now() - 61_000) }).where(eq(chatActions.id, f.action.id));
+      const done = f.makeOwner(async () => {
+        asked += 1;
+        if (waits || (second ? asked < 2 : await place() === undefined)) return;
+        waits = true;
+        await opened;
+      }).processInboundWakeup(f.action.deliveryId!);
+      await expect.poll(() => waits, { timeout: 15_000 }).toBe(true);
+      return { go, done };
+    };
+    // The model has the comment as soon as it is sent. Its answer comes when the test says so.
+    let answers!: (answer: { turnId: string }) => void;
+    const answer = new Promise<{ turnId: string }>(resolve => { answers = resolve; });
+    steer.mockImplementation(() => answer);
+    const sent = () => expect.poll(() => steer.mock.calls.length, { timeout: 15_000 }).toBe(1);
+    const heardOnce = async (sending: Promise<unknown>) => {
+      expect(await place(), "the comment is on its way").toBe("pending");
+      answers({ turnId: "review-turn" });
+      await sending;
+      expect([await place(), (await wake()).status, (await wake()).runId, steer.mock.calls.length], "no later run gets the comment again")
+        .toEqual(["accepted", "coalesced", f.run.id, 1]);
+    };
+    return { sender, sent, heardOnce, place, wake };
+  }
+
+  it("keeps its place when the sender that made it comes back after another one has sent it", async () => {
+    const { sender, sent, heardOnce } = await twoSenders();
+    const first = await sender(), second = await sender();
+    second.go();
+    await sent();
+    first.go();
+    await first.done;
+    await heardOnce(second.done);
+  });
+
+  it("keeps its place when a second sender finds it on its way", async () => {
+    const { sender, sent, heardOnce } = await twoSenders();
+    const first = await sender(), second = await sender();
+    first.go();
+    await sent();
+    second.go();
+    await second.done;
+    await heardOnce(first.done);
+  });
+
+  it("gives its place back when the sender that found it there could not send it", async () => {
+    const { sender, sent, place, wake } = await twoSenders();
+    const first = await sender(), second = await sender();
+    steer.mockReset().mockRejectedValueOnce(new NativeSessionSteeringError("steering_temporarily_unavailable", "The active native session is not attached."));
+    second.go();
+    await sent();
+    await second.done;
+    first.go();
+    await first.done;
+    expect([await place(), (await wake()).status, steer.mock.calls.length], "it waits for the next run").toEqual(["rejected", "deferred_issue_execution", 1]);
   });
 });

@@ -1,5 +1,5 @@
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
-import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   heartbeatRuns,
@@ -655,16 +655,22 @@ export async function reserveSteeredIdentityWithTaskLock(
 /** Fork: asked where the sending is put on record: another call can have given the place back since it was reserved. */
 export async function keepsSteeredPlace(tx: Pick<Db, "select">, context: RunIdentityContext | null): Promise<boolean> {
   if (!context) return true;
-  const [now] = await tx.select({ status: runIdentityContexts.status }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id));
-  return now?.status === "pending" || now?.status === "accepted";
+  return await keptPlace(tx, context) !== undefined;
+}
+/** The version of that place, for the record of the sending. */
+export async function keptPlace(tx: Pick<Db, "select">, context: RunIdentityContext): Promise<string | undefined> {
+  const [now] = await tx.select({ status: runIdentityContexts.status, version: placeVersion }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id));
+  return now?.status === "pending" || now?.status === "accepted" ? now.version : undefined;
 }
 
-export async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, messageId: string) {
+/** `place`: also counts a GitHub comment that is being sent with this very reservation of its place. */
+export async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, messageId: string, place?: string) {
   const sends = run.resultJson?.automaticSteeringSends;
   if (Array.isArray(sends) && sends.some(send => send?.commentId === messageId && send.state === "pending")) return true;
   const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text->>'targetRunId' = ${run.id}`)).limit(1);
+    or(sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text->>'targetRunId' = ${run.id}`,
+      place ? sql`${agentWakeupRequests.payload}->'githubSteering' @> (select jsonb_build_object('identityId', id, 'place', xmin::text) from run_identity_contexts where id = ${place})` : undefined))).limit(1);
   return wake !== undefined;
 }
 

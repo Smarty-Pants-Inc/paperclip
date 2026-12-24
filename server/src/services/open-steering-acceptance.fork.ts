@@ -88,12 +88,12 @@ async function journaledSteer(db: Db, { binding, messageId, provider }: OpenAcce
   }
 }
 
-type OpenAcceptance = { binding: Binding; context: RunIdentityContext; messageId: string; provider: string | null; mark: LeftOpen };
+type OpenAcceptance = { binding: Binding; sessionId: string | null; context: RunIdentityContext; messageId: string; provider: string | null; mark: LeftOpen };
 export type LeftOpen = ReservedPlace & { id: string };
 
 /** The run's open acceptance; with `left`, only that one. */
 async function openAcceptance(db: Db, runId: string, left?: LeftOpen): Promise<OpenAcceptance | null> {
-  const [row] = await db.select({ context: runIdentityContexts, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, version: placeVersion, owner: runOwner,
+  const [row] = await db.select({ context: runIdentityContexts, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId, version: placeVersion, owner: runOwner,
     provider: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'` })
     .from(runIdentityContexts).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId),
       eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
@@ -101,7 +101,7 @@ async function openAcceptance(db: Db, runId: string, left?: LeftOpen): Promise<O
     .where(and(eq(runIdentityContexts.runId, runId), eq(runIdentityContexts.status, "pending"), eq(heartbeatRuns.status, "running"),
       left ? eq(runIdentityContexts.id, left.id) : undefined)).limit(1);
   if (!row?.context.messageId || !row.issueId || left && left.version !== row.version || await storedSteeringAcknowledgement(db, row.context)) return null;
-  return { binding: { companyId: row.context.companyId, runId, agentId: row.agentId, issueId: row.issueId }, context: row.context,
+  return { binding: { companyId: row.context.companyId, runId, agentId: row.agentId, issueId: row.issueId }, sessionId: row.sessionId, context: row.context,
     messageId: row.context.messageId, provider: row.provider, mark: { id: row.context.id, version: row.version, owner: row.owner } };
 }
 
@@ -122,13 +122,13 @@ async function settle(db: Db, { binding, context, mark }: OpenAcceptance, write:
   });
 }
 
-/** The Runner has the message. The receipt is the one its sender would have written: whoever reads it settles the queue. */
+/** The Runner has the message. The receipt is the one its sender would have written: whoever reads it settles the queue. The run's log checks each event against its contract. */
 async function confirm(db: Db, open: OpenAcceptance, turnId: string) {
-  const { binding, context, messageId } = open;
+  const { binding, sessionId, context, messageId } = open;
   if (!await settle(db, open, async () => undefined)) return false;
   const sourceInstanceId = `steering-settlement:${context.id}`;
-  const event = { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId: binding.runId, turnId,
-    itemId: `${turnId}:steer:${messageId}`, sourceKind: "controller", sourceInstanceId, sourceEventId: context.id, sourceSeq: 1,
+  const event = { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId: binding.runId, normalizedSessionId: sessionId, turnId,
+    itemId: `${turnId}:steer:${messageId}`, sourceKind: "control_plane", sourceInstanceId, sourceEventId: context.id, sourceSeq: 1,
     emittedAt: new Date().toISOString(), priority: 0,
     payload: { kind: "steering_acknowledgement", text: "Steering acknowledged for the active turn.", status: "acknowledged" } };
   const [written] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -208,13 +208,15 @@ export async function settleFailedAcceptance(db: Db, runId: string): Promise<boo
 /**
  * A call that has reserved the message's place ends before it has sent anything, and gives the place back. A place that was there before
  * the call is not its own: the same message can be on its way, or in the turn, by another call or an earlier owner. Then only the journal
- * says that it is not.
+ * says that it is not. `sent`: what is on record as being sent can be this call's own, and that has failed.
  */
-export async function giveUpPlace(db: Db, context: RunIdentityContext): Promise<void> {
+export async function giveUpPlace(db: Db, context: RunIdentityContext, sent = false): Promise<void> {
   const { companyId, runId, messageId } = context;
+  let found: LeftOpen | undefined;
   if (!placedByCaller(context)) {
     const open = await openAcceptance(db, runId);
     if (open?.context.id !== context.id) return;
+    found = open.mark;
     const { state } = await journaledSteer(db, open);
     if (state === "refused") await settle(db, open, tx => rejectSteeredIdentity(tx, context));
     if (state !== "not_sent") return;
@@ -222,13 +224,13 @@ export async function giveUpPlace(db: Db, context: RunIdentityContext): Promise<
   await db.transaction(async tx => {
     await lockIdentityTask(tx, companyId, runId);
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("no key update");
-    if (!run || !messageId || await onRecordAsSent(tx, run, messageId)) return;
+    if (!run || !messageId || await onRecordAsSent(tx, run, messageId, sent ? undefined : context.id)) return;
     // A routed Steer: the owner's worker marks it before it sends.
     const commands = run.resultJson?.nativeSteeringCommands;
     if (Array.isArray(commands) && commands.some(command => command?.state === "pending" && command.reserved === true
       && command.input?.commentId === messageId)) return;
     // Also when the run has gone to the next owner meanwhile: that one can't end the place of a call it doesn't know.
-    if (placedByCaller(context) && !await isStillCallersPlace(tx, context, true)) return;
+    if (!await (found ? isSamePlace(tx, context, found, true) : isStillCallersPlace(tx, context, true))) return;
     await rejectSteeredIdentity(tx, context);
   });
 }
@@ -238,7 +240,7 @@ export async function giveUpPlace(db: Db, context: RunIdentityContext): Promise<
  * owner, which found the message unsent and sent it itself. Without a send, or when the message had its place before, the journal is asked.
  */
 export async function rejectOwnPlace(db: Db, context: RunIdentityContext, sent: boolean): Promise<void> {
-  if (!sent || !placedByCaller(context)) return giveUpPlace(db, context);
+  if (!sent || !placedByCaller(context)) return giveUpPlace(db, context, sent);
   await db.transaction(async tx => {
     await lockIdentityTask(tx, context.companyId, context.runId);
     await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, context.runId),

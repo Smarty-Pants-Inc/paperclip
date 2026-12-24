@@ -475,6 +475,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => asks({ wake }),
       /** A person presses Steer on a page of this server. */
       press: (...press: unknown[]) => asks({ press }),
+      /** This server takes over what a dead server has left, and brings it to its end. */
+      takesOver: () => asks({ takesOver: true }),
     };
   }
 
