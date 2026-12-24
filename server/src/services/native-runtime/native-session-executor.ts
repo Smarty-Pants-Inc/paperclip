@@ -51,6 +51,7 @@ import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../enviro
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
+import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -2504,6 +2505,29 @@ export async function claimWarmNativeInstructionCopy(input: {
     if (entry.closeOnReleaseReason === undefined) await retire("warm instruction preparation failed");
     throw error;
   }
+}
+
+/**
+ * Fork: a start has to know what it can go on from, and the last turn's Runner may still live in a sandbox that was replaced
+ * under it. Closes that session as its successor would, with the same wait for its save and the same words. False: it is still
+ * held here.
+ */
+export async function retireWarmSessionInReplacedSandbox(input: RunWaitingForSave & { ownerRunId: string; target: AdapterExecutionTarget }): Promise<boolean> {
+  const scope = [...warmNativeSessions].find(([, entry]) => entry.companyId === input.companyId && entry.agentId === input.agentId && entry.runId === input.ownerRunId)?.[0];
+  if (scope === undefined) return true;
+  if (warmNativeSessions.get(scope)?.busy || settlingNativeSessionScopes.has(scope) || closingWarmNativeSessions.has(scope)) await waitForWarmNativeSessionSettled(scope, input.runId);
+  const entry = warmNativeSessions.get(scope);
+  if (!entry || entry.runId !== input.ownerRunId || forgetUnretiredOwnerOnOtherSandbox(scope, entry, input.target)) return true;
+  if (entry.busy || entry.preparingRunId || !isDifferentSandboxTarget(entry, input.target)) return false;
+  if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  entry.busy = true;
+  entry.closeOnReleaseReason = "warm native session sandbox was replaced";
+  try {
+    await retireWarmPredecessor(entry, entry.closeOnReleaseReason, { otherSandboxTarget: input.target, waiting: input });
+    forgetWarmNativeSession(scope, entry);
+  } finally { entry.busy = false; }
+  return true;
 }
 
 function instructionTargetIdentity(target?: AdapterExecutionTarget | null): string {
@@ -18373,18 +18397,25 @@ async function executePaperclipNativeSessionAttempt(
           const stateLossCheckpoint = !requireSameSession && preTurnRetrySession == null && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
+          // Fork: a new conversation gets all of the history, and remembers no turn at all.
+          let newConversation = false;
           return executeNativeSession({
             ...(clippedChatWakeComment && !input.restartRecovery && !scheduledResumeContinuation
               ? { clippedChatWakeComment } : {}),
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
-            getFreshSessionHandoff: isAntigravitySwarmExecution(input.execution) ? undefined : input.getFreshSessionHandoff,
+            getFreshSessionHandoff: isAntigravitySwarmExecution(input.execution) ? undefined : async () => {
+              newConversation = true;
+              return await input.getFreshSessionHandoff?.() ?? null;
+            },
             // A failed seal commits nothing: the messages stay queued for the
             // turn boundary instead of failing this run before its turn.
             // A swarm turn's instruction is only the user's recorded request:
             // no wake attachments, queued messages or handoff text join it (upstream).
-            prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
+            // Fork: asked for right before the first turn, so it is known by then which conversation was opened.
+            prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : async () =>
+              [await input.prepareAttachmentPrompt?.(), newConversation ? null : await missingTurnsHandoff(input.db, input.execution.binding.runId)].filter(Boolean).join("\n\n"),
             getFirstTurnQueuedInput: async () => {
               // Stop and dispatch share issue -> run ownership. This reservation
               // commit, NOT turn.submitted, is the delivery boundary: after it,
