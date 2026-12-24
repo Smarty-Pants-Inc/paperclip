@@ -180,7 +180,8 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
       await after({}, t.owner, "failed")]).toEqual(["resolved", "active", "active", "active", "active"]);
   }
 
-  boxIt.each([["Retry", false], ["Retry", true], ["the server's own repeat", true]] as const)(
+  boxIt.each([["Retry", false], ["Retry", true], ["the message by itself, after the server's own repeat fell too,", false], ["the message by itself, after the server's own repeat fell too,", true],
+    ["the server's own repeat", true]] as const)(
     "%s goes on with the saved conversation, the fallen Runner cut off: %s", async (next, cutOff) => {
     const first = await sleepingConversation();
     let live: string | undefined, archive: string | undefined;
@@ -190,8 +191,14 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     if (next === "Retry") {
       await secondFall(cutOff, () => live);
       await pressRetry();
-    } else await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
-    const starts = next === "Retry" ? 3 : 2;
+    } else if (next === "the server's own repeat") await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    else {
+      // Nobody has to press: the message comes back from that start, and gets one of its own.
+      await t.holdNextResume();
+      await expect.poll(async () => { const last = (await pass()).at(-1)!; return [(await t.runs()).length, last.status]; }, { timeout: 120_000 }).toEqual([4, "succeeded"]);
+      await filesSaved();
+    }
+    const starts = next === "the server's own repeat" ? 2 : 3;
     expect(await t.runs()).toHaveLength(starts + 1);
     await expectSameConversation(first, starts, next === "Retry" ? 0 : 1);
     expect(t.boxes.size).toBe(1);
@@ -220,6 +227,31 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect(await t.heard("Go on then.")).toBe(1);
     expect(await card()).toBeNull();
+  }, 400_000);
+
+  boxIt.each(["as it gives up", "when it has just ended"])("a person stops a start that falls by itself, and their next message goes on in the saved conversation: the Stop comes %s", async when => {
+    const first = await sleepingConversation(), NEXT = "Check May as well.";
+    let live: string | undefined, pressed: Promise<void> | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await t.holdNextResume();
+    // The Runner writes down that the conversation didn't open before it tells the server.
+    if (when === "as it gives up") t.provider.cutOff = () => {
+      const state = live && existsSync(live) ? JSON.parse(readFileSync(live, "utf8")) : {};
+      if (Object.values<{ commandType: string; status: string }>(state.processedCommands ?? {}).some(command => command.commandType === "run.attach" && command.status === "failed"))
+        pressed ??= t.runs().then(runs => pressStop(runs[1]!.id));
+      return false;
+    };
+    await t.say(WORDS);
+    const fallen = (await t.drain()).at(-1)!;
+    delete t.provider.cutOff;
+    await (pressed ??= pressStop(fallen.id));
+    expect((await t.runs()).at(-1)!.resultJson, "the Stop is on record").toMatchObject({ personStop: { userId: t.owner } });
+    expect(await t.heard(WORDS)).toBe(0);
+    await t.say(NEXT);
+    await expect.poll(async () => { await periodicWork(); return t.heard(NEXT); }, { timeout: 120_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
   }, 400_000);
 
   boxIt.each([false, true])("another server goes on with the saved conversation in the same sandbox, the fallen Runner cut off: %s", async cutOff => {

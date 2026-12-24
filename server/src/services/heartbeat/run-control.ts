@@ -2,7 +2,8 @@ import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPau
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
-import { returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
+import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
+import { returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -889,7 +890,8 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
       livenessState: heartbeatRuns.livenessState,
       // Fork: the server's own start after a crash did not end well (native-runtime/crash-start-returned.fork.ts).
       fallenCrashStart: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
-        and ${heartbeatRuns.retryOfRunId} is not null and ${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null`,
+        and (${heartbeatRuns.contextSnapshot}->>'crashStartKept' is not null
+          or (${heartbeatRuns.retryOfRunId} is not null and ${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null))`,
       resultJson: sql<Record<string, unknown>>`jsonb_build_object(
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
         'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
@@ -1389,6 +1391,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         requestedByActorId = author?.id ?? author?.agentId ?? null;
       }
       // Fork: this message waited for a start that fell or that somebody else stopped (native-runtime/crash-start-returned.fork.ts).
+      const returned = !stopMessage && await returnedMessageMayStart(db, run, issueId, wake);
+      // It goes on in the saved conversation when the fallen start left that as it was. Else the first one opens a new conversation, and another
+      // person's goes on in it. The fallen start is named, so the page says that the conversation could not be continued, and not that somebody
+      // asked for a new one.
+      if (returned && run.status !== "cancelled") context = await returnedMessageKeepsConversation(db, run, issueId,
+        { personId: requestedByActorId, byPerson: wake.requestedByActorType === "user", commentId: commentId ?? null })
+        ? { ...context, crashStartKept: run.id, previousRunId: run.id }
+        // A start that fell before its turn in another way can still name the save: then admission goes on from it.
+        : { ...context, previousRunId: run.id, ...(await preTurnRetrySession(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id }) ? {} : { forceFreshSession: true }) };
       // Fork: a Stop holds back only the words of the person who pressed it.
         ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId, queuedCommentIdsFromWakePayload(payload)) : null;
       if (ownStop === "held") continue;
