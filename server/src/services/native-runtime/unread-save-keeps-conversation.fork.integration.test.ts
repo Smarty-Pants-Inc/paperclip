@@ -3,7 +3,7 @@
 // damaged at a second look, while the storage gives out another one, ends it.
 // Real queue, worker, PostgreSQL, executor, Runner and S3 client; the dying server is a process of its own.
 import { randomUUID } from "node:crypto";
-import { readdir, rm } from "node:fs/promises";
+import { readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { getStorageService } from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { STORAGE_OUTAGE_WAIT } from "../../storage/storage-unavailable.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -238,6 +239,44 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectSameConversation();
   }, 280_000);
 
+  // A large save needs room that a small one doesn't. That the storage gives out the small ones says nothing against the large one.
+  boxIt("waits while this server's disk has no room for the save, although the saves of others open", async () => {
+    await neighbour();
+    await open();
+    await firstTurn();
+    await loseBox();
+    const saved = await save(), storage = getStorageService(), read = storage.getObject, full = await writeFile("/dev/full", "x").catch((error: unknown) => error);
+    const disk = vi.spyOn(storage, "getObject").mockImplementation((company, key, options) => {
+      if (key !== saved!.reference.objectKey) return read(company, key, options);
+      asked++;
+      return Promise.reject(full);
+    });
+    try {
+      await t.say(WORDS);
+      await t.drain();
+      await expectWaiting("can't be reached at the moment");
+    } finally { disk.mockRestore(); }
+    await expectSameConversation();
+  }, 280_000);
+
+  // A day of failed starts is longer than the look back that finds the run which used the conversation last.
+  boxIt.each(["the server's own try", "a message"] as const)("goes on after a whole day of failed starts, by %s", async by => {
+    await open();
+    await sendWith("refused");
+    const [, failed] = await t.runs(), [ended] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
+    // Written as the server leaves them, without the waiting.
+    for (let n = 1; n <= 35; n++) {
+      const id = randomUUID(), own = <T>(row: T): T => JSON.parse(JSON.stringify(row).replaceAll(failed!.id, id)) as T, at = new Date(failed!.createdAt.getTime() + n);
+      await t.db.insert(heartbeatRuns).values({ ...failed!, id, wakeupRequestId: null, createdAt: at, runnerProfileJson: own(failed!.runnerProfileJson), resultJson: own(failed!.resultJson) });
+      await t.db.insert(nativeRunFinalizations).values({ ...ended!, runId: id, createdAt: at });
+    }
+    const last = (await t.runs()).at(-1)!;
+    expect(last.status, "the next try waits").toBe("scheduled_retry");
+    fault = null;
+    if (by === "a message") { await t.say("Are you there?"); await t.drain(); }
+    await expectSameConversation();
+  }, 280_000);
+
   boxIt("goes on when the save is back at the second look", async () => {
     await open();
     await sendWith("gone", true);
@@ -282,7 +321,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await rounds(async () => (await t.holds()).length > 0);
     const runs = await story("STOPPED");
     expect(await t.opens(), runs).toHaveLength(1);
-    expect((await t.holds()).at(-1)?.nextAction, "what the task says").toContain("could not be read for a day");
+    expect((await t.holds()).at(-1)?.nextAction, "what the task says").toContain("could not be read in 36 tries");
     fault = null;
     await t.say("The store is back.");
     await t.drain();

@@ -26,6 +26,12 @@ export async function startNeverClaimed(db: Pick<Db, "select">, input: { company
   return Boolean(row);
 }
 
+/** Fork: whether each start after this one would be refused in the same way. The saved conversation is gone (unread-saved-conversation.fork.ts), or no
+ * new sandbox may open it: so it is refused before a Runner is claimed when only a start that fell before its turn could save. */
+export function conversationRefusedForGood(start: { detail: Record<string, unknown> | null; error: string | null }): boolean {
+  return start.detail?.savedConversationUnread === "lost" || /(?:^|: )runner_harness_state_mismatch: backup_without_reusable_lease$/.test(start.error ?? "");
+}
+
 /** Fork: the server gave this start's folder up, because something else may have written into it. The next start gets a new folder with the
  * last saved files. */
 export async function startLostItsFolder(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<boolean> {

@@ -4,7 +4,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
-import { and, desc, DrizzleQueryError, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, DrizzleQueryError, eq, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -18,8 +18,9 @@ const WORDS = {
   doubted: "The file storage says that the agent's saved conversation is missing or damaged. Other conversations are affected too, or none could be "
     + "opened to compare, so the storage itself probably has a fault. No new conversation was started. Paperclip tries again by itself.",
 };
-/** What the task says once the last try has failed. */
-export const SAVED_CONVERSATION_UNREAD_ACTION = "The agent's saved conversation could not be read for a day, so Paperclip stopped trying "
+export const MOST_TRIES = 36;
+/** What the task says once the last try has failed. A Retry or a message is one of these tries, so it needn't have taken the whole day. */
+export const SAVED_CONVERSATION_UNREAD_ACTION = "The agent's saved conversation could not be read in " + MOST_TRIES + " tries, so Paperclip stopped trying "
   + "instead of starting a new one. Check the file storage, then press Retry or send a message: the agent goes on in the same conversation.";
 /** Beside the "New session" line of the page, inside a sentence, and for the agent. */
 export const SAVED_CONVERSATION_LOST_REASON = "the saved copy of the earlier conversation is missing or damaged in the file storage";
@@ -33,16 +34,32 @@ export const LOST_SAVE = { secondLookMs: 60_000, atOnce: 3, withinMs: 10 * 60_00
 export class SavedConversationUnreadError extends Error { override name = "SavedConversationUnreadError"; }
 export const isUnreadSave = (error: unknown): error is SavedConversationUnreadError => error instanceof SavedConversationUnreadError;
 
-/** `away`: the storage gave no answer, or too slowly. `refused`: it answered, and refuses for now. Neither says anything against the save.
+const LOCAL_FILE_FAILED = /^(?:ENOSPC|EDQUOT|EROFS|EACCES|EPERM|EIO|EMFILE|ENFILE|ENOMEM)$/, DATABASE_FAILED = /^CONNECT(?:ION)?_/;
+/** This server's own disk is full or fails, or it has no memory or no file handles left. Or its database failed. */
+function ownTrouble(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause instanceof Error && depth < 6; cause = cause.cause, depth++) {
+    const code = String((cause as { code?: unknown }).code);
+    if (cause instanceof DrizzleQueryError || cause.name === "PostgresError" || LOCAL_FILE_FAILED.test(code) || DATABASE_FAILED.test(code)) return true;
+  }
+  return false;
+}
+
+/** `away`: the storage gave no answer, or too slowly, or this server couldn't take it in. `refused`: it answered, and refuses for now. Neither says anything against the save.
  * `gone`: everything else. There is no such file, or not the one that was saved, or nobody can open it, whatever the reason: every start
  * after this one would end the same way. So a reason that nobody has thought of yet ends in a new conversation, and not in a task that never answers. */
 export function unreadSave(error: unknown): "away" | "refused" | "gone" {
-  if (isStorageUnavailableError(error) || error instanceof Error && /^native_harness_storage_(?:download_stalled|restore_deadline_exceeded)$/.test(error.message)) return "away";
+  if (isStorageUnavailableError(error) || ownTrouble(error) || error instanceof Error && /^native_harness_storage_(?:download_stalled|restore_deadline_exceeded)$/.test(error.message)) return "away";
   return !(error instanceof HttpError) && recordedStorageFailureDiagnostics(error) ? "refused" : "gone";
 }
 
 /** Somebody else looked at the save, and couldn't read it. That says nothing yet: the start that needs it reads it itself, waits, and judges (unreadSaveError). */
 export const saveIsReadByStart = (error: unknown): boolean => !(error instanceof DrizzleQueryError);
+
+/** For a look back over the runs of a conversation: leaves such starts out. None of them used it (unreadSaveError), and a day of them is longer than
+ * such a look. `run` is the table or alias that the look reads. */
+export const notUnreadStart = (run: SQL = sql`${heartbeatRuns}`) => sql`not exists (select 1 from ${nativeRunFinalizations} unread_start
+  where unread_start.company_id = ${run}.company_id and unread_start.run_id = ${run}.id and unread_start.phase = 'terminal_failure'
+    and unread_start.failure_detail->>'savedConversationUnread' in ('away', 'refused', 'gone'))`;
 
 const mark = sql<string | null>`${nativeRunFinalizations.failureDetail}->>'savedConversationUnread'`;
 const runOf = and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id));
@@ -111,11 +128,11 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
 }
 
 const PAUSES_AFTER_TEN = [5, 15, 30];
-/** The storage wait of such a start: ten tries a minute apart, then after 5, 15, 30 and each 60 minutes, for a day in all. */
+/** The storage wait of such a start: ten tries a minute apart, then after 5, 15, 30 and each 60 minutes, about a day in all. A person's Retry or message is one of them. */
 export async function savedConversationRetry(run: typeof heartbeatRuns.$inferSelect) {
   const { executionRetryAttemptCount } = await import("../execution-recovery-attempt.js"); // It takes part in the server's import order.
   const tried = executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON);
-  return { ...STORAGE_UNAVAILABLE_RETRY, maxAttempts: 36, delayMs: 60_000 * (tried < 10 ? 1 : PAUSES_AFTER_TEN[tried - 10] ?? 60) };
+  return { ...STORAGE_UNAVAILABLE_RETRY, maxAttempts: MOST_TRIES, delayMs: 60_000 * (tried < 10 ? 1 : PAUSES_AFTER_TEN[tried - 10] ?? 60) };
 }
 
 /** For a failed run that is such a start: `waits` while its next try is scheduled, else `stopped`. */
