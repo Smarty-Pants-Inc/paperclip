@@ -444,14 +444,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
 
   const others: ChildProcess[] = [];
   /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
-  async function otherServer(options: { sharesWork?: boolean } = {}) {
+  async function otherServer(options: { sharesWork?: boolean | "later" } = {}) {
     const own = join(root, `server${others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
       env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
         PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
-        ...(options.sharesWork ? { SERVER_PROCESS_SHARES_WORK: "true" } : {}), SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
+        ...(options.sharesWork ? { SERVER_PROCESS_SHARES_WORK: String(options.sharesWork) } : {}), SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
     const asked = new Map<number, (error?: string) => void>();
     let ask = 0;
@@ -459,20 +459,23 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       child.once("exit", code => reject(new Error(`The other server stopped (${code})`)));
       child.on("message", (message: any) => {
         if (message.ready) return resolve();
-        if (message.sharingEnded) return;
+        if (message.sharing) return;
         if (message.asked) return asked.get(message.asked)?.(message.error);
         void call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
+    const share = (word: "begun" | "ended") => new Promise<void>(resolve => {
+      const answered = (message: any) => { if (message.sharing === word) { child.off("message", answered); resolve(); } };
+      child.on("message", answered).send(word === "begun" ? { beginSharing: true } : { endSharing: true });
+    });
     return {
       child,
+      /** With `sharesWork: "later"`: it is up, and from now on it takes its share of the work. */
+      beginSharing: () => share("begun"),
       /** This server finishes what it does of the shared work, and takes no more of it. It stays up. */
-      endSharing: () => new Promise<void>(resolve => {
-        const ended = (message: any) => { if (message.sharingEnded) { child.off("message", ended); resolve(); } };
-        child.on("message", ended).send({ endSharing: true });
-      }),
+      endSharing: () => share("ended"),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
