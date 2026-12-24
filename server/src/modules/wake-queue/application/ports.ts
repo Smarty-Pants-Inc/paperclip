@@ -82,6 +82,8 @@ export type DeferredWakeCandidate = {
   payload: Record<string, unknown>;
   /** The queued comment ids the wake's queued-comment context carries, already extracted from the payload. */
   queuedCommentIds: string[];
+  /** True when this wake carries a person's message (the shared carriesPersonMessageSql rule). */
+  carriesPersonMessage?: boolean;
   /** True when the wake carries an independent reason to continue even with no live queued comments. */
   preservesIndependentContinuation: boolean;
   /** `payload._paperclipWakeContext`, already parsed to a plain object. */

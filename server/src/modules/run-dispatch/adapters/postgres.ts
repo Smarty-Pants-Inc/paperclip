@@ -9,7 +9,7 @@ import { readNativeWorkspaceSyncReference } from "../../../services/native-runti
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
 import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
-import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
@@ -70,6 +70,7 @@ import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
+import { carriesPersonMessageSql } from "../../../services/pausing-new-messages.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
@@ -1425,6 +1426,123 @@ export function createPostgresRunDispatchAdapter(
     return deferred?.id ?? null;
   }
 
+  function personWakeCommentIds(payload: Record<string, unknown>): string[] {
+    const context = parseObject(payload._paperclipWakeContext);
+    const ids = queuedCommentIdsFromWakePayload(payload);
+    for (const id of [payload.commentId, payload.wakeCommentId, context.wakeCommentId, context.commentId]) {
+      if (typeof id === "string" && id && !ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  }
+
+  /**
+   * On reassignment a queued or claimed wake that carries a person's message
+   * moves to the new owner's wake instead of being silently skipped. Other
+   * stale-cancel reasons keep their upstream outcome (the wake is skipped).
+   */
+  async function preservePersonMessageWakeOnStaleCancel(
+    tx: Db,
+    run: HeartbeatRun,
+    issueId: string,
+    decision: Extract<ReturnType<typeof decideQueuedRunStaleness>, { stale: true }>,
+    now: Date,
+  ): Promise<boolean> {
+    if (decision.errorCode !== "issue_assignee_changed") return false;
+    if (!run.wakeupRequestId) return false;
+    const wake = await tx.select({
+      id: agentWakeupRequests.id,
+      companyId: agentWakeupRequests.companyId,
+      agentId: agentWakeupRequests.agentId,
+      source: agentWakeupRequests.source,
+      triggerDetail: agentWakeupRequests.triggerDetail,
+      reason: agentWakeupRequests.reason,
+      requestedByActorType: agentWakeupRequests.requestedByActorType,
+      requestedByActorId: agentWakeupRequests.requestedByActorId,
+      payload: agentWakeupRequests.payload,
+      carriesPersonMessage: carriesPersonMessageSql,
+    }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.id, run.wakeupRequestId),
+      eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.runId, run.id),
+      inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+    )).for("update").then(rows => rows[0] ?? null);
+    if (!wake || wake.carriesPersonMessage !== true) return false;
+    const wakePayload = parseObject(wake.payload);
+    const carriedIds = personWakeCommentIds(wakePayload);
+
+    if (decision.errorCode === "issue_assignee_changed") {
+      const newAgentId = readNonEmptyString(parseObject(decision.details).currentAssigneeAgentId);
+      if (newAgentId && newAgentId !== wake.agentId) {
+        const existing = await tx.select({
+          id: agentWakeupRequests.id,
+          runId: agentWakeupRequests.runId,
+          payload: agentWakeupRequests.payload,
+        }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, wake.companyId),
+          eq(agentWakeupRequests.agentId, newAgentId),
+          inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+        )).orderBy(asc(agentWakeupRequests.requestedAt)).limit(1).for("update").then(rows => rows[0] ?? null);
+
+        let targetWakeId: string;
+        if (existing) {
+          targetWakeId = existing.id;
+          const existingPayload = parseObject(existing.payload);
+          const existingIds = personWakeCommentIds(existingPayload);
+          const mergedIds = [...existingIds];
+          for (const id of carriedIds) if (!mergedIds.includes(id)) mergedIds.push(id);
+          if (mergedIds.length > existingIds.length) {
+            await tx.update(agentWakeupRequests).set({
+              payload: withQueuedCommentIdsInWakePayload(existingPayload, mergedIds),
+              updatedAt: now,
+            }).where(and(eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, existing.id)));
+            if (existing.runId) {
+              const [targetRun] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.id, existing.runId),
+              )).limit(1);
+              if (targetRun) {
+                await tx.update(heartbeatRuns).set({
+                  contextSnapshot: withQueuedCommentIdsInRunContext(parseObject(targetRun.contextSnapshot), mergedIds),
+                  updatedAt: now,
+                }).where(and(eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.id, existing.runId)));
+              }
+            }
+          }
+        } else {
+          const newPayload = carriedIds.length > 0 ? withQueuedCommentIdsInWakePayload(wakePayload, carriedIds) : wakePayload;
+          const [created] = await tx.insert(agentWakeupRequests).values({
+            companyId: wake.companyId,
+            agentId: newAgentId,
+            source: wake.source ?? "issue_comment",
+            triggerDetail: wake.triggerDetail ?? "system",
+            reason: wake.reason ?? "issue_commented",
+            status: "deferred_issue_execution",
+            requestedByActorType: wake.requestedByActorType,
+            requestedByActorId: wake.requestedByActorId,
+            payload: newPayload,
+            requestedAt: now,
+          }).returning({ id: agentWakeupRequests.id });
+          if (!created) return false;
+          targetWakeId = created.id;
+          await notifyDeferredExecutionWork(tx, { companyId: wake.companyId, requestId: targetWakeId });
+        }
+        await tx.update(agentWakeupRequests).set({
+          status: "coalesced",
+          runId: null,
+          claimedAt: null,
+          finishedAt: now,
+          error: null,
+          payload: { ...wakePayload, coalescedIntoWakeupRequestId: targetWakeId },
+          updatedAt: now,
+        }).where(and(eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, wake.id)));
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   async function cancelStaleRunInTx(
     tx: Db,
     run: HeartbeatRun,
@@ -1503,20 +1621,26 @@ export function createPostgresRunDispatchAdapter(
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
-      // saved on the originating user receipt.
+      // saved on the originating user receipt. On reassignment, a wake that
+      // carries a person's message moves to the new owner; other stale cancel
+      // reasons keep the upstream skipped outcome.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
-        await tx
-          .update(agentWakeupRequests)
-          .set({ status: "skipped", finishedAt: now, error: decision.reason, updatedAt: now })
-          .where(
-            and(
-              eq(agentWakeupRequests.id, row.wakeupRequestId),
-              eq(agentWakeupRequests.companyId, row.companyId),
-              eq(agentWakeupRequests.agentId, row.agentId),
-              eq(agentWakeupRequests.runId, row.id),
-              inArray(agentWakeupRequests.status, ["queued", "claimed"]),
-            ),
-          );
+        const preservedPersonWake = decision.errorCode === "issue_assignee_changed"
+          && await preservePersonMessageWakeOnStaleCancel(tx, row, issueId, decision, now);
+        if (!preservedPersonWake) {
+          await tx
+            .update(agentWakeupRequests)
+            .set({ status: "skipped", finishedAt: now, error: decision.reason, updatedAt: now })
+            .where(
+              and(
+                eq(agentWakeupRequests.id, row.wakeupRequestId),
+                eq(agentWakeupRequests.companyId, row.companyId),
+                eq(agentWakeupRequests.agentId, row.agentId),
+                eq(agentWakeupRequests.runId, row.id),
+                inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+              ),
+            );
+        }
       }
 
       const context = parseObject(row.contextSnapshot);

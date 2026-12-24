@@ -48,6 +48,7 @@ import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
+import { carriesPersonMessageSql } from "../pausing-new-messages.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -3384,14 +3385,37 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
     if (!cancelled) return null;
 
-    await setWakeupStatus(run.wakeupRequestId, "skipped", {
-      finishedAt: now,
-      error: reason,
-    });
+    const [personWake] = run.wakeupRequestId
+      ? await db.select({ carriesPersonMessage: carriesPersonMessageSql }).from(agentWakeupRequests)
+          .where(and(
+            eq(agentWakeupRequests.id, run.wakeupRequestId),
+            eq(agentWakeupRequests.companyId, run.companyId),
+            eq(agentWakeupRequests.agentId, run.agentId),
+          )).limit(1)
+      : [];
+    const preservePersonWake = personWake?.carriesPersonMessage === true;
+    if (preservePersonWake) {
+      // A person's message is never dropped by the dependency gate: keep the
+      // same wake receipt and its comment ids deferred until the gate clears.
+      await setWakeupStatus(run.wakeupRequestId, "deferred_issue_execution", {
+        runId: null,
+        claimedAt: null,
+        finishedAt: null,
+        error: null,
+      });
+    } else {
+      await setWakeupStatus(run.wakeupRequestId, "skipped", {
+        finishedAt: now,
+        error: reason,
+      });
+    }
 
     await db.transaction(async tx => {
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
       await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId });
+      if (preservePersonWake && run.wakeupRequestId) {
+        await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: run.wakeupRequestId });
+      }
       await tx
       .update(issues)
       .set({

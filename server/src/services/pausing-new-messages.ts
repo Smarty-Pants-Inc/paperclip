@@ -22,7 +22,7 @@ const arrivedWhilePausingSql = sql`exists (select 1 from ${agents}
  * A person's message (person-own-wake.ts, the rule the pause's other saves share, which excludes a run's
  * saved input) naming the comment (or chat receipt) it carries.
  */
-const carriesPersonMessageSql = sql`(${personMessageWakeRequestSql} and (
+export const carriesPersonMessageSql = sql`(${personMessageWakeRequestSql} and (
   coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
   or coalesce(jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'
     then ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' end), 0) > 0

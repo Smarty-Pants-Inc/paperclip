@@ -395,6 +395,7 @@ async function runReleaseDrain(
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
       pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake },
+      carriesPersonMessage: workingCandidate.carriesPersonMessage === true,
     });
 
     if (wakeOutcome.kind === "fail_not_invokable") {
@@ -402,7 +403,7 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (wakeOutcome.kind === "defer_agent_pause") {
+    if (wakeOutcome.kind === "defer_agent_pause" || wakeOutcome.kind === "defer_person_pause_hold") {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }
