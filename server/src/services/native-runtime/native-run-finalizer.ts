@@ -1,3 +1,4 @@
+import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -2267,10 +2268,7 @@ export async function finalizeNativeRun(input: {
       isConversation: isConversation(authoritativeIssue),
       hasActivePauseHold: pauseHold !== null,
       contextCompactionRun: isContextCompactionRun(run.contextSnapshot),
-      reviewOwnerUserId:
-        authoritativeIssue.responsibleUserId ??
-        authoritativeIssue.createdByUserId ??
-        null,
+      reviewOwnerUserId: authoritativeIssue.responsibleUserId,
       agentId: run.agentId,
       priorIssueStatus: authoritativeStatus(authoritativeIssue.status),
     };
@@ -2545,6 +2543,7 @@ export async function finalizeNativeRun(input: {
           effects: decision.effects.map(effect => effect.kind === "enqueue_continuation" ? { kind: "release_checkout" } : effect) };
         return commitDecision();
       });
+      decision = committed.appliedDecision;
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();
       const finalizationFailed = decision.effects.some(
@@ -2692,6 +2691,9 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
+      // Fork: a person pressed Stop after the decision above, on the run they still saw.
+      if (updatedRun && nativeRunTurnStopRequested(updatedRun.resultJson))
+        await withdrawContinuationOfStoppedRun(input.db, updatedRun, coordinator.issueId);
       // A run that left running wakes its workspace-busy waiters after the
       // commit, never under this transaction's run lock.
       if (input.projectRunStatus && projection?.before.status === "running")

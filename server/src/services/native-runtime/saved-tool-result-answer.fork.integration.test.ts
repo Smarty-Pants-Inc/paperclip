@@ -33,6 +33,9 @@ const { createRunnerdNativeSessionBackend } = await import(new URL("../../../../
 // store, the session driver and the Runner are the real ones, and the tools come from an MCP server over HTTP. Only the
 // provider process is scripted: it sends a batch of calls at once, waits for all their answers, and writes them down.
 const ANSWER_DEADLINE_MS = 20_000;
+/** For the bursts: the longest wait for a state, not a time it should take. With one processor a burst has settled after about 20 s.
+ * The results that wait then stay for 30 s (RUNNER_COMPLETED_RESULT_LIMITS). */
+const BURST_DEADLINE_MS = 45_000;
 
 interface FileCall { bytes: number; n: number }
 interface Answer { success: boolean; text: string }
@@ -169,7 +172,7 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
   }
 
   /** One turn in which the provider sends `calls` at once. Fails with the calls that got no answer by the deadline, or two. */
-  async function turn(run: Awaited<ReturnType<typeof task>>, calls: Array<{ tool: string } & FileCall>): Promise<Answer[]> {
+  async function turn(run: Awaited<ReturnType<typeof task>>, calls: Array<{ tool: string } & FileCall>, deadlineMs = ANSWER_DEADLINE_MS): Promise<Answer[]> {
     const id = randomUUID().slice(0, 8);
     const provider = join(server.root, `provider-${id}.mjs`), answersFile = join(server.root, `answers-${id}.jsonl`);
     await writeFile(answersFile, "");
@@ -230,7 +233,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         return "the session's events ended";
       })();
       await session.startTurn({ message: { role: "user", text: "Read the files." } } as never);
-      ended = await Promise.race([turnEnd, new Promise<string>((resolve) => { deadline = setTimeout(resolve, ANSWER_DEADLINE_MS, "the turn is still waiting"); })]);
+      ended = await Promise.race([turnEnd, new Promise<string>((resolve) => { deadline = setTimeout(resolve, deadlineMs, "the turn is still waiting"); })]);
     } finally {
       clearTimeout(deadline);
       given = await answers();
@@ -330,7 +333,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       return { tool: n % 2 ? run.write : run.read, bytes, n };
     }));
     return { calls: calls.flat(), held: () => count - tasks.reduce((sum, run) => sum + run.ended.length, 0),
-      start: () => Promise.all(tasks.map((run, part) => turn(run, calls[part]!))).then((answers) => answers.flat()) };
+      start: () => Promise.all(tasks.map((run, part) => turn(run, calls[part]!, 2 * BURST_DEADLINE_MS))).then((answers) => answers.flat()) };
   }
 
   // A result of a 314,000 byte file has 837,489 bytes, one of a 740,000 byte file 1,973,489: near the most the gateway lets through.
@@ -341,9 +344,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const store = lateStore();
     const { calls, held, start } = await burst(count, runs, bytes, store.storage);
     const answers = await store.during(start(), async () => {
-      await vi.waitFor(() => expect(ran).toHaveLength(count), { timeout: 10_000 });
+      await vi.waitFor(() => expect(ran).toHaveLength(count), { timeout: BURST_DEADLINE_MS });
       // Two are being saved, the others wait.
-      await vi.waitFor(() => expect({ held: held(), uploads: store.uploads.length }).toEqual({ held: 2 + waiting, uploads: 2 }), { timeout: 5_000 });
+      await vi.waitFor(() => expect({ held: held(), uploads: store.uploads.length }).toEqual({ held: 2 + waiting, uploads: 2 }), { timeout: BURST_DEADLINE_MS });
     });
     const saved = answers.filter((answer) => JSON.parse(answer.text).artifact);
     expect({ saved: saved.length, uploads: store.uploads.length }).toEqual({ saved: 2 + waiting, uploads: 2 + waiting });
@@ -355,21 +358,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     // Every call ran once.
     expect(ran.map((call) => call.n).sort((a, b) => a - b)).toEqual(calls.map((call) => call.n));
-  }, 90_000);
+  }, 4 * BURST_DEADLINE_MS);
 
   it("saves the results of one company while another company's burst fills its own share", async () => {
     const store = lateStore();
     const { held, start } = await burst(40, 4, 314_000, store.storage), other = await task({ storage: store.storage });
     let otherAnswers: Answer[] = [];
     await store.during(start(), async () => {
-      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: 12_000 });
-      const answers = turn(other, files314(other.read, 3));
+      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: BURST_DEADLINE_MS });
+      const answers = turn(other, files314(other.read, 3), BURST_DEADLINE_MS);
       otherAnswers = await store.during(answers, async () => {
-        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 4 }), { timeout: 5_000 });
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 4 }), { timeout: BURST_DEADLINE_MS });
+        expect(held(), "the burst has kept its share meanwhile").toBe(18);
       });
     });
     expect(otherAnswers.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true]);
-  }, 90_000);
+  }, 4 * BURST_DEADLINE_MS);
 
   it("looks at all runs whose results wait with one query a second", async () => {
     const store = lateStore();

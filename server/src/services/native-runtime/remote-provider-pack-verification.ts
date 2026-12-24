@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { runRemoteProviderVerification } from "./remote-provider-pack.js";
+import { ProviderPackReadUnfinishedError, runRemoteProviderVerification } from "./remote-provider-pack.js";
 
 import { canonicalProviderPackJson, providerPackIncompatible, compatibleProviderPackInstallation, piRpcOnlyPackPayload, requiredProviderAssetNames,
   type ProviderPackIdentity, type ProviderPackInstallation, type PackProvider, type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
@@ -55,7 +55,14 @@ function sealKeyFor(
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
 
-export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal }: {
+const PACK_CHECK_MS = 30_000;
+/** The second try in a sandbox: after a sleep every file comes back from the store first, and the first try has begun that. */
+const COLD_PACK_CHECK_MS = 90_000;
+/** The check ends itself this long before its command's time is over, so that no second one begins beside it. */
+const PACK_CHECK_MARGIN_MS = 5_000;
+const PACK_CHECK_UNFINISHED = "paperclip-pack-check=unfinished";
+
+export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal, sandbox = false, signal }: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   packRoot: string;
@@ -72,6 +79,10 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
    * re-check only that identity instead of re-hashing every byte.
    */
   seal?: { targetKey: string };
+  /** The pack sits in a sandbox, whose disk can be cold after a sleep. */
+  sandbox?: boolean;
+  /** A Stop of the start this check belongs to. */
+  signal?: AbortSignal;
 }): Promise<T> {
   if (installation) {
     if (!provider) throw new Error("runner_remote_provider_artifact_incompatible: provider interface is required");
@@ -100,7 +111,8 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     canonicalProviderPackJson(manifest),
     "utf8",
   ).toString("base64");
-  const verifyScript = [
+  const checkTime = (attempt: number) => sandbox && attempt > 1 ? COLD_PACK_CHECK_MS : PACK_CHECK_MS;
+  const verifyScript = (readFor: number | null) => [
     ...(sealKey ? [PROVIDER_PACK_IDENTITY_FUNCTION, "let identityBefore=null;try{identityBefore=packIdentity(process.argv[1])}catch{}"] : []),
     "const fs=require('node:fs')",
     "const crypto=require('node:crypto')",
@@ -118,8 +130,11 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     "const content=(m)=>{const c=JSON.parse(JSON.stringify(m??null))??{};delete c.digest;if(c.payload&&typeof c.payload==='object'){delete c.payload.runnerSourceRevision;delete c.payload.runnerInputsDigest}return canonical(c)}",
     "const sealed=manifest?.digest==='sha256:'+crypto.createHash('sha256').update(canonical(manifest?.payload)).digest('hex')",
     "if(canonical(manifest)!==expected&&!(provenance&&sealed&&content(manifest)===content(JSON.parse(expected)))){const wanted=JSON.parse(expected);const keys=differing(manifest,wanted).flatMap(k=>k==='payload'?differing(manifest.payload,wanted.payload):k==='digest'?[]:[k]);fail('manifest_mismatch:'+keys.join(',').slice(0,90),'manifest mismatch')}",
-    "const hash=(p)=>{try{return 'sha256:'+crypto.createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')}catch{return 'unreadable'}}",
-    "const walk=(treeRoot)=>{const digest=crypto.createHash('sha256');const visit=(directory,prefix='')=>{for(const entry of fs.readdirSync(directory,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const relative=prefix?prefix+'/'+entry.name:entry.name;const absolute=path.join(directory,entry.name);if(entry.isDirectory()){digest.update('directory\\0'+relative+'\\n');visit(absolute,relative)}else if(entry.isFile()){digest.update('file\\0'+relative+'\\0'+'sha256:'+crypto.createHash('sha256').update(fs.readFileSync(absolute)).digest('hex')+'\\n')}else if(entry.isSymbolicLink()){digest.update('symlink\\0'+relative+'\\0'+fs.readlinkSync(absolute)+'\\n')}else throw new Error('unsupported dist entry '+relative)}};visit(treeRoot);return 'sha256:'+digest.digest('hex')}",
+    // Read in pieces, so that a sandbox's check can see between two of them that its time is over.
+    ...(readFor === null ? ["const due=()=>{}"] : [`const due=()=>{if(process.uptime()*1000>${readFor}){fs.writeSync(1,'\\n${PACK_CHECK_UNFINISHED}\\n');process.exit(75)}}`]),
+    "const sum=(file)=>{const digest=crypto.createHash('sha256'),fd=fs.openSync(file,'r');try{const piece=Buffer.allocUnsafe(1<<20);for(let n;(n=fs.readSync(fd,piece,0,piece.length,null))>0;due())digest.update(piece.subarray(0,n))}finally{fs.closeSync(fd)}return digest.digest('hex')}",
+    "const hash=(p)=>{try{return 'sha256:'+sum(path.join(root,p))}catch{return 'unreadable'}}",
+    "const walk=(treeRoot)=>{const digest=crypto.createHash('sha256');const visit=(directory,prefix='')=>{for(const entry of fs.readdirSync(directory,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const relative=prefix?prefix+'/'+entry.name:entry.name;const absolute=path.join(directory,entry.name);if(entry.isDirectory()){digest.update('directory\\0'+relative+'\\n');visit(absolute,relative)}else if(entry.isFile()){digest.update('file\\0'+relative+'\\0'+'sha256:'+sum(absolute)+'\\n')}else if(entry.isSymbolicLink()){digest.update('symlink\\0'+relative+'\\0'+fs.readlinkSync(absolute)+'\\n')}else throw new Error('unsupported dist entry '+relative)}};visit(treeRoot);return 'sha256:'+digest.digest('hex')}",
     "const tree=(treeRoot)=>{try{return walk(treeRoot)}catch{return 'unreadable'}}",
     "for(const name of ['nodeCommand','productionLock','opencodeCommand','opencodeExecutable','opencodeProxy','acpxSidecar','grokLauncher']){const artifact=manifest.payload.artifacts[name];if(!artifact&&piOnly&&name!=='nodeCommand'&&name!=='productionLock')continue;if(hash(artifact.path)!==artifact.sha256)fail('artifact_digest:'+name,name+' digest mismatch')}",
     "if(tree(path.join(root,'dist'))!==manifest.payload.distDigest)fail('dist_digest','dist tree digest mismatch')",
@@ -136,16 +151,23 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     // Seal only when no entry changed while it was being hashed.
     ...(sealKey ? ["let identityAfter=null;try{identityAfter=packIdentity(root)}catch{}if(identityBefore&&identityBefore===identityAfter)process.stdout.write('\\npaperclip-pack-identity='+identityAfter+'\\n')"] : []),
   ].join(";");
-  const verifyArgs = requiredAssets !== null
-    ? ["-e", verifyScript, packRoot, expected, acceptProvenance ? "provenance" : "", JSON.stringify(requiredAssets)]
-    : ["-e", verifyScript, packRoot, expected, ...(acceptProvenance ? ["provenance"] : [])];
-  const verified = await withProviderPackCheck("pack", () => runRemoteProviderVerification(() => runner.execute({
-    command: providerNodeCommand,
-    args: verifyArgs,
-    cwd: cwd,
-    bypassSession: true,
-    timeoutMs: 30_000,
-  }), "provider pack verification"));
+  const verifyArgs = (script: string) => requiredAssets !== null
+    ? ["-e", script, packRoot, expected, acceptProvenance ? "provenance" : "", JSON.stringify(requiredAssets)]
+    : ["-e", script, packRoot, expected, ...(acceptProvenance ? ["provenance"] : [])];
+  const verified = await withProviderPackCheck("pack", () => runRemoteProviderVerification(async attempt => {
+    const timeoutMs = checkTime(attempt), readFor = sandbox ? timeoutMs - PACK_CHECK_MARGIN_MS : null;
+    const result = await runner.execute({
+      command: providerNodeCommand,
+      args: verifyArgs(verifyScript(readFor)),
+      cwd: cwd,
+      bypassSession: true,
+      timeoutMs,
+    });
+    if (readFor !== null && result.exitCode === 75 && result.stdout.includes(PACK_CHECK_UNFINISHED)) {
+      throw new ProviderPackReadUnfinishedError(readFor / 1_000);
+    }
+    return result;
+  }, "provider pack verification", signal));
   const selected = acceptProvenance ? sameContentManifest(manifest, verified.stdout) : manifest;
   // A pi_rpc-only pack (Smarty seam) has no OpenCode to start.
   if (piRpcOnlyPackPayload(manifest.payload)) return structuredClone(selected);
@@ -153,13 +175,13 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     packRoot,
     manifest.payload.artifacts.opencodeCommand.path,
   );
-  const opencodeVersion = await withProviderPackCheck("opencode", () => runRemoteProviderVerification(() => runner.execute({
+  const opencodeVersion = await withProviderPackCheck("opencode", () => runRemoteProviderVerification(attempt => runner.execute({
     command: opencodeCommand,
     args: ["--version"],
     cwd: cwd,
     bypassSession: true,
-    timeoutMs: 30_000,
-  }), "OpenCode version verification"));
+    timeoutMs: checkTime(attempt),
+  }), "OpenCode version verification", signal));
   if (
     opencodeVersion.stdout.trim() !== manifest.payload.pins.opencode
   ) {
