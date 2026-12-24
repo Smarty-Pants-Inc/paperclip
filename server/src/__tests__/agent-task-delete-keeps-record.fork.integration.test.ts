@@ -95,9 +95,13 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
 
   it("RED on base: a run is enough to refuse, and stays with its task", async () => {
     const { taskId, runId } = await workedTask("Only a run");
-    // The server may write a summary document of its own after a run. Without it, only the run is left.
-    for (const { key } of await server.api<Json[]>("list documents", "GET", `/issues/${taskId}/documents?includeSystem=true`))
-      await server.api("delete document", "DELETE", `/issues/${taskId}/documents/${key}`);
+    // The server writes a summary document of its own, but only after it has marked the run as ended. Wait for it, so
+    // that it can't arrive between its removal and the delete. Without it, only the run is left.
+    const documents = await until("the server's summary of the run", async () => {
+      const rows = await server.api<Json[]>("list documents", "GET", `/issues/${taskId}/documents?includeSystem=true`);
+      return rows.some((row) => row.key === "continuation-summary") && rows;
+    });
+    for (const { key } of documents) await server.api("delete document", "DELETE", `/issues/${taskId}/documents/${key}`);
     const refused = await asAgent("DELETE", `/issues/${taskId}`);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(refused.body.details).toEqual({ code: "task_record_kept", kept: ["runs"] });
