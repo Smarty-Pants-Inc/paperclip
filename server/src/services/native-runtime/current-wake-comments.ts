@@ -15,6 +15,7 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
+import { nativeRunSavedSucceeded } from "./native-accepted-outcome.js";
 
 export const READ_CURRENT_WAKE_COMMENTS_TOOL_NAME =
   "read_current_wake_comments";
@@ -783,6 +784,7 @@ export async function assertCurrentWakeCommentsRead(
         issueAssigneeAgentId: issues.assigneeAgentId,
         issueAssigneeUserId: issues.assigneeUserId,
         issueExecutionRunId: issues.executionRunId,
+        issueStatus: issues.status,
       })
       .from(heartbeatRuns)
       .innerJoin(
@@ -809,6 +811,11 @@ export async function assertCurrentWakeCommentsRead(
     // task authority. Its finalizer preserves the person's task.
     const handedOff = nativeRunHandedOffTask(locked.resultJson, { id: input.issueId,
       assigneeAgentId: locked.issueAssigneeAgentId, assigneeUserId: locked.issueAssigneeUserId });
+    // The task was cancelled after this run's answer was accepted. The cancel released the task's lock and leaves the
+    // run alone: it finishes its turn without task authority too, and its finalizer keeps the task cancelled.
+    const cancelledAfterAnswer = locked.issueStatus === "cancelled" && locked.issueExecutionRunId === null &&
+      locked.issueAssigneeAgentId === input.agentId && nativeRunSavedSucceeded(locked.resultJson);
+    const released = handedOff || cancelledAfterAnswer;
     if (readNativeReviewAssignmentContext(locked.contextSnapshot)) {
       // Accepting a review can release the child's execution lock. The exact
       // resolving run may still finish; it does not regain task write access.
@@ -818,13 +825,13 @@ export async function assertCurrentWakeCommentsRead(
       if (!review || (review.interaction.status === "pending" && locked.issueExecutionRunId !== input.runId)) {
         throw new CurrentWakeCommentsFenceError("review_binding_changed");
       }
-    } else if (!handedOff && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
+    } else if (!released && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
       throw new CurrentWakeCommentsFenceError(locked.issueAssigneeAgentId !== input.agentId
         ? "issue_assignee_mismatch" : "execution_run_id_mismatch");
     }
-    // After its own hand-off the run no longer resolves a current binding (it
-    // does not own the task). It still must have read the wake it started with.
-    const currentBinding = handedOff ? expectedBinding ?? null : await resolveCurrentWakeCommentsBinding(
+    // Such a run no longer resolves a current binding (it does not own the
+    // task). It still must have read the wake it started with.
+    const currentBinding = released ? expectedBinding ?? null : await resolveCurrentWakeCommentsBinding(
       tx as unknown as Db,
       {
         companyId: input.companyId,
