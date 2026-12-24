@@ -23,8 +23,8 @@ function gate() {
   return { open, opened };
 }
 
-/** The scripted provider: one turn with the final text "Done." and an accepted report. */
-function completingBackend(db: ReturnType<typeof createDb>, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+/** The scripted provider: one turn with this final message (none: only a progress message) and an accepted report. */
+function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
     let sourceInstanceId = "";
@@ -56,7 +56,9 @@ function completingBackend(db: ReturnType<typeof createDb>, steer?: { send: () =
         });
         yield event(1, "turn.started", {});
         let seq = 2;
-        const answer = () => event(seq++, "item.completed", { kind: "agentMessage", channel: "final", text: "Done." });
+        const text = final();
+        const answer = () => event(seq++, "item.completed", { kind: "agentMessage", channel: text === null ? "progress" : "final",
+          text: text ?? "Checking." });
         if (steer?.answer === "before steer") yield answer();
         if (steer) {
           await steer.send();
@@ -105,14 +107,15 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let onTurn: (runId: string) => Promise<void>;
   let beforeReport: (runId: string) => Promise<void>;
   let waitsFor: "response_wake" | "monitor";
+  let final: string | null;
   let summary: string;
   let evidence: Array<{ ref: string }>;
-  let steer: Parameters<typeof completingBackend>[1];
+  let steer: Parameters<typeof completingBackend>[2];
   // The provider no longer has the session of a run that was cut off.
   let sessionGone: boolean;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
-    const scripted = completingBackend(db, steer)(execution, context);
+    const scripted = completingBackend(db, () => final, steer)(execution, context);
     // A warm session serves the next run too, so the run is the one attached now.
     const script = (session: Awaited<ReturnType<typeof scripted.openSession>>) => ({
       ...session,
@@ -148,7 +151,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     onTurn = async () => {};
     beforeReport = async () => {};
     waitsFor = "response_wake";
-    summary = "Done.";
+    final = summary = "Done.";
     evidence = [];
     steer = undefined;
     sessionGone = false;
@@ -394,7 +397,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     { posted: "Done.", closing: "Done.", extra: [] },
     { posted: "Report:\nDone.\nSee the table.", closing: "Done.", extra: [] },
     { posted: "Done.", closing: "Which format?", extra: ["Which format?"] },
-    { posted: "Report:\nDone.", closing: "Done.\n\nWhich format?", extra: ["Which format?"] },
+    { posted: "Report:\nDone.", closing: "Done.\n\nWhich format?", extra: ["Done.\n\nWhich format?"] },
     { posted: "Not yet Done.", closing: "Done.", extra: ["Done."] },
   ])("adds only what is missing after the run posts '$posted' and closes with '$closing'", async ({ posted, closing, extra }) => {
     const issueId = await task();
@@ -405,6 +408,71 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     };
     const result = await outcome(await retry(issueId, failedRunId));
     expect(result).toEqual({ ...answered, replies: [posted, ...extra] });
+  }, 60_000);
+
+  // The agent posts one text and closes with another that shares lines with it. The server never cuts inside a text.
+  const sharedLines = {
+    "code blocks": ["Here is the config:\n```yaml\nport: 80\n```", "And the start command:\n```sh\nnpm start\n```\nShall I deploy it?"],
+    tables: ["Pages:\n\n| Item | State |\n| --- | --- |\n| Home | ready |",
+      "Files:\n\n| Item | State |\n| --- | --- |\n| Logo | missing |\n\nShall I ask for the logo?"],
+    JSON: ["```json\n{\n  \"port\": 80\n}\n```", "Use this one for the test server:\n```json\n{\n  \"port\": 81\n}\n```\nShall I save it?"],
+    checks: ["Build 18\nTests: passed\nLint: passed", "Build 19\nTests: failed\nLint: passed\n\nShall I repair the tests?"],
+    "yes and no": ["**Is the report ready?**\nYes.", "**Is the appendix ready?**\nYes.\n\nWhich format?"],
+    headings: ["## Report\n**Status**\nReady.\n**Next step**\nI send it today.",
+      "## Appendix\n**Status**\nTwo tables are missing.\n**Next step**\nPlease send me the tables."],
+  };
+  it.each(Object.entries(sharedLines).flatMap(([shape, [posted, closing]]) => ["final", "summary", "split"].flatMap(message =>
+    ["its own wake", "a Retry"].map(brings => ({ shape, posted: posted!, closing: closing!, message, brings })))))(
+    "shows a closing text whole after a post with some of its lines ($shape, $message, $brings)", async ({ posted, closing, message, brings }) => {
+      const issueId = await task();
+      const failedRunId = brings === "a Retry" ? (await savedMessage(issueId)).failedRunId : null;
+      const last = closing.lastIndexOf("\n");
+      final = message === "final" ? closing : message === "summary" ? null : closing.slice(0, last).trim();
+      summary = message === "split" ? closing.slice(last + 1) : closing;
+      beforeReport = async runId => { await issueService(db).addComment(issueId, posted, { agentId, runId }); };
+      const runId = failedRunId ? await retry(issueId, failedRunId) : (await wake(issueId, await write(issueId)))!.id;
+      await quiet();
+      expect(await outcome(runId)).toEqual({ ...(failedRunId ? answered : shown),
+        replies: [posted, message === "split" ? `${final}\n\n${summary}` : closing] });
+    }, 60_000);
+
+  it.each([
+    { what: "an answer and a question in one text", posted: "Report:\nDone.", closing: "Done.\n\nWhich format?" },
+    { what: "the same block with its indentation corrected", posted: "```yaml\nserver:\nport: 80\n```", closing: "```yaml\nserver:\n  port: 80\n```" },
+  ])("repeats a text that is not posted whole, as written ($what)", async ({ posted, closing }) => {
+    const issueId = await task();
+    const { failedRunId } = await savedMessage(issueId);
+    final = summary = closing;
+    beforeReport = async runId => { await issueService(db).addComment(issueId, posted, { agentId, runId }); };
+    expect(await outcome(await retry(issueId, failedRunId))).toEqual({ ...answered, replies: [posted, closing] });
+  }, 60_000);
+
+  it("shows the closing text of a run that a comment starts as before, whatever that run posted", async () => {
+    const issueId = await task();
+    summary = "Which format?";
+    beforeReport = async runId => { await issueService(db).addComment(issueId, "Report:\nDone.", { agentId, runId }); };
+    const run = await wake(issueId, await write(issueId));
+    await quiet();
+    expect(await outcome(run!.id)).toEqual({ ...shown, replies: ["Report:\nDone.", "Done.\n\nWhich format?"] });
+  }, 60_000);
+
+  it("shows only what is new when a finished dependency brings an answered message again", async () => {
+    const { issueId, blockerId } = await blockedTask();
+    const { commentId } = await savedMessage(issueId);
+    expect(await outcome(await finishDependency(issueId, blockerId))).toEqual(answered);
+    summary = "Which format?";
+    expect(await outcome(await finishDependency(issueId, blockerId, [commentId]))).toEqual({ ...answered, replies: ["Which format?"] });
+  }, 60_000);
+
+  it("shows a question again that the run asked before the person's follow-up", async () => {
+    const issueId = await task();
+    const { failedRunId } = await savedMessage(issueId);
+    const before = "The report is ready.\nShall I send it?";
+    onTurn = async runId => { await issueService(db).addComment(issueId, before, { agentId, runId }); };
+    steer = { answer: "after input", send: async () => { await wake(issueId, await write(issueId, "Yes. And the appendix?")); } };
+    final = "The appendix is ready.";
+    summary = "Shall I send it?";
+    expect(await outcome(await retry(issueId, failedRunId))).toEqual({ ...answered, replies: [before, `${final}\n\n${summary}`] });
   }, 60_000);
 
   /** An automatic wake (a child task ended) that joins the run at work. It clears that run's own wake input. */
@@ -616,6 +684,61 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect(outcomes).toEqual([["Done."], [], ["Which format?"]]);
   }, 60_000);
 
+  it.each(["separate", "one final", "one summary"])("adds nothing when a third wake of a message brings what the first two posted (%s)", async shape => {
+    const issueId = await task();
+    const commentId = await write(issueId);
+    const outcomes = [];
+    for (const closing of ["Done.", "Which format?", "Which format?"]) {
+      const whole = closing === "Done." ? closing : `Done.\n\n${closing}`;
+      final = shape === "separate" ? "Done." : shape === "one final" ? whole : null;
+      summary = shape === "separate" ? closing : whole;
+      const run = await wake(issueId, commentId);
+      await quiet();
+      const { replies, ...rest } = await outcome(run!.id);
+      expect({ ...rest, replies: ["Done."] }).toEqual(shown);
+      outcomes.push(replies);
+    }
+    expect(outcomes).toEqual([["Done."], [shape === "separate" ? "Which format?" : "Done.\n\nWhich format?"], []]);
+  }, 60_000);
+
+  it("shows the same words for a message that an earlier run only saw in the task's history", async () => {
+    const issueId = await task();
+    let second = "";
+    beforeReport = async runId => {
+      second = await write(issueId, "Is the appendix ready?");
+      await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
+        tool: "get_task_history", callId: randomUUID(), arguments: {},
+      });
+      await issueService(db).addComment(issueId, "Done.", { agentId, runId });
+    };
+    await wake(issueId, await write(issueId));
+    await quiet();
+    beforeReport = async () => {};
+    const run = await wake(issueId, second);
+    await quiet();
+    expect(await outcome(run!.id)).toEqual(shown);
+  }, 60_000);
+
+  it("does not take a progress note of an earlier wake of the message for its answer", async () => {
+    const issueId = await task();
+    const commentId = await write(issueId);
+    const note = "First part:\nDone.\nStill checking the appendix.";
+    beforeReport = async runId => {
+      await reportProgress(issueId, runId, note);
+      await requestFormat(issueId, runId);
+    };
+    const first = await wake(issueId, commentId);
+    await quiet();
+    expect((await outcome(first!.id)).replies).toEqual([note]);
+    await db.update(issueThreadInteractions).set({ status: "dismissed", dismissedAt: new Date() })
+      .where(eq(issueThreadInteractions.sourceRunId, first!.id));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    beforeReport = async () => {};
+    const again = await wake(issueId, commentId);
+    await quiet();
+    expect(await outcome(again!.id)).toEqual(shown);
+  }, 60_000);
+
   // A progress note never stands for the answer, even with the answer's words in it. Only an identical one is reused.
   it.each([
     { brings: "its own wake", note: "First part:\nDone.\nStill checking the appendix.", extra: ["Done."] },
@@ -649,6 +772,28 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     };
     expect(await outcome(await retry(issueId, failedRunId))).toEqual(cited ? answered : quietly);
   }, 60_000);
+
+  it.each(["final", "summary"].flatMap(message => [true, false].map(read => ({ message, read }))))(
+    "does not answer an older message for a newer one that the turn read and cited and that is deleted since ($message, read: $read)",
+    async ({ message, read }) => {
+      const issueId = await task();
+      const { failedRunId } = await savedMessage(issueId);
+      if (message === "summary") final = null;
+      let newer = "";
+      onTurn = async runId => {
+        if (!read) return;
+        newer = await write(issueId, "And the appendix?");
+        await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
+          tool: "get_task_history", callId: randomUUID(), arguments: {},
+        });
+        evidence = [{ ref: `comment:${newer}` }];
+      };
+      beforeReport = async () => {
+        newer ||= await write(issueId, "And the appendix?");
+        await issueService(db).tombstoneComment(newer, { actorType: "user", userId });
+      };
+      expect(await outcome(await retry(issueId, failedRunId))).toEqual(read ? quietly : answered);
+    }, 60_000);
 
   it("stays quiet when a newer message has not reached this turn", async () => {
     const issueId = await task();

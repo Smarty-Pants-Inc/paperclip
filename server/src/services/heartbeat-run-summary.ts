@@ -523,7 +523,7 @@ function decision(
 
 /** The text holds every line of `part`, as whole lines in order (spacing ignored). A short answer such as
  * "42" is not held by "Checking ticket 142": a part inside another word or line does not count. */
-export function holdsWholeLines(text: string, part: string): boolean {
+function holdsWholeLines(text: string, part: string): boolean {
   const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
   const whole = lines(part);
   return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);

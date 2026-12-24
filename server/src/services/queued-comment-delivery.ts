@@ -286,7 +286,7 @@ function arrivedAfterSql(companyId: string | SQLWrapper, startedAt: SQLWrapper) 
 /** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the
  * run was working counts: the run found it in its task history and handled it there. A request the run
  * started with, or one saved before it, is answered by a reply, never by being cited. */
-function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
+export function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
   return sql`exists (select 1 from ${heartbeatRunEvents} handled
         where handled.company_id = ${companyId} and handled.run_id = ${runId}
           and handled.event_type = 'run.result.accepted'
