@@ -133,6 +133,12 @@ async function readProjectPrimaryWorkspaceId(db: Db, companyId: string, projectI
   return readNonEmptyString(workspace?.id);
 }
 
+/** Fork: the same inputs with the switch "only managed sandboxes" the other way round. */
+function switchBefore<Input extends SessionMetadataInput>(candidate: Input): Input {
+  const environment = parseObjectValue(candidate.environment), policy = parseObjectValue(environment.executionPolicy);
+  return { ...candidate, environment: { ...environment, executionPolicy: { ...policy, managedSandboxOnly: policy.managedSandboxOnly !== true } } };
+}
+
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
 export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPreparationInput) {
   const { run, agent, getLatestAgentConfigRevision } = input;
@@ -201,7 +207,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   ]);
   const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
   const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
-  const sessionConfigMetadataInput = {
+  let sessionConfigMetadataInput = {
       retainPiModel: !piModelSelection,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
@@ -278,11 +284,27 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   };
   // Fork: older servers compare the complete catalog. Keep their exact writer;
   // list-free fingerprints are read candidates only.
-  const primary = sessionConfigMetadataInput;
-  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
+  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
-  const settingsDiffer = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  // Fork: the switch "only managed sandboxes" decides where an agent may run, before its environment is chosen. The chosen one
+  // is compared by its own id, driver and settings, so a turned switch alone ends no conversation: when the saved environment
+  // is this one with the switch as it stood before, everything below is compared with that. What is saved keeps its form, so a
+  // server from before this change and this one read each other's sessions.
+  const environmentSaved = storedConfig && storedConfig.version === sessionConfigMetadata.version ? storedConfig.categoryFingerprints.environment : undefined;
+  let comparedMetadata = sessionConfigMetadata;
+  if (environmentSaved && environmentSaved !== sessionConfigMetadata.categoryFingerprints.environment) {
+    const before = switchBefore(sessionConfigMetadataInput), poolKeys = { retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION };
+    // Also as each earlier writer saved the environment.
+    const turned = await Promise.all([{}, { retainPiEnvironmentLifecycle: true }, poolKeys, { ...poolKeys, retainPiEnvironmentLifecycle: true }, { legacyComposition: true }]
+      .map(writer => buildEffectiveRunSessionConfigMetadata({ ...before, ...writer })));
+    if (turned.some(candidate => candidate.categoryFingerprints.environment === environmentSaved)) {
+      sessionConfigMetadataInput = before;
+      comparedMetadata = turned[0]!;
+    }
+  }
+  const primary = sessionConfigMetadataInput;
+  const settingsDiffer = Boolean(taskSession) && storedConfig?.fingerprint !== comparedMetadata.fingerprint;
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
@@ -320,7 +342,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     storedManagedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity != null,
     current: sessionConfigMetadata.conversationIdentity!, ...account, agentEnv: parseObjectValue(agent.adapterConfig).env,
   }) : null;
-  const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, sessionConfigMetadata) : [];
+  const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, comparedMetadata) : [];
   const keptByRule = settingsDiffer && keepRule !== null && conversationKeepRuleIsOn() && changedSettings !== null && changedSettings.length > 0
     && changedSettings.every(category => (keepRule.keptCategories as readonly string[]).includes(category));
   const differsFromPrimary = settingsDiffer && !keptByRule;
@@ -435,6 +457,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
+  // Fork: a session saved without a fingerprint for each category does not say whether the switch was turned: try both.
+  if (storedFingerprintDiffers && !environmentSaved) compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(switchBefore));
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
@@ -459,6 +483,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
   compatibleCandidateInputs.push(...expandedWriters);
   compatibleConfigMetadata.push(...expandedMetadata);
+  if (comparedMetadata !== sessionConfigMetadata) {
+    compatibleCandidateInputs.push(primary);
+    compatibleConfigMetadata.push(comparedMetadata);
+  }
   if (alternate && priorRouting) {
     const replays = compatibleInputs.map(withoutCatalog);
     compatibleCandidateInputs.push(alternate, ...replays);
