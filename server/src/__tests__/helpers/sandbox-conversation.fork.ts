@@ -18,6 +18,7 @@ import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../
 import { redactSensitiveText } from "../../redaction.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { boxCommandServer, runBoxCommand } from "./box-commands.fork.js";
+import { savedFolders } from "./saved-folders.fork.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
 import { getsThrough, lostSight, ownBoot, wordByWord } from "./lost-sight.fork.js";
@@ -283,6 +284,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     if (asleep.has(id)) throw new Error("boat_sandbox_stopped");
     return box;
   };
+  const saves = savedFolders(boxes, HOME);
   async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
     kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
     const done = [];
@@ -314,7 +316,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   }
   const execute = (box: Box, { command, args = [], cwd = HOME, env, stdin, timeoutMs = 30_000 }: { command: string; args?: string[];
     cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) =>
-    box.run({ command, args, cwd, stdin, timeoutMs, env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env } });
+    saves.command(args, args => box.run({ command, args, cwd, stdin, timeoutMs, env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env } }));
   /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
   async function writeResult() {
     const [contract] = await db.select().from(completionContracts)
@@ -368,7 +370,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       return execute(boxOf(id), params);
     }
     if (method === "environmentSyncIn") return sync(boxOf(id), "in", params.operations);
-    if (method === "environmentSyncOut") return sync(boxOf(id), "out", params.operations);
+    if (method === "environmentSyncOut") return saves.fetch(params.operations, () => sync(boxOf(id), "out", params.operations));
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
       secretHeaders: [], generation: id };
     throw new Error(`Unexpected provider call: ${method}`);
@@ -402,7 +404,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       env: { ...process.env, PAPERCLIP_HOME: home, PAPERCLIP_RUNNER_STATE_DIR: join(home, "sessions"), NODE_EXTRA_CA_CERTS: join(root, "c"),
         PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: pack, PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: defaultCapabilityRunnerdBinary() } });
     controllers.add(worker);
-    const ask = channel(worker, (method, [params]) => provider(method, params));
+    const ask = saves.heard(channel(worker, (method, [params]) => provider(method, params)));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
     return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
       async kill() {
@@ -464,6 +466,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     /** The server loses sight of the Runner. */
     sight,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    /** The saved folders, and what is left in the sandboxes. */
+    saves,
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),
     /** Each turn as the model got it: the words, and the text files in the task's folder. */
     heard: async () => (await model()).filter(e => e.event === "turn"),

@@ -148,7 +148,48 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
       and turn.run_id = held.run_id and turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])
       order by turn.seq desc limit 1) last_turn
     where date_trunc('milliseconds', last_turn.created_at) > ${new Date(savedAt).toISOString()}::timestamptz limit 1`);
-  return Boolean(later);
+  return Boolean(later) || await earlierConversationUnsaved(db, lease);
+}
+
+/**
+ * Whether an earlier conversation can have its last lines in this sandbox alone. A new one can be opened there in the
+ * same session (the Runner's receipt `session.started`; a resume writes none) or in another one, for whatever reason,
+ * and more than once. The save of the newest says nothing about those before it. Each of them counts as saved only by a
+ * verified save of its own session from this sandbox, made after its last turn here and before its session opened the
+ * next one. Every lease of the sandbox still has its save's stamp. Without such a save the answer is yes.
+ *
+ * The receipt of one conversation can be stored twice, when another server took its run over. That replaces nothing.
+ *
+ * A run can have 10,000 events. Its last turn is read from the end by the index on (run, seq). Receipts are looked for
+ * only in runs that name another conversation than the run of the session before or after them, or none.
+ */
+export async function earlierConversationUnsaved(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<boolean> {
+  const here = and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider!),
+    eq(environmentLeases.providerLeaseId, lease.providerLeaseId!));
+  const conversations = await db.execute<{ session: string; last_turn: string; replaced: string | null; newest: boolean }>(sql`with held as (
+      select run_id, session, talk is null or talk is distinct from lag(talk) over runs or talk is distinct from lead(talk) over runs as changes from (
+        select distinct ${heartbeatRuns.id} as run_id, ${heartbeatRuns.nativeSessionId}::text as session, ${heartbeatRuns.sessionIdAfter} as talk,
+          ${heartbeatRuns.startedAt} as started_at from ${environmentLeases}
+        join ${heartbeatRuns} on ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId} and ${heartbeatRuns.companyId} = ${environmentLeases.companyId}
+        where ${here} and ${heartbeatRuns.nativeSessionId} is not null) run window runs as (partition by session order by started_at, run_id)),
+    receipts as (select held.run_id, held.session, receipt.*, lag(receipt.talk) over (partition by held.session order by receipt.created_at, receipt.seq) as earlier
+      from held cross join lateral (select event.seq, event.created_at, coalesce(event.payload#>>'{prpEvent,payload,driverSessionId}',
+        event.payload#>>'{prpEvent,payload,providerSessionId}') as talk from ${heartbeatRunEvents} event where event.run_id = held.run_id
+        and event.event_type = 'session.started' and event.source_event_id is not null order by event.seq limit 100) receipt where held.changes),
+    opened as (select * from receipts where talk is null or talk is distinct from earlier),
+    ended as (select held.session, turn.created_at, (select min(opened.created_at) from opened
+        where opened.session = held.session and opened.created_at > turn.created_at) as replaced
+      from held cross join lateral (select 9223372036854775807 as before union all select seq from opened where opened.run_id = held.run_id) part
+      cross join lateral (select event.created_at from ${heartbeatRunEvents} event where event.run_id = held.run_id and event.seq < part.before
+        and event.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[]) order by event.seq desc limit 1) turn)
+    select session, floor(extract(epoch from max(created_at)) * 1000)::text as last_turn, floor(extract(epoch from replaced) * 1000)::text as replaced,
+      max(created_at) = max(max(created_at)) over () as newest from ended group by session, replaced`);
+  const earlier = conversations.filter(({ newest }) => !newest);
+  if (!earlier.length) return false;
+  const saves = (await db.select({ stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` }).from(environmentLeases).where(here))
+    .map(({ stamp }) => readNativeHarnessBackupStamp(stamp, lease.providerLeaseId!));
+  return earlier.some(({ session, last_turn, replaced }) => !saves.some(save => save?.normalizedSessionId === session
+    && Date.parse(save.completedAt) >= Number(last_turn) && Date.parse(save.completedAt) <= (replaced === null ? Infinity : Number(replaced))));
 }
 
 /** The time of a turn is the database's, that of a save the clock of the server that made it. */

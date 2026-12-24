@@ -340,7 +340,7 @@ export {
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
-import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -5141,16 +5141,21 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   options: { earlierRuns?: boolean } = {}): Promise<boolean> {
   const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
-    || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
+    || !lease.provider || lease.provider === "local") return false;
+  // The provider confirmed the sandbox is gone: there is nothing left to keep.
+  const termination = lease.metadata?.remoteExecutionTermination;
+  if (isRecord(termination) && termination.state === "destroyed") return false;
+  // Fork: a destroy also takes what the conversations before the newest one left in the sandbox, whatever this lease's own
+  // run is: the agent can have kept its Runner before and not now. A replaced sandbox is asked the same by replacedSandboxUnsaved.
+  const earlierOwed = async () => options.earlierRuns === true && !reusableSandboxRetired({ metadata: lease.metadata ?? {} })
+    && await earlierConversationUnsaved(db, lease);
+  if (typeof window !== "number" || window <= 0) return earlierOwed();
   const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
   // Fork: the row says 'legacy' until the run's preparation has chosen its runtime. Before a destroy, such a run counts as
   // one that did nothing in the sandbox, and the runs before it are asked.
   const ownStart = run?.runtimeMode === "native" ? run.startedAt : null;
   if (!ownStart && !options.earlierRuns) return false;
-  // The provider confirmed the sandbox is gone: there is nothing left to keep.
-  const termination = lease.metadata?.remoteExecutionTermination;
-  if (isRecord(termination) && termination.state === "destroyed") return false;
   let startedAt = ownStart;
   if (!startedAt || await runLeftNoTurnInSandbox(db, lease.heartbeatRunId, lease.companyId)) {
     // Fork: this run did nothing in the sandbox. The last one before it that did can have left its last turn there.
@@ -5159,7 +5164,8 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   }
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-  return !(Number.isFinite(completedAt) && completedAt >= startedAt.getTime());
+  if (!(Number.isFinite(completedAt) && completedAt >= startedAt.getTime())) return true;
+  return earlierOwed(); // that save holds the newest conversation
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
