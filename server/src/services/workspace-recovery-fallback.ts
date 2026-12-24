@@ -324,6 +324,8 @@ async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$infer
   const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
   if (action.evidence.workspaceFinalizationBlock !== undefined) receipts.push(action);
+  // While another hold of the run is open, the block is still that one's: its own next start knows why a saved conversation can't go on.
+  if (receipts.some(hold => hold.id !== action.id && ["active", "escalated"].includes(hold.status))) return false;
   return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run))
     : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run);
 }

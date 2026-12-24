@@ -238,6 +238,22 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(after.task.status).toBe(status);
   });
 
+  // An open hold still looks after its run: its own next start knows why a saved conversation can't go on, and tells the person.
+  it.each(["continues from the last save", "was saved by a sibling"])("a run that %s leaves the block to its interruption's hold while that one is open", async how => {
+    const f = await seed("fenced");
+    const { task: before, hold } = await readFacts(f);
+    await db.update(issues).set({ blockedTransitionAt: new Date(hold.createdAt.getTime() + 300_000) }).where(eq(issues.id, f.issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "runner_harness_state_mismatch", fingerprint: randomUUID(), status: "active", ownerType: "system", nextAction: "A new run continues the task.",
+      evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) } } });
+    if (how === "was saved by a sibling") await savedBySibling(f);
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(after.hold.evidence.continuationDelivery, "this hold starts nothing").not.toBe("pending");
+    expect(after.task.status).toBe("blocked");
+  });
+
   // A person answers a blocked task without a move: they write down who unblocks it, or say once more that it is blocked. A hold without a
   // receipt goes by the time of the block, which stays the same.
   it.each([["failed", "a note"], ["user_stop", "a note"], ["failed", "Blocked again"]] as const)(
