@@ -49,6 +49,9 @@ async function undeliveredCommentIds(
   const valid = new Set(comments.map(comment => comment.id));
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
+  const stoppedBeforeTurn = sql`(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'startupCancellation' is not null
+    and ${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user'
+    and coalesce(${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted', 'false') <> 'true')`;
   const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
     with candidate_runs as materialized (
       select
@@ -65,8 +68,11 @@ async function undeliveredCommentIds(
         and (context_snapshot->'wakeCommentIds') ?| string_to_array(${validIdsCsv}, ',')
     )
     select
-      ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
-      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+      -- A run a person's Stop ended before its first turn (settleStartupStop's startupCancellation) read nothing: it
+      -- took only what the Stop handed back to its author's composer, which is theirs to send again.
+      case when ${stoppedBeforeTurn} then null else ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' end as "wakeCommentId",
+      case when ${stoppedBeforeTurn} then coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}', '[]'::jsonb)
+        else ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' end as "wakeCommentIds"
     from candidate_runs as heartbeat_runs
     where ${heartbeatRuns.companyId} = ${companyId}::uuid
       and ${heartbeatRuns.agentId} = ${agentId}::uuid

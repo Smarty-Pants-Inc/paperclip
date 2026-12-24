@@ -70,6 +70,7 @@ import {
   isUserCommentContinuationReason,
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+import { saveStoppedRunMessages } from "../stopped-run-messages.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1690,6 +1691,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         companyId: run.companyId,
       });
       if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
+      // A person's Stop before the first turn hands back only the stopper's own messages. Another person's message
+      // that woke the run stays owed to the agent: saved before the release reads the task's saved wakes.
+      if (isUuidLike(source?.issueId)) await saveStoppedRunMessages(db, run).then(saved => {
+        if (saved.length) logger.info({ runId: run.id, saved: saved.length }, "saved the messages a stopped run never read");
+      }, (error: unknown) => logger.warn({ err: error, runId: run.id }, "a stopped run's unread messages could not be saved"));
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
         runId: run.id,
