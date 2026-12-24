@@ -29,7 +29,8 @@ import { NativePredecessorRetirementUnprovenError } from "./predecessor-retireme
 import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
-const WORDS = "Check April too.";
+/** Each case its own words: a late run of the case before can write into this case's list. */
+let WORDS = "Check April too.";
 /** How long the provider's edge holds a transfer before it answers that the provider's own server cannot be reached. */
 const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -46,7 +47,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => { WORDS = `Check April too, ${randomUUID()}.`; if (boxSupported) t = await refusingSandboxTask(fixture); });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
@@ -830,7 +831,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     for (let i = 0; i < 3; i++) await pass();
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
-    const extra = "Once more, please.";
+    const extra = `Once more, please, ${randomUUID()}.`;
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
@@ -842,7 +843,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.heard(extra)).toBe(1);
-    expect(await t.answerCount()).toBe(3);
+    // The first message can have its answer before the second one is written, or both go in one turn. No turn runs without one of them.
+    const later = (await t.turns()).slice(2);
+    expect(later.filter(turn => !turn.text!.includes(WORDS) && !turn.text!.includes(extra))).toEqual([]);
+    expect(await t.answerCount()).toBe(2 + later.length);
   }, 200_000);
 
   boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
