@@ -200,6 +200,31 @@ cancellation still propagates.
 The [remote continuity](testing-native-remote-continuity.md) protocol and the
 parent deployment's other filesystem and HTTP handoff requirements still apply.
 
+### Joined text in stored events
+
+The Runner sends an agent's text in small pieces while it is being written. Each
+piece is one event row and one record of the run log. When a server's environment
+sets `PAPERCLIP_RUN_EVENT_COALESCE_MS` (milliseconds, at most 1000; unset or 0 is
+off), the Runner joins neighbouring pieces of the same text before it numbers them,
+for up to that time and up to 8 KiB. The first piece of each text goes out at once.
+
+So a row of streamed text written with the setting on is not one piece from the
+provider: do not count such rows as pieces, and do not read their times as the times
+of single pieces. The text is the same in the rows, in the log and in the archive,
+with one difference: a credential that two pieces cut in half is masked in the joined
+text, while each half alone passes the redaction.
+
+The server hands the setting only to the Runner of a run that it knows is not a chat,
+because a joined piece arrives later. A Runner reads it once, when it starts, and keeps
+it until it ends. A Runner that a sandbox plug-in starts by itself does not get it.
+
+Write down here when an instance sets it. Rows written before that day, and all rows of
+other servers, chats and such plug-in sandboxes, hold single pieces.
+
+| First day (UTC) | Server | Milliseconds |
+|---|---|---|
+| none yet | | |
+
 ## Trace deletion, expiry, and sleep
 
 Deletion/expiry denies reads through a database tombstone before payload cleanup.
