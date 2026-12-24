@@ -498,7 +498,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(atPublication).toEqual(["observed"]);
   }, 200_000);
 
-  boxIt.each(["taken", "expired", "rollback"])("respects the claim through the status commit: %s", async change => {
+  boxIt.each([["taken", 0], ["expired", 0], ["rollback", 1], ["rollback", 3]] as const)("respects the claim through the status commit: %s, commits refused: %s", async (change, refused) => {
     const { second, claim } = await runWaits("in_progress", false, "comment", true);
     await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, resumePreparationHandBacks: 3 } })
       .where(eq(heartbeatRuns.id, second.id));
@@ -513,11 +513,13 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
         .where(eq(nativeRunFinalizations.runId, second.id));
     };
     if (change === "rollback") {
-      // Reject one commit after all the writes (including the receipt). A sequence survives the rollback. Only this run
+      // Reject the first commits after all the writes (including the receipt). A sequence survives the rollback. Only this run
       // counts: the reaper can end one that an earlier case left running.
+      await t.db.execute(sql`drop function if exists reject_one_end() cascade`);
+      await t.db.execute(sql`drop sequence if exists refuse_first_end`);
       await t.db.execute(sql`create sequence refuse_first_end`);
       await t.db.execute(sql`create function reject_one_end() returns trigger language plpgsql as $$
-        begin if nextval('refuse_first_end') = 1 then raise exception 'status commit refused'; end if; return new; end $$`);
+        begin if nextval('refuse_first_end') <= ${sql.raw(String(refused))} then raise exception 'status commit refused'; end if; return new; end $$`);
       await t.db.execute(sql`create constraint trigger reject_one_end after update on heartbeat_runs deferrable initially deferred
         for each row when (new.id = '${sql.raw(second.id)}' and old.status = 'running' and new.status = 'failed') execute function reject_one_end()`);
     }
@@ -532,7 +534,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       .where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${second.id}`));
     if (change === "rollback") {
       const [writes] = await t.db.execute<{ count: number }>(sql`select last_value::integer as count from refuse_first_end`);
-      expect(writes.count, "the first end rolled back and setup committed the second").toBe(2);
+      expect(writes.count, "each refused end rolled back and the next one was committed").toBe(refused + 1);
       expect(run.status).toBe("failed");
       expect(receipts).toHaveLength(1);
       expect.soft(run.error).toMatch(/EACCES|permission/i);
