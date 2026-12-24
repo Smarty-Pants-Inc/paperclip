@@ -23602,6 +23602,8 @@ export function createRemoteRunnerProcessLauncher(input: {
     // Set immediately before the launch RPC. Until then no sandbox command
     // could have started runnerd, so a staging failure proves no process.
     let launchDispatched = false;
+    // Fork: the provider didn't confirm the launch command. The Runner may have started all the same.
+    let unconfirmedLaunch: unknown;
     let pendingSignal: NodeJS.Signals | null = null;
     let launchedIdentity: {
       nonce: string;
@@ -23779,7 +23781,10 @@ export function createRemoteRunnerProcessLauncher(input: {
           onLog: input.onLog,
         }).catch((error: unknown) => {
           if (isPluginRpcTimeout(error)) return null;
-          throw error;
+          // Fork: "possibly ran" is no more an answer than a late one. The mark that this launch's Runner writes says whether it runs.
+          if (boatCommandUnconfirmedEvidence(error) === null) throw error;
+          unconfirmedLaunch = error;
+          return null;
         }).finally(() => { clearTimeout(dialTimer); allowDial(); });
         if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
           throw new Error(
@@ -23803,10 +23808,16 @@ export function createRemoteRunnerProcessLauncher(input: {
             ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS
             : REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS,
         }).catch(() => null);
-      const launch = async (cut?: IdleTurnCut | RetiredAttachCut) => await dispatchRunner(cut) ? waitIdentity() : null;
+      // Fork: a Runner that has signed in is there, also while its sandbox answers no look for its mark. Never under a fence's locks.
+      const waitUnconfirmed = async () => {
+        let found = await waitIdentity();
+        while (!found && unconfirmedLaunch !== undefined && !pendingSignal && spec.isRunnerConnected?.()) found = await waitIdentity();
+        return found;
+      };
+      const launch = async (cut?: IdleTurnCut | RetiredAttachCut) => await dispatchRunner(cut) ? cut ? waitIdentity() : waitUnconfirmed() : null;
       const attachedLaunch = async (fenced: RetiredAttachLaunchFence) => {
         if (!await fenced(dispatchRunner, ticketDeadline)) return null;
-        const found = await waitIdentity();
+        const found = await waitUnconfirmed();
         if (!found) return null;
         // The authority is rechecked after the unlocked wait. A refusal stops the Runner just launched; the receipt
         // still holds the unsent attachment, so the session is kept.
@@ -23839,6 +23850,8 @@ export function createRemoteRunnerProcessLauncher(input: {
           attributes: { cleaned },
         });
         if (!cleaned) {
+          // Fork: no mark, and nothing to stop by it. The start ends as before, and its Runner counts as not proven stopped.
+          if (unconfirmedLaunch !== undefined) throw unconfirmedLaunch;
           throw new Error(
             "runner_remote_process_identity_unavailable_cleanup_failed",
           );

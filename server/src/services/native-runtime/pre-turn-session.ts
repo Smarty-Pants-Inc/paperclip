@@ -145,9 +145,10 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
       // An upload may fail before launch records the incarnation. Recovery can
       // then prove exit from the box's own marker. Require the startup receipt,
       // explicit null (not corrupt identity) and the stopped lease as well.
+      // A launch that nobody confirmed can have left a Runner alive: then recovery stopped it by that marker, and it was never attached.
       if (retired.incarnation
         ? exit.nonce !== retired.incarnation.nonce || exit.pid !== retired.incarnation.pid
-        : record(row.retirement).incarnation !== null || row.detail.beforeFirstTurn !== true || exit.observed !== "not_running") return null;
+        : record(row.retirement).incarnation !== null || row.detail.beforeFirstTurn !== true) return null;
     } else if (!beforeRegistration || row.retirement != null) return null;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
       eq(environmentLeases.heartbeatRunId, row.id)));
