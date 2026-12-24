@@ -11,8 +11,9 @@ import { registerNativeCancellationDelivery } from "../../services/native-runtim
 import { registerNativeCommandTopics } from "../../services/native-runtime/native-command-delivery.js";
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
 
-export async function joinSplitServers(db: Db, directDatabaseUrl: string, heartbeat?: ReturnType<typeof heartbeatService>) {
-  const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(error) });
+/** A server has one coordinator. A test that registers more work on it brings its own. Leaving stops it. */
+export async function joinSplitServers(db: Db, directDatabaseUrl: string, heartbeat?: ReturnType<typeof heartbeatService>,
+  coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(error) })) {
   await provisionProcessWorkClaims(db);
   registerControllerInstanceDb(db);
   registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined });
