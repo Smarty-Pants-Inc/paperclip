@@ -37,7 +37,7 @@ import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSa
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
-import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
+import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSaveOwed, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
@@ -48,6 +48,7 @@ import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { brokenOffFailure, markBrokenOffOwed, recordBrokenOffTurn } from "./native-runtime/broken-off-turn.fork.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -328,13 +329,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
             if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
-            const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
-              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
-              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
-            if (!prepared) return null;
+            const claim = { pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 };
+            // Fork: one write to the lease. A second one would lock the rows it refers to, and wait there for a writer that waits for this lease.
+            if (!hasStopOnlyCleanup(fresh)) return fresh.status === "released"
+              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh, claim)
+              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh, undefined, undefined, claim);
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
-              ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
+              ${JSON.stringify(claim)}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -366,12 +367,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             eq(environmentLeases.id, lease.id))).for("update");
           if (!fresh || !hasRemoteTerminationReceipt(fresh) || fresh.providerLeaseId !== lease.providerLeaseId)
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
-          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
+          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 });
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
-          })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
-          return claimed;
+          return pending;
         });
         let renewal = Promise.resolve();
         const keepalive = setInterval(() => { renewal = renewal.then(async () => {
@@ -463,7 +462,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           } else if (reference) {
             const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
             if (!copied) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
-            const after = await inspectWorkspaceRecoverySource(db, input);
+            const after = await inspectWorkspaceRecoverySource(db, input, { savedInThisPass: true });
             const finalized = after.sources.find(item => item.lease.id === lease.id)?.reference;
             if (finalized?.state !== "finalized" || !finalized.finalHostSha256)
               throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
@@ -483,6 +482,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
+          // Fork: the files are safe. The sandbox is still open, so the conversation of the turn that broke off is recorded, too.
+          // When that fails it stays owed (broken-off-turn-work.fork.ts); it never takes the files down with it.
+          await recordBrokenOffTurn({ db, companyId: input.companyId, runId: input.runId, providerLeaseId: lease.providerLeaseId!, remoteCwd,
+            runner: target.runner, assertHeld: ownership.assertHeld }).catch(async error => {
+            logger.warn({ runId: input.runId, reason: brokenOffFailure(error) }, "the conversation of a turn that broke off could not be recorded; it is tried again");
+            await markBrokenOffOwed(db, input, brokenOffFailure(error)).catch(() => undefined);
+          });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
@@ -883,8 +889,7 @@ export async function startOverdueWorkspaceRecovery(db: Db, runtime: Environment
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, source.runId)))
     .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
       eq(issueRecoveryActions.sourceIssueId, source.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${source.runId}`,
-      inArray(heartbeatRuns.status, terminal), workspaceRecoverySourceEligible(),
-      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`)).limit(1);
+      inArray(heartbeatRuns.status, terminal), workspaceSaveOwed())).limit(1);
   if (!row) return "not_eligible";
   if (overdue.has(source.runId) || workInFlight.get(db)?.has(source.runId)) return "in_flight";
   overdue.add(source.runId);

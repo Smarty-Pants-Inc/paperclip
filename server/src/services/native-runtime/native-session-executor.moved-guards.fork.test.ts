@@ -2311,7 +2311,7 @@ describe("native session same-turn steering", () => {
     },
     {
       label: "provider rejection",
-      prepare: () => steer.mockRejectedValue(new Error("a person's Stop is ending this turn")),
+      prepare: () => steer.mockRejectedValue(new Error("turn/steer requires a message")),
       code: "steering_rejected",
     },
   ])("keeps $label retryable with a stable code", async ({ prepare, code }) => {
@@ -2330,16 +2330,19 @@ describe("native session same-turn steering", () => {
     await running;
   });
 
+  /** The Runner's own answer to the command, as the transport hands it on. */
+  const runnerFailure = (message: string, code = "command_execution_failed") => {
+    const result = { status: "failed", result: { code, message } };
+    return Object.defineProperty(new Error(`PRP command turn.steer failed: ${JSON.stringify(result)}`), "runnerCommandResult", { value: result, enumerable: false });
+  };
+  const refusal = (message: string) => runnerFailure(`Codex turn steer failed: Codex turn/steer failed: ${JSON.stringify({ code: -32600, message })}`);
   it.each(["codex", "opencode", "acpx"].flatMap(provider => [
-    { label: "rejection", detail: "Provider rejected the steering message", code: "steering_rejected" },
-    { label: "unsupported", detail: "unsupported capability", code: "steering_unsupported" },
-    { label: "stale", detail: "target turn is stale", code: "steering_stale_turn" },
-    { label: "unknown", detail: "Provider request failed", code: "steering_rejected" },
-    { label: "deadline", detail: "Provider deadline exceeded", code: "steering_rejected" },
-    { label: "transport", detail: "transport connection closed", code: "steering_rejected" },
-    { label: "indeterminate", detail: 'PRP command turn.steer failed: {"result":{"code":"execution_indeterminate","message":"not executed twice"},"status":"failed"}', code: "steering_rejected" },
-  ].map(row => ({ ...row, provider }))))("stock $provider steering keeps $label classification and permits retry", async ({ provider, detail, code }) => {
-    const failure = await wrappedControlFailure(new Error(detail));
+    { label: "rejection", error: refusal("the message was refused"), code: "steering_rejected" },
+    { label: "unsupported", error: refusal("unsupported capability"), code: "steering_unsupported" },
+    { label: "stale", error: refusal("no active turn to steer"), code: "steering_stale_turn" },
+    { label: "a turn that is over before the send", error: new Error("turn/steer named a stale turn"), code: "steering_stale_turn" },
+  ].map(row => ({ ...row, provider }))))("stock $provider steering keeps $label classification and permits retry", async ({ provider, error, code }) => {
+    const failure = await wrappedControlFailure(error);
     steer.mockRejectedValueOnce(failure);
     const stockExecution = { ...execution, provider: provider === "acpx"
       ? { kind: "acpx", agent: "claude", model: "fixture-model" }
@@ -2350,6 +2353,25 @@ describe("native session same-turn steering", () => {
       await expect(steerNativeSession(input)).rejects.toMatchObject({ code });
       await expect(steerNativeSession(input)).resolves.toEqual({ turnId: "provider-turn-1" });
       expect(steer).toHaveBeenCalledTimes(2);
+    } finally { state.release?.(); await running; }
+  });
+
+  it.each(["codex", "opencode", "acpx"].flatMap(provider => [
+    { label: "no answer in time", error: runnerFailure("Codex turn steer failed: Codex turn/steer response timed out") },
+    { label: "a closed stream", error: runnerFailure("Codex turn steer failed: Codex turn/steer process exited before responding (exitCode=Some(1), signal=None)") },
+    { label: "a Runner that does not know", error: runnerFailure("not executed twice", "execution_indeterminate") },
+    { label: "no answer from the Runner", error: new Error("provider_transport_failed: PRP command turn.steer timed out") },
+    { label: "a Runner that is gone", error: new Error("runnerd exited while waiting for turn.steer") },
+    { label: "an error without a reason", error: new Error("Provider request failed") },
+  ].map(row => ({ ...row, provider }))))("$provider steering counts $label as open and sends nothing twice", async ({ provider, error }) => {
+    steer.mockRejectedValueOnce(await wrappedControlFailure(error));
+    const { running } = await startActiveSession({ ...execution, provider: provider === "acpx"
+      ? { kind: "acpx", agent: "claude", model: "fixture-model" } : { kind: provider, model: "fixture-model" } } as NativeExecutionInputV1);
+    const input = { runId: execution.binding.runId, message: "Follow-up", correlationId: `open-${error.message.length}` };
+    try {
+      await expect(steerNativeSession(input)).rejects.toMatchObject({ code: "steering_timeout" });
+      await expect(steerNativeSession(input)).rejects.toMatchObject({ code: "steering_timeout" });
+      expect(steer).toHaveBeenCalledTimes(1);
     } finally { state.release?.(); await running; }
   });
 });
@@ -2834,6 +2856,18 @@ describe("native warm session supervision", () => {
     sandbox.answers = true;
     expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
     expect(readNativeSessionIdleWork()).toBe("none");
+  });
+
+  it("asks a sandbox that does not answer only at the first closes, however often the session is closed", async () => {
+    const failure = suspendedInFailedClose();
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure; });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-asked-a-few-times", close, { lifecycle: "suspended", answers: false });
+    sandbox.alive = false;
+    for (let sweep = 0; sweep < 7; sweep++) expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(close).toHaveBeenCalledTimes(7);
+    expect(sandbox.labels.filter(label => label === "paperclip-runner-session-inspect")).toHaveLength(WARM_IDLE_CLOSE_MAX_RETRIES + 1);
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
   });
 
   it.each([

@@ -11,9 +11,12 @@ import type { PluginWorkerManager } from "../../services/plugin-worker-manager.j
 type Run = { id: string; status: string; errorCode: string | null };
 export type Controller = {
   wake(): Promise<Run>;
-  say(words: string): Promise<Run>;
+  /** The task's owner says it, or this other person. */
+  say(words: string, by?: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** The person's Stop of the run at work. */
+  stop(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
   /** Everything that the server does by itself, once. */
@@ -22,6 +25,8 @@ export type Controller = {
   work(): Promise<string[]>;
   /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
   serve(): Promise<string>;
+  /** The person's own Reset of the saved conversation. */
+  reset(): Promise<void>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
 type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
@@ -80,13 +85,14 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
         contextSnapshot: { issueId, taskId: issueId } });
       return settled();
     },
-    async say(words) {
+    async say(words, by) {
+      const author = by ?? owner;
       // The person's words reopen the finished task, as the board's own route does.
       await db.update(issues).set({ status: "in_progress", completedAt: null })
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body: words }).returning();
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: author, body: words }).returning();
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+        requestedByActorType: "user", requestedByActorId: author, payload: { issueId, commentId: comment!.id, mutation: "comment" },
         contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
       return settled();
     },
@@ -96,6 +102,14 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       return settled();
     },
+    async stop() {
+      const [{ id }] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"))) as [{ id: string }];
+      const run = await heartbeat.cancelRun(id, "Cancelled by a user", { cancellationRequestId: randomUUID(), cancellationRequestedByUserId: owner,
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: owner } });
+      return { id, status: run!.status, errorCode: run!.errorCode };
+    },
+    reset: async () => { await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }); },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
     async work() {
       const { createDeliveryWorkCoordinator } = await import("../../services/delivery-work-coordinator.js");

@@ -1,29 +1,38 @@
 // Fork: the sandbox of a conversation is destroyed, and no save of it can be opened: every copy, in the store and on this server, is
-// damaged or gone. Nothing can bring the conversation back, so the person's message is answered in a new one, and the task says so. Real
+// damaged or gone. Nothing can bring the conversation back, so the person's message is answered in a new one, and the task says so. That is
+// believed at a second look, while the store gives out another task's save (unread-saved-conversation.fork.ts). Real
 // queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model are stand-ins.
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
-import { expect } from "vitest";
-import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { afterAll, afterEach, expect } from "vitest";
+import { createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { LOST_SAVE } from "./unread-saved-conversation.fork.js";
 
 const WORDS = "Please go on.";
 
 describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
+  // The cases share a database. Some minutes later the server takes up a task that a case left open, in the sandbox of another case.
+  afterEach(async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    await db.update(issues).set({ status: "cancelled" });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
+  });
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
   /** One answered turn whose every save was refused. */
-  const neverSaved = async () => {
+  const neverSaved = async (settings = {}) => {
     const t = await refusingSandboxTask(fixture);
+    await t.db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify(settings)}::jsonb` }).where(eq(environments.id, t.environmentId));
     resetBacklogContinuationPacingForTests(t.db);
     let refused = 0;
     t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/") && ++refused > 0;
@@ -113,6 +122,28 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
   }, 300_000);
 
+  // The first wake has its whole time, and the server asks again until that of the provider's own start is over.
+  boxIt.each([["and the new one comes", {}], ["and the new one is refused", { newRefused: true }],
+    ["and its provider can't be asked about it", { cannotInspect: true }]] as const)("stops a sandbox whose every wake times out, keeps its disk and says that the conversation is new: %s", async (_how, options) => {
+    const newRefused = "newRefused" in options, cannotInspect = "cannotInspect" in options;
+    const t = await neverSaved({ timeoutMs: 70_000 }), usual = { ...onlyCopyWait };
+    try {
+      const [box] = [...t.boxes.keys()];
+      Object.assign(onlyCopyWait, { ms: 110_000, everyMs: 5_000 });
+      Object.assign(t.provider, { cannotInspect, resume: () => "timeout", inspect: () => "active", create: () => newRefused });
+      await t.say(WORDS);
+      await t.drain();
+      const after = await cleanUp(t, box!);
+      expect.soft(after, "its stop is owed").toEqual({ there: true, runs: false, others: newRefused ? 0 : 1 });
+      expect.soft(await connection(t)).toEqual(cannotInspect ? [] : ["not_responding"]);
+      if (newRefused) return;
+      const { notices, opens, seen } = await answered(t, 0);
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens, seen).toEqual(["start", "start"]);
+      expect(notices).toEqual([NEW]);
+    } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
+  }, 300_000);
+
   boxIt("goes on in the same conversation when the sandbox comes back in that time", async () => {
     const t = await neverSaved(), usual = { ...onlyCopyWait };
     try {
@@ -153,6 +184,11 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
   }, 300_000);
 
+  // The cases put the time of the second look forward, and lose more conversations than a store may at once.
+  const { secondLookMs, atOnce } = LOST_SAVE;
+  Object.assign(LOST_SAVE, { secondLookMs: 0, atOnce: 100 });
+  afterAll(() => { Object.assign(LOST_SAVE, { secondLookMs, atOnce }); });
+
   /** One answered turn, saved; then nothing of that save opens any more, in the store or on this server. */
   async function everySave(how: string) {
     const t = await refusingSandboxTask(fixture);
@@ -175,10 +211,9 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   }
 
   // The lease still names a save as new as the turn. The cleanup must not take that for one that opens.
-  boxIt.each([["damaged", false], ["gone from the store", true]] as const)("keeps the disk of a sandbox that is there when every save is %s (its provider has no stop: %s)", async (how, cannotStop) => {
+  boxIt.each(["damaged", "gone from the store"])("keeps the disk of a sandbox that is there when every save is %s", async how => {
     const t = await everySave(how), usual = { ...onlyCopyWait };
     try {
-      t.provider.cannotStop = cannotStop;
       const [box] = [...t.boxes.keys()];
       Object.assign(onlyCopyWait, { ms: 10_000, everyMs: 8_000 });
       t.provider.resume = () => "expired";
@@ -186,8 +221,10 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       await t.say(WORDS);
       const { notices, opens, seen } = await answered(t, 0);
       expect(await t.heard(WORDS), seen).toBe(1);
-      expect(opens, seen).toEqual(["start", "start"]);
-      expect(notices).toEqual([NEW]);
+      // Its Runner still lives there. It saves the conversation once more when it is closed, and that save opens.
+      expect(opens, seen).toEqual(["start", "resume"]);
+      expect((await t.turns()).at(-1)!.before, "it knew the turn before").toBe(1);
+      expect(notices).toEqual([]);
       expect(await cleanUp(t, box!)).toEqual({ there: true, runs: false, others: 1 });
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
   }, 300_000);
@@ -220,8 +257,9 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       }
       await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
       await t.say(WORDS);
-      const { seen } = await answered(t, 0);
+      const { seen, opens } = await answered(t);
       expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens, seen).toEqual(["start", "start", "start"]);
       expect(await cleanUp(t, box!), seen).toEqual({ there: true, runs: false, others: 1 });
     } finally { await t.close(); }
   }, 300_000);
@@ -238,9 +276,9 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       expect(await t.heard(WORDS), seen).toBe(1);
       expect(runs.at(-1)!.status, seen).toBe("succeeded");
       expect((await t.opens()).map(open => open.event), seen).toEqual(["start", "start"]);
-      expect(runs, "at the first try").toHaveLength(2);
+      expect(runs.filter(run => run.status === "failed").length, "not at the first look").toBeGreaterThan(1);
       const notices = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(row => row.body).filter(body => body.startsWith("New session"));
-      expect(notices).toEqual([NEW]);
+      expect(notices, "said once").toHaveLength(1);
     } finally { await t.close(); }
   }, 420_000);
 });

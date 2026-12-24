@@ -1,5 +1,6 @@
 import { redactNativeReplyText } from "../../redaction.js";
 import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
+import { REOPENED_REPORT_NOTICE_KEY_PREFIX } from "../chat-completion-delivery.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
@@ -8,6 +9,7 @@ import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -119,6 +121,8 @@ export async function buildNativeSessionHandoff(input: {
     // Ours: the card-wait line is the product's pointer to a card, not conversation history (it has no author and would
     // read as the user's message here). The card itself is in the handoff.
     sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${CHAT_CARD_WAIT_NOTICE_KEY_PREFIX}%`}`,
+    // The same for the line under an answer whose task was opened again.
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${REOPENED_REPORT_NOTICE_KEY_PREFIX}%`}`,
     lte(issueComments.createdAt, input.before),
     missing ? or(inArray(issueComments.createdByRunId, missing.runIds), missing.commentIds.length ? inArray(issueComments.id, missing.commentIds) : undefined,
       and(gte(issueComments.createdAt, missing.since), through, or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.authorAgentId)))) : undefined,
@@ -265,7 +269,8 @@ export async function buildNativeSessionHandoff(input: {
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
-  const why = !missing && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF : undefined; // Fork
+  const why = !missing && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF
+    : await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : undefined; // Fork
   return renderNativeSessionHandoff({ why, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
