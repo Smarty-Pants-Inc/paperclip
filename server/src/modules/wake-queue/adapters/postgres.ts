@@ -1351,7 +1351,7 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
         inner join status_decision_effects retry_effect on retry_effect.company_id = retry_decision.company_id
           and retry_effect.issue_id = retry_decision.issue_id and retry_effect.decision_id = retry_decision.id
         where retry_decision.company_id = ${agentWakeupRequests.companyId}
-          and retry_decision.issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
+          and retry_decision.issue_id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}
           and retry_decision.run_id::text = ${runId}::text
           and retry_effect.effect_kind = 'schedule_retry' and retry_effect.target_type = 'agent_wakeup_request'
           and retry_effect.target_id = substr(${agentWakeupRequests.requestedByActorId}, ${"native-status-wake-dispatch:".length + 1})
