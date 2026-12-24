@@ -8,7 +8,7 @@ import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-s
 import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
-import { startLostItsFolder, startNeverClaimed } from "./never-claimed-start.fork.js";
+import { conversationRefusedForGood, startLostItsFolder, startNeverClaimed } from "./never-claimed-start.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
@@ -173,9 +173,8 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
   }
   // Fork: a start that nobody claimed keeps the conversation with its folder. Once the folder was given up, the conversation can't be
-  // opened in the new one: a demand for exactly this conversation would then refuse every later start. So it would when its save is gone
-  // (unread-saved-conversation.fork.ts).
-  if (!row.journal) return beforeRegistration || (row.detail?.savedConversationUnread !== "lost" && await startNeverClaimed(db, { companyId: row.companyId, runId: row.id })
+  // opened in the new one: a demand for exactly this conversation would then refuse every later start. So it would when nobody can open its save.
+  if (!row.journal) return beforeRegistration || (!conversationRefusedForGood(row) && await startNeverClaimed(db, { companyId: row.companyId, runId: row.id })
     && !await startLostItsFolder(db, { companyId: row.companyId, runId: row.id })) ? row : null;
   // Until attachment the source owns the journal. Its old commands aren't this run's.
   // Check the bounded handover header rather than loading a conversation under the task lock.
