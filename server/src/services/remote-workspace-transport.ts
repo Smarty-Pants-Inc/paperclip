@@ -772,7 +772,7 @@ export async function prepareRemoteRepository(input: {
   stage='create_parent';let parent='/';for(const part of path.dirname(root).split('/').filter(Boolean)){parent=path.join(parent,part);
    await fs.mkdir(parent,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const entry=await fs.lstat(parent);
    if(!entry.isDirectory()||entry.isSymbolicLink()||await fs.realpath(parent)!==parent)throw Error('unsafe_repository_parent');}
-  stage='inspect';const existing=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});
+  stage='inspect';const existing=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});const existed=Boolean(existing);
   if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
   else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
    stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
@@ -787,20 +787,58 @@ export async function prepareRemoteRepository(input: {
     }
     stage='publish';await fs.rename(staged,root);
    }finally{await fs.rm(staged,{recursive:true,force:true});}}
-  const git=async args=>(await exec('git',['-c','core.hooksPath=/dev/null','-C',root,...args],opts)).stdout.trim();
+  const gitBridge=async(args,env,withAuth)=>(await exec('git',['-c','core.hooksPath=/dev/null',...(withAuth?input.authArgs:[]),'-C',root,...args],env)).stdout.trim();
+  const git=args=>gitBridge(args,opts,false);
+  const networkGit=args=>gitBridge(args,cloneEnv,true);
   stage='verify_origin';if(await fs.realpath(root)!==root)throw Error('unsafe_repository');
   const hasOrigin=(await git(['remote'])).split('\n').includes('origin');
   const origin=hasOrigin?await git(['remote','get-url','origin']):null;
   if(origin!==input.repoUrl&&!(input.savedArchive&&origin===null))throw Error('repository_origin_changed');
+  if(existed&&!input.savedArchive&&!input.verifyOnly){
+   const pinnedPresent=input.pinnedCommit?await git(['cat-file','-e',input.pinnedCommit+'^{commit}']).then(()=>true,()=>false):false;
+   if(!pinnedPresent){
+    stage='check_clean';const dirty=await git(['status','--porcelain=v2','--untracked-files=normal']);if(dirty)throw Error('repository_dirty');
+    if(input.probeOnly){process.stdout.write(JSON.stringify({refreshRequired:true}));return;}
+    stage='fetch';let targetCommit=null;
+    if(input.pinnedCommit){
+     try{await networkGit(['fetch','--no-tags','origin',input.pinnedCommit]);}
+     catch(error){
+      if(input.ref&&input.ref!==input.pinnedCommit&&/^[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(input.ref))await networkGit(['fetch','--no-tags','origin',input.ref]);
+      else throw error;
+     }
+     if(!await git(['cat-file','-e',input.pinnedCommit+'^{commit}']).then(()=>true,()=>false))throw Error('pinned_commit_unavailable');
+     targetCommit=input.pinnedCommit;
+    }else{
+     const fetchRef=input.ref||'HEAD';
+     if(/^[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(fetchRef)){
+      await networkGit(['fetch','--no-tags','origin',fetchRef]);
+      targetCommit=await git(['rev-parse','--verify','--end-of-options','FETCH_HEAD^{commit}']);
+     }else{await networkGit(['fetch','--no-tags','origin']);}
+    }
+    stage='checkout_ref';
+    if(input.pinnedCommit||input.ref){
+     if(targetCommit)await git(['checkout','--detach',targetCommit]);
+     else{${checkoutConfiguredRefScript}}
+    }else if(targetCommit){
+     const branch=await git(['symbolic-ref','--short','-q','HEAD']).catch(()=>null);
+     await git(branch?['checkout','-B',branch,targetCommit]:['checkout','--detach',targetCommit]);
+    }else{${checkoutConfiguredRefScript}}
+    if(input.restoreBranch){
+     if(!input.pinnedCommit||input.ref!==input.pinnedCommit)throw Error('missing_branch_pin');
+     await git(['check-ref-format','--branch',input.restoreBranch]);
+     await git(['checkout','-B',input.restoreBranch,input.pinnedCommit]);
+    }
+   }
+  }
   stage='verify_commit';const head=await git(['rev-parse','HEAD']);if(input.pinnedCommit)await git(['cat-file','-e',input.pinnedCommit+'^{commit}']);
   const branch=await git(['symbolic-ref','--short','-q','HEAD']).catch(()=>null);process.stdout.write(JSON.stringify({cwd:root,pinnedCommit:input.pinnedCommit||head,branchName:branch}));
   })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_repository_failed',stage,error));process.exitCode=1});`;
   const payload = { ...input, target: undefined, resolveGitAuth: undefined };
   const prior = JSON.parse(await command(input.target, "repository", ["-e", script, input.remoteCwd,
     JSON.stringify({ ...payload, authArgs: [], authEnvKeys: [], probeOnly: true })])) as {
-      cwd?: string; pinnedCommit?: string; branchName?: string | null; cloneRequired?: boolean;
+      cwd?: string; pinnedCommit?: string; branchName?: string | null; cloneRequired?: boolean; refreshRequired?: boolean;
     };
-  if (prior.cloneRequired !== true) {
+  if (prior.cloneRequired !== true && prior.refreshRequired !== true) {
     if (prior.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(prior.pinnedCommit ?? "")) throw new Error("remote_workspace_repository_receipt_invalid");
     return { cwd: prior.cwd, pinnedCommit: prior.pinnedCommit!, branchName: prior.branchName ?? null };
   }
