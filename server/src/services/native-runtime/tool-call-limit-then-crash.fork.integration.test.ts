@@ -6,12 +6,13 @@ import { eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { nativeStartsFixture } from "../../__tests__/helpers/native-starts.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 
 describeEmbeddedPostgres("a crash at the opening of the continuation after the limit of tool calls", () => {
-  const open = piConversationFixture();
+  const open = piConversationFixture(undefined, nativeStartsFixture());
 
   async function fallen() {
     const t = await open();
@@ -35,6 +36,24 @@ describeEmbeddedPostgres("a crash at the opening of the continuation after the l
     expect(next, next?.error ?? "the next start").toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume]);
     expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
+  }, 120_000);
+
+  realProcessIt("a recovered turn that reaches the limit continues without reusing the crash receipt", async () => {
+    const t = await fallen();
+    await writeFile(t.mode, "cap");
+    const recovered = (await t.pass())[3]!;
+    expect(recovered).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId,
+      contextSnapshot: { requireSameSession: true, crashStatusVersion: expect.any(Number) } });
+    await writeFile(t.mode, "ok");
+    await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60_000));
+    const next = (await t.drain())[4]!;
+    expect(next, next?.error ?? "the next limit continuation").toMatchObject({ status: "succeeded",
+      retryOfRunId: recovered.id, scheduledRetryReason: "pi_tool_call_limit_reached", nativeSessionId: t.first.nativeSessionId });
+    for (const key of ["requireSameSession", "crashStatusVersion", "crashStatusDecisionId"]) {
+      expect(next.contextSnapshot).not.toHaveProperty(key);
+    }
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume, t.resume]);
+    expect((await t.task()).status).toBe("done");
   }, 120_000);
 
   realProcessIt("a person who has parked the task since keeps the last word", async () => {
