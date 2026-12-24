@@ -20,11 +20,11 @@ export type PagesGuestRunner = {
 };
 
 /** One derivation of the entitled source, in memory only. pages: "<folder>--kf-<id>/<page>--kp-<id>.md" -> markdown. */
-export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number; stale?: string[] };
+export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number; stale?: string[]; refreshFailuresVisible?: boolean };
 
 type Generation = {
   gen: string; n: number; digests: Record<string, string>; stamps: Record<string, string>;
-  mentalModelIds: string[]; genDigest: string; derivedAt: number; validUntil: number; stale?: string[];
+  mentalModelIds: string[]; genDigest: string; derivedAt: number; validUntil: number; stale?: string[]; refreshFailuresVisible?: boolean;
 };
 
 /** The off-box record for one box (no page bytes). Retention: current (accepted) plus previous. */
@@ -53,6 +53,8 @@ export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
   published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
+  /** True when at least one page node carried the last_refresh_failed_at key (even null); false means failures cannot be seen. */
+  refresh_failures_visible: boolean;
   refresh_stamps?: Record<string, string>; stale_pages?: string[]; replaced?: string; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
   /** guard_ms in parts: waiting for an earlier guard on this box, the record read, and calls into the box. */
   guard_wait_ms?: number; guard_read_ms?: number; guard_box_ms?: number;
@@ -61,7 +63,8 @@ export type PagesReceipt = {
 export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
 
 const emptyReceipt = (box: string, unavailable: string | null = null): PagesReceipt => ({ start_wait_ms: 0, publish_ms: null,
-  readback_ms: null, accept_ms: 0, published: null, unavailable, counts_as_7b_success: false, generation_id: null, generation_digest: null, box });
+  readback_ms: null, accept_ms: 0, published: null, unavailable, counts_as_7b_success: false, generation_id: null, generation_digest: null,
+  refresh_failures_visible: false, box });
 const unavailableStart = (box: string, why: string): PagesRunStart =>
   ({ receipt: emptyReceipt(box, why), background: Promise.resolve() });
 
@@ -148,7 +151,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     receipt.start_wait_ms = Date.now() - t0;
     if (record) receipt.epoch = record.epoch;
     if (gen && !why) {
-      Object.assign(receipt, { published: gen.gen, unavailable: null, counts_as_7b_success: true,
+      Object.assign(receipt, { published: gen.gen, unavailable: null, counts_as_7b_success: true, refresh_failures_visible: gen.refreshFailuresVisible === true,
         generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps, stale_pages: gen.stale ?? [] });
       return { receipt, background };
     }
@@ -198,9 +201,16 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   };
 
   const derive = async (): Promise<Generation & { pages: Record<string, string> }> => {
-    const source = await input.deriveSource();
+    let source: PagesSource;
+    try { source = await input.deriveSource(); }
+    catch (error) { // A failed derivation still carries whether the tree could show failed refreshes.
+      if ((error as { refreshFailuresVisible?: unknown })?.refreshFailuresVisible === true) receipt.refresh_failures_visible = true;
+      throw error;
+    }
     const digests = Object.fromEntries(Object.entries(source.pages).map(([path, text]) => [path, sha256(text)]));
-    return { gen: "", n: 0, digests, stamps: source.stamps, mentalModelIds: source.mentalModelIds, stale: source.stale ?? [],
+    const refreshFailuresVisible = source.refreshFailuresVisible === true;
+    receipt.refresh_failures_visible = refreshFailuresVisible;
+    return { gen: "", n: 0, digests, stamps: source.stamps, mentalModelIds: source.mentalModelIds, stale: source.stale ?? [], refreshFailuresVisible,
       genDigest: hindsightPagesGenerationDigest(digests), derivedAt: source.derivedAt,
       validUntil: source.derivedAt + HINDSIGHT_PAGES_VALIDITY_MS, pages: source.pages };
   };
@@ -210,7 +220,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const n = rec.nextN;
     rec.nextN += 1;
     const gen: Generation = { gen: `gen-${rec.lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
-      mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil, stale: built.stale };
+      mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil, stale: built.stale, refreshFailuresVisible: built.refreshFailuresVisible };
     if (!GEN.test(gen.gen)) return "bad_generation_name";
     await input.store.save(rec); // N only rises, even when the stage fails
     const started = Date.now();
@@ -257,7 +267,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     }
     if (rec.isolated) return { async: "isolated" }; // a save from a record another writer moved on fails (store)
     if (!force && rec.accepted && rec.accepted.genDigest === fresh.genDigest) {
-      rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil, stale: fresh.stale };
+      rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil, stale: fresh.stale, refreshFailuresVisible: fresh.refreshFailuresVisible };
       await input.store.save(rec);
       return { async: "unchanged_valid_extended" };
     }
@@ -480,6 +490,11 @@ const slug = (name: unknown): string => String(name ?? "").toLowerCase().replace
 type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: string | null; timestamp?: string | null;
   is_stale?: boolean | null; last_refresh_failed_at?: string | null; children?: TreeNode[] };
 
+/** A source derivation failure that still tells the receipt whether failed refreshes were visible in the tree. */
+class PagesDeriveError extends Error {
+  constructor(message: string, readonly refreshFailuresVisible: boolean) { super(message); }
+}
+
 /** Derive the entitled pages through the agent's own assigned gateway (it enforces assignment and token on every call):
  * the tree, at most 12 pages, then the tree again. A page whose last refresh failed, or one refreshed mid-derivation, fails it.
  * A page flagged is_stale (newer memories since its last refresh) is still Hindsight's current page: published, and listed. */
@@ -492,9 +507,10 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new Error(`tool_error:${tool}`);
     return toolPayload(result.result);
   };
-  if (toolSets.length === 0) throw new Error("no_knowledge_tools");
+  if (toolSets.length === 0) throw new PagesDeriveError("no_knowledge_tools", false);
   const listPages = async () => {
     const found: Array<{ toolSet: { tree: string; page: string }; id: string; path: string; stamp: string; mm: string | null; stale: boolean; failed: boolean }> = [];
+    let failuresVisible = false;
     for (const toolSet of toolSets) {
       const tree = await call(toolSet.tree, {}) as { roots?: TreeNode[] };
       const walk = (nodes: TreeNode[] | undefined, folders: string[]) => {
@@ -502,6 +518,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
           const id = String(node.id ?? "");
           if (node.kind === "folder" && /^kf-[a-z0-9-]+$/.test(id) && folders.length < 8) walk(node.children, [...folders, `${slug(node.name)}--${id}`]);
           else if (node.kind === "page" && /^kp-[a-z0-9-]+$/.test(id)) {
+            if (Object.prototype.hasOwnProperty.call(node, "last_refresh_failed_at")) failuresVisible = true;
             found.push({ toolSet, id, path: [...folders, `${slug(node.name)}--${id}.md`].join("/"), stamp: String(node.timestamp ?? ""),
               mm: node.mental_model_id ?? null, stale: node.is_stale === true, failed: Boolean(node.last_refresh_failed_at) });
           }
@@ -509,24 +526,26 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
       };
       walk(tree?.roots, []);
     }
-    return found.sort((a, b) => a.path.localeCompare(b.path)).slice(0, HINDSIGHT_PAGES_MAX_PAGES);
+    return { pages: found.sort((a, b) => a.path.localeCompare(b.path)).slice(0, HINDSIGHT_PAGES_MAX_PAGES), failuresVisible };
   };
   const listed = await listPages();
-  if (listed.length === 0) throw new Error("no_pages");
-  if (listed.some(page => page.failed)) throw new Error("source_refresh_failed");
+  if (listed.pages.length === 0) throw new PagesDeriveError("no_pages", listed.failuresVisible);
+  if (listed.pages.some(page => page.failed)) throw new PagesDeriveError("source_refresh_failed", listed.failuresVisible);
   const pages: Record<string, string> = {};
-  for (const page of listed) {
+  for (const page of listed.pages) {
     const body = await call(page.toolSet.page, { page_id: page.id });
     const text = typeof body === "string" ? body : (body as { markdown?: unknown; content?: unknown })?.markdown ?? (body as { content?: unknown })?.content;
-    if (typeof text !== "string" || !text.trim()) throw new Error("page_unreadable"); // an empty page is never published
+    if (typeof text !== "string" || !text.trim()) throw new PagesDeriveError("page_unreadable", listed.failuresVisible); // an empty page is never published
     pages[page.path] = text;
   }
   const again = await listPages();
-  const same = again.length === listed.length && again.every((page, i) => page.path === listed[i]!.path && page.stamp === listed[i]!.stamp && !page.failed);
-  if (!same) throw new Error("source_changed_during_derivation");
-  return { pages, stamps: Object.fromEntries(listed.map(page => [page.path, page.stamp])),
-    mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now(),
-    stale: listed.filter((page, i) => page.stale || again[i]!.stale).map(page => page.path) }; // stale on either read
+  const same = again.pages.length === listed.pages.length && again.pages.every((page, i) => page.path === listed.pages[i]!.path && page.stamp === listed.pages[i]!.stamp && !page.failed);
+  const refreshFailuresVisible = listed.failuresVisible || again.failuresVisible;
+  if (!same) throw new PagesDeriveError("source_changed_during_derivation", refreshFailuresVisible);
+  return { pages, stamps: Object.fromEntries(listed.pages.map(page => [page.path, page.stamp])),
+    mentalModelIds: [...new Set(listed.pages.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now(),
+    stale: listed.pages.filter((page, i) => page.stale || again.pages[i]!.stale).map(page => page.path), // stale on either read
+    refreshFailuresVisible }
 }
 
 const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
@@ -636,8 +655,9 @@ export async function prepareHindsightPagesTurnInput(input: {
   const report = async (receipt: PagesReceipt) => {
     const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt };
     input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
+    const line = receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`;
     const recorded = await Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.published ? "info" : "warn",
-      message: receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`,
+      message: receipt.refresh_failures_visible ? line : `${line}; refresh failures not visible`,
       payload: fields })).then(() => true, () => false);
     if (recorded || !receipt.generation_id) return;
     // A generation an agent may have read is disposable only once its id and digest are in its run's record.
