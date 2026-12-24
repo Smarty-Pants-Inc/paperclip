@@ -21,19 +21,28 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 /** What a controller does first when it closes during a start. A controller without this message has nothing to call. */
 const endStart = (core: DurablePrpControlPlane) => (core as { endRunningStart?(): boolean }).endRunningStart?.();
 
-/** What the second start does; every start writes the requests it gets into requests.log. */
-type Second = { never: "initialize" | "thread/resume" | "thread/read" } | { resumeAfterMs: number };
+/** What the second start does, and with `later` every one after it; each such start writes the requests it gets into requests.log. */
+type Second = { never: "initialize" | "thread/resume" | "thread/read" } | { resumeAfterMs: number; later?: true };
 
-/** Passes a connection on, and can send the controller's last message a second time, as it was or with one digit changed. */
-async function lineBetween(target: string) {
+/**
+ * Passes a connection on, and can send the controller's last message a second time, as it was or with one digit changed.
+ * `together`: what the controller sends in one go arrives in one go.
+ */
+async function lineBetween(target: string, together = false) {
   const { hostname, port } = new URL(target);
-  let last: Buffer | null = null, runner: Socket | null = null, connections = 0;
+  let last: Buffer | null = null, runner: Socket | null = null, connections = 0, deaf = false;
   const server = createServer(client => {
     connections += 1;
     runner = client;
     const controller = connect(Number(port), hostname);
-    client.pipe(controller);
-    controller.on("data", chunk => { last = chunk; client.write(chunk); });
+    client.on("data", chunk => { if (!deaf) controller.write(chunk); });
+    client.on("end", () => controller.end());
+    let gathered: Buffer[] = [];
+    controller.on("data", chunk => {
+      last = chunk;
+      if (!together) return void client.write(chunk);
+      if (gathered.push(chunk) === 1) setTimeout(() => { client.write(Buffer.concat(gathered)); gathered = []; }, 50);
+    });
     for (const [one, other] of [[client, controller], [controller, client]] as const) { one.on("close", () => other.destroy()); one.on("error", () => other.destroy()); }
   });
   await new Promise<void>(listening => server.listen(0, "127.0.0.1", listening));
@@ -41,6 +50,8 @@ async function lineBetween(target: string) {
   return {
     url: target.replace(`:${port}`, `:${address.port}`),
     connections: () => connections,
+    /** From now on nothing the Runner says arrives. */
+    loseAnswers() { deaf = true; },
     again(change: boolean) {
       const frame = Buffer.from(last!);
       if (change) { const at = frame.length - 12; frame[at] = frame[at] === 0x30 ? 0x31 : 0x30; }
@@ -56,10 +67,10 @@ async function savedConversation(second: Second) {
   const fake = (...args: string[]) => [fakeCodex, ...fakeCodexArgs(root, "--call-log", calls, "--durable-turn-ids", ...args)].map(quoted).join(" ");
   const onSecond = "never" in second ? `tee ${quoted(requests)} | grep --line-buffered -v '"${second.never}"' | ${fake()}`
     : `tee ${quoted(requests)} | ${fake("--thread-resume-delay-ms", String(second.resumeAfterMs))}`;
-  await writeFile(command, `#!/bin/sh\necho $$ >> ${quoted(starts)}\nif [ "$(wc -l < ${quoted(starts)})" -eq 2 ]; then ${onSecond}\nelse exec ${fake()}\nfi\n`, { mode: 0o700 });
+  await writeFile(command, `#!/bin/sh\necho $$ >> ${quoted(starts)}\nif [ "$(wc -l < ${quoted(starts)})" ${"later" in second ? "-ge" : "-eq"} 2 ]; then ${onSecond}\nelse exec ${fake()}\nfi\n`, { mode: 0o700 });
   const read = async (path: string) => readFile(path, "utf8").catch(() => "");
   const lines: Array<Awaited<ReturnType<typeof lineBetween>>> = [];
-  const open = (run: string, session?: { driverSessionId: string; providerSessionId: string }) => {
+  const open = (run: string, session?: { driverSessionId: string; providerSessionId: string }, beforeSignIn?: (core: DurablePrpControlPlane) => void) => {
     let core: DurablePrpControlPlane | null = null;
     const bundle = createCapabilityRunnerdCodexTransport({
       provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command, codexArgs: [],
@@ -68,7 +79,8 @@ async function savedConversation(second: Second) {
       controlPlaneRegistration: async registered => {
         core = registered;
         await registered.start();
-        const line = await lineBetween(registered.connectUrl);
+        beforeSignIn?.(registered);
+        const line = await lineBetween(registered.connectUrl, beforeSignIn !== undefined);
         lines.push(line);
         return { connectUrl: line.url, release: () => undefined };
       },
@@ -113,7 +125,22 @@ async function savedConversation(second: Second) {
     expect(called.filter(method => method === "thread/start")).toHaveLength(1);
     expect(called.filter(method => method === "turn/start")).toHaveLength(1);
   };
-  return { starting, expectNextRunGoesOn, cleanup };
+  /** The start is over in the Runner, its answer is lost, and that Runner is gone. The same run gets another one. */
+  const answerLost = async (beforeSignIn: (core: DurablePrpControlPlane) => void) => {
+    const run = await starting("thread/resume");
+    run.line().loseAnswers();
+    const [attach] = attachOf(run.core());
+    await vi.waitFor(async () => expect(JSON.parse(await read(join(root, "runner", "runner-state.json"))).processedCommands[attach!.commandId].status).toBe("completed"), { timeout: 15_000 });
+    for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGKILL");
+    await run.gone();
+    await run.transport.close().catch(() => undefined);
+    expect(attachOf(run.core()).map(command => command.status), "the controller never heard it").toEqual(["pending"]);
+    const again = open("second", saved, beforeSignIn);
+    const reopened = await again.recover().then(result => [result.recovered, result.reason ?? null], error => [false, String(error)]);
+    pids.push(again.evidence().runnerPid!);
+    return { ...again, reopened };
+  };
+  return { starting, answerLost, expectNextRunGoesOn, cleanup };
 }
 
 const attachOf = (core: DurablePrpControlPlane) => core.store.state.commands.filter(command => command.type === "run.attach");
@@ -167,6 +194,22 @@ it.concurrent.each([900, 960, 990, 1_000, 1_010, 1_040, 1_200])("a Stop %i ms af
     await run.transport.close();
     await run.gone();
     expect(run.evidence()).toMatchObject({ runnerExitCode: 0, runnerSignal: null });
+    await conversation.expectNextRunGoesOn();
+  } finally { await conversation.cleanup(); }
+}, 120_000);
+
+// The other Runner is sent the same command again, with the Stop right behind it. It answers from its records and starts
+// nothing, so that Stop is over with the command. It must not end the start that the next command brings.
+it.concurrent("a Stop for a start whose answer was lost ends no later start", async () => {
+  const conversation = await savedConversation({ resumeAfterMs: 500, later: true });
+  try {
+    let asked: boolean | undefined;
+    const run = await conversation.answerLost(core => { asked = endStart(core); });
+    expect(asked, "the Stop is waiting for the Runner").toBe(true);
+    expect(run.reopened).toEqual([true, null]);
+    expect(run.core().store.state.commands.filter(command => JSON.stringify(command.result ?? null).includes("provider_start_stopped"))).toEqual([]);
+    await run.transport.close();
+    await vi.waitFor(() => expect(run.evidence()).toMatchObject({ runnerExitCode: 0, runnerSignal: null }), { timeout: 10_000 });
     await conversation.expectNextRunGoesOn();
   } finally { await conversation.cleanup(); }
 }, 120_000);

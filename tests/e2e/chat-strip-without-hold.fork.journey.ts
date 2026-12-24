@@ -117,3 +117,26 @@ test("a chat stopped by the provider's limit names the limit and does not ask fo
     await f.restore();
   }
 });
+
+// The provider refused the text itself. Its own sentence comes first, without its code, and how to go on.
+test("a chat whose text the provider refused shows the provider's plain sentence and how to go on", async ({ page, request }) => {
+  const { f, chat } = await chatWithOneReply(page, request);
+  const sql = createSql();
+  try {
+    const sentence = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+    await endedRun(sql, { companyId: f.company.id, agentId: f.agent.id, issueId: chat.id, secondsAgo: 0, status: "failed", errorCode: "adapter_failed",
+      error: `cyber_policy: ${sentence}`, started: true, ranFor: 100, result: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn",
+        category: "invalid_request", message: `cyber_policy: ${sentence}`, providerCode: "provider_policy_refusal", retryability: "requires_action" } } });
+    await sql`update issues set status = 'blocked', updated_at = now() where id = ${chat.id}::uuid`;
+    const detail = await json(await request.get(`/api/issues/${chat.id}`));
+    expect(detail.interruption, "the server hands on what the provider said, with its code").toMatchObject({ state: "failed",
+      providerFailure: { message: `cyber_policy: ${sentence}`, providerCode: "provider_policy_refusal" } });
+
+    await page.reload();
+    await expect(page.getByText(`${sentence} Write again to go on.`).first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/cyber_policy|Request rejected|problem on our side/)).toHaveCount(0);
+  } finally {
+    await sql.end();
+    await f.restore();
+  }
+});
