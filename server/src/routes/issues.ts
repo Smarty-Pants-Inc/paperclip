@@ -4,6 +4,7 @@ import {
   resolvePluginAvailabilityRecipient,
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
+import { retryDeadlockVictim } from "../services/transient-lock-contention.js";
 import { boundedErrorFields } from "../lib/bounded-log.js";
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
@@ -45,10 +46,12 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
+import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueChanges, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -78,7 +81,7 @@ import { markIssueReadSchema } from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
-import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
+import { monitorPoliciesEqual, policiesDifferBesidesMonitor, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -434,6 +437,7 @@ import {
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -5130,6 +5134,8 @@ export function issueRoutes(
     resumeRequested?: boolean;
     reopened?: boolean;
     blockedToTodoRecovery?: boolean;
+    /** Fork: what the update really changed, from its receipt. */
+    changes?: IssueChanges;
     /** The caller reads on someone's behalf: say what the stale action's projection is, change nothing. */
     projectOnly?: boolean;
   }, dbOrTx: RecoveryRevalidationDb = db) {
@@ -5154,6 +5160,16 @@ export function issueRoutes(
     ) {
       return activeRecoveryAction;
     }
+
+    // Fork: the system resumes a crashed conversation by itself. A message, a document or a work product decides nothing
+    // about the task, so it does not end that plan: without the hold every automatic start is refused.
+    // Clients often send every field, so a repeated blocker list or policy is no decision either: only a changed one is.
+    // The task's timer is stored in its policy. It says when to look again, so a change of the timer alone is no decision.
+    const policy = input.changes?.executionPolicy;
+    const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
+      || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
+      || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
+    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
@@ -7876,18 +7892,25 @@ export function issueRoutes(
     if (req.actor.type !== "agent" || issue.status !== "blocked" || nextStatus === "blocked" || isClosedIssueStatus(nextStatus)) return true;
     const hold = await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true });
     if (!hold?.recoveryActionId) return true;
-    res.status(409).json({
-      error: `Issue stays blocked until its execution recovery hold is released. ${hold.nextAction}`,
-      details: { issueId: issue.id, recoveryActionId: hold.recoveryActionId, cause: hold.cause, nextAction: hold.nextAction },
-    });
+    res.status(409).json(recoveryHoldRefusal(issue.id, hold));
     return false;
+  }
+
+  function recoveryHoldRefusal(issueId: string, hold: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>) {
+    return {
+      error: `Issue stays blocked until its execution recovery hold is released. ${hold.nextAction}`,
+      details: { issueId, recoveryActionId: hold.recoveryActionId, cause: hold.cause, nextAction: hold.nextAction },
+    };
   }
 
   async function assertExplicitResumeIntentAllowed(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: {
+      resumeIntent?: boolean;
+      cancelsBlocked?: boolean;
+    } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7936,7 +7959,15 @@ export function issueRoutes(
 
     if (issue.status === "blocked") {
       const readiness = await svc.getDependencyReadiness(issue.id);
-      if (readiness.unresolvedBlockerCount > 0) {
+      // Fork: a cancellation resumes nothing, so an open blocker does not refuse it. An execution recovery hold does.
+      const hold = readiness.unresolvedBlockerCount > 0 && options.cancelsBlocked
+        ? await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true })
+        : null;
+      if (hold?.recoveryActionId) {
+        res.status(409).json(recoveryHoldRefusal(issue.id, hold));
+        return false;
+      }
+      if (readiness.unresolvedBlockerCount > 0 && !options.cancelsBlocked) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -10097,7 +10128,7 @@ export function issueRoutes(
       return;
     }
     const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
-    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+    if (!normalizedPrefix) {
       res.status(404).json({ error: "Company not found" });
       return;
     }
@@ -17151,6 +17182,16 @@ export function issueRoutes(
         }))
       )
         return;
+      // Fork: cancelling a blocked task is not a follow-up, so an open blocker does not refuse it to an agent that may
+      // change the task (its assignee, the assignee's manager). A call that also names another assignee is refused as
+      // before, and the assignee is read again under the task's lock. "done" stays gated: a review stage can turn it into
+      // in_review and wake a reviewer.
+      const agentCancelsBlocked =
+        req.actor.type === "agent" &&
+        isBlocked &&
+        updateFields.status === "cancelled" &&
+        (normalizedAssigneeAgentId === undefined || normalizedAssigneeAgentId === existing.assigneeAgentId) &&
+        (req.body.assigneeUserId === undefined || req.body.assigneeUserId === existing.assigneeUserId);
       const agentStatusTransitionRequiresResumeAuthority =
         req.actor.type === "agent" &&
         typeof updateFields.status === "string" &&
@@ -17211,7 +17252,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          cancelsBlocked: agentCancelsBlocked,
+        }))
       ) {
         return;
       }
@@ -17238,9 +17281,9 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       // Fork: an agent's note cannot reopen a task awaiting a person's policy decision.
-      const commentWakeBlocked = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-        (Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides)) ||
-          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, existing)));
+      const commentWakeBlocked = !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        ((isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides))) ||
+          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, updateFields.assigneeAdapterOverrides === undefined ? existing : { ...existing, assigneeAdapterOverrides: updateFields.assigneeAdapterOverrides })));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
         !commentWakeBlocked &&
@@ -18089,15 +18132,21 @@ export function issueRoutes(
           updateFields.status === "done" ||
           deferredNativeStageApproval);
       const needsLockedIssueHook =
+        agentCancelsBlocked ||
         needsAgentResultSchemaLockGuard ||
         rawOutputBody !== undefined ||
         completesTaskOrFinalStage ||
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
+      // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
+      const assertNoRefusedText = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress")
+        ? (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) =>
+          assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch }) : undefined;
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
+        ...(assertNoRefusedText ? { beforeLockedUpdate: assertNoRefusedText } : {}),
         ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
@@ -18105,6 +18154,7 @@ export function issueRoutes(
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
+                await assertNoRefusedText?.(tx, lockedIssue, lockedPatch);
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",
@@ -18125,6 +18175,21 @@ export function issueRoutes(
                   validatedPatchCommentSchemaBlocks: validatedBaseCommentSchemaBlocks,
                 });
                 resolvedLockedOutputBlock = completion.lockedOutputBlock;
+                // Fork: whoever may change the task was decided for the assignee read above. Another one meanwhile refuses the
+                // cancellation, whatever the task's status is by now. So does a new recovery hold on a task that is still blocked.
+                if (agentCancelsBlocked && lockedPatch.status === "cancelled") {
+                  if (lockedIssue.assigneeAgentId !== existing.assigneeAgentId || lockedIssue.assigneeUserId !== existing.assigneeUserId) {
+                    throw conflict("Issue got another assignee before it could be cancelled", { issueId: lockedIssue.id });
+                  }
+                  const readiness = lockedIssue.status === "blocked" ? await svc.getDependencyReadiness(lockedIssue.id, tx) : null;
+                  if (readiness && readiness.unresolvedBlockerCount > 0) {
+                    const hold = await getExecutionBlocker(tx as unknown as Db, lockedIssue.companyId, lockedIssue.id, { recoveryHoldOnly: true });
+                    if (hold?.recoveryActionId) {
+                      const refusal = recoveryHoldRefusal(lockedIssue.id, hold);
+                      throw conflict(refusal.error, refusal.details);
+                    }
+                  }
+                }
               },
             }
           : {}),
@@ -18671,6 +18736,7 @@ export function issueRoutes(
             existing.assigneeUserId !== issue.assigneeUserId,
           blockersChanged: Array.isArray(req.body.blockedByIssueIds),
           executionPolicyChanged: req.body.executionPolicy !== undefined,
+          changes: issueChanges,
           monitorChanged,
           resumeRequested: resumeRequested === true,
           reopened,
@@ -19781,6 +19847,7 @@ export function issueRoutes(
       const checkoutRunId = requireAgentRunId(req, res);
       if (req.actor.type === "agent" && !checkoutRunId) return;
       if (req.body.expectedStatuses.includes("blocked") && !(await assertAgentMayLeaveBlocked(req, res, issue, "in_progress"))) return;
+      if (req.actor.type === "agent" && req.body.expectedStatuses.includes(issue.status)) await assertNoRefusedTextForAgent(db, issue, { ...issue, status: "in_progress", assigneeAgentId: req.body.agentId });
 
       // Reopen the closed isolated workspace only after the run-id gate passes. A
       // rejected checkout must not rebuild and republish the workspace as active.
@@ -21455,7 +21522,9 @@ export function issueRoutes(
         interaction: continuationInteraction,
         actor,
         source: "issue.interaction.accept",
-        forceFreshSession: acceptedPlanConfirmation,
+        // Fork: a native Pi task goes on in the conversation that made the plan.
+        forceFreshSession: acceptedPlanConfirmation
+          && await approvedPlanNeedsNewConversation(db, issue.companyId, continuationWakeIssue.assigneeAgentId),
         workspaceRefreshReason: acceptedPlanConfirmation
           ? "accepted_plan_confirmation"
           : null,
@@ -22521,7 +22590,7 @@ export function issueRoutes(
         return;
       }
       const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
-      if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      if (!normalizedPrefix) {
         res.status(404).json({ error: "Company not found" });
         return;
       }
@@ -22742,7 +22811,9 @@ export function issueRoutes(
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
-        const comment = await db.transaction(async (tx) => {
+        // Fork: ended by PostgreSQL as the victim of a deadlock, it has saved nothing, and is run again.
+        const comment = await retryDeadlockVictim(() => db.transaction(async (tx) => {
+          publications.length = 0;
           const txDb = tx as unknown as Db;
           const [lockedSelection] = await tx.select({
             assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
@@ -22810,7 +22881,7 @@ export function issueRoutes(
           if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
-        });
+        }));
         if (!comment && sendHold) {
           sendPausedCommentRefusal(res, issue.id, sendHold);
           return;
@@ -23024,13 +23095,11 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       // Fork: keep the comment, but not its request to restart a refused task.
-      const [claudeCodeRetryBlock, executionBlocker, policyRefused] = isBlocked
-        ? await Promise.all([
-            readTaskClaudeCodeRetryBlock(db, issue),
-            getExecutionBlocker(db, issue.companyId, issue.id),
-            actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
-          ])
-        : [null, null, false];
+      const [claudeCodeRetryBlock, executionBlocker, policyRefused] = await Promise.all([
+        isBlocked ? readTaskClaudeCodeRetryBlock(db, issue) : null,
+        isBlocked ? getExecutionBlocker(db, issue.companyId, issue.id) : null,
+        actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
+      ]);
       const commentWakeBlocked = Boolean(claudeCodeRetryBlock) || policyRefused;
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
@@ -23491,7 +23560,8 @@ export function issueRoutes(
             dbOrTx,
           );
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
+        comment = needsFastResponse || swarmRequested ? await retryDeadlockVictim(() => db.transaction(async tx => { // Fork: as above.
+          fastResponseEnqueued = false;
           const saved = await add(tx as unknown as Db);
           // The swarm request commits with its comment or not at all.
           if (swarmRequested && actor.actorType === "user") {
@@ -23505,7 +23575,7 @@ export function issueRoutes(
             fastResponseEnqueued = true;
           }
           return saved;
-        }) : await add();
+        })) : await add();
       }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
@@ -24159,7 +24229,8 @@ export function issueRoutes(
               entityType: "instance_settings",
               entityId: settings.id,
               details: {
-                general: settings.general,
+                // Fork: only what this vote changed. The settings name other companies' models and connections too.
+                general: { feedbackDataSharingPreference: settings.general.feedbackDataSharingPreference },
                 changedKeys: ["feedbackDataSharingPreference"],
                 source: "issue_feedback_vote",
               },

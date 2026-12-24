@@ -1,5 +1,6 @@
 import { redactNativeReplyText } from "../../redaction.js";
 import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
+import { REOPENED_REPORT_NOTICE_KEY_PREFIX } from "../chat-completion-delivery.js";
 import { and, asc, desc, eq, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
@@ -17,6 +18,8 @@ const LIMIT = 10;
 // Earlier messages of the same session only fill the byte budget the bounded
 // categories leave unused, so an older matter survives a forced fresh session.
 const EARLIER_LIMIT = 100;
+/** Fork: how many stored replies are read for the four that are told: a server that takes a run over can have stored them again. */
+const STORED_REPLY_LIMIT = 20;
 
 export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
 
@@ -109,6 +112,8 @@ export async function buildNativeSessionHandoff(input: {
     // Ours: the card-wait line is the product's pointer to a card, not conversation history (it has no author and would
     // read as the user's message here). The card itself is in the handoff.
     sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${CHAT_CARD_WAIT_NOTICE_KEY_PREFIX}%`}`,
+    // The same for the line under an answer whose task was opened again.
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${REOPENED_REPORT_NOTICE_KEY_PREFIX}%`}`,
     lte(issueComments.createdAt, input.before),
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
     // A message moved to a later slot may be older than the active prompt.
@@ -126,7 +131,7 @@ export async function buildNativeSessionHandoff(input: {
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
     case when ${heartbeatRuns.runtimeMode} = 'legacy' then coalesce(${heartbeatRuns.resultJson}->>'summary', ${heartbeatRuns.resultJson}->>'result') end,
     ${heartbeatRuns.nextAction}, '')`;
-  const [origin, recent, decisions, replies, savedDocuments, runSummaries] = await Promise.all([
+  const [origin, recent, decisions, storedReplies, savedDocuments, runSummaries] = await Promise.all([
     // Fork: in the thread of a primary agent link the original request is the person's own word, so a user wrote it: a link message or a
     // system line never stands there. Elsewhere the first word may have no author here: an email that came in is a system line.
     db.select(commentFields).from(issueComments).where(and(commentScope, isNull(issueComments.authorAgentId),
@@ -151,6 +156,8 @@ export async function buildNativeSessionHandoff(input: {
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
       // The whole reply, masked before it is cut (below): the run's events keep the text as received.
       body: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`,
+      // Fork: which Runner event the reply is, and which of the things the driver made of it.
+      delivery: sql<string | null>`(${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,sourceEventId}') || ':' || (${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,ordinal}')`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
         runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
@@ -159,7 +166,7 @@ export async function buildNativeSessionHandoff(input: {
         lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
         issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
         cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRunEvents.createdAt, cutoff.createdAt)) : undefined,
-      )).orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id)).limit(5),
+      )).orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id)).limit(STORED_REPLY_LIMIT), // Fork: more than 5, see replies.
     db.select({ id: documents.id, key: issueDocuments.key, revisionId: documents.latestRevisionId,
       // Workflow instructions have one on-demand document source. Never copy
       // their body into fresh-history packets as another prompt instruction.
@@ -180,6 +187,9 @@ export async function buildNativeSessionHandoff(input: {
       cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
+  // Fork: a server that takes a run over can store its replies a second time. Each is told once, and takes one place.
+  const replies = storedReplies.filter(({ runId, delivery }, index) => delivery === null
+    || storedReplies.findIndex(reply => reply.runId === runId && reply.delivery === delivery) === index).slice(0, 5);
   const entries: HandoffEntry[] = [];
   const addedCommentIds = new Set<string>();
   // Historical output inherits its dispatch policy. Later agent/project/task
@@ -214,7 +224,7 @@ export async function buildNativeSessionHandoff(input: {
     title: Array.from(mask(row.title ?? "")).slice(0, 256).join(""), kind: "resolved_interaction", interactionKind: row.kind }));
   for (const reply of replies.slice(0, 4)) {
     const row = { ...reply, ...maskedExcerpt(String(reply.body ?? "")) };
-    const { executionPolicy, ...entry } = row;
+    const { executionPolicy, delivery: _delivery, ...entry } = row;
     const sourceTrust = historicalTrust(row.runId, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
   }
