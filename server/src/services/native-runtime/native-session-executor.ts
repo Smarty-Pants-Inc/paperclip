@@ -52,7 +52,7 @@ import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { fellOnWayBack, LAST_SAVED_TURN_KEY, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -19563,7 +19563,12 @@ async function executePaperclipNativeSessionAttempt(
         && error.providerCode === "notification_transport_failed"
         && error.transportCode === NATIVE_ADOPTED_RUNNER_EXITED_CODE
         ? input.restartRecovery.process : null;
-      const classifiedSourceFailureCode = adopted ? "native_runner_process_exited" : initialSourceFailureCode;
+      // Fork: a crashed conversation is gone on with where the task's saved session names it. While an ordered way back is only being
+      // opened, that names the present one still. Such a start fell before its turn like any other, and the task goes on by itself.
+      const fellWhileOpening = initialSourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+        && await fellOnWayBack(input.db, { id: input.execution.binding.runId, companyId: input.execution.binding.companyId,
+          runnerProfileJson: { [LAST_SAVED_TURN_KEY]: await readLastSavedTurnPin(input.db, input.execution.binding.runId) } });
+      const classifiedSourceFailureCode = adopted ? "native_runner_process_exited" : fellWhileOpening ? "native_session_interrupted" : initialSourceFailureCode;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);

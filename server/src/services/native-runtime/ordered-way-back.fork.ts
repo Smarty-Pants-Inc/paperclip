@@ -51,6 +51,9 @@ const NOT_BACK = "Your agent couldn’t go back to the earlier conversation of t
   settings: "That conversation doesn’t fit your agent’s settings of now. Your agent goes on in the present one.",
 };
 
+/** A start finds out by itself that there is no way back, before it has tried one. */
+const NO_WAY_BACK = (saveIsGone: boolean) => `Your agent couldn’t go back to this task’s earlier conversation, because ${saveIsGone ? "its saved copy is gone" : "it can’t be opened any more"}. It goes on in the current one.`;
+
 type Scope = { companyId: string; issueId: string; agentId: string };
 type Found = { goodRunId: string; sessionId: string; leftSessionId: string; leftRunId: string; digest: string; pointerId: string; accountIdentity: string | null; /** The account of the newest answer. */ lastAccount: string | null;
   person: string | null; missingRunIds: string[]; answers: number };
@@ -70,6 +73,8 @@ export async function findWayBack(db: Db, scope: Scope & { goodRunId: string; /*
     account: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,sessionIdentity}', ${heartbeatRuns.contextSnapshot}#>>'{aiConnection,identity}')`,
     marked: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
     asked: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}#>>'{sessionContinuity,reason}', ${heartbeatRuns.resultJson}#>>'{configFreshness,session,personResetReason}', '') = ${ASKED_FOR_NEW}`,
+    // A turn that was stopped or fell has no result, and can have worked all the same.
+    began: sql<boolean>`exists (select 1 from ${heartbeatRunEvents} begun where begun.company_id = heartbeat_runs.company_id and begun.run_id = heartbeat_runs.id and begun.event_type = 'turn.started')`,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner })
     .from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId)),
@@ -107,11 +112,11 @@ export async function findWayBack(db: Db, scope: Scope & { goodRunId: string; /*
   if (!pointer) return "no_saved_session";
   // Nothing stands between: the next message goes on there anyway.
   if (!there.some(run => run.marked) && pointer.params?.sessionId === good.session) return "already_there";
-  const last = since.find(run => run.mode === "native" && run.resultId);
+  const last = since.find(run => run.mode === "native" && (run.resultId || run.began));
   if (!good.workspaceId || issue.workspaceId && issue.workspaceId !== good.workspaceId || last && last.workspaceId !== good.workspaceId) return "another_folder";
   if (!good.account && (pointer.params?.paperclipAiCredentialIdentity != null || last?.account)) return "account_not_proven";
   return { goodRunId: good.id, sessionId: good.session, leftSessionId: String(pointer.params?.sessionId ?? ""), leftRunId: (last ?? since[0])?.id ?? good.id, digest: nativeSha256(saved), pointerId: pointer.id,
-    accountIdentity: good.account, lastAccount: last ? last.account : good.account, person: good.person, missingRunIds: since.map(run => run.id), answers: since.filter(run => run.resultId).length };
+    accountIdentity: good.account, lastAccount: last ? last.account : good.account, person: good.person, missingRunIds: since.map(run => run.id), answers: since.filter(run => run.resultId || run.began).length };
 }
 
 /** The order. It starts nothing: the task's next start takes it up. */
@@ -169,15 +174,16 @@ export async function takeUpWayBack(db: Db, input: Scope & { runId: string; pers
     eq(activityLog.actorType, "user"))).orderBy(desc(activityLog.createdAt)).limit(1);
   const { goodRunId, checkpointDigest, taskSessionId } = record(order?.details);
   if (!order || typeof goodRunId !== "string" || !isUuidLike(goodRunId) || taskSessionId !== taskSession.id) return null;
-  // A turn that began after the order has settled in which conversation the task goes on. So have two starts that fell on the way back.
+  // A turn of this agent that began after the order has settled in which conversation the task goes on. So have two starts that fell on the way back.
   const later = await db.select({ person: heartbeatRuns.responsibleUserId, back: sql<boolean>`${heartbeatRuns.runnerProfileJson}#>>'{${sql.raw(LAST_SAVED_TURN_KEY)},sandbox}' = 'ordered'`,
     notAccepted: sql<boolean>`coalesce(${heartbeatRuns.error} like ${`${ORDERED_NOT_ACCEPTED}%`}, false)`,
     turn: sql<boolean>`exists (select 1 from ${heartbeatRunEvents} begun where begun.company_id = heartbeat_runs.company_id and begun.run_id = heartbeat_runs.id and begun.event_type = 'turn.started')` })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), ne(heartbeatRuns.id, runId),
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId),
       gt(heartbeatRuns.startedAt, order.at))).orderBy(desc(heartbeatRuns.startedAt)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   if (later.some(run => run.turn)) return null;
   const tries = later.filter(run => run.back).length;
-  const say = (why: keyof typeof WHY) => sayInTask(db, { companyId, issueId, runId }, `way-back:${order.id}`, `${NOT_BACK}. ${WHY[why]}`).catch(error => {
+  const say = (why: keyof typeof WHY) => tell(`${NOT_BACK}. ${WHY[why]}`);
+  const tell = (words: string) => sayInTask(db, { companyId, issueId, runId }, `way-back:${order.id}`, words).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId }, "could not say in the task that the ordered way back didn't work");
   });
   // The start before this one fell on the way back, not in the conversation where the task is: that one goes on. Somebody who asks for a new one gets it,
@@ -199,7 +205,7 @@ export async function takeUpWayBack(db: Db, input: Scope & { runId: string; pers
     : found.person !== input.person || !await actsForTheSamePerson(db, input, found.person) ? "another_person" : null;
   if (typeof found === "string" || refused) {
     logger.info({ runId, issueId, goodRunId, reason: refused }, "an ordered way back to an earlier conversation is not taken up by this start");
-    if (tries && refused !== "another_person") await say("once");
+    if (refused !== "another_person" && refused !== "already_there") await (tries ? say("once") : tell(NO_WAY_BACK(refused === "no_current_save")));
     return present();
   }
   if (!await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: found.leftRunId }, { savedRunId: goodRunId, missingRunIds: found.missingRunIds, answers: found.answers, sandbox: "ordered" }, "store")) return null;

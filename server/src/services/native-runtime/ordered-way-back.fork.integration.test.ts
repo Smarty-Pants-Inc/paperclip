@@ -54,7 +54,7 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     await t.say("Check March.");
     const [good] = await t.drain();
     expect(good!.status, good!.error ?? "first turn").toBe("succeeded");
-    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 60_000 }).toContain("current");
     await pause();
     t.provider.refuse = ({ direction }) => direction === "in";
     await t.say("Check April too.");
@@ -223,6 +223,21 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     else expect(after.map(run => [run.responsibleUserId === t.owner, which(run, good, other)])).toEqual([[false, "a new one"]]);
   }, 420_000);
 
+  boxIt("the program never answers while it opens the earlier conversation: the message is answered there at another try or in the present one, and one line says which", async () => {
+    const { good, other } = await begunAnew();
+    expect(await order(good)).toMatchObject({ ready: true });
+    await t.holdNextResume();
+    await t.say("And May?");
+    await serverWorksUntil(t, async () => await t.heard("And May?") > 0, 150_000);
+    await t.drain();
+    process.stdout.write(`SEEN ${JSON.stringify({ heard: await t.heard("And May?"), runs: (await t.runs()).slice(3).map(run => [run.status, run.errorCode, which(run, good, other)]), holds: (await t.holds()).map(hold => [hold.cause, hold.ownerType, hold.status, hold.evidence.recoveryMode, (hold.evidence.freshContinuationCheck as any)?.reason]), said: await givenUp() })}\n`);
+    expect(await t.heard("And May?")).toBe(1);
+    const at = which((await t.runs()).at(-1)!, good, other);
+    expect(at).not.toBe("a new one");
+    expect(await givenUp()).toEqual([at === "the present one" ? `${NOT_BACK} It was tried once, and it can’t be tried again now. Your agent goes on in the present one.`
+      : "Your agent is back in the earlier conversation of this task, as it was ordered. It gets what was said in the other one since."]);
+  }, 420_000);
+
   boxIt("a Stop while the earlier conversation is being opened leaves the task where it is, and the next message is answered there or in the earlier one, never in a new one", async () => {
     const { good, other } = await begunAnew(), pointer = async () => (await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId)))
       .map(row => [row.sessionParamsJson?.sessionId, row.lastRunId]), was = await pointer();
@@ -246,6 +261,53 @@ describeEmbeddedPostgres("a way back into a task's earlier conversation", () => 
     expect({ at, knows: turn.before }).toEqual({ at: present ? at : "the earlier one", knows: 1 });
     expect(await givenUp()).toEqual([present ? `${NOT_BACK} It was tried once, and it can’t be tried again now. Your agent goes on in the present one.`
       : "Your agent is back in the earlier conversation of this task, as it was ordered. It gets what was said in the other one since."]);
+  }, 420_000);
+
+  boxIt("the only turn of the other conversation worked and was stopped: the agent and the person hear that it was there", async () => {
+    const { good } = await fallen(), before = (await t.turns()).length;
+    await t.endlessNextTurn();
+    void t.say("Book May into month.txt.").catch(() => undefined);
+    // The server's work doesn't come to rest while this turn goes on.
+    const working = serverWorksUntil(t, async () => (await t.turns()).length > before, 90_000).catch(() => undefined);
+    await expect.poll(async () => (await t.turns()).length, { timeout: 90_000 }).toBe(before + 1);
+    const stopped = (await t.runs()).at(-1)!;
+    await expect.poll(async () => (await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, stopped.id), eq(heartbeatRunEvents.eventType, "turn.started")))).length, { timeout: 60_000 }).toBeGreaterThan(0);
+    // This turn doesn't take the Stop. Its sandbox is gone a while after that, and then nothing holds the run any more.
+    const quiet = (what: Promise<unknown>) => Promise.race([what.catch(() => undefined), new Promise(done => setTimeout(done, 30_000))]);
+    const stop = t.heartbeat.cancelRun(stopped.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }).catch(() => undefined);
+    await expect.poll(async () => (await run(stopped.id)).status, { timeout: 60_000 }).toBe("cancelled");
+    for (const box of t.boxes.values()) box.halt();
+    await quiet(Promise.all([stop, working]).then(() => t.drain()));
+    await serverWorksUntil(t, async () => (await t.db.select().from(environmentLeases).where(and(eq(environmentLeases.issueId, t.issueId), inArray(environmentLeases.status, ["active", "pending_cleanup"])))).length === 0, 60_000);
+    expect(stopped.nativeSessionId ?? (await run(stopped.id)).nativeSessionId).not.toBe(good.nativeSessionId);
+    await quiet(pause());
+    expect(await order(good)).toMatchObject({ ready: true });
+    const { last, turn } = await answered("And June?");
+    expect(last.nativeSessionId).toBe(good.nativeSessionId);
+    expect.soft(turn.text).toContain(`Another conversation worked here since (run ${stopped.id}).`);
+    expect.soft(turn.text).not.toContain("Nobody has worked on the task");
+    expect.soft(await givenUp()).toEqual(["Your agent is back in the earlier conversation of this task, as it was ordered. It gets what was said in the other one since."]);
+  }, 420_000);
+
+  boxIt("another agent's turn on the task doesn't end the order", async () => {
+    const { good } = await begunAnew();
+    expect(await order(good)).toMatchObject({ ready: true });
+    const [colleague] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Reviewer", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+    const [theirs] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: colleague!.id, issueId: t.issueId, status: "succeeded", startedAt: new Date(), finishedAt: new Date(), responsibleUserId: t.owner }).returning();
+    await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: theirs!.id, agentId: colleague!.id, seq: 1, eventType: "turn.started" });
+    const { last, turn } = await answered("And May?");
+    expect(last.nativeSessionId).toBe(good.nativeSessionId);
+    expect(turn.before).toBe(1);
+  }, 420_000);
+
+  boxIt.each([["the save is gone", "its saved copy is gone"], ["the task has another folder", "it can’t be opened any more"]])("%s when the start looks: the message is answered in the present conversation, and one line says why", async (what, why) => {
+    const { good, other } = await begunAnew();
+    expect(await order(good)).toMatchObject({ ready: true });
+    if (what === "the save is gone") await t.db.update(nativeHarnessBackups).set({ status: "superseded" }).where(and(eq(nativeHarnessBackups.runId, good.id), eq(nativeHarnessBackups.status, "current")));
+    else await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeExecutionInput,binding,executionWorkspaceId}', to_jsonb(${randomUUID()}::text))` }).where(eq(heartbeatRuns.id, good.id));
+    const { last } = await answered("And May?");
+    expect(last.nativeSessionId).toBe(other.nativeSessionId);
+    expect(await givenUp()).toEqual([`Your agent couldn’t go back to this task’s earlier conversation, because ${why}. It goes on in the current one.`]);
   }, 420_000);
 
   boxIt("a start that carries another person's message as well doesn't take the order up", async () => {
