@@ -31,8 +31,9 @@ import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
 import { forgetMcpHttpSessions } from "../../mcp-http.js";
-import { secretService } from "../../secrets.js";
+import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
+import { isConnectionOwnedSecret } from "../../connection-credential-destination.js";
 import { createToolRuntimeSupervisor } from "../../tool-runtime-supervisor.js";
 import { vercelConnectIntegrationStatus, vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
 
@@ -123,6 +124,7 @@ export function createConnectionRemoval(db: Db, { options, secrets, runtimeSuper
 async function classifyConnectionSecrets(
     connection: typeof toolConnections.$inferSelect,
     secretIds: string[],
+    legacyOAuthTokenSecretIds: ReadonlySet<string>,
   ): Promise<{ owned: string[]; retained: string[] }> {
     const unique = [
       ...new Set(
@@ -136,6 +138,8 @@ async function classifyConnectionSecrets(
         id: companySecrets.id,
         key: companySecrets.key,
         scope: companySecrets.scope,
+        systemPurpose: companySecrets.systemPurpose,
+        providerMetadata: companySecrets.providerMetadata,
         userSecretDefinitionId: companySecrets.userSecretDefinitionId,
       })
       .from(companySecrets)
@@ -170,7 +174,9 @@ async function classifyConnectionSecrets(
       const dedicated = row.scope === "user" && row.userSecretDefinitionId
         ? dedicatedDefinitions.has(row.userSecretDefinitionId)
         : row.scope === "company" && row.userSecretDefinitionId === null
-          && row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX);
+          && (isConnectionOwnedSecret(row)
+            || (row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)
+              && (row.systemPurpose === "connection_oauth" || legacyOAuthTokenSecretIds.has(secretId))));
       if (dedicated && !referencedElsewhere.has(secretId)) owned.push(secretId);
       else retained.push(secretId);
     }
@@ -262,10 +268,21 @@ async function removeConnection(
         ),
       );
     const grantsToRevoke = grantRows.filter((row) => row.status !== "revoked");
+    const legacyOAuthTokenSecretIds = new Set([
+      ...connection.credentialRefs
+        .filter((ref) => (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(ref.name))
+        .map((ref) => ref.secretId),
+      ...connection.credentialSecretRefs
+        .filter((ref) => (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(ref.configPath))
+        .map((ref) => ref.secretId),
+      ...grantRows.flatMap((grant) => (grant.credentialSecretRefs ?? [])
+        .filter((ref) => (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(ref.configPath))
+        .map((ref) => ref.secretId)),
+    ]);
     let secretsRevoked = 0;
     const providerAccessRemoval = await managedGoogleAccess.prepare(connection, grantRows, actor, {
       removingConnection: true,
-      canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId])).owned.includes(secretId),
+      canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId], legacyOAuthTokenSecretIds)).owned.includes(secretId),
       removeSecret: async (secretId, expectedVersion) => {
         if (await secrets.remove(secretId, { expectedVersion })) secretsRevoked += 1;
       },
@@ -687,6 +704,7 @@ async function removeConnection(
     const { owned, retained } = await classifyConnectionSecrets(
       connection,
       candidateSecretIds,
+      legacyOAuthTokenSecretIds,
     );
     for (const secretId of owned) {
       const removed = await secrets.remove(secretId);
