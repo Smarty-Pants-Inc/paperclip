@@ -3,7 +3,8 @@ import { createConnection, createServer, type Socket } from "node:net";
 
 export type ObservedQuery = { protocol: "simple" | "extended"; sql: string; fingerprint: string; at?: number };
 
-export function createPostgresProtocolObserver(onQuery: (query: ObservedQuery) => void, onFrame: (type: string) => void = () => {}) {
+export function createPostgresProtocolObserver(onQuery: (query: ObservedQuery) => void, onFrame: (type: string) => void = () => {},
+  onCommit?: () => void) {
   let frontend = Buffer.alloc(0), backend = Buffer.alloc(0), startup = true, ready = false, pending = 1;
   const statements = new Map<string, string>(), portals = new Map<string, string>();
   function cstring(body: Buffer, offset = 0): [string, number] {
@@ -60,6 +61,8 @@ export function createPostgresProtocolObserver(onQuery: (query: ObservedQuery) =
         const length = backend.readInt32BE(1);
         if (length < 4 || length > 64 * 1024 * 1024) throw new Error("Unsupported encrypted or invalid PostgreSQL response");
         if (backend.length < length + 1) return;
+        // CommandComplete, including the terminating zero. Wait for the full frame even if TCP split it.
+        if (onCommit && backend[0] === 67 && backend.toString("ascii", 5, length) === "COMMIT") onCommit();
         if (backend[0] === 90) { ready = true; pending = Math.max(0, pending - 1); }
         backend = backend.subarray(length + 1);
       }
@@ -67,7 +70,7 @@ export function createPostgresProtocolObserver(onQuery: (query: ObservedQuery) =
   };
 }
 
-export async function startMaintenancePostgresProxy(databaseUrl: string, captureQueryTimes = false) {
+export async function startMaintenancePostgresProxy(databaseUrl: string, captureQueryTimes = false, dropCommitReply?: () => boolean) {
   const upstream = new URL(databaseUrl), queries: ObservedQuery[] = [], errors: Error[] = [];
   const frames = { Query: 0, Parse: 0, Bind: 0, Execute: 0, Sync: 0, Terminate: 0 };
   const transport = { connectionsOpened: 0, connectionsClosed: 0, frontendBytes: 0, backendBytes: 0 };
@@ -79,6 +82,9 @@ export async function startMaintenancePostgresProxy(databaseUrl: string, capture
     const observer = createPostgresProtocolObserver(query => queries.push(captureQueryTimes ? { ...query, at: Date.now() } : query), type => {
       if (type === "Q") frames.Query++; else if (type === "P") frames.Parse++; else if (type === "B") frames.Bind++;
       else if (type === "E") frames.Execute++; else if (type === "S") frames.Sync++; else if (type === "X") frames.Terminate++;
+    }, () => {
+      // The server has committed; break the connection before pipe forwards the acknowledgement.
+      if (dropCommitReply?.()) { client.destroy(); target.destroy(); }
     });
     observers.add(observer);
     for (const socket of [client, target]) {

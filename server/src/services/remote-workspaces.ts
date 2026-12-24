@@ -49,6 +49,7 @@ import {
 } from "./remote-workspace-snapshot-storage.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
+import { recordFullRead } from "./remote-workspace-full-read.fork.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
@@ -687,8 +688,9 @@ export async function prepareRemoteWorkspace(input: {
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
+          let fetchedObject: string | undefined;
           const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
-            temporaryParent: scratch, timing: restoreTiming }));
+            temporaryParent: scratch, timing: restoreTiming, onFetched: object => { fetchedObject = object; } }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
             step = "snapshot_lookup";
@@ -704,6 +706,9 @@ export async function prepareRemoteWorkspace(input: {
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
             replaceRetiredRoot }));
+          // Fork: this save was fetched and opened, so the cleanup of replaced saves need not fetch it again to prove that. Whether its
+          // files also come back under a longer path is the cleanup's own question, for the saves for which it asks that.
+          if (fetchedObject) await recordFullRead(input.db, input.storage ?? getStorageService(), snapshot, { object: fetchedObject, restores: false });
         } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
         // Cancellation keeps its own handling, as do lookup refusals.
@@ -1370,7 +1375,8 @@ export async function saveRemoteWorkspace(input: {
           isNull(executionWorkspaceSnapshots.byteSize), isNull(executionWorkspaceSnapshots.key), isNull(executionWorkspaceSnapshots.manifestDigest),
           sql`coalesce(${executionWorkspaceSnapshots.metadata}->'uploads', '[]'::jsonb) = '[]'::jsonb`
         )).returning({ id: executionWorkspaceSnapshots.id })
-        : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at }).where(and(
+        // The deadline of the reservation is for an upload that nobody finishes. This one is finished.
+        : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", deleteAfter: null, updatedAt: at }).where(and(
           eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
           eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id), eq(executionWorkspaceSnapshots.status, "uploaded"))).returning({ id: executionWorkspaceSnapshots.id });
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");

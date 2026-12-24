@@ -1,10 +1,27 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void> }) {
-  const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void>;
+  beforeHead?: (key: string) => Promise<void>;
+  /** With workspaceSnapshots: keep every version of a key, as a bucket with versioning does. Oldest first. */
+  versioned?: boolean;
+  /** The store has done the delete and has not answered yet. */
+  afterDelete?: (key: string) => Promise<void>;
+  /** Answers a deletion with this status instead of doing it. */ refuseDelete?: () => 403 | 503 | undefined }) {
+  type StoredObject = { bytes: Buffer; etag: string; contentType: string; versionId?: string };
+  const objects = new Map<string, StoredObject>();
+  const versions = new Map<string, Array<{ versionId: string; object: StoredObject | null }>>();
+  const addVersion = (key: string, object: StoredObject | null) => {
+    const versionId = `v${randomUUID()}`;
+    versions.set(key, [...versions.get(key) ?? [], { versionId, object: object && Object.assign(object, { versionId }) }]);
+  };
+  /** The newest version is what the key shows. A delete marker shows nothing. */
+  const showNewest = (key: string) => {
+    const newest = versions.get(key)?.at(-1)?.object;
+    if (newest) objects.set(key, newest); else objects.delete(key);
+  };
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
   const xml = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -34,10 +51,16 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         const keys = [...objects.keys()].filter(key => key.startsWith(url.searchParams.get('prefix') ?? '')).sort();
         if (keys.length > Math.min(1000, Number(url.searchParams.get('max-keys') ?? 1000))) throw new Error('Listing exceeds bounded single-page fixture');
         res.setHeader('content-type', 'application/xml');
+        if (options.versioned) {
+          reply(200, `<ListVersionsResult><IsTruncated>false</IsTruncated>${[...versions].filter(([key]) => key.startsWith(url.searchParams.get('prefix') ?? ''))
+            .flatMap(([key, all]) => all.toReversed().map(({ versionId, object }) => { const tag = object ? 'Version' : 'DeleteMarker';
+              return `<${tag}><Key>${xml(key)}</Key><VersionId>${versionId}</VersionId></${tag}>`; })).join('')}</ListVersionsResult>`); return;
+        }
         reply(200, `<ListVersionsResult><IsTruncated>false</IsTruncated>${keys.map(key => `<Version><Key>${xml(key)}</Key><VersionId>null</VersionId></Version>`).join('')}</ListVersionsResult>`); return;
       }
-      const nullVersion = options?.workspaceSnapshots && req.method === 'DELETE' && url.searchParams.get('versionId') === 'null';
-      if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !(nullVersion && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
+      const versionId = url.searchParams.get('versionId');
+      const deletesVersion = options?.workspaceSnapshots && req.method === 'DELETE' && (versionId === 'null' || options.versioned);
+      if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !(deletesVersion && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
       if (req.method === 'PUT') {
         const chunks: Buffer[] = []; let length = 0;
         for await (const chunk of req) { length += chunk.length; if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
@@ -54,16 +77,28 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         }
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
         if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
-        const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream') };
+        const object: StoredObject = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream') };
+        if (options?.versioned) { addVersion(key, object); res.setHeader('x-amz-version-id', object.versionId!); }
         objects.set(key, object); res.setHeader('ETag', object.etag); reply(200); return;
       }
-      if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
+      if (req.method === 'DELETE') {
+        const refused = options?.refuseDelete?.();
+        if (refused) { res.setHeader('content-type', 'application/xml'); reply(refused, `<Error><Code>${refused === 403 ? 'AccessDenied' : 'ServiceUnavailable'}</Code></Error>`); return; }
+        if (options?.versioned) {
+          if (versionId === null) addVersion(key, null);
+          else versions.set(key, (versions.get(key) ?? []).filter(entry => entry.versionId !== versionId));
+          showNewest(key);
+        } else objects.delete(key);
+        await options?.afterDelete?.(key);
+        reply(204); return;
+      }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
-      if (req.method === 'GET') await options?.beforeGet?.(key);
+      await (req.method === 'GET' ? options?.beforeGet : options?.beforeHead)?.(key);
       const object = objects.get(key);
       if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
       if (req.headers.range && !options?.workspaceSnapshots) throw new Error('Range is outside this small-object fixture contract');
       res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType);
+      if (object.versionId) res.setHeader('x-amz-version-id', object.versionId);
       if (req.headers.range) {
         const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
         if (!range || req.method !== 'GET') throw new Error('Unknown S3 fixture range');
@@ -81,6 +116,7 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
     }
   });
   return { server, snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
+    versions: [...versions].flatMap(([key, all]) => all.map(({ versionId, object }) => ({ key, versionId, marker: !object }))),
     objects: [...objects].map(([key, object]) => ({ key, bytes: object.bytes.length, sha256: createHash('sha256').update(object.bytes).digest('hex') })) }) };
 }
 
