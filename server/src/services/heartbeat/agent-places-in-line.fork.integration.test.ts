@@ -1,4 +1,4 @@
-import { agents, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issueRelations, issues, type Db } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -188,6 +188,33 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     const blocked = await f.waiting(two.id, minutesAgo(60)); await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, blocked.run.issueId!));
     await f.drain();
     expect(await f.statuses(first, second, third, waits, beside, blocked.run)).toEqual(["running", "running", "queued", "queued", "queued", "queued"]);
+  }, 60_000);
+
+  it.each([["a comment in the task", "issue_commented", "user", true], ["a Retry", "task_retry", "user", true], ["a message from outside", "External chat message received", "user", false],
+    ["an agent's comment", "issue_commented", "agent", false]] as const)("%s: does its run go before the line?", async (_what, wakeReason, requestedByActorType, before) => {
+    const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
+    const beside = await f.run(one.id, { createdAt: minutesAgo(45) }), on = await f.task(one.id);
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "on_demand", status: "queued", requestedByActorType, requestedByActorId: "person" }).returning();
+    const asked = await f.run(one.id, { createdAt: minutesAgo(1), wakeupRequestId: wake!.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason } }, on);
+    await f.drain();
+    expect(await f.statuses(asked, waits, beside)).toEqual(before ? ["running", "queued", "queued"] : ["queued", "running", "queued"]);
+  }, 60_000);
+
+  it.each([["a comment", true], ["a Retry", false]])("%s in a task that waits for another one: its run goes before the line only if it can start", async (_what, comment) => {
+    const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
+    const { run: asked } = await f.waiting(one.id, minutesAgo(1), { comment });
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "on_demand", status: "queued", requestedByActorType: "user", requestedByActorId: "person" }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, ...(comment ? {} : { contextSnapshot: { ...asked.contextSnapshot, wakeReason: "task_retry" } }) }).where(eq(heartbeatRuns.id, asked.id));
+    await f.drain();
+    expect(await f.statuses(asked, waits)).toEqual(comment ? ["running", "queued"] : ["queued", "running"]);
+  }, 60_000);
+
+  it("a person's comment that joined a waiting run counts for it as well", async () => {
+    const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) }), on = await f.task(one.id);
+    const asked = await f.run(one.id, { createdAt: minutesAgo(20), contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_commented" } }, on);
+    await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "automation", status: "coalesced", requestedByActorType: "user", requestedByActorId: "person", runId: asked.id });
+    await f.drain();
+    expect(await f.statuses(asked, waits)).toEqual(["running", "queued"]);
   }, 60_000);
 
   it.each([["a retry", async (id: string) => ({ retryOfRunId: id })], ["a continuation", async () => ({ continuationAttempt: 1 })]])("%s goes before the line as well: it carries a broken-off run on", async (_what, values) => {

@@ -4078,11 +4078,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const query = db
       .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false`,
         placeFree: placeFree(), companyId: heartbeatRuns.companyId, // Fork: for agentsInLine.
-        contextSnapshot: inLine ? sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`
+        contextSnapshot: inLine ? sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
+          'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+          'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'commentId', ${heartbeatRuns.contextSnapshot}->'commentId')`
           : sql<Record<string, unknown>>`'{}'::jsonb`,
         id: heartbeatRuns.id, beforeLine: inLine ? sql<boolean>`(${heartbeatRuns.retryOfRunId} is not null or ${heartbeatRuns.continuationAttempt} > 0
           or exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
-            and ${issues.priority} = 'critical'))` : sql<boolean>`false` })
+            and ${issues.priority} = 'critical') or ${askedInTask()})` : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4112,9 +4114,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const others = queuedRuns.filter(run => !run.reserved);
     // Fork: a pass for one agent only was not asked by the line. When the server is full the rest of the line has nothing to ask for.
     const askedByLine = !(localDispatch && scope?.agentId);
-    // Fork: before the line come the runs of critical tasks and the runs that carry a broken-off one on, if they can start: the oldest
-    // first and each alone, whatever its agent's place.
-    if (inLine) for (const run of await thatCanStart(others.filter(run => run.beforeLine))) {
+    // Fork: before the line come the runs of critical tasks, the runs that carry a broken-off one on, and the runs that a person asked
+    // for in the task, if they can start: the oldest first and each alone, whatever its agent's place. A comment starts its run also
+    // while the task waits for another one.
+    const early = inLine ? others.filter(run => run.beforeLine) : [], ready = new Set(await thatCanStart(early));
+    for (const run of early) {
+      if (!ready.has(run) && !allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)) continue;
       if (await serverRunAtCapacity(db)) break;
       await startNextQueuedRunForAgent(run.agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run.id });
     }
@@ -4126,6 +4131,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   /** Fork: PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE=true, read at every pass. Off: the order and the starts are as they were before it. */
   const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
+
+  /**
+   * Fork: a person asked for this run by writing in the task or by pressing Retry, and waits for it. A message from outside (a chat
+   * channel, a review request) is not one of them.
+   */
+  function askedInTask() {
+    const reasons = sql.join([...ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, "task_retry"].map(reason => sql`${reason}`), sql`, `);
+    const byPerson = sql`from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${heartbeatRuns.companyId} and ${agentWakeupRequests.requestedByActorType} = 'user'`;
+    return sql<boolean>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' in (${reasons})
+      then exists (select 1 ${byPerson} and ${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId})
+        or exists (select 1 ${byPerson} and ${agentWakeupRequests.runId} = ${heartbeatRuns.id}) else false end`;
+  }
 
   /** Fork: of these runs, the ones whose task waits for no other task. */
   async function thatCanStart<T extends Pick<HeartbeatRun, "companyId" | "contextSnapshot">>(runs: T[]) {
