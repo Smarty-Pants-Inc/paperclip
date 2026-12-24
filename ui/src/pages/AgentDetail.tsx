@@ -11,6 +11,7 @@ import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrim
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { PrimaryAgentLinks } from "@/components/primary-agent/PrimaryAgentLinks";
 import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
+import { OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -1372,7 +1373,7 @@ export function AgentDetail() {
       {activeView === "overview" && <PrimaryAgentLinks agent={agent} />}
 
       {activeView === "instructions" && (
-        <div><SmartiesListingControl agent={agent} />
+        <div><SmartiesListingControl agent={agent} /><OwnerAgentAnswersControl agent={agent} />
         <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}

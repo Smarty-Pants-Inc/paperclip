@@ -211,7 +211,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       )}
     >
       {questions && response ? <div data-testid="question-answer-receipt" className="grid gap-2">
-        <p>Answered questions</p>
+        {item.answeredForLabel
+          ? <p data-testid="question-answer-receipt-for">Answered questions, for {item.answeredForLabel}</p>
+          : <p>Answered questions</p>}
         <QuestionResponseSummary onAccent={ownMessage && !unheard} questionSet={questions} response={response} />
       </div> : item.bodyFormat === "plain" ? (
         <PlainMessageBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined} onImageClick={onImageClick}>

@@ -51,6 +51,7 @@ import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi
 import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { beforeChangeUnderTheirName, beforeChatChange } from "./message-credential.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -2239,6 +2240,8 @@ export function buildHostServices(
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
         await assertPluginMayWriteConversation(existing, actorUserId);
+        // Fork: the plugin has only the person's name and no sign-in of theirs, so no message of the chat counts as their own from here on.
+        if (actorUserId && existing.conversationUserId) await beforeChatChange(db, { type: "board" }, existing);
         const assigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
         if (assigneeAgentId !== existing.assigneeAgentId && typeof assigneeAgentId === "string") {
           await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
@@ -3033,6 +3036,8 @@ export function buildHostServices(
           await assertPluginOriginMayControlAgent(companyId, existing.requestedByAgentId, "agent:wake", params.actorUserId);
         }
 
+        // Fork: the plugin names only the person, so a turn that runs may not read the decision, or its note, as their own word.
+        await beforeChangeUnderTheirName(db, params.actorUserId, [companyId]);
         const { approval, applied } = params.action === "approve"
           ? await approvalSvc.approve(params.approvalId, params.actorUserId, params.decisionNote ?? null)
           : await approvalSvc.reject(params.approvalId, params.actorUserId, params.decisionNote ?? null);

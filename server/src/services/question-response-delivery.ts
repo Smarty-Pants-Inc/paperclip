@@ -1360,6 +1360,8 @@ export function questionResponseDeliveryService(
                         wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
+                  // An answer by a person's own primary agent: the wake names the agent, for that person.
+                  ...(interaction.resolvedForUserId ? { answeredForUserId: interaction.resolvedForUserId } : {}),
                   mutation: "interaction",
                 },
                 idempotencyKey: wakeIdempotencyKey,
