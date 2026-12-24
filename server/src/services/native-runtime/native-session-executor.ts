@@ -13985,7 +13985,7 @@ export async function interruptAttachedPersonTurn(runId: string, expectedTurnId:
  * session is settled as a cancelled one, and closed when that brings no proof: then the executor ends, and with it the run's environment.
  * A provider that still writes, or that answered the Stop and answers when it is asked again, gets more time to end the turn itself, though not
  * without end. A turn that ends by itself is left alone: the task's next message goes on in the same conversation. */
-export const unansweredStop = { waitMs: 35_000, answerMs: 65_000, livingMs: 300_000, settleMs: 60_000 };
+export const unansweredStop = { waitMs: 35_000, answerMs: 65_000, livingMs: 300_000, settleMs: 60_000, askAgainMs: 5_000 };
 async function endUnansweredStop(db: Db, runId: string, active: ActiveNativeSession, answered: Promise<unknown>): Promise<void> {
   const within = async <T>(work: Promise<T> | undefined, ms: number): Promise<T | null> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -13993,23 +13993,35 @@ async function endUnansweredStop(db: Db, runId: string, active: ActiveNativeSess
     catch { return null; }
     finally { clearTimeout(timer); }
   };
+  // A question that the database didn't answer is asked again: it is no reason to leave the turn open.
+  const ask = async <T>(question: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      try { return await question(); }
+      catch (error) {
+        if (activeNativeSessions.get(runId) !== active) throw error;
+        logger.warn({ err: error, runId }, "could not look after a stopped turn: asking again");
+        await within(new Promise<never>(() => undefined), unansweredStop.askAgainMs);
+      }
+    }
+  };
   const until = Date.now() + unansweredStop.livingMs, pause = () => within(new Promise<never>(() => undefined), unansweredStop.waitMs);
-  const [run] = await db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const [run] = await ask(async () => db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)));
   if (!run) return;
   // What the provider wrote itself. The record of an answered interrupt is the server's.
-  const written = async () => (await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+  const written = () => ask(async () => (await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, runId), like(heartbeatRunEvents.eventType, "item.%"),
     sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' is distinct from 'interrupt_acknowledgement'`))
-    .orderBy(desc(heartbeatRunEvents.seq)).limit(1))[0]?.seq ?? 0;
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1))[0]?.seq ?? 0);
+  const openTurn = () => ask(() => readActiveNativeTurn(db, run.companyId, runId));
   let last = await written();
   let answers = (await Promise.all([within(answered.then(() => true), unansweredStop.answerMs), pause()]))[0] === true;
   for (;;) {
-    const turnId = activeNativeSessions.get(runId) === active ? await readActiveNativeTurn(db, run.companyId, runId) : null;
+    const turnId = activeNativeSessions.get(runId) === active ? await openTurn() : null;
     if (!turnId) return;
     const now = await written();
     answers &&= now > last || await within(Promise.resolve().then(() => active.session.interrupt?.({ reason: "stopped_turn_open" })).then(() => true), unansweredStop.answerMs) === true;
     if ((now === last && !answers) || Date.now() >= until) {
-      if (activeNativeSessions.get(runId) !== active || !await readActiveNativeTurn(db, run.companyId, runId)) return;
+      if (activeNativeSessions.get(runId) !== active || !await openTurn()) return;
       logger.warn({ runId }, "a stopped turn is still open: its session is closed");
       if (!await within(active.session.settleCancelledTurn?.({ turnId, reason: "stopped_turn_unanswered" }), unansweredStop.settleMs))
         await active.session.close({ reason: "stopped_turn_unanswered" });

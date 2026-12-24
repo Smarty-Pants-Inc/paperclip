@@ -18,6 +18,15 @@ import { currentControllerBootId } from "../controller-process-identity.js";
 import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment, unansweredStop } from "./native-session-executor.js";
 
+// The database doesn't answer the next question of the executor's watch.
+const unreachable = vi.hoisted(() => ({ questions: 0 }));
+vi.mock("./native-command-delivery.js", async original => {
+  const real = await original<typeof import("./native-command-delivery.js")>();
+  return { ...real, readActiveNativeTurn: (...asked: Parameters<typeof real.readActiveNativeTurn>) =>
+    unreachable.questions > 0 && new Error().stack!.includes("native-session-executor") && unreachable.questions--
+      ? Promise.reject(new Error("the database doesn't answer")) : real.readActiveNativeTurn(...asked) };
+});
+
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a message after a person's Stop of a turn that gives no answer", () => {
@@ -28,6 +37,7 @@ describeEmbeddedPostgres("a message after a person's Stop of a turn that gives n
   afterEach(async () => {
     for (const pid of frozen.splice(0)) try { process.kill(pid, "SIGCONT"); } catch { /* already gone */ }
     unansweredStop.livingMs = 300_000;
+    unreachable.questions = 0;
     vi.restoreAllMocks();
     await endWork();
     endWork = async () => {};
@@ -62,7 +72,7 @@ describeEmbeddedPostgres("a message after a person's Stop of a turn that gives n
   const report = async () => JSON.stringify({ runs: (await t.runs()).map(run => [run.status, run.errorCode, run.error?.slice(0, 200)]), opens: await t.opens(),
     holds: (await t.holds()).map(hold => [hold.cause, hold.status, hold.outcome]) });
 
-  boxIt.each((["the provider and its Runner are silent", "only the provider is silent", "the provider answers and ends its turn 45 seconds late",
+  boxIt.each((["the provider and its Runner are silent", "only the provider is silent", "only the provider is silent, and the database fails once", "the provider answers and ends its turn 45 seconds late",
     "the provider is slow to answer and ends its turn 45 seconds late", "the provider is slow to answer and never ends its turn"] as const)
     .flatMap(what => [[what, "one server", false], [what, "one of several servers", true]] as const))("is heard once, by itself: %s (%s)", async (what, _servers, shared) => {
     const late = what.endsWith("late"), slow = what.includes("slow"), endless = what.endsWith("never ends its turn"), words = "Only April, please.";
@@ -86,6 +96,7 @@ describeEmbeddedPostgres("a message after a person's Stop of a turn that gives n
     if (!late || slow) silence("pi-app-server-proxy");
     if (what.includes("Runner")) silence("paperclip-runnerd");
     endWork = await startSharedServerWork(t.db, t.heartbeat, t.pluginWorkerManager, fixture.current.temporary.connectionString);
+    if (what.endsWith("fails once")) unreachable.questions = 1;
     const warned = vi.spyOn(logger, "warn"), stop = owner().stop(stopped.id);
     // Longer than the Stop's own interrupt waits: the server cancels the run then. The answers come all the same.
     if (slow) setTimeout(() => frozen.splice(0).forEach(pid => process.kill(pid, "SIGCONT")), 20_000);
@@ -96,6 +107,7 @@ describeEmbeddedPostgres("a message after a person's Stop of a turn that gives n
     expect(warned.mock.calls.some(call => call[1] === "a stopped turn is still open: its session is closed"), "the server closed the session").toBe(!late);
     // That stand-in holds every turn, so the message's own doesn't end. The slow one's run was cancelled by the server, and this box isn't kept:
     // then the conversation is a new one, as it always was.
+    if (what.endsWith("fails once")) expect(warned.mock.calls.filter(call => call[1] === "could not look after a stopped turn: asking again")).toHaveLength(1);
     if (late) expect(new Set((await t.opens()).map(open => open.thread)).size, await report()).toBe(slow ? 2 : 1);
     else await expect.poll(async () => (await running()).status, { timeout: 60_000 }).toBe("succeeded").catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
     expect(await t.heard(words), await report()).toBe(1);
