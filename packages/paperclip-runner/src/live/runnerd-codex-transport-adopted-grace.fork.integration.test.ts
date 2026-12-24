@@ -392,3 +392,86 @@ it("probes a Runner it cannot verify only at the monitor's pace, however many re
     await fixture.cleanup();
   }
 }, 60_000);
+
+/** An adopted Runner that connected before any probe of it had an answer. It stays connected for longer than the whole grace. */
+async function longConnectedUnprobedRunner(graceMs: number) {
+  const fixture = await createAdoptedRunnerFixture();
+  const probe = { mode: "error" as "error" | "exited", errors: 0 };
+  fixture.denyUpgrades();
+  fixture.holdAdoptedReady();
+  const adopted = fixture.createAdopted({
+    runnerReconnectGraceMs: graceMs,
+    isAlive: () => {
+      if (probe.mode === "exited") return false;
+      probe.errors += 1;
+      return Promise.reject(new Error("fixture liveness probe unavailable"));
+    },
+  });
+  try {
+    const opened = adopted.transport.request("thread/read", {});
+    await vi.waitFor(() => expect(fixture.authority).not.toBeNull(), { timeout: 5_000 });
+    const authority = fixture.authority!;
+    fixture.allowUpgrades();
+    await vi.waitFor(() => expect(authority.activeRunnerConnectionCount()).toBe(1), { timeout: 10_000 });
+    fixture.releaseReady();
+    await opened;
+    const connectedAt = Date.now();
+    await vi.waitFor(() => expect(Date.now() - connectedAt).toBeGreaterThan(graceMs), { timeout: graceMs + 5_000 });
+    expect(authority.activeRunnerConnectionCount()).toBe(1);
+    const breakConnection = async () => {
+      probe.errors = 0;
+      fixture.denyUpgrades();
+      fixture.dropConnections();
+      await vi.waitFor(() => expect(authority.activeRunnerConnectionCount()).toBe(0), { timeout: 5_000 });
+      return Date.now();
+    };
+    return { fixture, adopted, probe, authority, breakConnection };
+  } catch (error) {
+    await fixture.cleanup();
+    throw error;
+  }
+}
+
+it("gives a long connected Runner that was never probed the whole grace at its first break, and goes on when it returns", async () => {
+  const { fixture, adopted, probe, authority, breakConnection } = await longConnectedUnprobedRunner(6_000);
+  try {
+    await breakConnection();
+    const edit = follow(adopted.transport.request("thread/goal/set", { objective: "Edited while disconnected", status: "paused" }));
+    await vi.waitFor(() => expect(probe.errors).toBeGreaterThan(5), { timeout: 10_000 });
+    expect(edit.state.settled, edit.state.message).toBe(false);
+    fixture.allowUpgrades();
+    await vi.waitFor(() => expect(authority.activeRunnerConnectionCount()).toBe(1), { timeout: 10_000 });
+    await edit.done;
+    expect(edit.state).toEqual({ settled: true, ok: true, message: "" });
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
+
+it("still gives up a long connected Runner when the grace after its first break is over", async () => {
+  const graceMs = 5_000, { fixture, adopted, breakConnection } = await longConnectedUnprobedRunner(graceMs);
+  try {
+    const brokeAt = await breakConnection();
+    const edit = follow(adopted.transport.request("thread/goal/set", { objective: "Never applied", status: "paused" }));
+    await edit.done;
+    const took = Date.now() - brokeAt;
+    expect(edit.state.message).toContain("native_adopted_runner_identity_unverifiable");
+    // The window began at the last look that saw it connected.
+    expect(took).toBeGreaterThanOrEqual(graceMs - 2 * ADOPTED_RUNNER_POLL_MS);
+    expect(took).toBeLessThan(graceMs + 5_000);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
+
+it("does not wait for a long connected Runner that is proven exited at its first break", async () => {
+  const { fixture, adopted, probe, breakConnection } = await longConnectedUnprobedRunner(6_000);
+  try {
+    probe.mode = "exited";
+    const brokeAt = await breakConnection();
+    await vi.waitFor(() => expect(adopted.evidence().runnerExited).toBe(true), { timeout: 5_000 });
+    expect(Date.now() - brokeAt).toBeLessThan(3_000);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
