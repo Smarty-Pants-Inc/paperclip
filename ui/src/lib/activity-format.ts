@@ -1,3 +1,4 @@
+import { historyCutActivityCopy } from "./history-cut-copy.fork";
 import { googleWorkspaceToolTitle, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "./company-members";
 import { formatReviewPolicyValue } from "./review-policy";
@@ -62,6 +63,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.workspace_recovery_requested": "requested workspace recovery for",
   "issue.previous_run_files_waiting": "is still working to save the previous run's files on",
   "issue.previous_run_files_lost": "continued from the last save on",
+  "issue.history_cut_continued": "could not save the conversation in time and continues",
   "issue.recovery_action_resolved": "resolved the recovery action on",
   "issue.recovery_action_escalated": "escalated the recovery action on",
   "agent.created": "created",
@@ -592,6 +594,8 @@ export function formatIssueActivityAction(
 
   const outcomeLabel = formatInteractionOutcomeLabel(action, details);
   if (outcomeLabel) return outcomeLabel;
+
+  if (action === "issue.history_cut_continued") return historyCutActivityCopy(details);
 
   if (action.startsWith("issue.monitor_") && details) {
     const serviceName = typeof details.serviceName === "string" && details.serviceName.trim()

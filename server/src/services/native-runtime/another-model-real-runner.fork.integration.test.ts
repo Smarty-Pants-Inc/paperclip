@@ -7,14 +7,14 @@ import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { instanceSettingsService } from "../instance-settings.js";
 
-const OPUS = "example/claude-opus-5-5", SONNET = "example/claude-sonnet-5-5";
+const OPUS = "example/claude-opus-5-5", SOL = "example/gpt-6.1-sol";
 
 describeEmbeddedPostgres("another model after a refused turn, with the real Runner", () => {
   const open = piConversationFixture();
   /** One answered turn, then an agent whose model refuses every text. */
   const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }) => {
     const t = await open();
-    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: SONNET, effort: "high" }] } });
+    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: SOL, effort: "high" }] } });
     await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: OPUS, lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
     t.edits.refusedModel = OPUS;
     await t.refusing(how);
@@ -31,15 +31,15 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
     expect(runs.map(run => run.status), JSON.stringify(runs.map(run => run.error))).toEqual(["succeeded", "failed", "succeeded"]);
     expect(new Set(runs.map(run => run.nativeSessionId)).size).toBe(1);
     expect((await t.opens()).slice(1)).toEqual([t.resume, t.resume]);
-    expect(await t.askedModels()).toEqual(["example/model", OPUS, SONNET]);
+    expect(await t.askedModels()).toEqual(["example/model", OPUS, SOL]);
     expect((await events(runs[1]!.id, "tool.execution.completed")).map(call => call.name)).toEqual(["send_the_letter", "publish_the_branch"]);
     const inputs = await t.inputs();
     expect(inputs).toHaveLength(3);
     expect(inputs[1]).not.toContain("send_the_letter");
     expect(inputs[2]).toContain("These calls had already finished: send_the_letter (completed), publish_the_branch (completed). Do not make them again.");
-    expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: SONNET, piRpcThinkingLevel: "high" } });
+    expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: SOL, piRpcThinkingLevel: "high" } });
     expect(issue.status).not.toBe("blocked");
-    expect(lines).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along."]);
+    expect(lines).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with gpt-6.1-sol. The whole conversation goes along."]);
   }, 180_000);
 
   realProcessIt("the Runner passes on the category of a refusal and the model that answered as the driver gave them, beside the failure", async () => {

@@ -289,27 +289,39 @@ export function IssueStatusChart({ issues }: { issues: (TaskStatusPresentationIn
   );
 }
 
+function successRateTooltip({ date, recovered, other }: DashboardRunActivityDay, succeeded: number, finished: number) {
+  if (!finished && !other) return `${date}: no runs.`;
+  const excluded = other === 1
+    ? "was stopped or cut off, is waiting or still at work."
+    : "were stopped or cut off, are waiting or still at work.";
+  if (!finished) return `${date}: no run has finished yet. ${other} ${excluded}`;
+
+  const percent = Math.floor(100 * succeeded / finished);
+  const retries = recovered ? `, ${recovered} of them only on a later try` : "";
+  const omitted = other ? ` Not counted: ${other} that ${excluded}` : "";
+  return `${date}: ${percent}% of ${finished} finished run${finished === 1 ? "" : "s"} ended well${retries}.${omitted}`;
+}
+
 export function SuccessRateChart(props: RunChartProps) {
   const activity = resolveRunActivity(props);
-  const days = activity.length > 0 ? activity.map((day) => day.date) : getLast14Days();
-  const grouped = new Map(activity.map((day) => [day.date, day]));
-
-  const hasData = activity.some(v => v.total > 0);
-  if (!hasData) return <p className="text-xs text-muted-foreground">No runs yet</p>;
+  if (!activity.some(day => day.total > 0)) return <p className="text-xs text-muted-foreground">No runs yet</p>;
+  // Dashboard buckets and the agent's run list both use UTC dates.
+  const today = new Date().toISOString().slice(0, 10);
+  const days = activity.map(day => day.date);
 
   return (
     <div>
       <div className="flex items-end gap-(--sz-3px) h-20">
-        {days.map(day => {
-          const entry = grouped.get(day) ?? emptyRunDay(day);
-          // Recovered runs ultimately succeeded, so they count toward the rate
-          // rather than dragging it down as failures.
-          const effectiveSucceeded = entry.succeeded + entry.recovered;
-          const rate = entry.total > 0 ? effectiveSucceeded / entry.total : 0;
-          const color = entry.total === 0 ? undefined : rate >= 0.8 ? "var(--status-task-icon-done)" : rate >= 0.5 ? "var(--hex-eab308)" : "var(--status-task-icon-blocked)";
+        {activity.map(entry => {
+          const succeeded = entry.succeeded + entry.recovered;
+          const finished = succeeded + entry.failed;
+          const rate = finished ? succeeded / finished : 0;
+          const color = entry.date === today && finished < 10 ? runSegmentColors.other
+            : rate >= 0.8 ? runSegmentColors.succeeded
+            : rate >= 0.5 ? "var(--hex-eab308)" : runSegmentColors.failed;
           return (
-            <div key={day} className="flex-1 h-full flex flex-col justify-end" title={`${day}: ${entry.total > 0 ? Math.round(rate * 100) : 0}% (${effectiveSucceeded}/${entry.total})`}>
-              {entry.total > 0 ? (
+            <div key={entry.date} className="flex-1 h-full flex flex-col justify-end" title={successRateTooltip(entry, succeeded, finished)}>
+              {finished > 0 ? (
                 <div style={{ height: `${rate * 100}%`, minHeight: 2, backgroundColor: color }} />
               ) : (
                 <div className="bg-muted/30 rounded-sm" style={{ height: 2 }} />

@@ -11,6 +11,7 @@ import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { attentionService } from "../attention.js";
 import * as heartbeatModule from "../heartbeat.js";
 import { CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -20,8 +21,8 @@ import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continua
 describeEmbeddedPostgres("between a turn that a limit ended and its continuation", () => {
   const open = piConversationFixture();
   type Task = Awaited<ReturnType<typeof open>>;
-  const LIMITS = ["cap"];
-  const NOTE = { cap: "Continue from where the previous run stopped", cut: "the conversation could not be saved in time" } as Record<string, string>;
+  const LIMITS = ["cap", "cut", "cut-unsaved"];
+  const NOTE = { cap: "Continue from where the previous run stopped", cut: "the conversation could not be saved in time", "cut-unsaved": "the conversation could not be saved in time" } as Record<string, string>;
   const waiting = async (t: Task) => (await t.runs()).find(run => run.status === "scheduled_retry");
   const turns = async (t: Task) => (await readFile(t.turns, "utf8")).trim().split("\n").length;
   const due = async (t: Task) => { await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 25 * 60_000)); return t.drain(); };
@@ -93,6 +94,23 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect(await turns(t)).toBe(before);
   }, 90_000);
 
+  realProcessIt.each(LIMITS)("a person who stops the planned continuation gets no card for it, before or after: %s", async mode => {
+    const t = await open(undefined, true);
+    const cards = async () => (await attentionService(t.db).list(t.companyId, { userId: t.owner, view: "all" })).items
+      .filter(item => [item.subject.id, item.relatedIssue?.id, item.subject.metadata?.sourceIssueId].includes(t.issueId)).map(item => item.whyNow);
+    const next = await endsAtLimit(t, mode), before = await turns(t);
+    expect(await cards(), "the task goes on by itself").toEqual([]);
+    await stop(t, next.retryOfRunId!);
+    expect(await waiting(t)).toBeUndefined();
+    expect.soft(await cards(), "the person stopped it and knows").toEqual([]);
+    for (let pass = 0; pass < 2; pass++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await due(t);
+    }
+    expect.soft(await cards()).toEqual([]);
+    expect(await turns(t)).toBe(before);
+  }, 90_000);
+
   realProcessIt.each(LIMITS)("a Stop on the finished run also holds once the continuation opens: %s", async mode => {
     const t = await open(undefined, true);
     const next = await endsAtLimit(t, mode), before = await turns(t);
@@ -124,8 +142,14 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect.soft(await presses(), "one withdrawal is told once").toHaveLength(1);
     await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
     await due(t); await due(t);
+    expect.soft(await turns(t)).toBe(before);
+    expect.soft(await continuation()).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+    // Recovery does not take the stopped task for a stranded one.
+    for (let pass = 0; pass < 2; pass++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await due(t);
+    }
     expect(await turns(t)).toBe(before);
-    expect(await continuation()).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
   }, 90_000);
 
   realProcessIt.each(LIMITS)("a comment on the task's page starts one turn, which hears where the last one stood: %s", async mode => {
@@ -143,6 +167,34 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     const said = JSON.stringify((await t.runs()).at(-1)!.runnerProfileJson);
     expect(said).toContain(NOTE[mode]);
     expect(said, "it cannot know what holds the task by now").not.toContain("nothing is blocked");
+  }, 90_000);
+
+  realProcessIt.each(LIMITS.flatMap(mode => ["is not due yet", "waits in line already"].map(when => ({ mode, when }))))(
+    "a comment sent while the agent has no free place, and the continuation $when, starts one turn that hears it: $mode", async ({ mode, when }) => {
+    const t = await open(undefined, true);
+    const next = await endsAtLimit(t, mode), before = await turns(t), app = person(t);
+    await t.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
+    const [busy] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, status: "running", startedAt: new Date(),
+      invocationSource: "on_demand", runtimeMode: "legacy", contextSnapshot: {} }).returning();
+    if (when === "waits in line already") {
+      await due(t);
+      expect((await t.runs()).find(run => run.id === next.id)?.status).toBe("queued");
+    }
+    const service = vi.spyOn(heartbeatModule, "heartbeatService").mockReturnValue(t.heartbeat);
+    try {
+      app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(join(t.root, "storage"))))); app.use(errorHandler);
+      const response = await request(app).post(`/api/issues/${t.issueId}/comments`).send({ body: "Check the violet ledger", clientRequestId: randomUUID() });
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      await due(t);
+      expect(await turns(t), "nothing starts while no place is free").toBe(before);
+      await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+      await due(t); await due(t);
+    } finally { service.mockRestore(); }
+    expect.soft(await turns(t)).toBe(before + 1);
+    const after = (await t.runs()).filter(run => run.id !== busy!.id);
+    expect.soft(after.filter(run => ["queued", "running", "scheduled_retry"].includes(run.status)), "nothing is left waiting").toEqual([]);
+    expect.soft(JSON.stringify(after.filter(run => run.status === "succeeded").at(-1)!.runnerProfileJson)).toContain("Check the violet ledger");
+    expect.soft((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.status, "no needless card").not.toBe("blocked");
   }, 90_000);
 
   realProcessIt.each(LIMITS)("a new conversation does not hear of the turn that it does not know: %s", async mode => {
