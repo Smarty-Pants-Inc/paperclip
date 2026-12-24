@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
@@ -39,6 +39,17 @@ const personStopSql = sql<{ userId?: string | null } | null>`coalesce(${heartbea
 export function withdrawnBeforeTurn(run: Pick<Run, "resultJson">) {
   const fence = run.resultJson?.startupCancellation as { errorCode?: unknown } | null | undefined;
   return run.resultJson?.firstTurnDispatchCommitted !== true && fence?.errorCode === CAP_START_REFUSED;
+}
+
+/** Such a start is over here: its executor has given up exactly this claim, and under the fence no turn could begin. Nobody is left who
+ * could confirm its Stop, so nobody is waited for; with several servers its own server's name still stands on the claim. */
+export async function withdrawnStartLetGo(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId">, claim: { attempt: number }) {
+  const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
+      eq(nativeRunFinalizations.failureCode, "native_retry_cancelled"), eq(nativeRunFinalizations.attempt, claim.attempt),
+      isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.resultId)));
+  return row !== undefined && withdrawnBeforeTurn(row);
 }
 
 /** How long the start waits for the stopped run's own clean-up, from the decision to continue. */
