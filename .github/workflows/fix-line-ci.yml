@@ -704,8 +704,8 @@ jobs:
     needs: [gate, test_selection]
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' && ((needs.test_selection.outputs.plan || needs.gate.outputs.plan) == '' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
-    # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
+    # Hosted server shards average about 1,200 s and reach about 1,600 s on a loaded pool, so a
+    # limit of 30 cancelled a slow one with its files unread. The stalled-file reporter
     # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
     timeout-minutes: 45
     strategy:
@@ -2123,6 +2123,9 @@ jobs:
         env:
           CI_PLAN: ${{ needs.gate.outputs.plan }}
           PAPERCLIP_E2E_SKIP_LLM: "true"
+          # The live announcement feed opens over the page after 3 s and covers what a spec clicks. Every spec about
+          # announcements answers the feed itself in the browser, so the server's own feed stays off.
+          PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false"
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
           PAPERCLIP_E2E_SKIP_UI_BUILD: ${{ steps.e2e_ui_dist.outputs.cache-hit == 'true' && '1' || '' }}
         run: |
