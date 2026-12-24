@@ -24,8 +24,9 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
 
   const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
   /** One answered turn whose every save was refused. */
-  const neverSaved = async () => {
+  const neverSaved = async (settings = {}) => {
     const t = await refusingSandboxTask(fixture);
+    await t.db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify(settings)}::jsonb` }).where(eq(environments.id, t.environmentId));
     resetBacklogContinuationPacingForTests(t.db);
     let refused = 0;
     t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/") && ++refused > 0;
@@ -112,6 +113,28 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       t.provider.stop = undefined;
       expect(await cleanUp(t, box!), "stopped, with the only copy").toEqual({ there: true, runs: false, others: 1 });
       expect(await cleanUp(t, box!), "and it stays").toEqual({ there: true, runs: false, others: 1 });
+    } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
+  }, 300_000);
+
+  // The first wake has its whole time, and the server asks again until that of the provider's own start is over.
+  boxIt.each([["and the new one comes", {}], ["and the new one is refused", { newRefused: true }],
+    ["and its provider can't be asked about it", { cannotInspect: true }]] as const)("stops a sandbox whose every wake times out, keeps its disk and says that the conversation is new: %s", async (_how, options) => {
+    const newRefused = "newRefused" in options, cannotInspect = "cannotInspect" in options;
+    const t = await neverSaved({ timeoutMs: 70_000 }), usual = { ...onlyCopyWait };
+    try {
+      const [box] = [...t.boxes.keys()];
+      Object.assign(onlyCopyWait, { ms: 110_000, everyMs: 5_000 });
+      Object.assign(t.provider, { cannotInspect, resume: () => "timeout", inspect: () => "active", create: () => newRefused });
+      await t.say(WORDS);
+      await t.drain();
+      const after = await cleanUp(t, box!);
+      expect.soft(after, "its stop is owed").toEqual({ there: true, runs: false, others: newRefused ? 0 : 1 });
+      expect.soft(await connection(t)).toEqual(cannotInspect ? [] : ["not_responding"]);
+      if (newRefused) return;
+      const { notices, opens, seen } = await answered(t, 0);
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens, seen).toEqual(["start", "start"]);
+      expect(notices).toEqual([NEW]);
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
   }, 300_000);
 
