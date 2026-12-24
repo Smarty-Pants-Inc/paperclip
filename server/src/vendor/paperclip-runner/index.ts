@@ -146,6 +146,7 @@ export const readLinuxProcessStartedAt = runner.readLinuxProcessStartedAt;
 export const NativeRunnerClosedBeforeAttachmentError = runner.NativeRunnerClosedBeforeAttachmentError;
 export const NativeSessionCloseUnrecoverableError =
   runner.NativeSessionCloseUnrecoverableError;
+export const ProviderStartStoppedError = runner.ProviderStartStoppedError;
 export const NativeSessionCleanupQuarantinedError =
   runner.NativeSessionCleanupQuarantinedError;
 export const NativeSessionProtocolIntegrityError =

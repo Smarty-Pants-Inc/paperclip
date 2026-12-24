@@ -214,7 +214,8 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         const row = { ...ended!, wakeupRequestId: null, errorCode: null, error: null };
         const thread = (ended!.runnerProfileJson as { sessionCheckpoint?: { providerSessionId?: string } }).sessionCheckpoint?.providerSessionId;
         if (askedId !== runId && !before) {
-          const earlier = new Date(Date.now() - 60_000);
+          // Earlier than this run, however long this run took.
+          const earlier = new Date(ended!.startedAt!.getTime() - 60_000);
           await db.insert(heartbeatRuns).values({ ...row, id: askedId, status: "succeeded", createdAt: earlier, startedAt: earlier, finishedAt: new Date() });
           await db.insert(nativeRunFinalizations).values({ runId: askedId, companyId, issueId, phase: "committed", controllerBootId: settled!.controllerBootId,
             controllerPid: settled!.controllerPid, controllerHostHash: settled!.controllerHostHash, controllerProcessStartedAt: settled!.controllerProcessStartedAt,
