@@ -27898,21 +27898,24 @@ async function createRunnerdBackendWithinSessionClaim(
     remoteCommandRunner && remoteStateDirectory && remoteSessionRoot
       // Fork: the server, not the sandbox file, supplies the admitted run.
       ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
+          // Fork: this run goes back behind a turn that was cut. What the sandbox holds is moved aside as a whole then, and the save goes in its
+          // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
+          // the settled state away with it, and this run's Runner found none.
+          const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
+            && (await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted";
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,
             remoteSessionRoot,
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
-            current: { db: input.db, execution: input.execution },
+            current: behindCutTurn ? undefined : { db: input.db, execution: input.execution },
             limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
             // Or this run goes back behind a turn that was cut: the cut Runner's state is in its place. The restore moves that aside first.
-            const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
-              && (await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted";
             if (!prepareExternalRunnerState || !behindCutTurn && ((error as { runnerStateAbsent?: unknown } | null)?.runnerStateAbsent !== true
               || !["created", "replacement"].includes(sandboxLeaseAcquisition?.outcome ?? ""))) throw error;
             committedRotationRoot = resolve(root, "authority-epochs", `epoch-${archive.archiveKey}`);
