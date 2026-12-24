@@ -321,7 +321,7 @@ export function runOnlyCancellationCondition(db: Db) {
  * system's own next check by then, just after that check is due. A check made after the bound earns no further wait. */
 export function nativeTerminalHoldHandOffAtSql() {
   const check = (key: "checkedAt" | "nextCheckAt") => sql`(${issueRecoveryActions.evidence}#>>${sql.raw(`'{freshContinuationCheck,${key}}'`)})::bigint`;
-  const bound = sql`((extract(epoch from ${nativeTerminalHoldBoundFromSql()}) * 1000)::bigint
+  const bound = sql`((extract(epoch from ${issueRecoveryActions.createdAt}) * 1000)::bigint
     + ${sql.raw(String(NATIVE_TERMINAL_HOLD_HANDOFF_MS))})`;
   return sql<string>`(case when not (${awaitsReviewStop()}) and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
     and ${check("checkedAt")} < ${bound}
