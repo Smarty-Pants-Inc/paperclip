@@ -14,7 +14,7 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
-describeEmbeddedPostgres("a sandbox that answers too late before a turn", () => {
+describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -28,19 +28,39 @@ describeEmbeddedPostgres("a sandbox that answers too late before a turn", () => 
     await t.db.insert(toolConnectionInstalls).values({ companyId: t.companyId, connectionId: connection!.id, targetType: "company", targetId: t.companyId });
   }
 
-  /** That step is carried out, but its answer comes after the server's limit, whatever the limit is. */
-  function answerTooLate(t: Task, times: number) {
+  /** That step is carried out, but its answer comes late: by so many milliseconds, or after the server's limit, whatever the limit is. */
+  function answerLate(t: Task, times: number, after?: number) {
     const call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager), late = { steps: 0 };
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, any>, ...rest: never[]) => {
       const isStep = method === "environmentExecute" && params.command === "sh" && params.args?.[1] === "exec sh -s" && String(params.stdin ?? "").includes("github");
       if (isStep && late.steps < times) {
         late.steps++;
-        await new Promise(resolve => setTimeout(resolve, params.timeoutMs + 5_000));
+        await new Promise(resolve => setTimeout(resolve, after ?? params.timeoutMs + 5_000));
       }
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;
     return late;
   }
+
+  boxIt("needs no second start when the sandbox answers after 20 seconds", async () => {
+    const t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
+    try {
+      await connectGitHub(t);
+      const [first] = await t.wake();
+      expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" } as never);
+      const late = answerLate(t, 1, 20_000);
+      await t.say("Check April too.");
+      await t.drain();
+      const runs = await t.runs(), turns = await t.turns();
+      expect(late.steps).toBe(1);
+      expect(runs.map(run => run.error ?? run.status)).toEqual(["succeeded", "succeeded"]);
+      expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
+      expect(turns.map(turn => turn.before)).toEqual([0, 1]);
+      expect(await t.heard("Check April too.")).toBe(1);
+    } finally { await t.close(); }
+  }, 400_000);
 
   boxIt.each([["the same server makes the next start", 1], ["another server makes the next start", 1], ["the person writes before the next start", 1],
     ["the next start comes too late as well", 2]] as const)("goes on in the same conversation: %s", async (how, times) => {
@@ -53,7 +73,7 @@ describeEmbeddedPostgres("a sandbox that answers too late before a turn", () => 
       expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
       const other = how.startsWith("another") ? await t.otherServer() : null, wakeup = (other?.wakeup ?? t.heartbeat.wakeup) as typeof t.heartbeat.wakeup;
       await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" } as never);
-      const late = answerTooLate(t, times);
+      const late = answerLate(t, times);
       await t.say("Check April too.");
       await t.drain();
       const failed = (await t.runs()).at(-1)!;
