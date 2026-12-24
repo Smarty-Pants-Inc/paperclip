@@ -31,6 +31,8 @@ export const SETTING_DEFAULTS_ENV_KEY = "PAPERCLIP_SETTING_DEFAULTS";
 export const DEFAULTABLE_GENERAL_SETTINGS = [
   "feedbackDataSharingPreference",
   "reasoningDisplayDefault", // Fork: "Show reasoning" for a person who has not chosen.
+  "planModeHidden", // Fork: no Plan mode in the message boxes.
+  "skillCommandsHidden", // Fork: no names of skills and routines behind "/".
 ] as const;
 
 export type DefaultableGeneralSetting = (typeof DEFAULTABLE_GENERAL_SETTINGS)[number];

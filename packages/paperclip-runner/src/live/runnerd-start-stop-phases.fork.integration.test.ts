@@ -21,6 +21,10 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 /** What a controller does first when it closes during a start. A controller without this message has nothing to call. */
 const endStart = (core: DurablePrpControlPlane) => (core as { endRunningStart?(): boolean }).endRunningStart?.();
 
+/** A stop takes well under a second on a quiet machine. This leaves room for a full one, and stays under the ten seconds after which
+ * a close ends the Runner by a kill, and far under the 48 seconds of the start's own limit. */
+const ENDS_WITHIN_MS = 9_000;
+
 /** What the second start does; every start writes the requests it gets into requests.log. */
 type Second = { never: "initialize" | "thread/resume" | "thread/read" } | { resumeAfterMs: number };
 
@@ -92,9 +96,9 @@ async function savedConversation(second: Second) {
   await vi.waitFor(() => expect(first.core().store.state.committedEvents.some(event => event.eventType === "turn.completed")).toBe(true), { timeout: 15_000 });
   await first.transport.close();
   const saved = { driverSessionId: thread.id, providerSessionId: thread.sessionId };
-  /** The next run's start, once Pi has got the given request. */
-  const starting = async (request: string) => {
-    const run = open("second", saved);
+  /** The next run's start, or a relaunched Runner's of the same run, once Pi has got the given request. */
+  const starting = async (request: string, of = "second") => {
+    const run = open(of, saved);
     const opening = run.recover().then(result => result.recovered, () => false);
     await vi.waitFor(async () => expect(await read(requests)).toContain(`"${request}"`), { timeout: 20_000 });
     const started = [run.evidence().runnerPid!, Number((await read(starts)).trim().split("\n")[1])];
@@ -127,9 +131,29 @@ it.concurrent.each(["initialize", "thread/resume", "thread/read"] as const)("a S
     endStart(run.core());
     await run.transport.close();
     await run.gone();
-    expect(performance.now() - at).toBeLessThan(3_000);
+    expect(performance.now() - at).toBeLessThan(ENDS_WITHIN_MS);
     // The start ended because of the stop, not by its own limit, and the Runner ended itself.
     expect(attachFailure(run.core())).toBe("provider_start_stopped");
+    expect(run.evidence()).toMatchObject({ runnerExited: true, runnerExitCode: 0, runnerSignal: null });
+    expect(await run.opening).toBe(false);
+    await conversation.expectNextRunGoesOn();
+  } finally { await conversation.cleanup(); }
+}, 120_000);
+
+// A Runner that is relaunched for its run gets no run.attach: it opens the conversation again behind a barrier.
+it.concurrent.each(["initialize", "thread/resume", "thread/read"] as const)("a Stop ends the start of a relaunched Runner in which Pi never answers %s", async request => {
+  const conversation = await savedConversation({ never: request });
+  try {
+    const run = await conversation.starting(request, "first");
+    const at = performance.now();
+    endStart(run.core());
+    await run.transport.close();
+    await run.gone();
+    expect(performance.now() - at).toBeLessThan(ENDS_WITHIN_MS);
+    const commands = run.core().store.state.commands;
+    expect(commands.filter(command => command.type === "run.attach")).toEqual([]);
+    const opening = commands.find(command => command.type === "runner.drain" && command.payload.providerStartWaitMs !== undefined);
+    expect(opening).toMatchObject({ status: "failed", result: { result: { classification: "provider_start_stopped" } } });
     expect(run.evidence()).toMatchObject({ runnerExited: true, runnerExitCode: 0, runnerSignal: null });
     expect(await run.opening).toBe(false);
     await conversation.expectNextRunGoesOn();
@@ -141,7 +165,7 @@ it.concurrent("two Stops end the start once", async () => {
   try {
     const run = await conversation.starting("thread/resume");
     for (const id of ["one", "two"]) endStart(run.core()), run.core().queueCommand("turn.stop", { reason: "a person's stop" }, `command_stop_${id}`, true);
-    await vi.waitFor(() => expect(run.core().store.state.commands.filter(command => command.type === "turn.stop").map(command => command.status)).toEqual(["completed", "completed"]), { timeout: 3_000 });
+    await vi.waitFor(() => expect(run.core().store.state.commands.filter(command => command.type === "turn.stop").map(command => command.status)).toEqual(["completed", "completed"]), { timeout: ENDS_WITHIN_MS });
     expect(endStart(run.core())).toBe(false);
     expect(attachOf(run.core()).map(command => command.status)).toEqual(["failed"]);
     await run.transport.close();
