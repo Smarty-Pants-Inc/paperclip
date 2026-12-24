@@ -1620,11 +1620,13 @@ async function loadStopBlockAddressees(db: Db, companyId: string, roots: readonl
         sql`${hold.evidence}->'nativeFailureBlock' @> jsonb_build_object(
           'runId', ${heartbeatRuns.id}, 'statusVersion', ${issues.statusVersion})`,
         sql`${hold.evidence}->'automaticRecovery' @> jsonb_build_object('runId', ${heartbeatRuns.id}, 'replay', 'blocked')`,
-        // A comment interrupt can name a person too. Only the operator's
-        // cancellation, with consistent attribution, is a personal Stop.
+        // A comment that interrupts a run names a person and an operator too,
+        // whether it was sent at once or from the queue. Only a cancellation
+        // without such a source, with consistent attribution, is a personal Stop.
         sql`${result}->>'cancelledByActorType' = 'user'
           and ${result}->'cancellation' @> jsonb_build_object('source', 'operator', 'expected', true,
             'initiator', jsonb_build_object('type', 'user', 'id', ${requester}))
+          and ${result}->>'interruptionSource' is null
           and ${result}->>'queuedCommentInterruptQueueId' is null
           and ${result}->>'queuedCommentInterruptTarget' is null
           and coalesce(${result}#>>'{personStop,userId}', ${requester}) = ${requester}`,

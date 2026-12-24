@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { expect, it } from "vitest";
 import {
   agents, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns,
@@ -7,6 +9,9 @@ import {
 } from "@paperclipai/db";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
+import { issueRoutes } from "../routes/issues.js";
 import { attentionService } from "../services/attention.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
@@ -19,7 +24,7 @@ import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from
 describeAttentionEmbeddedPostgres("who receives a native Stop hold", () => {
   const h = createAttentionServiceHarness();
 
-  async function seed(options: { deadline?: boolean; blocked?: boolean; board?: boolean; interrupt?: boolean } = {}) {
+  async function seed(options: { deadline?: boolean; blocked?: boolean; board?: boolean; interrupt?: boolean; running?: boolean } = {}) {
     const { db } = h;
     const { companyId, workerId } = await h.seedCompany();
     const creator = randomUUID(), presser = randomUUID(), reviewer = randomUUID();
@@ -40,10 +45,10 @@ describeAttentionEmbeddedPostgres("who receives a native Stop hold", () => {
     await db.insert(heartbeatRuns).values({
       id: runId, companyId, issueId, nativeIssueId: issueId, agentId: workerId, invocationSource: "automation",
       runtimeMode: "native", runnerInstanceId: randomUUID(), nativePhase: "observed", startedAt, createdAt: startedAt,
-      status: options.deadline ? "running" : "cancelled", errorCode: options.deadline ? null : "cancelled",
-      finishedAt: options.deadline ? null : new Date(), nextEventSeq: 2, contextSnapshot: { issueId },
+      status: options.deadline || options.running ? "running" : "cancelled", errorCode: options.deadline || options.running ? null : "cancelled",
+      finishedAt: options.deadline || options.running ? null : new Date(), nextEventSeq: 2, contextSnapshot: { issueId },
       executionControlDeadlineAt: options.deadline ? new Date(Date.now() - 1000) : null,
-      resultJson: {
+      resultJson: options.running ? null : {
         ...actor, cancellation: requestedRunCancellation(actor, "Cancelled"),
         executionCancellation: { state: "requested", requestedAt: startedAt.toISOString() },
         nativeCancellation: {
@@ -98,6 +103,30 @@ describeAttentionEmbeddedPostgres("who receives a native Stop hold", () => {
     });
     await release({ companyId, runId, now: new Date() });
   }
+
+  // The same member ends the same run, once with Stop and once with a comment that interrupts it.
+  it.each([["Stop", "presser"], ["an interrupting comment", "creator"]] as const)("after %s through its own route, the card goes to the %s", async (way, recipient) => {
+    const { db } = h;
+    const f = await seed({ running: true });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: f.presser, companyIds: [f.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] } as never;
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    if (way === "Stop") await request(app).post(`/api/heartbeat-runs/${f.runId}/cancel`).send({}).expect(200);
+    else await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Use the April figures.", interrupt: true }).expect(201);
+    await heartbeatService(db).drainActiveRunExecutions();
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    expect(run).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: f.presser,
+      cancellation: { source: "operator" } } });
+    await settle(f);
+    await f.check(f[recipient], recipient === "presser" ? "addressee" : "instigator");
+  });
 
   async function settle(f: Fixture) {
     await settleUnrecoverableExecutions(h.db, new Date(Date.now() + 2000));
