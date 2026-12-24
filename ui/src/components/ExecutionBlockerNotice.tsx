@@ -502,7 +502,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     // window has passed, the overdue line stays beside a scheduled retry's time.
     const stopLine = recovering && recoveryInProgress ? recoveryStopText : "";
     const countdown = recovering && recoveryInProgress && !retryTime ? stopLine
-      : [stopLine, recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : ""].filter(Boolean).join(" ");
+      : [stopLine, recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason) && !presentation.observedRunStartOwed)) ? calmText : ""].filter(Boolean).join(" ");
     const alternative = (savedWait && hasRetryInstruction(addedReason))
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
