@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { json, send, setup } from "./agent-chat.shared";
 
@@ -38,6 +40,12 @@ async function watchFor(page: Page, words: RegExp) {
     requestAnimationFrame(look);
   }, words.source);
   return () => [...said];
+}
+
+/** A first turn that lasts until the test ends it, so that nothing the test does during it depends on the machine's speed. */
+function openTurn() {
+  const until = test.info().outputPath("end-the-first-turn");
+  return { turn: { action: "delayed", until }, end: async () => { await mkdir(dirname(until), { recursive: true }); await writeFile(until, ""); } };
 }
 
 /** These texts as the chat shows them now, from the top. One that is missing is not in the list, one drawn twice is in it twice. */
@@ -167,8 +175,9 @@ test("answered messages stay in their place when an older look at the queue come
     await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 30_000 });
     const texts = ["First, the invoice.", "Second, the total."];
     const places = await watchPlaces(page, texts);
-    // The first turn lasts three seconds. Both messages are sent in it, so the server is asked, not the page.
-    await says(`fixture:${Buffer.from(JSON.stringify({ action: "delayed" })).toString("base64url")}`);
+    // Both messages are sent in the first turn, so the server is asked, not the page.
+    const first = openTurn();
+    await says(`fixture:${Buffer.from(JSON.stringify(first.turn)).toString("base64url")}`);
     await expect.poll(async () => JSON.stringify(await json(await request.get(`/api/issues/${chat.id}/comments`))), { timeout: 60_000, intervals: [50] })
       .toContain("Turn started before feature disable.");
     for (const text of texts) await says(text);
@@ -182,6 +191,7 @@ test("answered messages stay in their place when an older look at the queue come
       await answered;
       await route.fulfill({ json: older });
     });
+    await first.end();
     await expect(log(page).getByText(/Reply generation \d+: Second, the total\./)).toBeVisible({ timeout: 90_000 });
     expect(looks, "a look was under way").toBeGreaterThan(0);
     await page.waitForTimeout(1_000);
@@ -199,9 +209,11 @@ test("answered messages stay in their place when an older look at the queue come
 // What it knows of the queue then is either newer (nobody waits) or as old as from before both replies.
 for (const queue of ["now", "from before the replies"]) test(`answered messages stay in their place when the page learns of the second reply before the first, with the queue as it is ${queue}`, async ({ page, request }) => {
   const f = await setup(request);
+  let arrive = () => {};
   try {
     await page.goto(f.route);
-    await send(page, { action: "delayed" });
+    const opening = openTurn();
+    await send(page, opening.turn);
     await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
     const texts = ["First, the invoice.", "Second, the total."];
     const places = await watchPlaces(page, texts);
@@ -210,9 +222,10 @@ for (const queue of ["now", "from before the replies"]) test(`answered messages 
     const first = (await json(await request.get(`/api/issues/${chat.id}/comments`))).find((comment: { body: string }) => comment.body === texts[0])?.id;
     expect(first).toBeTruthy();
     let older: { entries?: Array<{ comment: { body: string } }> } = {};
-    await expect.poll(async () => (older = await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries?.map(entry => entry.comment.body), { intervals: [50] }).toEqual(texts);
+    await expect.poll(async () => (older = await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries?.map((entry: { comment: { body: string } }) => entry.comment.body),
+      { timeout: 60_000, intervals: [50] }).toEqual(texts);
     // Every look that has the run of the first message in it lasts until the end. A run names the message it answers.
-    let arrive = () => {}, late = 0;
+    let late = 0;
     const arrived = new Promise<void>(resolve => { arrive = resolve; });
     await page.route(/\/api\/issues\/[^/]+\/(runs|live-runs|active-run)(\?|$)/, async route => {
       const response = await route.fetch(), body = await response.text();
@@ -223,6 +236,7 @@ for (const queue of ["now", "from before the replies"]) test(`answered messages 
       const response = await route.fetch();
       await route.fulfill(late < 0 ? { response } : { json: older }).catch(() => undefined);
     });
+    await opening.end();
     await expect(log(page).getByText(/Reply generation \d+: Second, the total\./)).toBeVisible({ timeout: 90_000 });
     await page.waitForTimeout(3_000);
     expect(late, "a look with the first reply was under way").toBeGreaterThan(0);
@@ -234,6 +248,9 @@ for (const queue of ["now", "from before the replies"]) test(`answered messages 
     await inOrder(page, texts);
     await expect(tray(page)).toHaveCount(0);
   } finally {
+    // Looks can still be under way. They end with the page's routes, not with the test.
+    arrive();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.restore();
   }
 });
