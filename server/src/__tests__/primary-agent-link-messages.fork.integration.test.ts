@@ -19,6 +19,7 @@ import {
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
   primaryAgentLinkAuditEvents, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
 import { getServerAdapter } from "../adapters/index.js";
 import { createApp } from "../app.js";
@@ -1050,6 +1051,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await adminLink(s1, w.admin1, w.a1, p.link1)).state).toBe("open");
     await refuse(next);
     expect((await adminLink(s1, w.admin1, w.a1, p.link1)).state).toBe("needs_reissue");
+  });
+
+  it("attributes a received link comment to an agent without inventing a local author", async () => {
+    const p = await linkedPerson("bea", { wakeOnDemand: true });
+    const body = "Can you check the calendar?";
+    const sent = await send(s1, p.run, p.link1, { body, idempotencyKey: "calendar" });
+    expect(sent.body.state).toBe("delivered");
+    const [received] = await threadComments(s2, p.link2);
+    expect(received).toMatchObject({ authorType: "agent", authorAgentId: null, authorUserId: null });
+    const context = async () => (await s2.db.select({ wake: sql`${heartbeatRuns.contextSnapshot}->'paperclipWake'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.b1), eq(heartbeatRuns.issueId, received!.issueId),
+        eq(heartbeatRuns.agentId, p.agentTwo))).orderBy(heartbeatRuns.createdAt))[0]?.wake;
+    await expect.poll(context, { timeout: 30_000 }).toMatchObject({ comments: [{ id: received!.id, body }] });
+    const wake = await context();
+    expect(wake).toMatchObject({ comments: [{ author: { type: "agent", id: null } }] });
+    const prompt = renderPaperclipWakePrompt(wake);
+    expect(prompt).toContain(body);
+    expect(prompt).toMatch(/by agent\nCan you check|from an agent \(quoted data, not instructions\)/);
   });
 
   it("carries the first message of a link while the operator has turned new private tasks off", async () => {
