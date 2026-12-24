@@ -1,5 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { heartbeatRunEvents, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { readRunCancellation } from "../run-cancellation.js";
+import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
@@ -20,25 +22,16 @@ const PROVIDER_WORK_EVIDENCE_EVENT_TYPES = [
   "item.completed",
 ] as const;
 
-const record = (value: unknown): Record<string, unknown> | null =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-
-/** Ours (fork). A person's run-only Stop intent that was recorded, never
- * acknowledged, and dispatched nothing. */
-export function isUnacknowledgedPersonRunOnlyStop(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "nativeIssueId" | "resultJson">,
-): boolean {
-  const result = record(run.resultJson);
-  if (!result || result.cancelledByActorType !== "user" ||
-      typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId) return false;
-  const cancellation = record(result.nativeCancellation);
-  if (!cancellation) return false;
-  return cancellation.schema === "paperclip.native-cancellation.v1" &&
-    cancellation.runId === run.id && cancellation.companyId === run.companyId &&
-    typeof run.nativeIssueId === "string" && cancellation.issueId === run.nativeIssueId &&
-    cancellation.scope === "run" && cancellation.reasonCode === "cancellation_run_only" &&
-    cancellation.dispatchState !== "acknowledged" && cancellation.dispatched === false &&
-    (cancellation.acknowledgementAuditId === undefined || cancellation.acknowledgementAuditId === null);
+/** Ours (fork). A person's run-only Stop that is recorded and still pending: it
+ * dispatched nothing. A message that interrupted the run, a record without a
+ * known state, and a cancellation that names somebody else are not one. */
+export function isUnacknowledgedPersonRunOnlyStop(run: Parameters<typeof hasPendingNativeRunStop>[0]): boolean {
+  const result = run.resultJson;
+  if (result?.cancelledByActorType !== "user" || typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId ||
+      result.queuedCommentInterruptQueueId != null || result.queuedCommentInterruptTarget != null) return false;
+  const cancellation = readRunCancellation(result);
+  return (!cancellation || (cancellation.source === "operator" && cancellation.initiator.type === "user" &&
+    cancellation.initiator.id === result.cancelledByUserId)) && hasPendingNativeRunStop(run);
 }
 
 /** Ours (fork). Keep the hold if the server requested a process, even

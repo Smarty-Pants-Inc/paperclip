@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
@@ -52,6 +52,13 @@ type Stop = {
   event?: string;
 };
 
+/** The record that the server saves in the same step as a run's Stop. */
+async function auditIntent(db: Db, input: { companyId: string; runId: string; agentId: string; id: string }) {
+  await db.insert(activityLog).values({ ...input, actorType: "system", actorId: "native-session-cancellation",
+    action: "native.cancellation_intent_recorded", entityType: "heartbeat_run", entityId: input.runId,
+    details: { scope: "run", reasonCode: "cancellation_run_only" } });
+}
+
 const receipts: Array<Stop & { name: string }> = [
   { name: "no stamp" },
   { name: "before turn", stamped: true },
@@ -77,7 +84,7 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       companyId, title: "Draft", status: "in_progress", createdByAgentId: reviewerId,
       responsibleUserId: userId, assigneeAgentId: workerId,
     }).returning();
-    const issueId = issue!.id, runId = randomUUID();
+    const issueId = issue!.id, runId = randomUUID(), intentAuditId = randomUUID();
     const startedAt = new Date(Date.now() - 5000), pressedAt = new Date(startedAt.getTime() + 2000);
     const finishedAt = new Date(pressedAt.getTime() + 1000), requestedAt = pressedAt.toISOString();
     const actor = stop.actor === "agent" ? { cancelledByActorType: "agent", cancelledByAgentId: reviewerId }
@@ -99,8 +106,8 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
         startupCancellation: { requestedAt, beforeNativeSelection: false, errorCode: "cancelled" },
         executionCancellation: { state: "requested", requestedAt },
         nativeCancellation: {
-          schema: "paperclip.native-cancellation.v1", scope: "run", reasonCode: "cancellation_run_only",
-          effects: ["release_run_resources"], companyId, runId, issueId, intentAuditId: randomUUID(),
+          schema: "paperclip.native-cancellation.v1", scope: "run", reasonCode: "cancellation_run_only", intentId: `native-cancellation:${randomUUID()}`,
+          effects: ["release_run_resources"], companyId, runId, issueId, intentAuditId,
           dispatched: stop.dispatched ?? false, recordedAt: requestedAt,
           ...(stop.pending ? { dispatchState: "pending" }
             : { dispatchState: "acknowledged", acknowledgementAuditId: randomUUID(), acknowledgedAt: finishedAt.toISOString() }),
@@ -108,6 +115,7 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
         },
       },
     });
+    await auditIntent(db, { companyId, runId, agentId: workerId, id: intentAuditId });
     await db.insert(heartbeatRunEvents).values(types.map((eventType, index) => ({
       companyId, runId, agentId: workerId, seq: index + 1, eventType, stream: "system",
       sourceEventId: eventType === "workspace.ready" ? randomUUID() : null,
@@ -304,6 +312,42 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       .toEqual([{ status, statusVersion }]);
   });
 
+  // Each of these leases has a pass that ends it later and then goes through the saved messages again.
+  it.each(["active", "pending_cleanup"])("a message saved after the Stop waits while the stopped run's environment is %s, then starts once", async lease => {
+    const { db } = h;
+    const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat, settle } = await seed();
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
+    const [environment] = await db.insert(environments).values({ name: `sandbox-${runId}`, driver: "sandbox" }).returning();
+    await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, environmentId: environment!.id,
+      provider: "sandbox-test", providerLeaseId: `box-${runId}`, status: lease, releasedAt: lease === "active" ? null : new Date(),
+      cleanupStatus: lease === "active" ? null : "failed" });
+    const createdAt = new Date(pressedAt.getTime() + 500);
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId: userId, body: "Check the revision.", createdAt,
+    }).returning();
+    const commentId = comment!.id;
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId: workerId, requestedByActorType: "user", requestedByActorId: userId, requestedAt: createdAt,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+      payload: { issueId, commentId, mutation: "comment", _paperclipWakeContext: { issueId, taskId: issueId, commentId, wakeCommentId: commentId,
+        wakeCommentIds: [commentId], source: "issue.comment", wakeReason: "issue_commented" } },
+    });
+    expect((await settle()).released).toEqual(clear);
+    const pass = async () => {
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await heartbeat.resumeRemoteStopComments(run!);
+      await heartbeat.drainActiveRunExecutions();
+      return (await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)))).filter(row => row.context?.wakeCommentId === commentId);
+    };
+    expect(await pass()).toHaveLength(0);
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
+    expect(await pass()).toHaveLength(1);
+    expect(await pass()).toHaveLength(1);
+  });
+
   it.each<Stop & { name: string }>([
     ...receipts.filter(stop => !stop.dispatched), { name: "deadline", pending: true, deadline: true },
   ])("holds a journaled Runner command without events: $name", async stop => {
@@ -366,7 +410,7 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
   async function stopped(stop: Stop) {
     const t = await started();
     const { db, companyId, agentId, issueId, person, first } = t;
-    const runId = randomUUID(), now = new Date(), pressed = new Date(now.getTime() - 100);
+    const runId = randomUUID(), intentAuditId = randomUUID(), now = new Date(), pressed = new Date(now.getTime() - 100);
     const requestedAt = pressed.toISOString();
     const actor = { cancelledByActorType: "user", cancelledByUserId: person };
     const [run] = await db.insert(heartbeatRuns).values({
@@ -382,10 +426,12 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
         nativeCancellation: { schema: "paperclip.native-cancellation.v1", companyId, issueId, runId,
           scope: "run", reasonCode: "cancellation_run_only", recordedAt: requestedAt,
           dispatched: stop.dispatched ?? false, ...(stop.stamped ? { beforeProviderTurn: true } : {}),
-          intentAuditId: randomUUID(), ...(stop.deadline ? { dispatchState: "pending" }
+          intentId: `native-cancellation:${randomUUID()}`, intentAuditId, effects: ["release_run_resources"],
+          ...(stop.deadline ? { dispatchState: "pending" }
             : { dispatchState: "acknowledged", acknowledgementAuditId: randomUUID() }) },
       },
     }).returning();
+    await auditIntent(db, { companyId, runId, agentId, id: intentAuditId });
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", attempt: 1 });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId })
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));

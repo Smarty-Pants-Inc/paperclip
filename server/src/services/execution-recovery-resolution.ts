@@ -90,6 +90,7 @@ import {
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "./execution-control-deadline.js";
 import { hasNativeProviderOrRunnerEvidence, isUnacknowledgedPersonRunOnlyStop } from "./native-runtime/pre-provider-person-stop.js";
+import { readPendingNativeRunStop } from "./native-runtime/native-cancellation-request.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -1345,6 +1346,7 @@ export async function settleUnrecoverableExecutions(
               && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
               && run.errorCode === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
               && isUnacknowledgedPersonRunOnlyStop(run)
+              && await readPendingNativeRunStop(tx as unknown as Db, run)
               && !await hasNativeProviderOrRunnerEvidence(tx as unknown as Db, run)) {
             const note = "The run stopped on a person's request before any provider work; there is nothing to reconcile.";
             await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",

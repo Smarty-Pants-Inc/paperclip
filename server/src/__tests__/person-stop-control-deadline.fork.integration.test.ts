@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns,
   issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -21,6 +21,10 @@ import { requestedRunCancellation } from "../services/run-cancellation.js";
 type StopCase = {
   actor: "user" | "agent" | "system";
   events?: Array<{ eventType: string; runnerSourced?: boolean }>;
+  /** Changes to the saved Stop record. */
+  intent?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  audited?: boolean;
 };
 
 describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the control deadline ends the run", () => {
@@ -55,13 +59,18 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
         schema: "paperclip.native-cancellation.v1", intentId: `native-cancellation:${randomUUID()}`, intentAuditId,
         companyId, runId, issueId, scope: "run", reasonCode: "cancellation_run_only", effects: ["release_run_resources"],
         dispatchState: "pending", dispatched: false, decisionId: null, recordedAt: startedAt.toISOString(),
+        ...options.intent,
       },
+      ...options.result,
     };
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", errorCode: null, error: null,
       startedAt, finishedAt: null, responsibleUserId: presser, runnerInstanceId: randomUUID(),
       nextEventSeq: (options.events?.length ?? 0) + 1, contextSnapshot: { issueId }, resultJson,
       executionControlDeadlineAt: new Date(Date.now() - 1_000) });
+    if (options.audited !== false) await db.insert(activityLog).values({ id: intentAuditId, companyId, runId, agentId: workerId,
+      actorType: "system", actorId: "native-session-cancellation", action: "native.cancellation_intent_recorded",
+      entityType: "heartbeat_run", entityId: runId, details: { scope: "run", reasonCode: "cancellation_run_only" } });
     if (options.events?.length) {
       await db.insert(heartbeatRunEvents).values(options.events.map((event, index) => ({
         companyId, runId, agentId: workerId, seq: index + 1, stream: "system", level: "info",
@@ -191,6 +200,22 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       holds: [{ status: "resolved", outcome: "blocked", ownerType: "board",
         cause: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED }],
       cards: [{ sourceKind: "blocker_attention", audience: { kind: "user", userId: fixture.presser } }],
+    });
+  }, 60_000);
+
+  it.each<[string, Partial<StopCase>]>([
+    ["has no state", { intent: { dispatchState: null } }],
+    ["has a state this server does not know", { intent: { dispatchState: "unknown" } }],
+    ["names no effect", { intent: { effects: [] } }],
+    ["has no audit record", { audited: false }],
+    ["interrupted the run for a queued message", { result: { queuedCommentInterruptQueueId: randomUUID() } }],
+    ["names another person than its cancellation", { result: { cancellation: { source: "operator", expected: true,
+      initiator: { type: "user", id: randomUUID() }, reason: "Cancelled by a user", recordedAt: new Date().toISOString() } } }],
+  ])("keeps the hold when the saved Stop %s", async (_what, change) => {
+    const { settled } = await runCase({ actor: "user", ...change });
+    expect(settled).toMatchObject({
+      status: "blocked", activeHolds: [],
+      holds: [{ status: "resolved", outcome: "blocked", ownerType: "board", cause: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED }],
     });
   }, 60_000);
 
