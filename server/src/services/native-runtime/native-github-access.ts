@@ -11,6 +11,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
+import { launcherStart } from "@paperclipai/adapter-utils/launcher-start-fence.fork";
 import { gitHubRepositoryHint } from "../git-credentials.js";
 import { logger } from "../../middleware/logger.js"; // Fork: the count of credential requests.
 
@@ -48,6 +49,8 @@ export async function createNativeGitHubAccess(input: {
   resolveCredentials: (binding: Binding & { repository?: string }) => Promise<unknown>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
+  /** Fork: when this start began, by the database's clock: every server that starts this session agrees on it. Asked for a sandbox only. */
+  startedAt?: () => Promise<number>;
   /** Times one part of the setup. Diagnostic only: it must return what the work returns. */
   time?: <T>(step: NativeGitHubAccessStep, work: () => Promise<T>) => Promise<T>;
   /** Return once the bridge has started and the launchers are staged, and check
@@ -67,7 +70,10 @@ export async function createNativeGitHubAccess(input: {
   const duplexRequested = adapterExecutionTargetEnablesSandboxDuplexBridge(input.target);
   const token = randomBytes(32).toString("hex");
   const location = { runId: `native-session-${randomUUID()}`, target: input.target };
-  const launcherLocation = input.launcherKey === undefined ? location : {
+  // Fork: later starts write their launchers into the same folder of the sandbox. A late command of this one must not touch theirs.
+  const start = input.launcherKey !== undefined && input.startedAt && input.target?.kind === "remote"
+    ? launcherStart(await input.startedAt(), randomUUID()) : undefined;
+  const launcherLocation = input.launcherKey === undefined ? location : { ...(start ? { start } : {}),
     runId: `native-github-${createHash("sha256").update(input.launcherKey).digest("hex").slice(0, 32)}`,
     target: input.target,
   };

@@ -26,7 +26,7 @@ import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-li
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { readRunIdsPassingServerLimit, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -497,8 +497,9 @@ export async function executionProjectionsForRuns(
       : Promise.resolve(new Set<string>()),
     unstartedQueuedRuns.length ? read(() => serverRunAtCapacity(db)) : Promise.resolve(false),
   ]);
+  // Fork: a run whose agent has a free reserved place does not wait for the server either.
   const reservedRunIds = serverAtCapacity
-    ? await read(() => readReservedRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
+    ? await read(() => readRunIdsPassingServerLimit(db, unstartedQueuedRuns.map((run) => run.id))) : null;
 
   const settlingPredecessorKeys = new Set<string>();
   const cleanupRequiredKeys = new Set<string>();
