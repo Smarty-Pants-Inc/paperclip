@@ -820,6 +820,8 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    // Match main.tsx for the access query shared by the name and assignment controls.
+    queryClient.setQueryDefaults(queryKeys.access.currentBoardAccess, { staleTime: 30_000 });
 
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -851,7 +853,8 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     expect(mockAgentsApi.skills).toHaveBeenCalledTimes(0);
     expect(mockHeartbeatsApi.list).toHaveBeenCalledTimes(0);
     expect(mockIssuesApi.list).toHaveBeenCalledTimes(0);
-    expect(mockAccessApi.getCurrentBoardAccess).toHaveBeenCalledTimes(0);
+    // The main-agent name check reads board access on first render. The overview reuses that read.
+    expect(mockAccessApi.getCurrentBoardAccess).toHaveBeenCalledTimes(1);
     expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(0);
     expect(mockResourceMembershipsApi.listMine).toHaveBeenCalledTimes(0);
 
