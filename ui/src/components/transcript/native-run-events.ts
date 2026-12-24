@@ -827,11 +827,20 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     costUsd: number;
   } | null = null;
   const seenSourceEventIds = new Set<string>();
+  // Fork: a server that takes a run over can store an event of the Runner a second time, as a new event. What the driver made of
+  // one Runner event is numbered, so the same number of the same Runner event is the same thing.
+  const seenRunnerDeliveries = new Set<string>();
   const orderedEvents = [...events]
     .sort((a, b) => a.seq - b.seq)
     .filter((event) => {
       const envelope = record(event.payload?.prpEvent);
       const sourceEventId = text(envelope?.sourceEventId);
+      const delivery = record(envelope?.runnerDelivery);
+      if (text(delivery?.sourceEventId)) {
+        const delivered = JSON.stringify([event.runId, delivery!.sourceEventId, delivery!.ordinal, event.eventType, envelope!.itemId]);
+        if (seenRunnerDeliveries.has(delivered)) return false;
+        seenRunnerDeliveries.add(delivered);
+      }
       if (!sourceEventId) return true;
       if (seenSourceEventIds.has(sourceEventId)) return false;
       seenSourceEventIds.add(sourceEventId);
