@@ -26315,7 +26315,7 @@ async function createRunnerdBackendWithinSessionClaim(
       return latest?.id === lease.id && canonicalJson(latest.metadata?.nativeHarnessBackup) === canonicalJson(stamp);
     };
     if (!await stampCurrent()) return refuse("idle_save_lease_changed");
-    if (await hasWorkSinceIdleSave(input.db, owner.companyId, stamp)) return refuse("idle_save_newer_work");
+    if (await hasWorkSinceIdleSave(input.db, owner, stamp)) return refuse("idle_save_newer_work");
     if (!await recheck()) return false;
     await recovery.revalidate();
     savedIdleProof = {
