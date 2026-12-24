@@ -1,9 +1,9 @@
 // Fork integration test (real PostgreSQL, the real queue, heartbeat, monitor tick, executor and finalizer; a scripted provider that
-// refuses as the Pi driver reports it): what the server does not do of its own accord after a refusal. It changes a task's model once, and
-// gives the text to no provider that has refused it there.
+// refuses as the Pi driver reports it): what the server does not do of its own accord after a refusal. It changes a task's model once,
+// gives the text to no provider that has refused it there, and starts no refused text by a due check.
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { issueComments, issues } from "@paperclipai/db";
+import { activityLog, issueComments, issues } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -83,5 +83,50 @@ describe.skipIf(!support.supported)("what the server does not do of its own acco
         if (turns.length === 2) await expectHeld(t, [...turns], /names no model of another provider after it that has not refused this task\./);
         else expect(models(t)).toEqual(turns);
       }, 120_000);
+  });
+
+  describe("a due check", () => {
+    const monitor = (t: Seeded) => t.db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() - 1_000), monitorWakeRequestedAt: null, monitorScheduledBy: "assignee",
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [], monitor: { nextCheckAt: new Date(Date.now() - 1_000).toISOString(), scheduledBy: "assignee", kind: null, notes: null } } as never }).where(eq(issues.id, t.issueId));
+    const checks = async (t: Seeded, now = new Date()) => {
+      await t.heartbeat.tickIssueMonitors(now);
+      await t.heartbeat.resumeQueuedRuns();
+      await t.heartbeat.drainActiveRunExecutions();
+    };
+    it.each([["after a second model refused too", [{ from: OPUS, to: SOL }], [OPUS, OPUS, SOL]], ["without a list", [], [OPUS, OPUS]]] as const)(
+      "starts no task that is held %s, wherever the task stands; a person's message does", async (_name, entries, turns) => {
+        const t = await begin(OPUS, [OPUS, SOL], entries);
+        await t.run();
+        expect((await task(t)).status).toBe("blocked");
+        for (const status of ["blocked", "in_review", "in_progress"] as const) {
+          await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+          await monitor(t);
+          await checks(t);
+          expect(models(t), status).toEqual(turns);
+        }
+        // It is not lost: the check stays due, and the history says why it waits.
+        expect((await task(t)).monitorNextCheckAt).not.toBeNull();
+        expect((await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.monitor_deferred")))).map(entry => entry.details?.reason))
+          .toContain("issue_refused_text_stands");
+        t.gate.refuses = undefined;
+        await t.message("Here is another text.");
+        expect(models(t)).toHaveLength(turns.length + 1);
+        // A turn has worked: from now on the check starts the task as before.
+        await t.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, t.issueId));
+        await checks(t, new Date(Date.now() + 2 * 60 * 60_000));
+        expect(models(t)).toHaveLength(turns.length + 2);
+      }, 120_000);
+
+    it("a person who presses for the check starts it", async () => {
+      const t = await begin(OPUS, [OPUS], []);
+      await t.run();
+      await monitor(t);
+      t.gate.refuses = undefined;
+      await t.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, t.issueId));
+      await t.heartbeat.triggerIssueMonitor(t.issueId, { actorType: "user", actorId: t.owner });
+      await t.heartbeat.resumeQueuedRuns();
+      await t.heartbeat.drainActiveRunExecutions();
+      expect(models(t)).toHaveLength(3);
+    }, 120_000);
   });
 });
