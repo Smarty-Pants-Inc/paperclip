@@ -91,18 +91,23 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
 /**
  * Whether the newest answer of a conversation is in no save, neither in the store nor on this server: then only the sandbox of this
  * lease has it, and a start asks for that sandbox longer before it goes back (environment-runtime.ts).
+ *
+ * A start that falls after that answer leaves a copy of its own, which takes the place of the answer's save. That save is still there then.
+ * It counts when it was made after the answer's turn had ended: one from the middle of the turn lacks the answer.
  */
 export async function newestAnswerIsOnlyInSandbox(db: Db, lease: Pick<EnvironmentLease, "companyId" | "issueId" | "providerLeaseId">): Promise<boolean> {
   if (!lease.issueId || !lease.providerLeaseId) return false;
-  const [newest] = await db.select({ id: heartbeatRuns.id, profile: heartbeatRuns.runnerProfileJson, save: nativeHarnessBackups.status }).from(environmentLeases)
+  const [newest] = await db.select({ id: heartbeatRuns.id, profile: heartbeatRuns.runnerProfileJson,
+    saved: sql<boolean>`exists (select 1 from ${nativeHarnessBackups} save where save.company_id = ${lease.companyId} and save.issue_id = ${lease.issueId}
+      and save.run_id = ${heartbeatRuns.id} and (save.status = 'current' or save.status = 'superseded' and not exists (select 1 from heartbeat_run_events later
+        where later.company_id = save.company_id and later.run_id = save.run_id and later.created_at > save.created_at
+          and later.event_type in ('turn.started', 'turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled'))))` }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-    .leftJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.runId, heartbeatRuns.id), eq(nativeHarnessBackups.companyId, heartbeatRuns.companyId),
-      eq(nativeHarnessBackups.issueId, lease.issueId), eq(nativeHarnessBackups.status, "current")))
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, lease.issueId), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${nativeRunFinalizations.resultId} is not null`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return newest !== undefined && newest.save === null && !(await copiesOfThisServer(record(newest.profile))).includes(newest.id);
+  return newest !== undefined && !newest.saved && !(await copiesOfThisServer(record(newest.profile))).includes(newest.id);
 }
 
 /**
