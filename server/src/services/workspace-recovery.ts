@@ -1,3 +1,4 @@
+import { currentControllerProcess } from "./controller-process-identity.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
@@ -294,6 +295,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       await observeActive();
       const inspected = await inspectWorkspaceRecoverySource(db, input);
       let sourceUnavailable = false;
+      // Fork: the claim on the sandbox names this server. When it ends in the middle, the next server sees that the holder is gone
+      // (settleEnvironmentTeardownClaim) and does not wait for the claim's fifteen minutes.
+      const claimHolder = { ...await currentControllerProcess(), attemptId: ownership.token };
       for (const source of inspected.sources) {
         const { lease, environment, remoteCwd } = source;
         if (hasRemoteTerminationReceipt(lease)
@@ -334,7 +338,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             if (!prepared) return null;
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
               ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
+                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder })}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -369,7 +373,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
           const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder,
           })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
           return claimed;
         });
@@ -507,6 +511,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           }
         }
       }
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupController'` }).where(and(
+        eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId),
+        sql`${environmentLeases.metadata}->'pendingCleanupController'->>'attemptId' = ${ownership.token}`,
+        sql`${environmentLeases.metadata}->'pendingCleanupInFlight' = 'false'::jsonb`));
       await ownership.assertHeld();
       if (sourceUnavailable) throw new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy");
       const next = { ...current!, revision: current!.revision + 1, phase: "reconcile_effects" as const,
