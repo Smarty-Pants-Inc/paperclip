@@ -22,7 +22,11 @@ import {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
   REUSABLE_SANDBOX_RESUME_BUDGET_MS,
   keepReplacedReusableSandboxLease,
+  nameReusableSandboxReplacement,
+  sandboxAwaitingReplacement,
+  tryRetiredSandboxOnceMore,
   retireReplacedReusableSandboxLease,
+  sandboxSeenDestroyed,
   reusableSandboxKeptAfterReplacement,
   reusableSandboxLeaseIsIdle,
   reusableSandboxNotKeptAfterReplacementSql,
@@ -43,13 +47,13 @@ import {
   pluginRunnerTaskCleanupError,
 } from "./plugin-runner-task-cleanup-pending-error.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
-import { HttpError } from "../errors.js";
+import { conflict, HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
+import { pendingCleanupDeadlineSql, isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
@@ -59,7 +63,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -328,7 +332,7 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
@@ -2448,13 +2452,42 @@ function createSandboxEnvironmentDriver(
           input.agentId !== null
           ? findReusableSandboxLeaseId({ config: storedConfig, leases: reusableExistingLeases })
           : null;
-        const reusableLease = reusableProviderLeaseId
+        const ownLease = reusableProviderLeaseId
           ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
           : null;
+        // Fork: the sandbox an earlier run gave up without getting a new one. With the only copy of a turn in it, it is tried once
+        // more. Otherwise this run's new sandbox is its replacement.
+        const awaiting = canReuseSandboxLease && !ownLease
+          ? await sandboxAwaitingReplacement(db, { companyId: input.companyId, environmentId: input.environment.id, agentId: input.agentId!,
+              executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId })
+          : null;
+        const lastLease = awaiting && await environmentsSvc.getLeaseById(awaiting.id);
+        const awaitingLease = lastLease && reusableSandboxLeaseScopeMatches({
+          lease: lastLease, companyId: input.companyId, environmentId: input.environment.id,
+          executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
+          adapterType: input.adapterType, provider: parsed.config.provider, config: providerConfigForLease, leaseFingerprint,
+        }) ? lastLease : null;
+        const onlyCopy = awaitingLease && input.adapterType === "paperclip_runner"
+          && await replacedSandboxUnsaved(db, awaitingLease) && (await filterUnprotectedReusableCandidates([awaitingLease])).length
+          ? awaitingLease : null;
+        const onceMore = async () => onlyCopy && await tryRetiredSandboxOnceMore(db, onlyCopy, input.heartbeatRunId!);
+        let triedLease = await onceMore();
+        if (onlyCopy && !triedLease) {
+          // A cleanup works on it, longer than the wait above. It is kept, so this start is tried again rather than going on without it.
+          if (isPendingCleanupInFlight((await environmentsSvc.getLeaseById(onlyCopy.id))?.metadata)) {
+            throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: onlyCopy.providerLeaseId! });
+          }
+          // Or that cleanup has ended just now.
+          triedLease = await onceMore();
+        }
+        const reusableLease = ownLease ?? triedLease;
+        const replacedLease = reusableLease ?? awaitingLease;
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
+        // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
+        let retiredFirst = false;
         let replacementReason:
           | "not_found"
           | "expired"
@@ -2532,7 +2565,8 @@ function createSandboxEnvironmentDriver(
                       runId: input.heartbeatRunId ?? undefined,
                       config: workerConfig,
                       providerLeaseId: reusableLeaseProviderId,
-                      leaseMetadata: reusableLease.metadata ?? undefined,
+                      // Fork: what the server owes this sandbox is no part of it. A provider can hand back all it gets.
+                      leaseMetadata: withoutReplacementMarker(reusableLease.metadata) ?? undefined,
                       leaseStatus: reusableLease.status,
                       lastRun,
                     },
@@ -2640,11 +2674,33 @@ function createSandboxEnvironmentDriver(
             }
             // A verified lease-bound backup or exact private warm source
             // authorizes replacement, not lease-end proof or promotion.
-            if (replacementPlan !== "keep") await destroyReusableSandboxLease({
-              environment: input.environment,
-              lease: reusableLease,
-              failureReason: replacementReason ?? "resume_failed",
-            });
+            // Fork: nor does that reply prove that the box is gone. Unless the provider sees it destroyed, the box is replaced
+            // like one that would not start: the cleanup then judges every run that worked in it, and its record says that
+            // it is there, stopped, when one of them is not saved.
+            if (replacementPlan !== "keep") {
+              const seenDestroyed = await sandboxSeenDestroyed(reusableLease, () =>
+                pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
+                  ? pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
+                      driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
+                      issueId: input.issueId, config: workerConfig, providerLeaseId: reusableLease.providerLeaseId!,
+                      leaseMetadata: reusableLease.metadata ?? {},
+                    }, 15_000) : undefined);
+              // The wake may have started it, so it owes a stop whatever becomes of the new one. A provider without a stop
+              // takes a saved box down at once; a box with the only copy of a turn is marked for the cleanup like any other.
+              const removeNow = seenDestroyed || (!pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentStopLease")
+                && !(input.adapterType === "paperclip_runner" && await replacedSandboxUnsaved(db, { ...reusableLease, metadata: {
+                  ...reusableLease.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } })));
+              const removed = removeNow && await destroyReusableSandboxLease({
+                environment: input.environment,
+                lease: reusableLease,
+                failureReason: replacementReason ?? "resume_failed",
+              });
+              if (!removed && !seenDestroyed) {
+                if (!await retireReplacedReusableSandboxLease({ db, lease: reusableLease, companyId: input.companyId,
+                  heartbeatRunId: input.heartbeatRunId! })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
+                retiredFirst = true;
+              }
+            }
           }
         }
         const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
@@ -2739,7 +2795,7 @@ function createSandboxEnvironmentDriver(
           pluginKey: pluginProvider.resolved.plugin.pluginKey,
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
-          ...sanitizedProviderMetadata,
+          ...withoutReplacementMarker(sanitizedProviderMetadata),
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -2750,7 +2806,7 @@ function createSandboxEnvironmentDriver(
             ? { outcome: "created" }
             : providerLease
             ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
-            : reusableLease?.providerLeaseId
+            : replacedLease?.providerLeaseId
               ? {
                   outcome: "replacement",
                   reason: replacementReason ?? "resume_failed",
@@ -2759,8 +2815,8 @@ function createSandboxEnvironmentDriver(
               : {
                   outcome: "created",
                 },
-          ...(reusableLease?.metadata?.nativeHarnessBackup
-            ? { nativeHarnessBackup: reusableLease.metadata.nativeHarnessBackup }
+          ...(replacedLease?.metadata?.nativeHarnessBackup
+            ? { nativeHarnessBackup: replacedLease.metadata.nativeHarnessBackup }
             : {}),
           ...(providerLease && reusableLease?.metadata?.nativeWorkspaceSync
             ? {
@@ -2787,9 +2843,10 @@ function createSandboxEnvironmentDriver(
             acquiredLease.expiresAt ? new Date(acquiredLease.expiresAt) : undefined,
           ),
           metadata: pluginLeaseMetadata,
-          markReplacedSandbox: replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId
-            ? (tx, replacementLeaseId) => (replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
-                db: tx, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
+          markReplacedSandbox: (replacementReason === "resume_failed" || retiredFirst || !reusableLease) && replacedLease && input.heartbeatRunId
+            ? (tx, replacementLeaseId) => (retiredFirst || !reusableLease ? nameReusableSandboxReplacement
+                : replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
+                db: tx, lease: replacedLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
               })
             : undefined,
           reusesReusableLeaseId:
@@ -3156,6 +3213,16 @@ function createSandboxEnvironmentDriver(
         const workerConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
         if (exportResume) {
           const pluginId = pluginProvider.resolved.plugin.id;
+          if (putAwayWithoutStop(input.lease, pluginId)) {
+            await assertExportResumeOwnership();
+            const receipt = await runLeaseReleaseWithRunParent(input.lease.id, () => pluginWorkerManager.call(pluginId, "environmentReleaseLease", {
+              driverKey: recordedProvider, companyId: input.lease.companyId,
+              environmentId: input.lease.environmentId ?? "", issueId: input.lease.issueId,
+              config: workerConfig, providerLeaseId: input.lease.providerLeaseId,
+              leaseMetadata: input.lease.metadata ?? {},
+            }, Math.min(resolvePluginSandboxRpcTimeoutMs(workerConfig) ?? 60_000, 60_000, stopOnlyDispatchMs(input.dispatch))));
+            return remoteTerminationReceipt(input.lease, receipt)?.state === "destroyed" ? receipt : SANDBOX_PUT_AWAY;
+          }
           if (!pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")) {
             throw new Error("Workspace export recovery requires verified stop-only cleanup.");
           }
@@ -3254,7 +3321,7 @@ function createSandboxEnvironmentDriver(
         if (!pinnedPluginId) return true; // Permanent invalid intent, never a by-key fallback.
         const pinned = await resolvePluginSandboxProviderDriverById({ db, pluginId: pinnedPluginId, driverKey: recordedProvider });
         return Boolean(pinned?.plugin.status === "ready" && pluginWorkerManager.isRunning(pinned.plugin.id)
-          && pluginWorkerVerifiesLifecycleMethod(pinned.plugin.id, "environmentStopLease"));
+          && (pluginWorkerVerifiesLifecycleMethod(pinned.plugin.id, "environmentStopLease") || putAwayWithoutStop(input.lease, pinned.plugin.id)));
       }
       // A failed creation is torn down by the plugin that created it, so probe
       // that plugin. A missing or not-ready pinned plugin is a transient window.
@@ -3820,6 +3887,19 @@ function createSandboxEnvironmentDriver(
   function pluginWorkerVerifiesLifecycleMethod(pluginId: string, method: string): boolean {
     const advertised = pluginWorkerManager?.getWorker(pluginId)?.supportedMethods ?? [];
     return advertised.includes(method);
+  }
+
+  /**
+   * Fork: a replaced sandbox with the only copy of a turn, on a provider without a stop call. It can't be destroyed and it
+   * may run. Such a provider has one way to put a reusable sandbox down with its disk: the release that ends its every use.
+   * Only a lease recorded as reusable takes it: without that, a release may destroy.
+   */
+  function putAwayWithoutStop(lease: EnvironmentLease, pluginId: string): boolean {
+    const intent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as { warmSessionBackupOwed?: unknown } | undefined;
+    return intent?.warmSessionBackupOwed === true && reusableSandboxRetired(lease)
+      && lease.leasePolicy === "reuse_by_environment" && lease.metadata?.reuseLease === true
+      && !pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")
+      && pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentReleaseLease");
   }
 
   async function releasePluginBackedSandboxLease(

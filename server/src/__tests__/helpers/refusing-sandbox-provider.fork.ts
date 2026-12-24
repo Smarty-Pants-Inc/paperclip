@@ -258,6 +258,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
+  /** The boxes that run, and so cost money. A wake starts a box also when its answer is "expired". */
+  const running = new Set<string>();
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
@@ -268,7 +270,17 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
+    /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
+    inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
+    resume?: () => "expired" | "refused" | "unknown" | "mismatch" | "broken";
+    /** Asked before a box is made. True refuses it. */
+    create?: () => boolean | Promise<boolean>;
+    /** A provider without the stop call: it can only put a box away for its next use, or destroy it. */
+    cannotStop?: boolean;
+    /** A wake hands back all it was given with the lease, as one of the providers does. */
+    handsBack?: boolean;
+    /** A stop is over when this is. */
+    stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -347,30 +359,52 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
     if (method === "environmentAcquireLease") {
+      if (await provider.create?.()) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "create refused" });
       const providerLeaseId = randomUUID();
+      running.add(providerLeaseId);
       boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
-      boxOf(id);
+      // As the add-on answers for a box that no longer exists: it doesn't throw.
+      if (!boxes.has(id)) return { providerLeaseId: null, metadata: { expired: true } };
       const unavailable = provider.resume?.();
+      if (unavailable !== "refused") running.add(id);
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
+      // It started the box, and then its look at the folder failed.
+      if (unavailable === "broken") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "the folder can't be read" });
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
-      return { providerLeaseId: id, metadata: { remoteCwd } };
+      return { providerLeaseId: id, metadata: { ...(provider.handsBack ? params.leaseMetadata : {}), remoteCwd } };
     }
-    if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentReleaseLease") {
+      if (provider.cannotStop) {
+        expect(params.config.reuseLease, "put away for its next use, not destroyed").toBe(true);
+        boxes.get(id)?.halt();
+        running.delete(id);
+      }
+      return undefined;
+    }
     if (method === "environmentStopLease") {
+      if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
+      if (provider.cannotStop) throw new Error("This provider has no stop");
+      await provider.stop?.();
       boxOf(id).halt();
+      running.delete(id);
       return { state: "stopped", providerLeaseId: id };
     }
-    if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentInspectLease") {
+      const seen = provider.inspect?.() ?? (boxes.has(id) ? "active" : "destroyed");
+      if (seen === "unproven") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat lease absence is not proven in the recorded organization" });
+      return { state: seen, providerLeaseId: id };
+    }
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);
+      running.delete(id);
       return { state: "destroyed", providerLeaseId: id };
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
@@ -388,7 +422,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       entrypoints: { worker: "worker.js" }, environmentDrivers: [{ driverKey: PROVIDER, kind: "sandbox_provider", displayName: "Boat",
         supportsReusableLeases: true, sandboxCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true,
           independentControlCommands: true, runnerWebSocketIngress: true }, configSchema: { type: "object" } }] } as never });
-  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }), call } as unknown as PluginWorkerManager;
+  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running",
+    supportedMethods: provider.cannotStop ? supportedMethods.filter(method => method !== "environmentStopLease") : supportedMethods }), call } as unknown as PluginWorkerManager;
 
   await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true,
     createdAt: new Date(), updatedAt: new Date() });
@@ -473,7 +508,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
+  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, running, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);
