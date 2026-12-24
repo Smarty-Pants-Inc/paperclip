@@ -21,7 +21,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-marker.js";
 import { sandboxSeenDestroyed } from "../reusable-sandbox-resume-replacement.js";
 import { historyStoreStaysAhead } from "./history-step-back.fork.js";
-import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
@@ -137,7 +137,7 @@ async function isDestroyed(db: Db, lease: typeof environmentLeases.$inferSelect,
  * Otherwise that sandbox holds the turn, and is ahead of every save. A Runner that still lives in a replaced sandbox can save
  * the turn yet. This server closes its own first, with the usual wait for that save. Another server's is left to it.
  */
-export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: string; createdAt: Date; target: AdapterExecutionTarget | null | undefined;
+export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: string; createdAt: Date; context: Record<string, unknown>; target: AdapterExecutionTarget | null | undefined;
   inspect?: Inspect; /** The agent's files are prepared; that closes the same session. */ prepared?: Promise<unknown> }): Promise<void> {
   const { companyId, agentId, issueId, sessionId, runId, target } = input;
   const box = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined;
@@ -149,6 +149,10 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   if (!leases.length || leases.some(lease => lease.providerLeaseId === box || !left.includes(lease) && !["released", "expired"].includes(lease.status))) return;
   const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id });
   if (!await look()) return;
+  // A start that went back and fell before its turn gets another try, for the person it acted for. Anybody else's message begins anew.
+  for (const { actedFor } of await triesBehind(db, { companyId, agentId, issueId, turnRunId: newest.id })) {
+    if (!await actsForTheSamePerson(db, input, actedFor)) return;
+  }
   for (const lease of leases) if (!left.includes(lease) && !await isDestroyed(db, lease, input.inspect)) return;
   if (left.length) {
     if (await anotherServerHoldsWarmSession(db, companyId, newest.id)) return;
@@ -200,7 +204,8 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again.
   const no = kept && tries.length ? "given_up" as const : null;
   // A save that was refused stays refused. Another failure gets one more try. Then the message is answered in a new conversation.
-  if (tries.length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
+  // The Runner's own files refused on their way into the sandbox say nothing about the save, and a new conversation needs them as well.
+  if (tries.filter(run => !failedAtRunnerStageUpload(run)).length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
     || !await actsForTheSamePerson(db, input, cut.actedFor)) return no;
   if (cut.turn !== "turn.started") return !kept && (tries.length
     || await stoppedTurnEndedAndSaved(db, { companyId, issueId, sessionId, runId: cut.id, providerLeaseId: lease.providerLeaseId })) ? "again" : null;
@@ -216,7 +221,7 @@ const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_
 
 /** The runs that already went back behind this turn. */
 async function triesBehind(db: Db, input: { companyId: string; agentId: string; issueId: string; turnRunId: string }) {
-  return db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+  return db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, actedFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(boundRunIssueIdSql(), input.issueId),
     sql`${heartbeatRuns.runnerProfileJson}#>'{${sql.raw(LAST_SAVED_TURN_KEY)},missingRunIds}' @> ${JSON.stringify([input.turnRunId])}::jsonb`));
 }
