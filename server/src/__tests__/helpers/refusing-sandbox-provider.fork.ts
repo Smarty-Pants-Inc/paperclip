@@ -326,17 +326,6 @@ const cutShort = frame => {
   } else return false;
   return true;
 };
-// The provider ends a turn by itself, before its answer. Nobody asked it to stop.
-let cut = false;
-const cutShort = frame => {
-  if (frame.method === "item/tool/call") child.stdin.write(JSON.stringify({ id: frame.id, result: { success: false, contentItems: [] } }) + "\\n");
-  else if (frame.method === "turn/completed") {
-    cut = false;
-    frame.params.turn.status = "interrupted";
-    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
-  } else return false;
-  return true;
-};
 process.stdin.on("end", () => child.stdin.end());
 child.on("exit", code => process.exit(code ?? 0));
 `);
@@ -789,7 +778,6 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         ...(provider.files?.() ? { files: provider.files() } : {}) };
     }
     if (method === "environmentDestroyLease") {
-      if (provider.destroyOnlyStops) { boxOf(id).halt(); asleep.add(id); return { state: "stopped", providerLeaseId: id }; }
       if (provider.destroyRefused?.()) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "destroy refused" });
       if (provider.destroyOnlyStops) { boxOf(id).halt(); asleep.add(id); return { state: "stopped", providerLeaseId: id }; }
       await boxes.get(id)?.stop();
@@ -895,6 +883,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       press: (...press: unknown[]) => asks({ press }),
       /** This server takes over what a dead server has left, and brings it to its end. */
       takesOver: () => asks({ takesOver: true }),
+      /** A board message returns when accepted, before the answer. Drain once the run has finished. */
+      comment: (body: string) => asks({ comment: { owner, companyId, issueId, body } }),
       drain: () => asks({ drain: true }),
     };
   }
