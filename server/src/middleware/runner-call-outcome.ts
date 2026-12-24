@@ -20,7 +20,7 @@ export async function recordRunnerApiOutcome(db: Db, input: {
 }
 
 /**
- * Check for a finished run or a released call key before recording arrival, even on refusal.
+ * Check for a finished run or a released call key, then record arrival only for an admitted call.
  * The run's share lock keeps a concurrent finish from committing between that check and the
  * marker commit. The route runs only after commit, outside the lock and the retry. A crash
  * before the effect leaves the call fenced; no timer lifts it.
@@ -42,7 +42,7 @@ export function runnerCallOutcomeMiddleware(db: Db): RequestHandler {
           where ${activityLog.companyId} = ${companyId} and ${activityLog.runId} = ${runId} and ${activityLog.action} = ${RUNNER_API_RELEASED_ACTION}
           and ${activityLog.details}->>'callKey' = ${callKey})` }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("share").limit(1);
-        await persistActivity(tx as unknown as Db, { companyId, actorType: "agent", actorId: agentId, agentId, runId,
+        if (!run?.finishedAt && !run?.released) await persistActivity(tx as unknown as Db, { companyId, actorType: "agent", actorId: agentId, agentId, runId,
           action: RUNNER_API_RECEIVED_ACTION, entityType: "heartbeat_run", entityId: runId, details: { callKey } });
         return Boolean(run?.finishedAt || run?.released);
       }));
