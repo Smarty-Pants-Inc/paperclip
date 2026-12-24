@@ -185,7 +185,7 @@ import { measureNativeCloseWait } from "./native-close-timing.js";
 import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
-import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
+import { parseProviderPerformanceSpans, SANDBOX_TAKEN_BY_NEWER_START } from "../../vendor/paperclip-runner/index.js";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
 import { agents } from "@paperclipai/db";
 import { isCloudManagedInstance } from "../cloud-instance.js";
@@ -1494,6 +1494,8 @@ type WarmNativeSession = {
   sandboxLeaseDb?: Db;
   sandboxRunner?: { runner: CommandManagedRuntimeRunner; remoteCwd: string };
   closeFailureEvidenceLogged?: boolean;
+  /** Fork: a newer start has the sandbox and no Runner of this session is left there: a close that failed is over. */
+  leftSandbox?: boolean;
   /** Closes of this owner that failed (each one recorded on the owner run). */
   failedCloses?: number;
   /** A successor's retirement of this owner failed; it stays registered for its own sandbox. */
@@ -1689,6 +1691,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         discarded = true;
       }
       if (!retiredWithoutCheckpoint) {
+        if (await leaveSandboxToNewerStart(entry)) return;
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
         void recordWarmCloseFailure(entry, error, reason, entry.failedCloses, origin === "idle_timer");
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
@@ -2720,11 +2723,69 @@ async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession):
   return Boolean(successor);
 }
 
+/** Fork: whether a newer start has this session's sandbox: a later run with another conversation that is at work there or has launched
+ * its Runner there, or a later run whose own Runner opened its session there. Such a start stops the Runner it finds. */
+async function newerStartHasSandbox(db: Db, entry: WarmNativeSession): Promise<boolean> {
+  if (!entry.providerLeaseId || !entry.environmentId) return false;
+  const [newer] = await db.select({ runId: heartbeatRuns.id }).from(environmentLeases)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, entry.companyId)))
+    .where(and(
+      eq(environmentLeases.providerLeaseId, entry.providerLeaseId), eq(environmentLeases.companyId, entry.companyId),
+      eq(environmentLeases.environmentId, entry.environmentId), ne(heartbeatRuns.id, entry.runId),
+      isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, entry.normalizedSessionId),
+      sql`${heartbeatRuns.startedAt} > (select owner.started_at from heartbeat_runs owner
+        where owner.id = ${entry.runId} and owner.company_id = ${entry.companyId} and owner.finished_at is not null)`,
+      or(eq(heartbeatRuns.status, "running"), sql`exists (select 1 from ${heartbeatRunEvents} launch
+        where launch.company_id = ${entry.companyId} and launch.run_id = ${heartbeatRuns.id}
+          and launch.event_type = ${PROCESS_IDENTITY_RECORDED} and launch.source_event_id is null)`),
+    )).limit(1);
+  return Boolean(newer) || await warmRunnerPortTakenBySuccessor(db, entry);
+}
+
+/** Fork: whether the Runner of an idle warm session, which ended there, may be started again. Not beside the Runner of a newer
+ * start, and not in its place: the session is closed soon instead. When the database can't say, the caller asks again. */
+async function idleWarmRunnerMayReturn(sessionId: string): Promise<boolean> {
+  const entry = warmNativeSessions.get(sessionId);
+  if (!entry?.sandboxLeaseDb || entry.busy || entry.preparingRunId) return true;
+  if (!await newerStartHasSandbox(entry.sandboxLeaseDb, entry)) return true;
+  if (warmNativeSessions.get(sessionId) === entry && !entry.busy && entry.idleTimer !== null) {
+    clearTimeout(entry.idleTimer);
+    armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
+  }
+  return false;
+}
+
+/** Fork: ends a warm session whose close failed because a newer start has its sandbox and no Runner of this session is left there.
+ * Its files are still in the sandbox, so its last turn is saved from them, once, without a Runner. True when it is saved. When it
+ * can't be, the close stays failed, and the session is let go all the same (leftSandbox): nothing there will ever answer it.
+ * Once the retries of the close are over, only the database is asked (warmCloseFailureProvesOwnerGone): a command could wake the sandbox. */
+async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boolean> {
+  const { sandboxLeaseDb: db, sandboxRunner, runId, ownerToken } = entry;
+  if (!db || !sandboxRunner || entry.released || entry.leftSandbox || (entry.idleCloseRetries ?? 0) > WARM_IDLE_CLOSE_MAX_RETRIES) return false;
+  try {
+    if (!await newerStartHasSandbox(db, entry)) return false;
+    const inspection = await inspectSandboxSessionRunner({ runner: sandboxRunner.runner,
+      stateDirectory: remoteRunnerStateDirectory(sandboxRunner.remoteCwd, entry.normalizedSessionId) });
+    if (!inspection?.procfs || inspection.unreadableProcesses !== 0 || inspection.processes.some(process => process.carriesRunnerId)) return false;
+    const [current] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+      eq(nativeHarnessBackups.companyId, entry.companyId), eq(nativeHarnessBackups.runId, runId), eq(nativeHarnessBackups.status, "current"))).limit(1);
+    const saved = Boolean(current) || await entry.checkpointWarm?.(runId, () => entry.runId === runId && entry.ownerToken === ownerToken) === true;
+    logger.info({ runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null,
+      lastTurn: current ? "saved_before" : saved ? "saved_now" : "not_saved" }, "a newer start has the sandbox of this warm native session; closed the session");
+    entry.leftSandbox = true;
+    if (saved) rememberProvenWarmOwnerClose(entry);
+    return saved;
+  } catch (error) {
+    logger.warn({ ...boundedErrorFields(error), runId }, "could not leave the warm native session's sandbox to a newer start");
+    return false;
+  }
+}
+
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
 async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
   allowUnsettledStop = true, asksSandbox = true): Promise<boolean> {
   const diagnostic = readRemoteRunnerRecoveryError(error);
-  if (diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
+  if (entry.leftSandbox || diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
   const logEvidence = Boolean(entry.sandboxRunner) && !entry.closeFailureEvidenceLogged
     && (diagnostic !== null || error instanceof NativeSessionCloseUnrecoverableError);
@@ -19174,6 +19235,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.session = session;
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
+                  existing.leftSandbox = undefined;
                   existing.runId = input.execution.binding.runId;
                   existing.controllerGeneration = controllerGeneration;
                   existing.inRunAttempt = inRunAttempt;
@@ -23890,6 +23952,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   trace?: NativeRunTrace;
   onRunnerProcessSpawned?: () => void;
+  /** Fork: asked before a launch that replaces a lost Runner, and again right before its command: false when a newer start has the sandbox. */
+  mayRelaunch?: () => Promise<boolean>;
 }): (spec: RunnerProcessLaunchSpec) => RunnerProcessHandle {
   const runner = input.runner;
   const reserve = input.diskReservePath ? createRemoteRunnerDiskReserve(runner, input.diskReservePath) : null;
@@ -23983,7 +24047,12 @@ export function createRemoteRunnerProcessLauncher(input: {
         stderr: "runner_process_launch_cancelled",
       };
     };
+    const assertMayRelaunch = async () => {
+      if (!relaunch || !input.mayRelaunch || await input.mayRelaunch()) return;
+      throw Object.assign(new Error(`${SANDBOX_TAKEN_BY_NEWER_START}: the ended Runner was not started again`), { code: SANDBOX_TAKEN_BY_NEWER_START });
+    };
     const completion = (async () => {
+      await assertMayRelaunch();
       if (relaunch) await reserve?.release();
       if (input.ensureArtifact) {
         const stage = () => input.trace
@@ -24059,6 +24128,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
+      await assertMayRelaunch();
       // The launch RPC, then the wait for the child's identity receipt. An unsent attachment's fence covers only the
       // RPC: plugin timeouts can stretch the identity wait to the stall budget, past the controller lease, and the
       // fence holds the claim's coordinator, publication and run locks that Stop and lease renewal need.
@@ -28267,6 +28337,7 @@ async function createRunnerdBackendWithinSessionClaim(
           onLog: input.onLog,
           trace: input.trace,
           onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; newPackInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
+          mayRelaunch: () => idleWarmRunnerMayReturn(sessionScopeId),
         })
       : undefined;
   const runnerExecution: NativeExecutionInput = remoteTarget
