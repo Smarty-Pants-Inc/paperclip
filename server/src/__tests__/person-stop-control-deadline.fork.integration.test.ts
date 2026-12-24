@@ -2,7 +2,7 @@
 // with no provider or Runner evidence, must not block the task when the 60 s
 // control deadline ends the run.
 import { randomUUID } from "node:crypto";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns,
@@ -171,6 +171,42 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       }
     }, 60_000,
   );
+
+  // The page shows neither a block nor a card then, so a message that nobody starts would lie there unseen.
+  it.each([
+    ["the person who pressed Stop", "while the server waits for the Stop", true], ["the person who pressed Stop", "after the deadline", true],
+    ["another person", "while the server waits for the Stop", true], ["another person", "after the deadline", true],
+    ["the person who pressed Stop", "before the Stop", false], ["another person", "before the Stop", true],
+  ] as const)("a message of %s, written %s, starts by itself: %s", async (who, when, starts) => {
+    closeProcessRunAdmission();
+    try {
+      const { db } = h, heartbeat = heartbeatService(db), f = await seed({ actor: "user" });
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({
+        personStop: { requestedAt: new Date(Date.now() - 10_000).toISOString(), userId: f.presser } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+      const person = who === "another person" ? f.manager : f.presser;
+      const write = async () => {
+        const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: person,
+          body: "Only April, please.", createdAt: new Date(Date.now() - (when === "before the Stop" ? 20_000 : 0)) }).returning();
+        await heartbeat.wakeup(f.workerId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+          requestedByActorId: person, payload: { issueId: f.issueId, commentId: comment!.id, mutation: "comment" },
+          contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented", commentId: comment!.id, wakeCommentId: comment!.id, source: "issue.comment" } });
+      };
+      if (when !== "after the deadline") await write();
+      await reconcileAbandonedExecutionControl(db);
+      if (when === "after the deadline") await write();
+      const next = () => db.select({ status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), ne(heartbeatRuns.id, f.runId)));
+      expect(await next()).toEqual([]);
+      for (let pass = 0; pass < 3; pass++) {
+        await settleUnrecoverableExecutions(db, new Date());
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, onError: error => { throw error; } });
+      }
+      expect(await snapshot(f)).toMatchObject({ status: "in_progress", activeHolds: [], cards: [] });
+      const wakes = (await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).map(wake => wake.status);
+      if (starts) expect(await next()).toMatchObject([{ status: "queued", context: { wakeReason: "issue_commented" } }]);
+      else expect({ next: await next(), wakes }).toEqual({ next: [], wakes: ["deferred_issue_execution"] });
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 60_000);
 
   const providerWorkEvents = [
     "harness.ready", "session.started", "session.resumed", "session.updated", "turn.started",

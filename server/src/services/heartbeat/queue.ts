@@ -242,6 +242,7 @@ import {
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../execution-control-deadline.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   findExistingIssueBlockersResolvedWakeForReadyState,
@@ -355,12 +356,16 @@ const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredSc
   parkedAgentTasksQuery(db, holdScopeParameters(shape)).prepare(`heartbeat_parked_agent_tasks_${shape}`),
 );
 
+/** Fork: nobody confirmed a person's Stop, the server ended the run at its deadline, and the run had done nothing. Then the hold leaves no
+ * block and no card, so this is the only thing that still starts what was written after that Stop. */
+const unconfirmedStopHeldNothingSql = sql`(${issueRecoveryActions.outcome} = 'false_positive' and ${issueRecoveryActions.cause} = ${EXECUTION_FINALIZATION_DEADLINE_EXCEEDED})`;
+
 /** Fork: a person's message that waited behind a run that fell, and whose wait names no hold: it was saved while that run worked.
  * The end of that run's hold releases it like one that names the hold, as long as the task has had no newer run. Not after a
  * Stop, and not after a fresh continuation or a hold folded into one: that releases what waits itself. A run's context can be many megabytes: newer runs are looked
  * for by their own column first, each by its index, and the context is asked only of a run that has no such column. Not after somebody ended
  * a hold with "blocked" either. A Stop during the end of a run leaves no cancellation: resolvedHoldPersonPick compares its time. */
-const waitedBehindFallenRunSql = sql`(${issueRecoveryActions.outcome} = 'restored' and ${issueRecoveryActions.evidence}->'freshContinuation' is null
+const waitedBehindFallenRunSql = sql`((${issueRecoveryActions.outcome} = 'restored' or ${unconfirmedStopHeldNothingSql}) and ${issueRecoveryActions.evidence}->'freshContinuation' is null
   and ${issueRecoveryActions.evidence}->>'coalescedIntoRecoveryActionId' is null
   and ${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' is null
   and coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
@@ -402,7 +407,8 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       // No other pass would: those look at messages behind a hold that still stands.
       sql`(coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') = 'execution_recovery'
         or ${agentWakeupRequests.payload}->'executionWait'->'awaitsStart' = 'true'::jsonb or (${issueRecoveryActions.outcome} = 'false_positive'
-        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup')))`,
+        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup'))
+        or (${unconfirmedStopHeldNothingSql} and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'process_identity_missing'))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(...wakeDispatchOrder).limit(50);
