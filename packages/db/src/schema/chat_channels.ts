@@ -404,7 +404,7 @@ export const chatConversations = pgTable(
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
     // The GitHub response sweeps search by pull request or issue number with this
-    // expression. It comes first, so that a statement without it cannot seek here.
+    // expression. It is the leading key, for statements that name the number.
     index("chat_conversations_github_number_idx").on(sql`(substring(${table.externalThreadId} from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)(?::rc:[1-9][0-9]*)?$'))`,
       table.endpointId)
       .concurrently(),
