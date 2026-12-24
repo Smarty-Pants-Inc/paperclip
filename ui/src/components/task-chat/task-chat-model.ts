@@ -225,7 +225,8 @@ export interface TaskChatWorkHistory {
    * ends it (absent on the last span). Only set when the run's compactions divide this work.
    */
   spans?: Array<{ label?: string; divider?: TaskChatMarkerItem }>;
-  inspect: () => void;
+  runId: string;
+  inspect: (runId: string) => void;
   message?: string;
   /** The run wrote no answer (it yielded to a card): its work opens from the disclosure on its own. */
   withoutAnswer?: boolean;

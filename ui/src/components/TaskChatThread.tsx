@@ -3657,6 +3657,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         animateEntry: liveHandoffIds.has(handoff.id) }));
   }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
+  // One function for every run: `sameProjection` compares it, so a new one on each rebuild redraws every saved answer.
+  const inspectHistory = useLatestHandler((id: string) => {
+    inspectRun(id);
+    if (nativeTranscriptErrorsByRun.has(id)) retryNativeEvents?.();
+    if (logErrorsByRun?.has(id)) retryLogs?.();
+  })!;
   const { items, settledRunIds: builtSettledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, runnerSegmentRunIdByItemId, cutLogNoteRunIds, stopMarkerCommentIds: builtStopMarkerCommentIds, stopMarkerRunIds } = useMemo(() => {
     const stopMarkerCommentIds = new Set(savedStopMarkerOwners.keys());
     const stopMarkerRunIds = new Set(savedStopMarkerOwners.values());
@@ -4149,11 +4155,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries.length > 0 || hydratedLogRunIds?.has(source.id)
       );
       const workHistory = inspectableHistory ? {
-        inspect: () => {
-          inspectRun(source.id);
-          if (nativeTranscriptErrorsByRun.has(source.id)) retryNativeEvents?.();
-          if (logErrorsByRun?.has(source.id)) retryLogs?.();
-        },
+        runId: source.id,
+        inspect: inspectHistory,
         message: historyReadFailed ? "Couldn’t load activity." : historyLoaded ? undefined : "Loading activity…",
       } : undefined;
       const deferredAnswer = sourceHasPresentationComment && Boolean(workHistory) && entries.length === 0;
@@ -4971,11 +4974,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     visibleAgentCommentIdsByRun,
     providerRefusalByRun,
     inspectedRunIds,
-    inspectRun,
+    inspectHistory,
     props.compactHistory,
     nativeTranscriptErrorsByRun,
-    retryNativeEvents,
-    retryLogs,
     logErrorsByRun,
     hydratedLogRunIds,
     coordinatorEnabled,
@@ -7141,7 +7142,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
                                       workHistory={tailRunId && compactNativeRunIds.has(tailRunId) ? {
                                         label: compactWorkLabel(linkedRunMetaById.get(tailRunId)?.workPreview, tailTimelineAnchors.at(-1)),
-                                        inspect: () => inspectRun(tailRunId),
+                                        runId: tailRunId,
+                                        inspect: inspectRun,
                                         compact: tailHistoryPreview && {
                                           ...tailHistoryPreview, startMs: tailTimelineAnchors.at(-1) ?? -Infinity, endMs: Infinity,
                                         },
