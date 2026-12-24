@@ -910,6 +910,13 @@ export async function buildExecutionContinuation(input: {
       lastTerminal.status === "interrupted" || lastTerminal.errorCode === "process_lost")
     ? lastTerminal.id : undefined);
   const triggerReason = string(input.context.wakeReason) ?? "task_execution";
+  // The dispatch captured this check's notes before consuming its one-shot schedule.
+  // Neither the latest comment nor the task brief is the source of this objective.
+  const checkObjective = triggerReason === "issue_monitor_due"
+    ? `Scheduled check (task status: ${issue.status}): ${string(input.context.monitorNotes)?.trim() || "Look at what you set this check for and check its current state."}\n`
+      + "Earlier messages are history. Do not repeat completed actions. Answer any pending messages delivered with this check. "
+      + "Mark the task done only if the task itself is complete. This check is one-shot; schedule another if needed."
+    : null;
   const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
   const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
     ? retriedCandidate : null;
@@ -930,8 +937,9 @@ export async function buildExecutionContinuation(input: {
       ...(retriedReason ? { retriedReason } : {}),
     },
     originCommentIds,
-    objective: latestRequest?.body ?? issue.description ?? issue.title,
-    objectiveSource,
+    ...(checkObjective
+      ? { objective: checkObjective }
+      : { objective: latestRequest?.body ?? issue.description ?? issue.title, objectiveSource }),
     messages,
     humanResponses: interactions.flatMap(row => {
       const response = projectHumanInteractionResponse(row);

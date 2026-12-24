@@ -656,6 +656,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               : undefined,
         },
       );
+      // A check can carry pending input, but history alone never adds a request to it.
+      if (executionContinuation?.trigger?.reason === "issue_monitor_due") {
+        return { requests: [executionContinuation.objective, ...requests], sources: [null, ...sources] };
+      }
       // Preserve every admitted pending chat request while also
       // retaining newer user direction materialized by recovery.
       // A file-only wake must not inherit an old task objective.
