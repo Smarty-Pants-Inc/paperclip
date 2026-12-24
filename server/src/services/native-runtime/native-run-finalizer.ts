@@ -24,7 +24,8 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { answeredCancelledTask, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { findLatestFinalAgentMessage } from "../latest-final-agent-message.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -1305,12 +1306,14 @@ async function recoverCommittedNativeChatResponseInScope(
       // which a post-result failure such as copy-back can skip.
       const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
       const externalChatTaskReply = !conversation && externalChatContext;
+      const taskCancelled = !conversation && !externalChatContext && result.reportedWorkDisposition === "yielded" &&
+        decision.reasonCode === "terminal_status_preserved" && await answeredCancelledTask({ db: tx, ...input });
       const ordinaryTaskReply = (!conversation || (currentConversation && !externalChatContext)) &&
         ((result.reportedWorkDisposition === "done" && terminal.reportedWorkDisposition === "done") ||
           (!conversation && result.reportedWorkDisposition === "needs_review" && terminal.reportedWorkDisposition === "needs_review") ||
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
-          (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
+          ((currentConversation || taskCancelled) && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
       if (input.steeredRepliesOnly && (!currentConversation || externalChatContext)) return false;
       const taskReplyEligible = run.status === "succeeded" &&
         record(run.contextSnapshot).skipIssueComment !== true &&
@@ -1343,7 +1346,8 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
-        let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
+        // On a cancelled task the live path can still post after this one: both read the answer in the same way.
+        let finalAgentMessage = taskCancelled ? await findLatestFinalAgentMessage(tx, input) : selectHeartbeatRunFinalAgentMessage({
           candidates: rows.flatMap((row) => {
             const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
             return candidate ? [candidate] : [];
@@ -1354,7 +1358,8 @@ async function recoverCommittedNativeChatResponseInScope(
         if (!finalAgentMessage && currentConversation && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
           finalAgentMessage = await findCommentaryBeforeOwnCard(tx, { companyId: input.companyId, runId: run.id, turnId: accepted.turnId, acknowledgedSteers: acknowledgedSteersOf(run.resultJson) });
         }
-        if (!finalAgentMessage && !blockedTaskReply) return false;
+        // As on the live path, a yielded answer on a cancelled task can stand only in its accepted summary.
+        if (!finalAgentMessage && !blockedTaskReply && !taskCancelled) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
           .from(issueComments).where(and(
@@ -1370,6 +1375,7 @@ async function recoverCommittedNativeChatResponseInScope(
           nativeConversationFinalResponse: conversation,
           chatProseBesideCard: conversation && chatProseBesideCardEnabled(),
           nativeFinalAnswer: true,
+          taskCancelled,
           runComments: comments,
           // The same answered rule as live run completion.
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({

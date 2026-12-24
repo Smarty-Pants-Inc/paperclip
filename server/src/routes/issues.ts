@@ -17495,10 +17495,11 @@ export function issueRoutes(
       ) {
         if (actor.actorType === "agent" && actor.agentId) {
           try {
+            // A native run can still turn out to be answered: its Stop makes this request the canceller, under the run lock.
             await db.update(heartbeatRuns).set({
-              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-                cancelledByActorType: "agent", cancelledByAgentId: actor.agentId,
-              })}::jsonb`,
+              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || case when ${heartbeatRuns.runtimeMode} = 'native'
+                then ${JSON.stringify({ taskCancelRequestedByAgentId: actor.agentId })}::jsonb
+                else ${JSON.stringify({ cancelledByActorType: "agent", cancelledByAgentId: actor.agentId })}::jsonb end`,
             }).where(and(
               eq(heartbeatRuns.id, runToCancelForCancelledStatus.id),
               eq(heartbeatRuns.companyId, existing.companyId),
@@ -17520,7 +17521,8 @@ export function issueRoutes(
               eventPayload: { issueId: existing.id },
             },
           );
-          if (cancelled) {
+          // A run that ended by itself before the Stop, or only still saves its workspace, was not cancelled.
+          if (cancelled?.status === "cancelled") {
             cancelledStatusRunId = cancelled.id;
             await logActivity(db, {
               companyId: cancelled.companyId,

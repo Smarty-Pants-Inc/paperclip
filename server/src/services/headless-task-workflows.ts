@@ -685,7 +685,6 @@ async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatSe
       errorCode: "issue_cancelled",
       eventMessage: "run cancelled because the issue was set to cancelled",
       eventPayload: { issueId },
-      keepAcceptedAnswer: true,
       ...(cancellingAgentId ? { cancelledByAgentId: cancellingAgentId } : {}),
     });
     // A run that finished before the stop, or only still saves its workspace, was not cancelled.

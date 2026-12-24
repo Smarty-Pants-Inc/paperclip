@@ -2,6 +2,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
+import { findLatestFinalAgentMessage } from "../latest-final-agent-message.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -137,10 +138,6 @@ import {
 import {
   findHeartbeatRunCompletionComment,
   hasAcceptedSemanticResult,
-  completedPlanProposalIds,
-  readCompletedAssistantMessageCandidate,
-  selectHeartbeatRunFinalAgentMessage,
-  type CompletedFinalAgentMessageCandidate,
   type RunPresentationDecision,
 } from "../heartbeat-run-summary.js";
 import {
@@ -2576,77 +2573,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return findHeartbeatRunCompletionComment(comments, resultJson, replyKey);
   }
 
-  async function findLatestCompletedFinalAgentMessage(
-    runId: string,
-    companyId: string,
-  ) {
-    const rows = await db
-      .select({
-        seq: heartbeatRunEvents.seq,
-        payload: heartbeatRunEvents.payload,
-        sourceEventId: heartbeatRunEvents.sourceEventId,
-        protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion,
-      })
-      .from(heartbeatRunEvents)
-      .where(
-        and(
-          eq(heartbeatRunEvents.companyId, companyId),
-          eq(heartbeatRunEvents.runId, runId),
-          eq(heartbeatRunEvents.eventType, "item.completed"),
-        ),
-      )
-      .orderBy(desc(heartbeatRunEvents.seq))
-      .limit(200);
-    const candidates: CompletedFinalAgentMessageCandidate[] = [];
-    const proposedItemIds = completedPlanProposalIds(await db
-      .select({ payload: heartbeatRunEvents.payload })
-      .from(heartbeatRunEvents)
-      .where(
-        and(
-          eq(heartbeatRunEvents.companyId, companyId),
-          eq(heartbeatRunEvents.runId, runId),
-          eq(heartbeatRunEvents.eventType, "plan.proposed"),
-        ),
-      )
-      .limit(200));
-    for (const row of rows) {
-      const prpEvent = parseObject(parseObject(row.payload).prpEvent);
-      const candidate = readCompletedAssistantMessageCandidate({
-        seq: row.seq,
-        prpEvent,
-        nativeSource: { runId, sourceEventId: row.sourceEventId, protocolSchemaVersion: row.protocolSchemaVersion },
-        proposedItemIds,
-      });
-      if (candidate) candidates.push(candidate);
-    }
-    const recoveryBoundary = await db
-      .select({
-        seq: heartbeatRunEvents.seq,
-        payload: heartbeatRunEvents.payload,
-      })
-      .from(heartbeatRunEvents)
-      .where(
-        and(
-          eq(heartbeatRunEvents.companyId, companyId),
-          eq(heartbeatRunEvents.runId, runId),
-          eq(heartbeatRunEvents.eventType, "lifecycle"),
-        ),
-      )
-      .orderBy(heartbeatRunEvents.seq)
-      .limit(200)
-      .then(
-        (lifecycleRows) =>
-          lifecycleRows.find(
-            (row) =>
-              parseObject(row.payload).retryReasonCode ===
-              "semantic_result_missing",
-          )?.seq ?? null,
-      );
-    return selectHeartbeatRunFinalAgentMessage({
-      candidates,
-      semanticResultRecoveryAfterSeq: recoveryBoundary,
-    });
-  }
+  const findLatestCompletedFinalAgentMessage = (runId: string, companyId: string) =>
+    findLatestFinalAgentMessage(db, { runId, companyId });
 
   async function refreshContinuationSummaryForRun(
     run: typeof heartbeatRuns.$inferSelect,
