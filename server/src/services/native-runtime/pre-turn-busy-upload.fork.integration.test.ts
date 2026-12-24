@@ -20,6 +20,9 @@ import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-u
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { reconsiderQueuedCommentSteering } from "../../modules/wake-queue/index.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { createRunStartHandover, registerRunStartHandover } from "../run-start-handover.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
@@ -43,6 +46,59 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+
+  boxIt("takes a failed start's message into the next task opening without steering it again", async () => {
+    const shared = process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true";
+    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, crossProcessQueues: shared,
+      canRun: () => true, onError: error => { throw error; } });
+    const starts = createRunStartHandover({ db: t.db, coordinator, crossProcessWork: shared, canDispatch: () => true });
+    try {
+      if (shared) {
+        registerRunStartHandover(starts);
+        await starts.ready;
+        await starts.begin();
+        expect(starts.isReady()).toBe(true);
+      }
+      t.provider.reopenRecordedFolder = true;
+      await firstTurn();
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      t.provider.resume = () => "expired";
+      t.provider.refuseAcquire = true;
+      const first = await t.say(WORDS);
+      const failed = (await t.drain()).at(-1)!;
+      expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+      expect(await t.heard(WORDS)).toBe(0);
+      const receipt = async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId)))
+        .find(wake => wake.payload?.preDispatchSourceRunId === failed.id);
+      expect((await receipt())?.status).toBe("deferred_issue_execution");
+
+      t.provider.resume = undefined;
+      t.provider.refuseAcquire = false;
+      await t.waitForInput();
+      const more = "Check the next month too.";
+      const second = await t.say(more);
+      const running = t.drain();
+      try {
+        await expect.poll(async () => {
+          const active = (await t.runs()).at(-1)!;
+          return (await t.db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+            .where(eq(heartbeatRunEvents.runId, active.id))).some(row => row.type === "turn.started");
+        }, { timeout: 60_000 }).toBe(true);
+        await reconsiderQueuedCommentSteering(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId });
+      } finally { await t.releaseAnswer(); await running; }
+      const answer = (await running).at(-1)!;
+      const input = (await t.turns()).at(-1)!.text! + await t.steeredText();
+      for (const words of [WORDS, more]) expect.soft(input.split(words)).toHaveLength(2);
+      expect.soft(await t.steeredText()).toBe("");
+      expect(answer).toMatchObject({ status: "succeeded", contextSnapshot: { wakeCommentIds: [first.id, second.id],
+        firstTurnQueuedInput: { commentIds: [first.id] } } });
+      expect(await receipt()).toMatchObject({ status: "coalesced", runId: answer.id });
+    } finally {
+      await starts.stop();
+      if (shared) registerRunStartHandover(null);
+      await coordinator.stop();
+    }
+  }, 180_000);
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
