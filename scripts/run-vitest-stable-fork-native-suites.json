@@ -90,6 +90,7 @@
   "server/src/__tests__/moved-task-first-preparation.fork.integration.test.ts",
   "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts",
   "server/src/__tests__/replaced-sandbox-selection.fork.integration.test.ts",
+  "server/src/services/native-runtime/late-launcher-command.fork.integration.test.ts",
   "server/src/__tests__/second-run-while-live-superseded-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/stored-copy-after-break.fork.integration.test.ts",
   "server/src/__tests__/person-stop-then-next-message.fork.integration.test.ts",
