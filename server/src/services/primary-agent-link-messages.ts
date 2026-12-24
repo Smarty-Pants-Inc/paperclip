@@ -377,7 +377,8 @@ async function noteStoppedSend(db: Db, actor: PrimaryAgentLinkMessageActor, link
     const [added] = await tx.insert(issueComments).values({
       id: uuidFrom(`primary-agent-link-stopped:${companyId}:${runId}`),
       companyId, issueId: thread.id, authorType: "system", noSync: true,
-      body: "This answer wasn't sent: the link is stopped.",
+      body: "A message to the other company wasn't sent because the link is stopped.",
+      presentation: { kind: "system_notice", tone: "neutral", title: "Not sent: link stopped", detailsDefaultOpen: false },
     }).onConflictDoNothing({ target: issueComments.id }).returning({ id: issueComments.id });
     if (added) await tx.update(issues).set({ updatedAt: new Date() }).where(issueIn(companyId, thread.id));
   });

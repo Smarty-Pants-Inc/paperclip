@@ -1378,7 +1378,9 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(comments).toContainEqual(expect.objectContaining({ body: "I checked the booking.", authorAgentId: p.agentTwo }));
       console.info("Late reply", JSON.stringify({ who, runId, thread, messageId, ...report, wire, lines: comments.length }));
       expect(comments.filter(c => c.authorType === "system")).toMatchObject([{
-        body: "This answer wasn't sent: the link is stopped.", authorAgentId: null, authorUserId: null, createdByRunId: null,
+        body: "A message to the other company wasn't sent because the link is stopped.",
+        presentation: { kind: "system_notice", tone: "neutral", title: "Not sent: link stopped", detailsDefaultOpen: false },
+        authorAgentId: null, authorUserId: null, createdByRunId: null,
       }]);
       expect(comments).toHaveLength(3);
       expect(report.attempts).toEqual(Array(3).fill([409, "link_stopped"]));
