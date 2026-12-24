@@ -28,7 +28,7 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
-import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
@@ -671,6 +671,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
+    notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
