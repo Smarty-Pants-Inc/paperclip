@@ -608,7 +608,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt, notBefore: absence.notBefore } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
-      if (recorded && absence) await sayOnlySandboxLost(db, input, failed);
+      if (recorded && absence) await sayOnlySandboxLost(db, { ...input, sandbox: absence.sandbox }, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
       // A permanent refusal of the recorded source repeats on every retry.
       // Continue from the last save in this same pass, under this ownership.

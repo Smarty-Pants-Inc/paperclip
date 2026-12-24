@@ -3,6 +3,8 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./execution-control-work.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
+import { lookForLeftSandboxes, nextLeftSandboxLookAt } from "./left-sandbox.fork.js";
+import { logger } from "../middleware/logger.js";
 import { reconcileRetainedWorkspaces, type PassiveSweep } from "./workspace-recovery.js";
 
 export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -18,6 +20,8 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
     queue: DELIVERY_QUEUES.workspaceRecovery,
     onSettled: () => { passiveSweep.restart = true; if (pending.size >= 2) wakeWhileBusy = true; },
     run: () => scan = (async () => {
+      // Fork: a sandbox that a task went on without may be there again.
+      await lookForLeftSandboxes(db, runtime).catch(err => logger.warn({ err }, "Could not look for the sandboxes that tasks went on without"));
       const sweep = passiveSweep, cursor = sweep.cursor;
       const work = await reconcileRetainedWorkspaces(db, runtime, onRecovered, true, continueSweep => {
         if (!stopped && (continueSweep || wakeWhileBusy)) { wakeWhileBusy = false; worker.wake(); }
@@ -29,7 +33,11 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
         void job.then(settled, settled);
       }
     })(),
-    next: () => pending.size >= 2 ? Promise.resolve(null) : schedule.workspaceRecovery(),
+    next: async () => {
+      if (pending.size >= 2) return null;
+      const [recovery, look] = await Promise.all([schedule.workspaceRecovery(), nextLeftSandboxLookAt(db)]);
+      return recovery === null || look !== null && look < recovery ? look : recovery;
+    },
   }], () => !stopped && canRun());
   return { ready: worker.ready, async stop() {
     stopped = true;

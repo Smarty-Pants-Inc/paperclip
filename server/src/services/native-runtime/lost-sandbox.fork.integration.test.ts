@@ -5,16 +5,21 @@ import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
+import { abandonedWorkspaceFilesHeldOnLease, expireAbandonedWorkspaceFileHolds } from "../remote-workspace-abandoned-files-hold.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 
 /** The second question comes 60 seconds after the first, the third 120 seconds later. */
 const SECOND_LOOK_MS = 240_000, THIRD_LOOK_MS = 480_000;
+/** Run with this set, every case is one with work shared between servers. */
+const SHARED = process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true";
 
 describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists", () => {
   const fixture = nativeRestartFixture();
@@ -26,7 +31,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
   afterEach(async () => { await t?.close(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); }, 180_000);
 
   /** A run that wrote a file which isn't saved yet, stopped by its person, who then writes on. */
-  async function stopped({ shared = false, earlierTurn = true, neighbour = true, writer = "the same", newBox = false, ends = "a person stops it", before = undefined as ((sandbox: string) => void) | undefined } = {}) {
+  async function stopped({ shared = SHARED, earlierTurn = true, neighbour = true, writer = "the same", newBox = false, ends = "a person stops it", before = undefined as ((sandbox: string) => void) | undefined } = {}) {
     missing = () => false; otherMarker = false; listSays = null;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared ? "true" : "");
     t = await refusingSandboxTask(fixture);
@@ -38,7 +43,11 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     if (earlierTurn) {
       await t.say("Check February.");
       await t.drain();
-      expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+      const answered = (await t.runs()).at(-1)!;
+      expect(answered.status).toBe("succeeded");
+      // On a busy machine the next turn can begin before this one is saved. Then there is nothing to go back to.
+      await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.runId, answered.id), eq(nativeHarnessBackups.status, "current")))).length,
+        { timeout: 60_000 }).toBe(1);
     }
     // Another image in the settings: the next turn gets another sandbox, with the conversation from its save.
     if (newBox) await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
@@ -246,6 +255,79 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     expect(await t.heard("Go on with April.")).toBe(0);
   }, 600_000);
 
+  /** The two hours are over, and nothing has gone on by itself. */
+  async function doubtEnds(run: { id: string }) {
+    await expect.poll(async () => { await passes(); return (await recovery(run.id))?.failure?.cause?.code; }, { timeout: SECOND_LOOK_MS, interval: 1_000 })
+      .toMatch(/^(?:NO_OTHER_ON_RECORD|KEY_SEES_NO_OTHER|LIST_GAVE_NO_ANSWER)$/);
+    for (let passed = 0; passed < 200 && (await recovery(run.id))?.state !== "exhausted"; passed += 5) { await minutesLater(5); await passes(); await settleUnrecoverableExecutions(t.db, new Date()); }
+    expect(await recovery(run.id)).toMatchObject({ state: "exhausted", failure: { code: "provider_unavailable" } });
+    for (let n = 0; n < 3; n++) { await minutesLater(30); await passes(); await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60 * 60_000)); }
+  }
+  /** The person's own Retry then starts a run without the files. The sandbox and its record stay, whatever the provider said, and the task names it. */
+  async function retryGoesOnWithout({ sandbox, lease }: Awaited<ReturnType<typeof stopped>>, conversation: "the same" | "a new one") {
+    const turns = (await t.turns()).length;
+    await press();
+    await expect.poll(async () => { await passes(); await settleUnrecoverableExecutions(t.db, new Date()); return [(await t.turns()).length, (await t.runs()).at(-1)!.status]; },
+      { timeout: THIRD_LOOK_MS, interval: 1_000 }).toEqual([turns + 1, "succeeded"]);
+    const [first, ...later] = await t.opens();
+    if (conversation === "the same") expect(later.at(-1)).toEqual({ event: "resume", thread: first!.thread });
+    else expect(later.at(-1)!.event).toBe("start");
+    const lines = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(({ authorType, body }) => authorType === "system" && body.includes(sandbox));
+    expect(lines.map(({ body }) => body)).toEqual([expect.stringMatching(/^You continued without the unsaved files of an earlier run\. What was changed in the files after the last saved version, of .+ UTC, is missing\. They were in the sandbox \S+, which the provider could not show at .+ UTC\. Paperclip keeps its record and never removes it/)]);
+    // Two years later no cleanup has taken it.
+    await expireAbandonedWorkspaceFileHolds(t.db, new Date(Date.now() + 730 * 24 * 60 * 60_000));
+    for (let n = 0; n < 3; n++) { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); await passes(); }
+    expect(await abandonedWorkspaceFilesHeldOnLease(t.db, await lease())).toBe(true);
+    expect(t.boxes.has(sandbox), "nothing was destroyed").toBe(true);
+    expect((await t.turns()).length, "once").toBe(turns + 1);
+  }
+
+  boxIt.each([["a person stopped", "the list gives no answer"], ["a person stopped", "the only sandbox"], ["a person stopped", "no conversation was saved"], ["a person stopped", "the only sandbox, and the Retry starts before the message"],
+    ["failed", "the key sees none"], ["failed", "the only sandbox"], ["failed", "the list gives no answer"]] as const)(
+    "the doubt has lasted more than two hours: the page names it, and the person's own Retry starts a run without the files; a run that %s, %s", async (how, doubt) => {
+    // The key of another account sees none of the sandboxes that are there, and each one that is made with it.
+    const lose = (sandbox: string) => { const there = new Set([...t.boxes.keys(), sandbox]); missing = doubt === "the key sees none" || doubt === "no conversation was saved" ? id => there.has(id) : id => id === sandbox; if (doubt === "the list gives no answer") listSays = "unknown"; };
+    const task = await stopped({ neighbour: !doubt.startsWith("the only sandbox"), earlierTurn: doubt !== "no conversation was saved", ...(how === "failed" ? { ends: "it fails", before: lose } : {}) });
+    lose(task.sandbox);
+    await doubtEnds(task.run);
+    const runs = (await t.runs()).length, why = { "the key sees none": /finds none of this environment's sandboxes, so the access is probably at fault, not your files\. If you can, have it checked before a Retry\. Retry continues the task from the last saved version, of /,
+      "no conversation was saved": /finds none of .* Retry continues the task from the last saved version, of /,
+      "the only sandbox": LOST, "the only sandbox, and the Retry starts before the message": LOST, "the list gives no answer": /: the provider doesn't say whether the sandbox still exists\. Retry continues the task from the last saved version, of / }[doubt];
+    expect(await page()).toEqual({ says: expect.stringMatching(why), retry: true });
+    // Nobody but that person decides it: an agent's Retry only asks again.
+    await press(false);
+    await doubtEnds(task.run);
+    expect((await t.runs()).length, "nothing goes on without the files").toBe(runs);
+    // The Retry names the last run, and that is the message's own start, which never ran.
+    if (doubt.endsWith("before the message")) await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), ne(agentWakeupRequests.reason, "task_retry")));
+    await retryGoesOnWithout(task, doubt === "no conversation was saved" ? "a new one" : "the same");
+  }, 1_500_000);
+
+  boxIt("the doubt has lasted more than two hours, and the sandbox is there again at the person's Retry: its files are fetched", async () => {
+    const { run } = await stopped();
+    missing = () => true;
+    await doubtEnds(run);
+    missing = () => false;
+    await press();
+    await expect.poll(answered, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
+    expect((await recovery(run.id))!.state).toBe("complete");
+    expect(monthsSaved()).not.toEqual([]);
+  }, 840_000);
+
+  // One that was taken over from an older kind of workspace lies in the sandbox's own root. Every later start would refuse that path.
+  boxIt.each([["Paperclip's own folder", true], ["the sandbox's own root", false]] as const)("keeps the path of the lost files only when it is %s", async (_whose, own) => {
+    t = await refusingSandboxTask(fixture);
+    await t.say("Check March.");
+    const run = (await t.drain()).at(-1)!;
+    const [workspace] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.executionWorkspaceId!));
+    const authority = readRemoteWorkspaceAuthority(workspace!.metadata)!, root = own ? authority.location!.remoteCwd : ["", "home", "box", "work"].join("/"), location = { ...authority.location!, remoteCwd: root };
+    await t.db.update(executionWorkspaces).set({ metadata: { ...workspace!.metadata, remoteWorkspace: { ...authority, writerRunId: run.id, dirty: true, location } } }).where(eq(executionWorkspaces.id, workspace!.id));
+    const { workspace: next } = await t.db.transaction(tx => abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: t.companyId, workspaceId: workspace!.id, runId: run.id,
+      epoch: authority.epoch, snapshotId: authority.snapshotId, location, keepPath: true }));
+    expect(next.providerRef).toBe(own ? root : null);
+  }, 240_000);
+
   boxIt.each(["a person stopped", "failed"])("a key that stays wrong: the doubt uses up no tries, is asked at growing distances for more than two hours, and then a person decides; a run that %s", async how => {
     const { run } = await stopped(how === "failed" ? { ends: "it fails", before: () => { missing = () => true; } } : {});
     missing = () => true;
@@ -279,7 +361,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     expect((await recovery(run.id))!.nextAttemptAt).toBeGreaterThan(Date.now() + 8 * 60_000);
     expect((await page()).retry).toBe(false);
     for (let passed = 60; late && passed < 200 && (await recovery(run.id))!.state !== "exhausted"; passed += 5) { await minutesLater(5); await passes(); }
-    if (late) expect(await page()).toEqual({ says: expect.stringMatching(/ after \d+ tries\. Press Retry to try again; the agent will not repeat its work\.$/), retry: true });
+    if (late) expect(await page()).toEqual({ says: expect.stringMatching(/finds none of this environment's sandboxes, so the access is probably at fault, not your files\./), retry: true });
     missing = () => false;
     await press();
     // The last question was just now, and between two there are 60 seconds.

@@ -63,6 +63,7 @@ import {
   releaseUnchangedRemoteWorkspaceWriterById, remoteWorkspaceRunReference as reference,
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
+import { isPublishedWorkspacePath } from "./remote-workspace-epoch-abandonment.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
@@ -450,13 +451,8 @@ function publishedWorkspaceDirectory(workspace: Workspace & Pick<typeof executio
   authority: RemoteWorkspaceAuthority) {
   const publishedRoot = authority.snapshotId && (authority.location?.remoteCwd ?? workspace.providerRef);
   if (!publishedRoot) return null;
-  const directory = path.posix.basename(publishedRoot);
-  const suffix = directory.slice(workspace.id.length);
-  if (!path.posix.isAbsolute(publishedRoot) || path.posix.basename(path.posix.dirname(publishedRoot)) !== ".paperclip-workspaces"
-    || !directory.startsWith(workspace.id) || (suffix !== "" && !/^-[1-9][0-9]*-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(suffix))) {
-    throw new Error("remote_workspace_published_path_invalid");
-  }
-  return directory;
+  if (!isPublishedWorkspacePath(workspace.id, publishedRoot)) throw new Error("remote_workspace_published_path_invalid");
+  return path.posix.basename(publishedRoot);
 }
 
 /**

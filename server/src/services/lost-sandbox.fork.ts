@@ -16,15 +16,16 @@
 // Nothing is deleted for any of it, and the sandbox's lease keeps its record. A provider whose list can't be asked is treated as before: its
 // "expired" is a passing fault with five tries, and its "destroyed" is believed.
 import { createHash } from "node:crypto";
-import { and, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { readSystemRecovery, SystemRecoveryFailure, type RecoveryFailureCause, type SystemRecoveryState } from "./system-recovery-state.js";
 import { updateSystemRecovery } from "./system-recovery.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
-import { NO_OTHER_ON_RECORD, onlySandboxLostText, readOnlySandboxLost, SANDBOX_DOUBTS, type OnlySandboxLost } from "./only-sandbox-lost.fork.js";
+import { NO_OTHER_ON_RECORD, onlySandboxLostText, readOnlySandboxLost, SANDBOX_DOUBTS, sandboxDoubtEnded, type OnlySandboxLost } from "./only-sandbox-lost.fork.js";
 
 const LABEL = "sandbox_absent";
 /** How long after the first answer the provider is asked again, at the earliest. A person's Retry starts with a first answer again. */
@@ -32,7 +33,7 @@ export const ABSENCE_ASKED_AGAIN_AFTER_MS = 60_000;
 /** So many sandboxes gone within so long: that can be the key or the provider, and until that time is over none of them counts as gone. */
 export const ABSENT_AT_ONCE = 3, ABSENT_AT_ONCE_WITHIN_MS = 10 * 60_000;
 /** How many of the environment's other sandboxes are asked for, the last used first, until one stands. */
-const OTHERS_ASKED = 3;
+const OTHERS_ASKED = 10;
 
 /** What speaks of the key or the provider, and not of this task's sandbox. */
 const DOUBTS = SANDBOX_DOUBTS;
@@ -60,7 +61,8 @@ export async function askInDoubtNow(tx: Db, task: { companyId: string; issueId: 
       preservationOperationIds: state.preservationOperationIds, failure: state.failure, providerCooldownAt: state.providerCooldownAt, nextAttemptAt: due }
       : { ...state, revision: state.revision + 1, nextAttemptAt: Math.min(due, state.nextAttemptAt ?? due) };
     if (!await updateSystemRecovery(tx, { ...source, runId: state.sourceRunId, actionId: id }, state, next) || !lost) continue;
-    const decided: OnlySandboxLost = { ...lost, decision: { actorId: task.ownPressOf!, at: new Date(now).toISOString(), afterAttempts: next.attempts } };
+    const decided: OnlySandboxLost = { ...lost, decision: { actorId: task.ownPressOf!, at: new Date(now).toISOString(), afterAttempts: next.attempts,
+      ...(sandboxDoubtEnded(evidence) ? { afterDoubt: true as const } : {}) } };
     await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ onlySandboxLost: decided })}::jsonb` })
       .where(eq(issueRecoveryActions.id, id));
   }
@@ -74,12 +76,13 @@ async function personDecided(db: Db, input: { companyId: string; actionId: strin
   return lost?.sandbox === mine && lost.decision?.afterAttempts === input.tried.attempts - 1 ? lost.decision : null;
 }
 
-/** Writes down of which time the save is, so that the page can say it. Without a save there is nothing to go on from: nothing is said. */
-export async function sayOnlySandboxLost(db: Db, input: { companyId: string; runId: string; actionId: string }, state: SystemRecoveryState) {
-  if (state.failure?.cause?.code !== NO_OTHER_ON_RECORD) return;
+/** Writes down of which time the save is, so that the page can say it. Without a save nothing is said, until the two hours of asking are over. */
+export async function sayOnlySandboxLost(db: Db, input: { companyId: string; runId: string; actionId: string; sandbox: string }, state: SystemRecoveryState) {
+  const ended = sandboxDoubtEnded({ systemRecovery: state });
+  if (!ended && state.failure?.cause?.code !== NO_OTHER_ON_RECORD) return;
   const { folder } = await savesBehindRun(db, input);
-  if (!folder) return;
-  const lost: OnlySandboxLost = { sandbox: state.failure.evidenceFingerprint, savedAt: folder.createdAt.toISOString() };
+  if (!folder && !ended) return;
+  const lost: OnlySandboxLost = { sandbox: input.sandbox, savedAt: folder?.createdAt.toISOString() ?? null };
   await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ onlySandboxLost: lost })}::jsonb` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(state.revision)}`));
@@ -90,12 +93,24 @@ const fingerprint = (sandbox: string) => createHash("sha256").update(`${LABEL}:$
 export const lostWithTheirSandbox = (failure: SystemRecoveryState["failure"] | null | undefined) =>
   failure?.code === "source_unavailable" && failure.cause?.label === LABEL;
 
-/** The files of this run were given up because its sandbox no longer exists: the workspace that goes on from its last save instead. */
+/** The files of this run were given up because its sandbox no longer exists: the workspace that goes on from its last save instead.
+ * A message that waited for them had a start of its own, which never ran, and a Retry can name that one. Then the last run before it counts. */
 export async function workspaceWithoutLostFiles(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string }): Promise<{ workspaceId: string } | undefined> {
+  const [ran] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(boundRunIssueIdSql(), input.issueId),
+    isNotNull(heartbeatRuns.startedAt), sql`${heartbeatRuns.createdAt} <= (select named.created_at from heartbeat_runs named where named.company_id = ${input.companyId} and named.id = ${input.runId}::uuid)`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (!ran) return undefined;
   const holds = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
-    eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`));
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${ran.id}`));
   return holds.filter(({ evidence }) => lostWithTheirSandbox(readSystemRecovery(evidence)?.failure))
     .map(({ evidence }) => evidence.retainedSourceFallback as { workspaceId: string } | undefined).find(Boolean);
+}
+
+/** Whether a person went on without the files of this run, because the provider could not show its sandbox. */
+export async function givenUpByPerson(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+  const holds = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`));
+  return holds.some(({ evidence }) => evidence.retainedSourceFallback && readOnlySandboxLost(evidence)?.decision);
 }
 
 /** The saves a task goes on from when this run's sandbox is gone: its work folder's, and its conversation's. */
@@ -171,11 +186,11 @@ async function othersAbsentJustNow(db: Db, companyId: string, mine: string, now:
  * try. The first time is a passing fault, as before. The second is the last word, unless something speaks against it: then the cause names
  * what. A list that gives no answer, or says that it doesn't know, counts for nothing: neither as gone nor as another answer in between. */
 export async function judgeSandboxAbsence(db: Db, input: Asked & { companyId: string; runId: string; actionId: string; tried: SystemRecoveryState }, now = Date.now()):
-  Promise<{ failure: SystemRecoveryFailure; evidenceFingerprint: string | undefined; cause: RecoveryFailureCause; retryAfterAt?: number; notBefore?: number; tried: SystemRecoveryState }> {
+  Promise<{ failure: SystemRecoveryFailure; evidenceFingerprint: string | undefined; cause: RecoveryFailureCause; retryAfterAt?: number; notBefore?: number; tried: SystemRecoveryState; sandbox: string }> {
   const { tried } = input, mine = fingerprint(input.lease.providerLeaseId!), before = tried.failure?.cause?.label === LABEL && tried.failure.evidenceFingerprint === mine;
   const since = tried.firstFailureAt ?? now;
   const waits = (code: string | null, counts = true) => ({ failure: new SystemRecoveryFailure("provider_unavailable", "retry_transient"),
-    evidenceFingerprint: counts ? mine : undefined, cause: { label: LABEL, code, status: null }, tried, retryAfterAt: now + ABSENCE_ASKED_AGAIN_AFTER_MS });
+    evidenceFingerprint: counts ? mine : undefined, cause: { label: LABEL, code, status: null }, tried, sandbox: mine, retryAfterAt: now + ABSENCE_ASKED_AGAIN_AFTER_MS });
   const doubts = (code: string, counts = true) => ({ ...waits(code, counts),
     // Our own patience, no wish of the provider: a person who has mended the key and presses Retry doesn't wait for it.
     notBefore: now + Math.min(DOUBT_STEP_MAX_MS, (now - since) / 2),
@@ -184,16 +199,24 @@ export async function judgeSandboxAbsence(db: Db, input: Asked & { companyId: st
       deadlineAt: Math.max(tried.deadlineAt ?? 0, since + DOUBT_LASTS_MS + DOUBT_STEP_MAX_MS) } });
   const listed = await listedSandbox(input, input.lease.providerLeaseId!);
   if (listed === "active" || listed === "stopped") return waits("STILL_LISTED", false);
+  const facts = { runId: input.runId, environmentId: input.environment.id, providerLeaseId: input.lease.providerLeaseId };
+  const gaveUp = { failure: new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"), evidenceFingerprint: mine,
+    cause: { label: LABEL, code: null, status: null }, tried, sandbox: mine };
+  // The provider was asked for more than two hours, the page has named the doubt, and the person goes on without the files. Only the sandbox itself speaks against that.
+  const person = await personDecided(db, input, mine);
+  if (person?.afterDoubt) {
+    logger.warn({ ...facts, listed, decidedBy: person.actorId }, "A person went on without the files of a sandbox that the provider can't show. The sandbox and its record stay as they are");
+    return gaveUp;
+  }
   if (listed === "never asked") return waits("NO_LIST_TO_ASK", false);
   if (listed !== "destroyed") return doubts("LIST_GAVE_NO_ANSWER", before);
   if (!before) return waits(null);
-  const facts = { runId: input.runId, environmentId: input.environment.id, providerLeaseId: input.lease.providerLeaseId };
   const others = await othersAbsentJustNow(db, input.companyId, mine, now);
   if (others + 1 >= ABSENT_AT_ONCE) {
     logger.error({ ...facts, sandboxes: others + 1 }, "The provider reports several sandboxes gone at once. None of them is given up for now: check the provider and its key");
     return doubts("SEVERAL_AT_ONCE");
   }
-  const seen = await sameKeySeesAnother(db, input), decision = seen === null ? await personDecided(db, input, mine) : null;
+  const seen = await sameKeySeesAnother(db, input), decision = seen === null ? person : null;
   if (seen === null && !decision) {
     logger.error(facts, "The provider reports a sandbox gone, and there is no other sandbox that could show whether its key is right. Only a person's Retry gives it up");
     return doubts(NO_OTHER_ON_RECORD);
@@ -205,6 +228,5 @@ export async function judgeSandboxAbsence(db: Db, input: Asked & { companyId: st
   logger.warn({ ...facts, ...(decision ? { decidedBy: decision.actorId } : {}) }, decision
     ? "The provider reports a sandbox gone again after a person's Retry. The task goes on from its last save"
     : "The provider reports a sandbox gone for the second time. The task goes on from its last save");
-  return { failure: new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"), evidenceFingerprint: mine,
-    cause: { label: LABEL, code: null, status: null }, tried };
+  return gaveUp;
 }

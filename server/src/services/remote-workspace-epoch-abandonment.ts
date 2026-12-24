@@ -1,3 +1,4 @@
+import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaces, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -11,6 +12,16 @@ export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspa
 export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 30;
 export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
+/** Whether this is a folder that Paperclip made for the workspace in a sandbox. One that was taken over from an older kind of workspace is the sandbox's own root. */
+export function isPublishedWorkspacePath(workspaceId: string, root: string): boolean {
+  const directory = path.posix.basename(root), suffix = directory.slice(workspaceId.length);
+  return path.posix.isAbsolute(root) && path.posix.basename(path.posix.dirname(root)) === ".paperclip-workspaces" && directory.startsWith(workspaceId)
+    && (suffix === "" || /^-[1-9][0-9]*-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(suffix));
+}
+
+/** Longer than any of these sandboxes lives: nothing but a person ends it. */
+const KEPT_FOR_A_PERSON_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+
 /**
  * Ends an epoch whose unsaved files cannot be verified, without applying them.
  * The last committed save stays the workspace's content. The writer, its dirty
@@ -23,11 +34,14 @@ export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_
  *
  * Fork: `keepPath` only when the provider no longer has that sandbox. Then no
  * folder is left to protect, the next sandbox has none at that path, and a
- * saved conversation opens at its own path only.
+ * saved conversation opens at its own path only. And only a folder that Paperclip
+ * made: every later start would refuse another root.
+ * `keepSandbox`: a person went on without these files, and nobody knows that the
+ * sandbox is gone. No cleanup may take it.
  */
 export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, input: {
   companyId: string; workspaceId: string; runId: string; epoch: number; snapshotId: string | null;
-  location: NonNullable<RemoteWorkspaceAuthority["location"]>; keepPath?: boolean;
+  location: NonNullable<RemoteWorkspaceAuthority["location"]>; keepPath?: boolean; keepSandbox?: boolean;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
     eq(executionWorkspaces.companyId, input.companyId))).for("update");
@@ -44,7 +58,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   const abandoned = { schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: current.epoch, runId: input.runId,
     snapshotId: current.snapshotId, location, providerRef: workspace.providerRef,
     ...(workspace.metadata?.nativeWorkspaceMigration !== undefined ? { nativeWorkspaceMigration: workspace.metadata.nativeWorkspaceMigration } : {}),
-    abandonedAt: new Date().toISOString(), retainUntil: new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() };
+    abandonedAt: new Date().toISOString(), retainUntil: new Date(Date.now() + (input.keepSandbox ? KEPT_FOR_A_PERSON_MS : ABANDONED_WORKSPACE_FILES_RETENTION_MS)).toISOString() };
   const held = (receipt: unknown) => {
     const value = receipt as { schema?: unknown; released?: unknown; location?: { providerLeaseId?: unknown } } | null;
     return value?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && value.released == null
@@ -61,7 +75,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
   await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
-  const [saved] = await tx.update(executionWorkspaces).set({ providerRef: input.keepPath ? location.remoteCwd : null, cwd: `/workspaces/${workspace.id}`, metadata,
+  const [saved] = await tx.update(executionWorkspaces).set({ providerRef: input.keepPath && isPublishedWorkspacePath(workspace.id, location.remoteCwd) ? location.remoteCwd : null, cwd: `/workspaces/${workspace.id}`, metadata,
     updatedAt: new Date() }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, input.companyId))).returning();
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",
     action: "workspace.remote_epoch_abandoned", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,

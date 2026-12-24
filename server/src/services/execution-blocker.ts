@@ -1051,8 +1051,9 @@ export async function listExecutionBlockersForIssues(
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
     const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(ctx.workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     // Fork: the only sandbox is reported gone and the page asks the person to decide, or the doubt about a sandbox lasted too long. A stopped run has a Retry then too,
-    // when a message waits for it. The message of a run that failed by itself has its own delivery, and without a message a person writes one.
-    const personDecides = Boolean(ctx.restoreHold && ctx.run?.status === "cancelled" && savedCountByIssue.get(ctx.issueId) && (onlySandboxLostText(ctx.action.evidence) || sandboxDoubtEnded(ctx.action.evidence)));
+    // when a message waits for it; without a message a person writes one. A run that failed by itself goes on by itself, until the doubt has lasted too long.
+    const personDecides = Boolean(ctx.restoreHold && (sandboxDoubtEnded(ctx.action.evidence) ? ctx.run?.status === "failed" || ctx.run?.status === "cancelled" && savedCountByIssue.get(ctx.issueId)
+      : ctx.run?.status === "cancelled" && savedCountByIssue.get(ctx.issueId) && onlySandboxLostText(ctx.action.evidence)));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure || personDecides) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)
       // R53: after a refused Git-state Retry restored the saved files, only a message continues.
