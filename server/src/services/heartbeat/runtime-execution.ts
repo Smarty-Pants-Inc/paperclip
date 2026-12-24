@@ -216,6 +216,8 @@ export interface HeartbeatRuntimeExecutionInput {
     configuredModel: string | null;
     sessionConfigMetadata: EffectiveRunSessionConfigMetadata;
     goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
+    /** Session preparation's decision about the task session row it read (native-task-session-publication.ts staleTakeover). */
+    staleTakeover?: { lastRunId: string | null; identityCompatible: boolean };
   };
   instructions: {
     // Instruction callbacks can replace the copy and receipt while a provider is running.
@@ -838,6 +840,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             ),
             // The publication computes this run's audience record when it writes the row (native-task-session-publication.ts).
             ...(sessionConfigMetadata.sharedAudience ? { sharedAudience: sessionConfigMetadata.sharedAudience } : {}),
+            ...(input.session.staleTakeover ? { staleTakeover: input.session.staleTakeover } : {}),
           }
         : undefined;
       input.effects.onTaskSessionPublicationReady(taskSessionPublication);

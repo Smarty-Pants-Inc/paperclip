@@ -461,6 +461,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const publicationIssue = publication ? tx.$with("publication_issue").as(tx.select({
         id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId,
         conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
+        assigneeAgentId: issues.assigneeAgentId,
       }).from(issues).where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId),
         ownerLock ? sql`exists (select 1 from ${ownerLock})` : undefined)).for("no key update")) : null;
       const lockedRun = tx.$with("snapshot_run").as(tx.select({
@@ -506,7 +507,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             and ${nativeRunnerCheckpoints.part} = 'header')`,
         } : {}), ...(publicationIssue ? { publicationIssue: sql<NativeTaskSessionPublicationIssue>`(select jsonb_build_object(
           'id', ${publicationIssue.id}, 'companyId', ${publicationIssue.companyId}, 'executionRunId', ${publicationIssue.executionRunId},
-          'conversationAgentId', ${publicationIssue.conversationAgentId}, 'conversationSessionGeneration', ${publicationIssue.conversationSessionGeneration}) from ${publicationIssue})` } : {}),
+          'conversationAgentId', ${publicationIssue.conversationAgentId}, 'conversationSessionGeneration', ${publicationIssue.conversationSessionGeneration},
+          'assigneeAgentId', ${publicationIssue.assigneeAgentId}) from ${publicationIssue})` } : {}),
       }).from(lockedRun).limit(1)
         .then((rows) => rows[0] ?? null);
       const run = selected?.run;
