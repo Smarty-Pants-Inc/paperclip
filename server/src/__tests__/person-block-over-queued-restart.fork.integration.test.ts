@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, isNotNull, ne } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRelations, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { shareWork } from "./helpers/shared-work.fork.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -17,16 +18,20 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../s
 // place for it yet. A person who sets the task to Blocked now decides last: nothing starts, and what they wrote stays.
 const support = await getEmbeddedPostgresTestSupport();
 
-describe.skipIf(!support.supported)("a person's Blocked on a task whose restart is queued", () => {
+describe.skipIf(!support.supported).each([["one server", "false"], ["shared work", "true"]])("a person's Blocked on a task whose restart is queued (%s)", (_name, shared) => {
   const PERSON = "queued-restart-person";
   let db!: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let endSharing: (() => Promise<void>) | undefined;
+  afterEach(async () => { await endSharing?.(); endSharing = undefined; });
   beforeAll(async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared);
     database = await startEmbeddedPostgresTestDatabase("queued-restart-");
     db = createDb(database.connectionString);
     await db.insert(authUsers).values({ id: PERSON, name: "Person", email: "person@queued-restart.example.invalid", createdAt: new Date(), updatedAt: new Date() });
   }, 60_000);
   afterAll(async () => {
+    vi.unstubAllEnvs();
     if (db) await heartbeatService(db).drainActiveRunExecutions();
     await db?.$client.end({ timeout: 1 });
     await database?.cleanup();
@@ -78,8 +83,11 @@ describe.skipIf(!support.supported)("a person's Blocked on a task whose restart 
     const freePlace = async () => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, otherRunId));
       await db.update(issues).set({ status: "done", completedAt: new Date(), checkoutRunId: null, executionRunId: null }).where(eq(issues.id, otherId));
+      // With shared work the server's own workers take the queue.
+      if (shared === "true") endSharing = await shareWork(db, database.connectionString, heartbeat);
       for (let pass = 0; pass < 3; pass++) {
         await heartbeat.resumeQueuedRuns();
+        await expect.poll(async () => (await later()).some(run => run.status === "queued"), { timeout: 30_000, interval: 50 }).toBe(false);
         await heartbeat.drainActiveRunExecutions();
         await settleUnrecoverableExecutions(db, new Date(Date.now() + pass * 65 * 60_000));
         await deliverReconciledExecutions(db, heartbeat.wakeup);
