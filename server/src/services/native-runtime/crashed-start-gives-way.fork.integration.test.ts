@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -474,6 +474,42 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   }, 400_000);
 
   const idleClose = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+
+  // One entry of the conversation is one line. Pi gives each an id, and a newer Pi may write the whole file anew.
+  const entries = (text: string) => text.trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+  const file = (all: Record<string, unknown>[]) => all.map(entry => `${JSON.stringify(entry)}\n`).join("");
+  const withIds = (text: string) => file(entries(text).map((entry, index) => ({ id: `entry-${index}`, ...entry })));
+  const anew = (text: string) => file(entries(text).map((entry, index) => ({ ...entry, [index ? "v" : "version"]: 4 })));
+  const without = (text: string, index: number) => file(entries(text).toSpliced(index, 1));
+  boxIt.each<[string, "stays" | "gives way", (saved: string) => string | null, ((text: string) => string)?]>([
+    ["its last entry is cut short", "stays", saved => saved.slice(0, -5)],
+    ["it isn't there", "stays", () => null],
+    ["it is empty", "stays", () => ""],
+    ["it holds only zeros", "stays", saved => "\0".repeat(saved.length)],
+    ["one of two equal entries without an id is missing", "stays", saved => without(saved, -1), text => text + file(entries(text).slice(-1))],
+    ["a newer Pi has written it anew without one entry", "stays", saved => without(anew(saved), 1)],
+    ["a newer Pi has written it anew with every entry", "gives way", anew],
+    ["it is another conversation", "gives way", saved => file([{ ...entries(saved)[0], id: "another" }])],
+  ])("the conversation's file as it is found when the session closes: %s, and the save %s", async (_what, save, found, written = withIds) => {
+    const history = () => {
+      const files = [...t.boxes.values()][0]?.outside("/box"), path = files && readdirSync(files, { recursive: true, encoding: "utf8" }).find(name => name.endsWith("pi-sessions/model/session.jsonl"));
+      return path ? join(files, path) : null;
+    };
+    // The first command after the answer finds the file as this case wants it, before anything is copied.
+    let saved = "";
+    t.provider.loseCommand = () => {
+      const path = saved ? null : history(), text = path ? readFileSync(path, "utf8") : "";
+      if (text.includes("assistant")) writeFileSync(path!, saved = written(text));
+      return false;
+    };
+    const first = await savedConversation(), path = history()!, shown = found(saved);
+    expect(await readFile(path, "utf8")).toBe(saved);
+    if (shown === null) await rm(path); else await writeFile(path, shown);
+    expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
+    expect(await savedRuns()).toEqual([first.id]);
+    const current = (await readdir(t.controller, { recursive: true })).filter(name => name.endsWith("failover-backups/current/runner/pi-sessions/model/session.jsonl"));
+    expect(await Promise.all(current.map(name => readFile(join(t.controller, name), "utf8")))).toEqual([save === "stays" ? saved : shown]);
+  }, 400_000);
 
   boxIt("a sandbox that shows an older version for good closes at once when the save has the last turn, and the next messages are answered", async () => {
     let live: string | undefined;

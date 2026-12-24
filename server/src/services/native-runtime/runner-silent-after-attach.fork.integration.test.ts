@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -15,6 +15,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { requestTaskRetry } from "../task-retry.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { fellOpeningConversation } from "./fallen-start.fork.js";
+import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 
@@ -138,5 +139,56 @@ describeEmbeddedPostgres("a Runner that falls silent after it opened the convers
     expect(await asked(), "the provider said a word").toEqual([false, false]);
     await set({ failureDetail: end!.failureDetail });
     expect(await asked()).toEqual([true, true]);
+  }, 400_000);
+
+  boxIt("reads from the fallen start's journal whether a turn can have begun", async () => {
+    const fallen = await secondTry(await silentStart()), binding = { companyId: t.companyId, issueId: t.issueId, runId: fallen.id };
+    const input = { ...binding, agentId: t.agentId, normalizedSessionId: fallen.nativeSessionId! };
+    const journal = (await loadNativeRunnerCheckpoint(t.db, binding))!;
+    type Part = Record<string, any>;
+    /** The journal as this start left it, with one thing changed. What `change` leaves out of it is gone. */
+    const proves = async (change: (parts: Record<string, Part | undefined>) => void) => {
+      const parts: Record<string, Part | undefined> = Object.fromEntries([...journal.records].map(([name, text]) => [name, JSON.parse(text) as Part]));
+      change(parts);
+      const names = Object.keys(parts).filter(name => parts[name]), count = (kind: string) => names.filter(name => name.startsWith(kind)).length;
+      Object.assign(parts.cursor!, { commandCount: count("command:"), eventCount: count("event:") });
+      await t.db.transaction(async tx => {
+        await tx.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, fallen.id));
+        await insertMigratedNativeRunnerCheckpoint(tx, binding, { ...journal, records: new Map(names.map(name => [name, JSON.stringify(parts[name])])) });
+      });
+      const answers = [await fellOpeningConversation(t.db, input), await preTurnFailure(t.db, input) !== null];
+      expect(answers[0]).toBe(answers[1]);
+      return answers[0];
+    };
+    const kinds = [...journal.records.keys()].filter(name => name.startsWith("event:")).sort().map(name => (JSON.parse(journal.records.get(name)!) as Part).eventType);
+    expect(kinds, "what a Runner says when it opens a session").toEqual(expect.arrayContaining(["session.resumed", "run.attached"]));
+    const said = (parts: Record<string, Part | undefined>, kind: string) => {
+      const last = parts[`event:${kinds.length}`]!;
+      last.eventType = last.envelope.payload.eventType = kind;
+    };
+    const attach = (parts: Record<string, Part | undefined>) => parts["command:1"]!;
+
+    for (const [what, change] of Object.entries<Parameters<typeof proves>[0]>({
+      "the orders to end, which nobody answered": () => {},
+      "only the attach, and no event arrived": parts => {
+        for (const name of Object.keys(parts)) if (/^event:|^command:[23]$/.test(name)) parts[name] = undefined;
+        Object.assign(parts.cursor!, { ackedSourceSeq: 0, deliveredThrough: 1, deliveryExceptions: {} });
+      },
+    })) expect.soft(await proves(change), what).toBe(true);
+    for (const [what, change] of Object.entries<Parameters<typeof proves>[0]>({
+      "no order at all": parts => { for (const seq of [1, 2, 3]) parts[`command:${seq}`] = undefined; },
+      "an attach without an answer": parts => { Object.assign(attach(parts), { status: "pending", result: null }); },
+      "an attach that failed": parts => { attach(parts).status = "failed"; },
+      "a turn that was under way at the attach": parts => { attach(parts).result.result.activeProviderTurnId = "turn"; },
+      "an answer that says nothing of a turn": parts => { delete attach(parts).result.result.activeProviderTurnId; },
+      "an order for a turn, not yet answered": parts => { parts["command:2"]!.type = "turn.start"; },
+      "another order that is work": parts => { parts["command:2"]!.type = "session.goal.set"; },
+      "a word of a turn": parts => said(parts, "turn.started"),
+      "a finished item": parts => said(parts, "item.completed"),
+      "an event that is missing": parts => { parts[`event:${kinds.length}`] = undefined; },
+      "orders that were cut away": parts => { parts.header!.state.compactedThroughControllerSeq = 3; },
+      "a session taken over from a living Runner": parts => { parts.header!.state.stagedRunAttachment = {}; },
+    })) expect.soft(await proves(change), what).toBe(false);
+    expect(await proves(() => {})).toBe(true);
   }, 400_000);
 });
