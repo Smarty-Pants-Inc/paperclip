@@ -5,7 +5,7 @@
 // store for good, which such a start finds out as well. Real queue, worker,
 // PostgreSQL, executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { existsSync } from "node:fs";
-import { readdir, rm } from "node:fs/promises";
+import { readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
@@ -28,7 +28,9 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
 
   // The start that finds the saved conversation gone from the store is not claimed either. Kept on that conversation, every later start of
   // the server would end the same way, one after the other without end. So it is with a save that is there and can't be opened, whatever is wrong with it.
-  boxIt.each(["is gone for good", "is not the one that was saved", "has a key that can't be opened"] as const)("a saved conversation that %s doesn't hold the task: it goes on in a new one", async how => {
+  // Trouble of the server itself says nothing against the save.
+  boxIt.each([["is gone for good", "a new"], ["is not the one that was saved", "a new"], ["has a key that can't be opened", "a new"], ["finds the server's disk full", "the same"]] as const)(
+    "when the saved conversation %s, the task goes on in %s one", async (how, goesOnIn) => {
     const t = await refusingSandboxTask(fixture, { agentFiles: true });
     try {
       for (const words of ["Check March.", "Check April too."]) { await t.say(words); await t.drain(); }
@@ -42,7 +44,9 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       }, { timeout: 60_000 }).toBe(true);
       const saves = (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(row => row.status === "current");
       expect(saves.map(row => row.runId)).toEqual([second.id]);
-      for (const { id, reference } of saves) {
+      const storage = getStorageService(), full = await writeFile("/dev/full", "x").catch((error: unknown) => error), read = storage.getObject;
+      const disk = goesOnIn === "the same" ? vi.spyOn(storage, "getObject").mockImplementation((company, key, options) => key.includes("/native-harness-backups/") ? Promise.reject(full) : read(company, key, options)) : null;
+      if (!disk) for (const { id, reference } of saves) {
         if (how === "is gone for good") await getStorageService().deleteObject(t.companyId, String(reference.objectKey));
         // The bytes, or the record of their key, are those of nothing.
         else await t.db.update(nativeHarnessBackups).set({ reference: { ...reference, ...how === "is not the one that was saved" ? { sha256: "0".repeat(64) }
@@ -55,9 +59,18 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       t.provider.beforeArchive = forgetOwnCopy;
       await t.say("And May?");
       await t.drain();
+      const fallen = (await t.runs())[2]!;
+      expect(fallen.status, "the start that found it so").toBe("failed");
+      disk?.mockRestore();
       const later = new Date(Date.now() + 20 * 60_000);
       const seen = async () => (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
+      // Like the real plug-ins, a box resumed for one folder names that folder.
+      t.provider.reopenRecordedFolder = true;
+      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
       await expect.poll(async () => {
+        // The server also saves the folder of such a start, and the task goes on once that is over.
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
         await settleUnrecoverableExecutions(t.db, later);
         await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
         await t.drain();
@@ -66,7 +79,7 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       }, { timeout: 90_000, interval: 250 }).toBe(true);
       const last = (await t.runs()).at(-1)!;
       expect(last.status, await seen()).toBe("succeeded");
-      expect(last.nativeSessionId, await seen()).not.toBe(second.nativeSessionId);
+      expect(last.nativeSessionId === second.nativeSessionId, await seen()).toBe(goesOnIn === "the same");
       expect(await t.heard("And May?"), "the message is answered once").toBe(1);
     } finally { await t.close(); }
   }, 240_000);
