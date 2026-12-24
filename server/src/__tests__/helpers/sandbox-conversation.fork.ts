@@ -68,7 +68,7 @@ mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 // Only the first turn of the whole task is held. The stand-in keeps its own count in the box, and would hold again in a new one.
-const modelArgs = existsSync(shared + "/hold-next") ? ["--hold-turn", "--held-output", "--held-output-count", "20"] : ${JSON.stringify(modelArgs)};
+const modelArgs = existsSync(shared + "/hold-next") ? ["--hold-turn", "--held-output", "--held-output-count", "20", ...JSON.parse(readFileSync(shared + "/hold-next", "utf8"))] : ${JSON.stringify(modelArgs)};
 const heldBefore = Boolean(modelArgs?.includes("--hold-first-durable-turn")) && existsSync(shared + "/held-turn");
 const holds = !heldBefore && Boolean(modelArgs?.some(arg => arg.startsWith("--hold-")));
 let folder, pieces = 0;
@@ -451,7 +451,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     /** The next turn fails after some words. */
     failNext: () => writeFile(join(shared, "fail-next"), ""),
     /** The next model process holds its turn open until it is stopped. */
-    holdNext: () => writeFile(join(shared, "hold-next"), ""),
+    holdNext: (more: string[] = []) => writeFile(join(shared, "hold-next"), JSON.stringify(more)),
     /** The next model process never answers the opening of the saved conversation. */
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
