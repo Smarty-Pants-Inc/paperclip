@@ -1,9 +1,11 @@
 // Fork: a start that falls at the check of the agent's files in the box never had a Runner. Its record says so (its coordinator was
 // never claimed), so it costs the task neither its folder nor its conversation, also when the provider stays down longer than the server
 // waits for it. A set-up command of that start may have written into the folder: then the folder is still given up, and with it the
-// conversation that can only be opened there: the task goes on in a new one. Real queue, worker,
+// conversation that can only be opened there: the task goes on in a new one. So it does when the saved conversation is gone from the
+// store for good, which such a start finds out as well. Real queue, worker,
 // PostgreSQL, executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { existsSync } from "node:fs";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
@@ -13,6 +15,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { getStorageService } from "../../storage/index.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
@@ -22,6 +25,46 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+
+  // The start that finds the saved conversation gone from the store is not claimed either. Kept on that conversation, every later start of
+  // the server would end the same way, one after the other without end.
+  boxIt("a saved conversation that is gone for good doesn't hold the task: it goes on in a new one", async () => {
+    const t = await refusingSandboxTask(fixture, { agentFiles: true });
+    try {
+      for (const words of ["Check March.", "Check April too."]) { await t.say(words); await t.drain(); }
+      const second = (await t.runs())[1]!, [box] = t.boxes.keys(), lease = eq(environmentLeases.providerLeaseId, box!);
+      expect(second.status, second.error ?? "second turn").toBe("succeeded");
+      await expect.poll(async () => {
+        await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(lease);
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        return (await t.db.select().from(environmentLeases).where(lease)).some(row =>
+          (row.metadata as { remoteExecutionTermination?: { state?: string } }).remoteExecutionTermination?.state === "stopped");
+      }, { timeout: 60_000 }).toBe(true);
+      const saves = (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(row => row.status === "current");
+      expect(saves.map(row => row.runId)).toEqual([second.id]);
+      for (const { reference } of saves) await getStorageService().deleteObject(t.companyId, String(reference.objectKey));
+      const forgetOwnCopy = async () => {
+        for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups", "current"), { recursive: true, force: true });
+      };
+      await forgetOwnCopy();
+      t.provider.beforeArchive = forgetOwnCopy;
+      await t.say("And May?");
+      await t.drain();
+      const later = new Date(Date.now() + 20 * 60_000);
+      const seen = async () => (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
+      await expect.poll(async () => {
+        await settleUnrecoverableExecutions(t.db, later);
+        await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        await t.drain();
+        const all = await t.runs();
+        return all.at(-1)!.status === "succeeded" || all.length > 7;
+      }, { timeout: 90_000, interval: 250 }).toBe(true);
+      const last = (await t.runs()).at(-1)!;
+      expect(last.status, await seen()).toBe("succeeded");
+      expect(last.nativeSessionId, await seen()).not.toBe(second.nativeSessionId);
+      expect(await t.heard("And May?"), "the message is answered once").toBe(1);
+    } finally { await t.close(); }
+  }, 240_000);
 
   boxIt.each([
     ["a task keeps folder and conversation when the provider is back soon", false, 0, null],
