@@ -104,6 +104,7 @@ import {
   spawnRunner,
   waitForProcess,
   type RunnerProcessHandle,
+  type RunnerProcessResult,
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
@@ -11003,7 +11004,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   #watchRunner(handle: RunnerProcessHandle): void {
     const carriedSuspendExit = handle.completion.then(
-      (result) => this.#settledOnlyCarriedSuspend(handle, result.code),
+      (result) => this.#settledOnlyCarriedSuspend(handle, result),
       () => false,
     );
     this.#carriedSuspendExits.set(handle, carriedSuspendExit);
@@ -11113,13 +11114,29 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * fence. It then executed nothing this attempt queued, so no turn started and
    * no provider work can repeat. The runner file is read only after an exit.
    */
-  async #settledOnlyCarriedSuspend(handle: RunnerProcessHandle, code: number | null): Promise<boolean> {
+  async #settledOnlyCarriedSuspend(
+    handle: RunnerProcessHandle,
+    result: RunnerProcessResult,
+  ): Promise<boolean> {
     const core = this.#core;
     const carried = this.#carriedCommandCount;
-    if (code !== 0 || handle.isExitConfirmed?.() === false || !handle.restart || core === null || carried === null
+    if (handle.isExitConfirmed?.() === false || !handle.restart || core === null || carried === null
       || this.#carriedSuspendRestartUsed || this.#startupComplete || this.#closed || this.#failure !== null
-      || this.options.adoptExistingRunner || this.options.runnerProcessLauncher || this.options.readRunnerState
-      || this.options.runnerStateDirectory !== undefined) return false;
+      || this.options.adoptExistingRunner) return false;
+    const remoteState = this.options.runnerProcessLauncher !== undefined
+      || this.options.readRunnerState !== undefined
+      || this.options.runnerStateDirectory !== undefined;
+    const detail = result.stderr.trim() || result.stdout.trim();
+    // A local runner exits with code 0 after it settles the suspend. A remote
+    // owner only reports the exit code as null and names the durable lifecycle
+    // it read from the runner's state directory. Accept that shape only for an
+    // external runner state, and only when the durable settlement proof below
+    // confirms the exact carried suspend; any other lifecycle still fails.
+    const settledSuspendedExit = remoteState
+      ? result.code === null
+        && /^runner_remote_process_exited lifecycle=suspended(?:\s|$)/.test(detail)
+      : result.code === 0;
+    if (!settledSuspendedExit) return false;
     let state: Record<string, unknown>;
     try {
       state = await this.#readDurableRunnerState();
