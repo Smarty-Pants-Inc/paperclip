@@ -197,4 +197,9 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     expect(await starts()).toEqual([]);
     expect(after.task).toMatchObject(left === "blocked" ? route : { status: "todo", unblockDescriptor: null });
   }, 60_000);
+
+  it.each(ways.flatMap(way => (way.chat ? [1] : [1, 2]).map(people => ({ ...way, people }))))("starts once when one message came before the Stop and one after it, of $people: $where, $how, the task $left, $then", async ({ chat, shared, people, dies, left }) => {
+    const { starts } = await stopped({ chat, shared, dies, left, messages: ["before", "after"], people });
+    expect((await starts()).map(row => row.status)).toEqual(["queued"]);
+  }, 60_000);
 });

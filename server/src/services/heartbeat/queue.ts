@@ -3907,7 +3907,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A Retry can be newer than the source Stop. This is only a hint;
     // admission verifies the same evidence again under the task lock.
     const retry = await returnedPersonRetry(db, issueId, wake);
-    return { wake, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt };
+    const predatesStop = !retry || new Date(retry.explicitRetryAt) <= stoppedAt;
+    // Fork: when a stopped run's files are given up, the task goes on for the messages from after the Stop, and those name this hold
+    // (workspace-recovery-fallback.ts). Only for them: an older message that stays quiet does not keep them back.
+    const later = predatesStop && action.evidence.retainedSourceFallback ? saved.find(receipt => receipt.requestedAt > stoppedAt
+      && parseObject(receipt.payload?.executionWait).recoveryActionId === action.id && !receipt.idempotencyKey?.startsWith("chat-inbound:")
+      && queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id))) : undefined;
+    return later ? { wake: later, predatesStop: false } : { wake, predatesStop };
   }
 
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
