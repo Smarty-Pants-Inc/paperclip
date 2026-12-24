@@ -156,6 +156,16 @@ export async function explicitRetryAt(tx: Db, run: Omit<Run, "wakeupRequestId">,
   return receipt?.at.toISOString();
 }
 
+/** A successful person Retry whose release considers this request resumes input older than the Stop it answers. */
+export async function applyReleasingRetry(tx: Db, decision: SavedDecision, run: Omit<Run, "wakeupRequestId"> & { status: string },
+  issueId: string, agentId: string) {
+  if (run.status !== "succeeded" || run.agentId !== agentId || decision.kind === "dependency") return;
+  const at = await explicitRetryAt(tx, run, issueId);
+  if (!at || (decision.explicitRetryAt && at <= decision.explicitRetryAt)) return;
+  decision.explicitRetryAt = at;
+  decision.explicitRetryRunId = run.id;
+}
+
 export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checkout" | "dispatch") {
   const decision = savedDecision(run);
   if (!decision) return true;
@@ -164,6 +174,19 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
     executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId }).from(issues).where(and(
     eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId)))).for("update");
   return !!task && await savedReceiptCurrent(tx, task, run.agentId, decision, run.id, stage !== "claim");
+}
+
+/** The task version a run still owns when it hands its request back: its decision's, or one more when its own checkout
+ * made that step. Read under the task lock, so a later reader can tell a person's change from the run's own checkout. */
+export async function handedBackStatusVersion(tx: Db, run: Run): Promise<number | null> {
+  const decision = savedDecision(run);
+  if (!decision) return null;
+  const [checkedOut] = await tx.select({ version: issues.statusVersion }).from(issues).where(and(
+    eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId)),
+    eq(issues.checkoutRunId, run.id), eq(issues.status, "in_progress"), eq(issues.statusVersion, dependencyCheckoutVersion(decision)),
+    sql`${issues.lastStatusDecisionId} is not distinct from ${decision.lastStatusDecisionId}`,
+  ));
+  return checkedOut?.version ?? decision.statusVersion;
 }
 
 /** Only the run still bound to this receipt can hand it back. Never restore

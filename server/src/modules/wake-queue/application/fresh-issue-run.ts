@@ -99,6 +99,8 @@ type FreshIssueRunInput = {
   /** A model correction repeats the saved turn, not newly queued input. */
   retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
+  /** Admission already changed the task for this run: without a run, nothing of it stays. */
+  rollBackWithoutRun?: boolean;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledActionId?: string | null;
@@ -239,7 +241,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (milestoneRes.status === "rejected") throw milestoneRes.reason;
     if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
     if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
-    let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    // A saved request promoted in place keeps its own dispatch slot among the adopted requests, so the
+    // latest message stays last.
+    const slotted = savedId && adopted.length
+      ? candidates.filter((wake) => wake.id === savedId || adoptedWakeIds.includes(wake.id)) : adopted;
+    let adoptedCommentIds = slotted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
     // receipts in their dispatch slots, including a person's reordered chat queue.
