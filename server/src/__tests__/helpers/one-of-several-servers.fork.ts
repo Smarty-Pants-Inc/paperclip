@@ -1,6 +1,7 @@
 // Fork: what a server does at its start so that it and the others on its database hear each other, as in app.ts and index.ts.
 // With PAPERCLIP_CROSS_PROCESS_WORK=true it is one of several servers that share the work, and it says that it starts runs.
 import type { Db } from "@paperclipai/db";
+import { registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, startCrossProcessWork } from "../../services/cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";

@@ -9,7 +9,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForC
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
-const CUT = "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+const CUT = "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there. The files are still in place, but some may be half done.";
 const ENDED = "This turn was ended before it was finished, and it couldn’t be saved. Your agent goes on from your last saved turn.";
 
 describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {

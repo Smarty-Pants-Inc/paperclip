@@ -1,7 +1,7 @@
 // Fork: the close of a kept session fails. The run's record and the server's log say why in fixed names, never in the error's own words, which can
 // carry paths, addresses or what a provider said. Real queue, PostgreSQL, executor, Runner, sandbox files and object storage; the provider and the
 // model are stand-ins. The last two cases walk through the source: an error that is new on the way to a failed close needs a name as well.
-import { readdir, symlink } from "node:fs/promises";
+import { readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +21,12 @@ describeEmbeddedPostgres("a kept session whose close fails", () => {
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task | null = null;
-  afterEach(async () => { vi.restoreAllMocks(); await t?.close(); t = null; });
+  let restoreState: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    try { await restoreState?.(); }
+    finally { restoreState = undefined; await t?.close(); t = null; }
+  });
 
   boxIt.each<[string, (task: Task) => Promise<unknown>, Record<string, string | null>]>([
     ["a link lies among the files to save", async task => {
@@ -30,7 +35,16 @@ describeEmbeddedPostgres("a kept session whose close fails", () => {
     }, { failureKind: "link_refused", failureCode: "native_harness_archive_link_refused", closeStage: "upload", closeReason: null }],
     ["the provider gives out no files", async task => { task.provider.refuse = transfer => transfer.direction === "out"; },
       { failureKind: "other", failureCode: "runner_harness_state_mismatch:provider_state_unreadable", closeStage: null, closeReason: null }],
-    ["everything in the sandbox was killed", async task => { for (const box of task.boxes.values()) box.halt(); },
+    ["the Runner was killed with unsent work", async task => {
+      // A dead Runner whose outbox is empty can now close successfully. Unsent work must still hold the session.
+      const box = [...task.boxes.values()][0]!, files = box.outside("/box");
+      const state = (await readdir(files, { recursive: true })).find(name => name.endsWith("/runner/runner-state.json"))!;
+      box.halt();
+      await expect.poll(() => box.runners(), { timeout: 60_000 }).toBe(0);
+      const path = join(files, state), original = await readFile(path, "utf8");
+      restoreState = () => writeFile(path, original);
+      await writeFile(path, JSON.stringify({ ...JSON.parse(original), outbox: [{ unsent: true }] }));
+    },
       { failureKind: "runner_did_not_stop", failureCode: "native_session_close_unrecoverable:suspend_not_completed", closeStage: null, closeReason: null }],
     ["the database refuses the save in words that nobody has listed", async task => {
       await task.db.execute(sql`create function refuse_save() returns trigger language plpgsql as $$ begin raise exception '/data/person-notes at 203.0.113.7'; end $$`);
