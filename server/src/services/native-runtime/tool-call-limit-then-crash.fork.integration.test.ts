@@ -10,6 +10,7 @@ import { nativeStartsFixture } from "../../__tests__/helpers/native-starts.fork.
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
+import { NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION } from "./native-tool-call-limit.js";
 
 describeEmbeddedPostgres("a crash at the opening of the continuation after the limit of tool calls", () => {
   const open = piConversationFixture(undefined, nativeStartsFixture());
@@ -55,6 +56,28 @@ describeEmbeddedPostgres("a crash at the opening of the continuation after the l
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume, t.resume]);
     expect((await t.task()).status).toBe("done");
   }, 120_000);
+
+  realProcessIt("a crash of the last permitted start grants no further ones: at the next limit the task asks a person", async () => {
+    const t = await open();
+    await writeFile(t.mode, "cap");
+    await t.wake();
+    const due = async () => { await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60_000)); return t.drain(); };
+    await due();
+    expect((await due()).slice(0, 4).map(run => [run.status, run.scheduledRetryAttempt])).toEqual(
+      [["succeeded", 0], ["succeeded", 0], ["succeeded", 1], ["succeeded", 2]]);
+    await writeFile(t.mode, "exit");
+    const last = (await due())[4]!;
+    expect(last, last.error ?? "last permitted start").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed",
+      scheduledRetryReason: "pi_tool_call_limit_reached", scheduledRetryAttempt: 3 });
+    await writeFile(t.mode, "cap");
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    const recovered = (await t.drain())[5]!;
+    expect(recovered, recovered?.error ?? "recovered start").toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(await due()).toHaveLength(6);
+    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION } });
+  }, 180_000);
 
   realProcessIt("a person who has parked the task since keeps the last word", async () => {
     const t = await fallen();
