@@ -1474,7 +1474,6 @@ async function awaitRunnerSuspensionBarrier(input: {
     }
     return Math.max(input.deadline, proofDeadline);
   };
-  if (Date.now() >= deadline()) return false;
   const commitExit = () => {
     if (proofDeadline !== null) return;
     proofDeadline = Date.now() + (input.proofWindowMs ?? 0);
@@ -1534,11 +1533,16 @@ async function awaitRunnerSuspensionBarrier(input: {
     }
     existing = undefined;
   }
-  if (Date.now() >= deadline()) return false;
   let commandId =
     existing?.commandId ??
     `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
+  // Journal the suspend this attempt wanted even when preparation used the
+  // whole close budget. A retained remote Runner passes to the next
+  // controller, which withdraws that pending terminal command before
+  // reattaching; skipping the queue here made the withdrawal depend on how
+  // much of the budget preparation consumed.
   if (!existing) input.queueSuspend(commandId);
+  if (Date.now() >= deadline()) return false;
   let suspendAttempts = 1;
 
   for (;;) {
