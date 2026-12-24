@@ -1,6 +1,6 @@
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
-import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, type Db } from "@paperclipai/db";
+import { and, asc, eq, gt, isNull, or, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, agents, companies, issueComments, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -13,6 +13,46 @@ type NativeIntentOptions = DeferredExecutionScope & {
   onDeferredDeadline(at: number): void;
   onError(error: unknown): void;
 };
+
+/** A start on hold that this many tries in a row left as it was is tried less often. */
+const VAIN_TRIES = 3;
+const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
+
+/** What decides whether a saved start can go: while it reads the same, another
+ * try ends as the last one did. Null, so tried at every pass, for whatever a
+ * person waits for (their request, answer, Retry or interrupt, a wake that
+ * carries their message, or one beside their saved request on the same task)
+ * and for a wait on another gate than execution recovery. */
+const heldStartState = (() => {
+  const wake = agentWakeupRequests, task = sql`saved.task`;
+  // PostgreSQL unpacks the payload at each use, which can be once for every row it compares: so use it once, first.
+  const saved = sql`select body, issue_id, case when issue_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then issue_id::uuid end as task
+    from (select ${wake.payload}::text as body, ${wake.payload}->>'issueId' as issue_id) payload`;
+  const latest = (table: string, column: string, on: SQL) =>
+    sql`(select max(t.${sql.identifier(column)}) from ${sql.identifier(table)} t where t.company_id = ${wake.companyId} and ${on})`;
+  const state = sql`(with saved as materialized (${saved}) select case when ${wake.requestedByActorType} in ('agent', 'system')
+      and coalesce(${wake.idempotencyKey}, '') not like 'chat-inbound:%' and coalesce(${wake.reason}, '') <> 'task_retry'
+      and coalesce(${wake.payload}->>'mutation', '') not in ('interaction', 'annotation_reaction')
+      and ${wake.payload}->'queuedCommentInterrupt' is null
+      and coalesce(${wake.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
+      and not exists (select 1 from ${wake} other where other.company_id = ${wake.companyId}
+        and other.status = 'deferred_issue_execution' and other.payload->>'issueId' = saved.issue_id
+        and (other.requested_by_actor_type is distinct from 'agent' and other.requested_by_actor_type is distinct from 'system'
+          or other.idempotency_key like 'chat-inbound:%'))
+      and not exists (select 1 from ${issueComments} c where c.company_id = ${wake.companyId} and c.issue_id = ${task}
+        and c.author_user_id is not null and position(c.id::text in saved.body) > 0)
+    then concat_ws('|', md5(saved.body),
+      (select i.xmin::text from ${issues} i where i.company_id = ${wake.companyId} and i.id = ${task}),
+      (select concat_ws(',', a.status, a.lifecycle_state, md5(a.runtime_config::text)) from ${agents} a where a.id = ${wake.agentId}),
+      (select co.status from ${companies} co where co.id = ${wake.companyId}),
+      ${latest("issue_recovery_actions", "updated_at", sql`t.source_issue_id = ${task}`)},
+      ${latest("issue_comments", "created_at", sql`t.issue_id = ${task}`)},
+      ${latest("environment_leases", "updated_at", sql`t.issue_id = ${task}`)},
+      ${latest("native_run_finalizations", "updated_at", sql`t.issue_id = ${task}`)},
+      ${latest("issue_tree_holds", "updated_at", sql`true`)}) end from saved)`;
+  // Nested once: a select from one table drops the table's name from the columns of its own fields.
+  return sql<string | null>`${state}`;
+})();
 
 export function registerDeferredReceiptWork(
   db: Db,
@@ -33,6 +73,8 @@ export function registerDeferredReceiptWork(
   }
   function register(kind: "deferred" | "task_chat" | "native") {
     const cursors = new Map<string, string>();
+    /** The tries in a row that changed nothing, by saved start; this process's own memory. */
+    const vain = new Map<string, { state: string; tries: number; until: number }>();
     let enabled = false;
     let dispatchNative: ReturnType<typeof owner.createNativeBatch>;
     const queue = kind === "deferred" ? DELIVERY_QUEUES.deferredExecutionReceipts
@@ -124,6 +166,8 @@ export function registerDeferredReceiptWork(
         return { rows: [...prioritized, ...rows].map(row => {
           const forced = kind === "deferred" && scope?.requestId === row.id;
           const gateCleared = forced && scope?.immediate === true;
+          // Something named this start: it is tried at once, whatever came of the last tries.
+          if (forced) vain.delete(row.id);
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
           const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
@@ -139,6 +183,7 @@ export function registerDeferredReceiptWork(
       },
       check: async entry => {
         if (!enabled) return null;
+        let state: string | null = null;
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
@@ -151,8 +196,10 @@ export function registerDeferredReceiptWork(
                     and r.runtime_mode = 'legacy' and r.status = 'cancelled'
                     and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`
               : sql<boolean>`false`,
+            state: kind === "deferred" ? heldStartState : sql<string | null>`null`,
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
             eq(agentWakeupRequests.id, entry.id), kind === "native" ? nativeStatusWakeNotHeldByCompanyPauseSql : undefined));
+          if (!current || current.status !== "deferred_issue_execution") vain.delete(entry.id);
           if (!current) return null;
           const chatRetryAt = kind === "deferred" && !entry.forced && current.status === "deferred_issue_execution"
             ? deferredChatWakeNextAttemptAt(current.payload) : null;
@@ -165,6 +212,9 @@ export function registerDeferredReceiptWork(
                 ? current.updatedAt.getTime() + 30_000 : null;
           const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
+          state = current.state;
+          const last = vain.get(entry.id);
+          if (last && last.state === state && last.until > Date.now()) return { ...entry, dueAt: last.until, immediate: false };
         }
         const errors: unknown[] = [];
         let next: number | null = null;
@@ -181,6 +231,13 @@ export function registerDeferredReceiptWork(
           catch (error) { failed(error); }
         }
         if (errors.length) throw new AggregateError(errors, `Deferred receipt ${entry.id} could not settle`);
+        if (state === null) vain.delete(entry.id);
+        else {
+          const last = vain.get(entry.id), tries = last?.state === state ? last.tries + 1 : 1;
+          if (vain.size >= 5_000) vain.clear();
+          vain.set(entry.id, { state, tries, until: tries < VAIN_TRIES ? 0
+            : Date.now() + VAIN_TRY_PAUSES_MS[Math.min(tries - VAIN_TRIES, VAIN_TRY_PAUSES_MS.length - 1)]! });
+        }
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false, gateCleared: false };
       },
     }, canRun);
