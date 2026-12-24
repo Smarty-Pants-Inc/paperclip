@@ -1,3 +1,4 @@
+import { currentControllerProcess } from "./controller-process-identity.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -304,11 +305,13 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   const [environment] = await db.select().from(environments).where(eq(environments.id, lease.environmentId));
   if (!environment) return "unconfirmed";
   await input.ownership.assertHeld();
+  // Fork: as in workspace-recovery.ts, the claim names its server.
+  const claimHolder = { ...await currentControllerProcess(), attemptId: input.ownership.token };
   const pending = await db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
     if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
-    const claim = { pendingCleanupAttemptId: input.ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 };
+    const claim = { pendingCleanupAttemptId: input.ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder };
     // Fork: one write to the lease, as in workspace-recovery.ts.
     if (!hasStopOnlyCleanup(fresh)) return fresh.status === "released"
       ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh, claim)
