@@ -4703,6 +4703,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       triggerDetail,
       payload,
     });
+    // Fork: a saved message can name the permission of a run that never started. Only this admission gives one, further down.
+    delete enrichedContextSnapshot.explicitUserContinuation;
     const isManualContextCompactionWake = () => Boolean(
       reason === CONTEXT_COMPACTION_WAKE_REASON && source === "on_demand" && triggerDetail === "manual"
       && opts.manualUserWake === true && opts.requestedByActorType === "user"
