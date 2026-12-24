@@ -76,7 +76,7 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id, endless = false, turn;
+let thread = lines()[0]?.id, endless = false, turn, stopping;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "turn/started") turn = frame.params.turn.id;
@@ -85,6 +85,13 @@ createInterface({ input: child.stdout }).on("line", line => {
     return;
   }
   // An endless turn has begun, and never says that it ended.
+  if (stopping && frame.method === "turn/completed") {
+    // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off.
+    frame.params.turn.status = stopping === "person_stop" ? "completed" : "interrupted";
+    endless = false; stopping = undefined;
+    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    return;
+  }
   if (endless && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
@@ -113,12 +120,8 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
-  if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) {
-    endless = false;
-    process.stdout.write(JSON.stringify({ id, result: {} }) + "\\n");
-    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: thread, turn: { id: turn, status: "interrupted", items: [], error: null } } }) + "\\n");
-    return;
-  }
+  // The model server behind this stand-in hears the Stop too: when the conversation is opened again, no turn of it runs.
+  if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) stopping = params.reason ?? "cancel";
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
