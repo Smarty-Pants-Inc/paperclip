@@ -18095,14 +18095,14 @@ export function issueRoutes(
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
+      // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
+      const assertNoRefusedText = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress")
+        ? (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) =>
+          assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch }) : undefined;
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
-        // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
-        ...(req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress") ? {
-          beforeLockedUpdate: async (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) =>
-            assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch }),
-        } : {}),
+        ...(assertNoRefusedText ? { beforeLockedUpdate: assertNoRefusedText } : {}),
         ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
@@ -18110,6 +18110,7 @@ export function issueRoutes(
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
+                await assertNoRefusedText?.(tx, lockedIssue, lockedPatch);
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",

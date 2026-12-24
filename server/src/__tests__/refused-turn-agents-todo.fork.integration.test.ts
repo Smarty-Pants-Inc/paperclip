@@ -174,6 +174,15 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     expect((await task(t)).status).toBe("blocked");
   }, 180_000);
 
+  it("the same request names a result schema, which has a check of its own under that lock: both are asked", async () => {
+    const t = await held();
+    const answer = await t.patch("another agent", { status: "todo", resultSchemaRef: null });
+    await t.passes();
+    expect.soft(models(t), "no turn with the refused text").toHaveLength(3);
+    expect(answer).toMatchObject(REFUSED);
+    expect((await task(t)).status).toBe("blocked");
+  }, 180_000);
+
   it("the task is held while the agent's change is on its way: it is asked under the task's lock", async () => {
     const t = await held();
     // Whoever holds the task has its row, and has not committed yet: the route still reads the task as it was.
