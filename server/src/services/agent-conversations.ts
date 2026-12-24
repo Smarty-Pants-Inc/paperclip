@@ -24,11 +24,13 @@ import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
+  dedicatedDbConnectionStats,
   heartbeatRuns,
   issueComments,
   issueTreeHolds,
   issueThreadInteractions,
   issues,
+  withDedicatedDbConnection,
   type Db,
 } from "@paperclipai/db";
 
@@ -856,10 +858,8 @@ export async function deliverConversationComments(
     if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
     return { invokable: false, reason: block.reason };
   };
-  for (;;) {
-    const delivered = await db.transaction(async (tx) => {
-      // Contenders release their connection while waiting so concurrent sends
-      // cannot exhaust the pool needed by normal wake admission.
+  const attemptDelivery = (lockDb: Db) => {
+    return lockDb.transaction(async (tx) => {
       const locks = await tx.execute(
         sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
       );
@@ -915,6 +915,12 @@ export async function deliverConversationComments(
       }
       return "delivered" as const;
     });
+  };
+  const useDedicatedConnection = dedicatedDbConnectionStats(db) !== null;
+  for (;;) {
+    const delivered = useDedicatedConnection
+      ? await withDedicatedDbConnection(db, attemptDelivery)
+      : await attemptDelivery(db);
     if (delivered !== "retry") {
       if (delivered === "delivered") {
         const { closeConversationResetHold, reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
