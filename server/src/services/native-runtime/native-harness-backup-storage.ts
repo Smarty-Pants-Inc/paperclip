@@ -427,6 +427,8 @@ export interface NativeHarnessRestoreTimings {
 export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
+  /** Fork: an earlier save of the same conversation (earlier-save.fork.ts), not the current one. */
+  backupId?: string;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
   const progress: NativeHarnessRestoreProgress = { phase: "lookup", receivedBytes: 0, byteSize: null };
@@ -447,12 +449,13 @@ export async function restoreDurableNativeHarnessBackup(input: {
 
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; backupId?: string; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
 }): Promise<boolean> {
   const { progress } = input;
-  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  if (!row) return false;
+  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), input.backupId
+    ? and(eq(nativeHarnessBackups.id, input.backupId), eq(nativeHarnessBackups.status, "superseded")) : eq(nativeHarnessBackups.status, "current")));
+  if (!row) return input.backupId ? fail("earlier_save_missing") : false;
   const ref = reference(row);
   progress.byteSize = ref.byteSize;
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));

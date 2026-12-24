@@ -239,8 +239,10 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     if (status === "gone" || status === "wrong byte") await neighbour();
     await open();
     await sendWith(status, false, found);
-    if (status) await expectWaiting(reason);
-    fault = null;
+    // Said to be expired once, that sandbox answers the next start. It holds the conversation, so a lost save costs nothing (earlier-save.fork.ts).
+    const inSandbox = found === "expired" && (status === "gone" || status === "wrong byte");
+    if (status && !inSandbox) await expectWaiting(reason);
+    if (!inSandbox) fault = null;
     await expectSameConversation();
   }, 280_000);
 
