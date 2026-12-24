@@ -80,12 +80,13 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
       return { ready: Promise.resolve(), wake() {}, reschedule() {}, stop: async () => {} };
     } } as unknown as Coordinator, () => true);
     /** How often each pass released a run's queue, and how many statements it sent. */
-    return async (count: number, hint: object = {}) => {
+    return async (count: number, hint: object = {}, each?: (query: string, params: unknown[]) => void) => {
       const releases: number[] = [], statements: number[] = [];
       for (let pass = 0; pass < count; pass++) {
         let sent = 0, released = 0;
         vi.setSystemTime(Date.now() + 31_000);
-        db.$client.options.debug = (_connection, query) => { sent++; if (query.includes("'configurationIncomplete'")) released++; };
+        db.$client.options.debug = (_connection, query, params) => { sent++; if (query.includes("'configurationIncomplete'")) released++;
+          each?.(query, params); };
         task.onSettled?.(new Set([JSON.stringify({ companyId, ...hint })]));
         await task.run(new AbortController().signal);
         db.$client.options.debug = false;
@@ -153,6 +154,21 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     const seen = (await passes(8)).releases;
     expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
     expect(new Set(seen).size).toBe(1);
+  }, 60_000);
+
+  it("unpacks a long saved start once, however many comments of people its task has", async () => {
+    const f = await seed({ behind: "queue", run: "stopped", status: "done" }), pass = server(f.companyId);
+    await db.insert(issueComments).values(Array.from({ length: 400 }, () => ({ companyId: f.companyId, issueId: f.issueId, body: "Note",
+      authorType: "user" as const, authorUserId: f.userId })));
+    await db.update(agentWakeupRequests).set({ payload: { ...f.wake.payload, text: Array.from({ length: 800 }, () => randomUUID()).join(" ") } })
+      .where(eq(agentWakeupRequests.id, f.wake.id));
+    let look: { query: string; params: unknown[] } | undefined;
+    await pass(1, {}, (query, params) => { if (query.includes("concat_ws") && params.includes(f.wake.id)) look = { query, params: [...params] }; });
+    const [plan] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${look!.query}`, look!.params as never[]);
+    const { Plan } = plan!["QUERY PLAN"][0], pages = Plan["Shared Hit Blocks"] + Plan["Shared Read Blocks"];
+    console.info("pages a look:", pages);
+    // One unpacking of this start is about 10 pages; one for each comment were 2,091 here.
+    expect(pages).toBeLessThan(300);
   }, 60_000);
 
   it("is remembered by each server for itself, and starts once", async () => {
