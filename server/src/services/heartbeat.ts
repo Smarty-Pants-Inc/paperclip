@@ -3800,7 +3800,19 @@ export function heartbeatService(
         const selected = await selectWorkspace();
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
           throw new Error("Retry environment changed during workspace verification");
-        workspaceSelection = selected;
+        // Fork: the retry fallback changes the workspace, not the environment
+        // settings this wake already prepared. Keep the original selection so
+        // the new workspace cannot mix with the old runtime configuration.
+        const originalSelection = workspaceSelection;
+        workspaceSelection = {
+          ...selected,
+          selectedEnvironmentId: originalSelection.selectedEnvironmentId,
+          selectedEnvironmentForConfig: originalSelection.selectedEnvironmentForConfig,
+          environmentResolution: originalSelection.environmentResolution,
+          resolvedInstanceSettings: originalSelection.resolvedInstanceSettings,
+          ...(Object.hasOwn(originalSelection, "environmentSelectionSnapshot")
+            ? { environmentSelectionSnapshot: originalSelection.environmentSelectionSnapshot } : {}),
+        };
         applyConcurrentWorkspaceNoteToContext(context, selected.concurrentWorkspaceNote);
         if (selected.detachedCrossStorageReview) {
           requestedExecutionWorkspaceMode = "isolated_workspace";
