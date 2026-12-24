@@ -155,6 +155,7 @@ import { AgentDirectoryOperationBusyError } from "../agent-directory-working-cop
 import { agentDirectoryBusyRetryDelayMs } from "../heartbeat/agent-directory-busy.js";
 import { runPreparationSignal } from "../adapter-execution-control.js";
 import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close-admission.fork.js";
+import { nameWarmCloseFailure, noteWarmCloseFailure, type WarmCloseFailureStage } from "./warm-close-failure-names.fork.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
 import { endedByStallInterrupt, readStallTurnStop, recordSessionAttachedAgain, stallErrorName, stalledTurnResult } from "../stalled-turn.fork.js";
@@ -1565,20 +1566,12 @@ export function warmIdleCloseRetryDelayMs(retry: number): number {
     : Math.min(backoffStartMs * 2 ** Math.min(retry - WARM_IDLE_CLOSE_MAX_RETRIES, 16), backoffMaxMs);
 }
 
-/** The server's own backup-path failure codes. No other failure text is logged by the close paths below. */
-const WARM_CLOSE_FAILURE_CODES = new Set([
-  "native_harness_archive_invalid", "native_harness_backup_entry_limit", "native_harness_backup_size_mismatch",
-  "native_harness_backup_source_changed", "native_harness_backup_unsupported_entry", "native_harness_storage_owner_missing",
-  "native_harness_storage_size_mismatch", "native_harness_storage_owner_superseded", "native_runner_checkpoint_owner_lost",
-]);
-
-/** A close failure for a log line: an allowlisted code and the recovery stage and reason, never its text
+/** A close failure for a log line: its fixed names and the recovery stage and reason, never its text
  * (which can carry paths or provider output). */
-export function warmCloseFailureFields(error: unknown): { failureCode: string; closeStage: string | null; closeReason: string | null } {
+export function warmCloseFailureFields(error: unknown): { failureKind: string; failureCode: string; closeStage: string | null; closeReason: string | null } {
   const remote = readRemoteRunnerRecoveryError(error);
-  const message = error instanceof Error ? error.message : "";
-  return { failureCode: WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown",
-    closeStage: remote?.stage ?? null, closeReason: remote?.reason ?? null };
+  const { stage, ...names } = nameWarmCloseFailure(error, remote?.reason);
+  return { ...names, closeStage: remote?.stage ?? stage, closeReason: remote?.reason ?? null };
 }
 
 export function describeWarmCloseFailure(error: unknown): string {
@@ -22433,7 +22426,8 @@ async function assertSafeRemoteCheckpointArchive(archive: Buffer): Promise<void>
   for (const entry of verboseEntries) {
     const type = entry.trimStart()[0];
     if (type !== "-" && type !== "d") {
-      throw new Error("runner_remote_checkpoint_archive_unsafe_entry");
+      throw noteWarmCloseFailure(new Error("runner_remote_checkpoint_archive_unsafe_entry"),
+        type === "l" || type === "h" ? { code: "runner_remote_checkpoint_archive_link_refused" } : {});
     }
   }
   try {
@@ -22464,7 +22458,8 @@ function assertSafeExtractedCheckpoint(root: string): void {
         metadata.isSymbolicLink() ||
         (!metadata.isDirectory() && !metadata.isFile())
       ) {
-        throw new Error("runner_remote_checkpoint_unsafe_entry");
+        throw noteWarmCloseFailure(new Error("runner_remote_checkpoint_unsafe_entry"),
+          metadata.isSymbolicLink() ? { code: "runner_remote_checkpoint_link_refused" } : {});
       }
       if (metadata.isDirectory()) {
         pending.push(path);
@@ -27897,7 +27892,7 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint ${incompleteFailure ? "failed" : "skipped"}: exact suspended harness state unavailable (process=${settlement} reason=${checkpointable.incompleteReason})\n`,
       );
       if (incompleteFailure && "readTimedOut" in checkpointable && checkpointable.readTimedOut) failedProviderStateSaves.add(incompleteFailure); // Fork
-      if (incompleteFailure) throw incompleteFailure;
+      if (incompleteFailure) throw noteWarmCloseFailure(incompleteFailure, { stage: "read_state" });
       return false;
     }
     const backupSpanAttributes = {
@@ -27907,6 +27902,7 @@ async function createRunnerdBackendWithinSessionClaim(
       stateSource: "sandbox_filesystem",
       bytesTransferred: 0,
     };
+    let saveStage: WarmCloseFailureStage = "read_state";
     try {
       await measureNativeRunnerSpan(
         runCtx.trace,
@@ -27988,6 +27984,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await Promise.resolve(runCtx.onLog?.("stdout",
                       `[paperclip-runner] Exited idle Runner save: ${suspendedIdle ? "provider archive" : "tar"}.\n`)).catch(() => undefined);
                   }
+                  saveStage = "copy_files";
                   const excludeEntries = remoteHarnessBackupExcludeEntries(directory);
                   if (piHome && directory.location === "runner") {
                     // Fork: a home that the archive would refuse doesn't take the conversation down with it.
@@ -28124,6 +28121,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 // Only the real suspended save publishes a transferred directory.
                 if (handedOver) return;
                 const effectiveCheckpointLeaseId = runCtx.remoteLeaseId ?? remoteTarget?.leaseId;
+                saveStage = "check_files";
                 const manifest = await buildNativeHarnessBackupManifestStreamed({
                   backupRoot: pendingRoot,
                   execution: runCtx.execution,
@@ -28202,6 +28200,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   throw new Error("runner_remote_checkpoint_failed: saved_history_out_of_sight");
                 }
                 if (durableStorage && backupOwner) {
+                  saveStage = "upload";
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
                     transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
@@ -28210,6 +28209,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 // save; its result is uncertain once it starts, so keep the
                 // resume path rather than discard a backup that may exist.
                 if (!warm) onBackupStored();
+                saveStage = "publish";
                 await publishNativeHarnessBackup({
                   db: input.db, companyId: runCtx.execution.binding.companyId,
                   scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), backupRoot, pendingRoot,
@@ -28256,6 +28256,7 @@ async function createRunnerdBackendWithinSessionClaim(
         { parentName: "task.settle" },
       );
     } catch (error) {
+      noteWarmCloseFailure(error, { stage: saveStage });
       const detail = redactSensitiveText(
         error instanceof Error ? error.message : String(error),
       )
