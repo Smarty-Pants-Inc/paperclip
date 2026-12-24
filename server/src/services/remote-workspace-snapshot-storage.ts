@@ -4,7 +4,7 @@ import { isStorageUnavailableError, sendThroughStorageOutage, storageOutageWaitF
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 import { collectStorageRequestStats, newStorageRequestStats, type StorageRequestStats } from "../storage/request-stats.js";
 import { constants, createReadStream, createWriteStream, rmSync } from "node:fs";
-import { link, lstat, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -12,14 +12,15 @@ import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
-import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
+import { createLocalEncryptedCipher, localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
-import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { checkRemoteWorkspaceDelta, rebuildRemoteWorkspaceArchive, restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
-  WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
+  COMPRESSED_ARCHIVE_ROW_BYTES, COMPRESSED_ARCHIVE_TOTAL_BYTES, COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, DELTA_WORKSPACE_ARCHIVE_FORMAT,
+  WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_HEAD_BYTES, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
 
 const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
@@ -38,9 +39,15 @@ export interface WorkspaceSnapshotRef {
   key: StoredSecretVersionMaterial;
   manifestDigest: string;
   /** Set only when the archive is not in the first format, whose references and upload journals stay as they were. */
-  format?: typeof COMPRESSED_WORKSPACE_ARCHIVE_FORMAT;
+  format?: typeof COMPRESSED_WORKSPACE_ARCHIVE_FORMAT | typeof DELTA_WORKSPACE_ARCHIVE_FORMAT;
+  /** The whole save that this one can't be read without. Absent for a whole save, and when the base is no longer there. */
+  base?: WorkspaceSnapshotRef;
 }
-type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id">;
+type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id" | "base">;
+const REBUILD_TIME_MS = 15 * 60_000;
+export const BASE_INVALID = "remote_workspace_snapshot_base_invalid", DELTA_INVALID = "remote_workspace_snapshot_delta_invalid";
+/** A save that can't be put together from its two parts. No retry can repair it. A storage outage never has this name. */
+export const isUnresolvableDelta = (error: unknown): error is Error => error instanceof Error && [BASE_INVALID, DELTA_INVALID].includes(error.message);
 function failure(reason: string): never { throw new Error(`remote_workspace_snapshot_${reason}`); }
 const aad = (ref: Pick<WorkspaceSnapshotRef, "companyId" | "workspaceId" | "id" | "generation">) =>
   Buffer.from(JSON.stringify([SCHEMA, ref.companyId, ref.workspaceId, ref.id, ref.generation]));
@@ -52,9 +59,29 @@ function reference(row: SnapshotRow): WorkspaceSnapshotRef {
   if (!row.objectKey || !row.sha256 || !row.byteSize || !row.key || !row.manifestDigest) failure("not_uploaded");
   const value = { schema: SCHEMA, id: row.id, companyId: row.companyId, workspaceId: row.executionWorkspaceId,
     generation: row.generation, objectKey: row.objectKey!, sha256: row.sha256!, byteSize: row.byteSize!, key: row.key!, manifestDigest: row.manifestDigest!,
-    ...(row.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT ? { format: row.format } : {}) } as WorkspaceSnapshotRef;
+    ...(row.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT || row.format === DELTA_WORKSPACE_ARCHIVE_FORMAT ? { format: row.format } : {}) } as WorkspaceSnapshotRef;
   validateReference(value);
   return value;
+}
+/** The save with the base that its row names, always from the same company and workspace. */
+async function withBase(db: Pick<Db, "select">, ref: WorkspaceSnapshotRef): Promise<WorkspaceSnapshotRef> {
+  if (ref.format !== DELTA_WORKSPACE_ARCHIVE_FORMAT) return ref;
+  const same = { companyId: ref.companyId, workspaceId: ref.workspaceId };
+  const [row] = await db.select({ baseSnapshotId: executionWorkspaceSnapshots.baseSnapshotId }).from(executionWorkspaceSnapshots).where(scope({ ...same, snapshotId: ref.id }));
+  const [base] = row?.baseSnapshotId ? await db.select().from(executionWorkspaceSnapshots).where(scope({ ...same, snapshotId: row.baseSnapshotId })) : [];
+  const usable = baseReference(base);
+  // Without a usable base the save's own files can still be opened. A full restore refuses by name before writing anything.
+  return usable ? { ...ref, base: usable } : ref;
+}
+/** A finished whole save that another save can need, or null if this row isn't one or is incomplete. */
+function baseReference(row: SnapshotRow | undefined): WorkspaceSnapshotRef | null {
+  if (!row || !["committed", "superseded"].includes(row.status) || row.baseSnapshotId
+    || row.format !== WORKSPACE_ARCHIVE_FORMAT && row.format !== COMPRESSED_WORKSPACE_ARCHIVE_FORMAT) return null;
+  try { return reference(row); }
+  catch (error) {
+    if (error instanceof Error && /^remote_workspace_snapshot_(not_uploaded|reference_invalid)$/.test(error.message)) return null;
+    throw error;
+  }
 }
 function validateReference(ref: WorkspaceSnapshotRef) {
   if (ref.schema !== SCHEMA || !Number.isSafeInteger(ref.generation) || ref.generation < 1
@@ -103,7 +130,7 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
 
 export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
   const [row] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
-  return row && ["uploaded", "committed", "superseded"].includes(row.status) ? reference(row) : null;
+  return row && ["uploaded", "committed", "superseded"].includes(row.status) ? withBase(db, reference(row)) : null;
 }
 
 /** Only an explicit owner decision retires a published save. The automatic
@@ -186,6 +213,11 @@ export async function findUnchangedWorkspaceSnapshot(input: {
   });
 }
 
+/** The uploads that this save can still be published from. A later build can let a save's base go and start over whole; an
+ * upload that needs the base stays listed for the cleanup, and is not one of them. */
+const uploadAttempts = (row: SnapshotRow) => (Array.isArray(row.metadata?.uploads) ? row.metadata.uploads as UploadAttempt[] : [])
+  .filter(attempt => attempt.format !== DELTA_WORKSPACE_ARCHIVE_FORMAT || row.baseSnapshotId !== null);
+
 export async function recoverWorkspaceSnapshotUpload(input: {
   db: Db; storage: StorageService; snapshotId: string; companyId: string; workspaceId: string;
   signal?: AbortSignal;
@@ -196,7 +228,7 @@ export async function recoverWorkspaceSnapshotUpload(input: {
     return reference(row!);
   }
   if (row!.status !== "pending") failure("not_writable");
-  const attempts = Array.isArray(row!.metadata?.uploads) ? row!.metadata!.uploads as UploadAttempt[] : [];
+  const attempts = uploadAttempts(row!);
   for (const attempt of attempts) {
     input.signal?.throwIfAborted();
     const ref: WorkspaceSnapshotRef = { schema: SCHEMA, ...attempt, id: row!.id, companyId: row!.companyId,
@@ -225,7 +257,7 @@ export async function recoverWorkspaceSnapshotArchive(input: {
  */
 export type WorkspaceSnapshotStorageTiming = {
   priorAttemptCheckMs?: number; encryptMs?: number; digestMs?: number; putMs?: number; verifyMs?: number;
-  downloadMs?: number; decryptMs?: number; plaintextVerifyMs?: number; publishMs?: number;
+  downloadMs?: number; decryptMs?: number; plaintextVerifyMs?: number; publishMs?: number; rebuildMs?: number;
   bytes?: number; requests: StorageRequestStats;
 };
 
@@ -234,7 +266,7 @@ export function newWorkspaceSnapshotStorageTiming(): WorkspaceSnapshotStorageTim
 }
 
 type TimedStep = "priorAttemptCheckMs" | "encryptMs" | "digestMs" | "putMs" | "verifyMs"
-  | "downloadMs" | "decryptMs" | "plaintextVerifyMs" | "publishMs";
+  | "downloadMs" | "decryptMs" | "plaintextVerifyMs" | "publishMs" | "rebuildMs";
 
 /** Runs one snapshot step as a run phase and adds its duration to `timing`. */
 async function timedStep<T>(timing: WorkspaceSnapshotStorageTiming | undefined, key: TimedStep, phase: ExecutionPhase,
@@ -371,7 +403,7 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     }
     return null;
   };
-  const attempts = Array.isArray(row!.metadata?.uploads) ? row!.metadata!.uploads as UploadAttempt[] : [];
+  const attempts = uploadAttempts(row!);
   const available = await timedStep(input.timing, "priorAttemptCheckMs", "storage.snapshot.prior_attempts", () => availableAttempt(attempts));
   if (available) return publish(available);
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-"));
@@ -381,6 +413,13 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // bytes, on a worker thread so the server's thread stays free. An unchanged
     // file identity across that read replaces the separate digest pass.
     const before = await lstat(input.archivePath);
+    // The archive itself says its format and its expanded size. A compressed one past the limit is refused before
+    // it is encrypted or anything is sent. The identity check below covers this read too.
+    const archive = await inspectWorkspaceArchiveFile(input.archivePath);
+    const needsBase = archive.format === DELTA_WORKSPACE_ARCHIVE_FORMAT, compressed = needsBase || archive.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT;
+    if (compressed && archive.expandedBytes > COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES) failure("expanded_too_large");
+    // Refused unless the row names the base. No row of this build does, so a sandbox can't bring such a save in by itself.
+    if (needsBase) await assertDeltaComplete(input, row!);
     const sealed = await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () => encryptFileOffThread({
       source: input.archivePath, target: encrypted, prefix: Buffer.concat([MAGIC, iv]), key: dataKey, iv, aad: aad(identity),
     }, input.signal));
@@ -399,9 +438,8 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     if (input.timing) input.timing.bytes = content.byteSize;
     const attempt: UploadAttempt = { objectKey: `${identity.companyId}/workspace-snapshots/${identity.workspaceId}/${identity.id}/${randomUUID()}.pcws`,
       ...content, key: material, manifestDigest: input.manifestDigest,
-      // The archive itself says its format. Publishing the attempt records it on the row.
-      ...((await inspectWorkspaceArchiveFile(input.archivePath)).format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT
-        ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
+      // Publishing the attempt records the archive's format on the row.
+      ...(compressed ? { format: needsBase ? DELTA_WORKSPACE_ARCHIVE_FORMAT : COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
     // Recheck after encryption, then bind admission to the unchanged ledger.
     // Remote I/O stays outside the row lock. An older upload completing after
     // this check can still win the pending-to-uploaded publication below.
@@ -416,7 +454,7 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
       if (recapture) {
         requireUnpublished(current);
         if (!isDeepStrictEqual(previous, attempts)) failure("upload_attempts_changed");
-      } else if (previous.some(saved => saved.manifestDigest !== input.manifestDigest)) failure("operation_content_changed");
+      } else if (uploadAttempts(current).some(saved => saved.manifestDigest !== input.manifestDigest)) failure("operation_content_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
       await tx.update(executionWorkspaceSnapshots).set({ metadata: { ...current.metadata, uploads: [...previous, attempt] }, updatedAt: new Date() }).where(scope(input));
       return true;
@@ -454,13 +492,20 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-async function snapshotKey(ref: WorkspaceSnapshotRef) {
+async function snapshotKey(ref: WorkspaceSnapshotRef, invalid?: string) {
   validateReference(ref);
-  const wrapped = JSON.parse(await localEncryptedProvider.resolveVersion({ material: ref.key, externalRef: null }));
-  if (wrapped.schema !== KEY_SCHEMA || wrapped.companyId !== ref.companyId || wrapped.workspaceId !== ref.workspaceId
-    || wrapped.id !== ref.id || wrapped.generation !== ref.generation || !/^[a-f0-9]{64}$/.test(wrapped.plaintextSha256 ?? "")
-    || !Number.isSafeInteger(wrapped.plaintextBytes) || wrapped.plaintextBytes < 0) failure("key_binding_invalid");
-  return wrapped;
+  // Loading the server's key can fail independently of both saves. Only classify damage after that I/O succeeds.
+  const cipher = createLocalEncryptedCipher("read");
+  try {
+    const wrapped = JSON.parse(cipher.decrypt(ref.key));
+    if (wrapped.schema !== KEY_SCHEMA || wrapped.companyId !== ref.companyId || wrapped.workspaceId !== ref.workspaceId
+      || wrapped.id !== ref.id || wrapped.generation !== ref.generation || !/^[a-f0-9]{64}$/.test(wrapped.plaintextSha256 ?? "")
+      || !Number.isSafeInteger(wrapped.plaintextBytes) || wrapped.plaintextBytes < 0) failure("key_binding_invalid");
+    return wrapped;
+  } catch (cause) {
+    if (!invalid) throw cause;
+    throw new Error(invalid, { cause });
+  }
 }
 
 export async function assertWorkspaceSnapshotKeyReadable(reference: WorkspaceSnapshotRef): Promise<void> {
@@ -826,6 +871,93 @@ async function downloadDecryptAndVerifyToFile(input: {
   }
 }
 
+/** A save's list, checked against its own digest, and the files that it takes from its base. It reads that part of the object only. */
+async function readWorkspaceSnapshotList(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<{ list: Buffer; fromBase: ReadonlySet<string> }> {
+  const ranges = await openWorkspaceSnapshotRanges({ storage, reference: ref, signal });
+  try {
+    const read = async (start: number, length: number) => Buffer.concat(await collect(await ranges.read(start, length, signal), length));
+    const length = (await read(0, WORKSPACE_ARCHIVE_HEAD_BYTES)).readUInt32BE(WORKSPACE_ARCHIVE_HEAD_BYTES - 4);
+    if (length > 64 * 1024 * 1024 || WORKSPACE_ARCHIVE_HEAD_BYTES + length > ranges.plaintextBytes) failure("range_invalid");
+    const list = await read(WORKSPACE_ARCHIVE_HEAD_BYTES, length);
+    if (createHash("sha256").update(list).digest("hex") !== ref.manifestDigest) failure("object_hash_mismatch");
+    if (ref.format !== DELTA_WORKSPACE_ARCHIVE_FORMAT) return { list, fromBase: new Set() };
+    const files = (JSON.parse(list.toString()) as { entries: Array<{ path: string; type: string }> }).entries.filter(entry => entry.type === "file");
+    const rows = await read(WORKSPACE_ARCHIVE_HEAD_BYTES + length + COMPRESSED_ARCHIVE_TOTAL_BYTES, COMPRESSED_ARCHIVE_ROW_BYTES * files.length);
+    return { list, fromBase: new Set(files.filter((_, index) => rows[COMPRESSED_ARCHIVE_ROW_BYTES * index] === 2).map(entry => entry.path)) };
+  } finally { ranges.close(); }
+}
+
+/** Every file of a received archive that needs a base is in it, whole, or in the list of the base that its row names. */
+async function assertDeltaComplete(input: WorkspaceSnapshotUpload, row: SnapshotRow) {
+  const named = async (snapshotId: string | null) => snapshotId
+    ? (await input.db.select().from(executionWorkspaceSnapshots).where(scope({ ...input, snapshotId })))[0] : undefined;
+  const base = baseReference(await named(row.baseSnapshotId)), parent = await named(row.parentSnapshotId);
+  // Without the save before this one, nobody can tell what was changed or removed since the base.
+  if (!base || !parent || parent.id !== base.id && parent.baseSnapshotId !== base.id) throw new Error(BASE_INVALID);
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-delta-"));
+  try {
+    const baseListPath = path.join(scratch, "base.json");
+    const listOf = (save: WorkspaceSnapshotRef) => unlessDamaged(BASE_INVALID, save, () => readWorkspaceSnapshotList(input.storage, save, input.signal));
+    await writeFile(baseListPath, (await listOf(base)).list, { mode: 0o600, flag: "wx" });
+    await checkRemoteWorkspaceDelta({ archivePath: input.archivePath, baseListPath, expectedManifestDigest: input.manifestDigest, baseSnapshotId: base.id,
+      ...(parent.id === base.id ? {} : { stillFromBase: (await listOf(reference(parent))).fromBase }), signal: input.signal });
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+/**
+ * Names a stored object that is missing, damaged, or whose key doesn't open. An answer that only looks damaged is asked for once more, because a
+ * download that a store cut short looks the same. Everything else, such as an outage or a cancel, keeps its own error.
+ */
+export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapshotRef, read: () => Promise<T>): Promise<T> {
+  await snapshotKey(reference, name);
+  for (let attempt = 1; ; attempt++) {
+    try { return await read(); } catch (error) {
+      const { status, $metadata } = (error ?? {}) as { status?: unknown; $metadata?: { httpStatusCode?: unknown } };
+      const missing = status === 404;
+      // A stalled download, cancellation or capacity limit is not evidence of damaged data.
+      // S3 answers 416 when an object ends before the range that its row promises.
+      const damaged = $metadata?.httpStatusCode === 416 || error instanceof Error && (
+        /^remote_workspace_snapshot_(?:object_size_mismatch|object_hash_mismatch|ciphertext_header_invalid|plaintext_hash_mismatch|range_invalid|range_truncated|key_invalid)$/.test(error.message)
+        || /^remote_workspace_archive_(?:manifest_mismatch|manifest_too_large|size_mismatch|truncated|invalid_header|invalid_entry|invalid_parent|invalid_file|invalid_type|invalid_notes)$/.test(error.message)
+      );
+      if (missing || damaged && attempt > 1) throw new Error(name, { cause: error });
+      if (!damaged) throw error;
+    }
+  }
+}
+
+/** Puts a save that needs a base together with it, as the full archive that every reader takes. */
+async function loadRebuiltWorkspaceArchive(input: Parameters<typeof loadWorkspaceSnapshotArchive>[0]): Promise<void> {
+  const { base, ...delta } = input.reference;
+  if (!base || base.companyId !== delta.companyId || base.workspaceId !== delta.workspaceId) throw new Error(BASE_INVALID);
+  const scratch = await mkdtemp(path.join(input.temporaryParent ?? os.tmpdir(), "pc-workspace-rebuild-"));
+  const rebuilt = path.join(path.dirname(input.targetPath), `.workspace-snapshot-${randomUUID()}.tmp`);
+  try {
+    const part = (name: string, reference: WorkspaceSnapshotRef, invalid: string) => {
+      const targetPath = path.join(scratch, name);
+      return unlessDamaged(invalid, reference, () => loadWorkspaceSnapshotArchiveTimed({ ...input, reference, targetPath })).then(() => targetPath);
+    };
+    const [basePart, deltaPart] = await Promise.allSettled([part("base.pcws", base, BASE_INVALID), part("delta.pcws", delta, DELTA_INVALID)]);
+    if (basePart.status === "rejected") throw basePart.reason;
+    if (deltaPart.status === "rejected") throw deltaPart.reason;
+    await timedStep(input.timing, "rebuildMs", "storage.snapshot.rebuild", async () => {
+      const limit = AbortSignal.timeout(REBUILD_TIME_MS);
+      await rebuildRemoteWorkspaceArchive({ archivePath: deltaPart.value, basePath: basePart.value, outputPath: rebuilt,
+        expectedManifestDigest: delta.manifestDigest, baseSnapshotId: base.id,
+        signal: input.signal ? AbortSignal.any([input.signal, limit]) : limit }).catch((error: unknown) => {
+        // Too little room on this server is a full disk, not a damaged save.
+        throw error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand"
+          ? Object.assign(new Error(error.message, { cause: error }), { code: "ENOSPC" }) : error;
+      });
+      input.signal?.throwIfAborted();
+      await link(rebuilt, input.targetPath);
+    });
+  } finally {
+    await rm(rebuilt, { force: true });
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 /** Authentication finishes in private scratch before any plaintext is published. */
 export async function loadWorkspaceSnapshotArchive(input: {
   storage: StorageService; reference: WorkspaceSnapshotRef; targetPath: string; signal?: AbortSignal; temporaryParent?: string;
@@ -833,7 +965,8 @@ export async function loadWorkspaceSnapshotArchive(input: {
   timing?: WorkspaceSnapshotStorageTiming;
   bypassCache?: boolean;
 }): Promise<void> {
-  return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("restoring the workspace", () => loadWorkspaceSnapshotArchiveTimed(input))));
+  return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("restoring the workspace", () =>
+    input.reference.format === DELTA_WORKSPACE_ARCHIVE_FORMAT ? loadRebuiltWorkspaceArchive(input) : loadWorkspaceSnapshotArchiveTimed(input))));
 }
 
 async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWorkspaceSnapshotArchive>[0]): Promise<void> {

@@ -121,9 +121,12 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
     or ${workspaceOperations.metadata}->>'snapshotId' = ${row.id}::text
     or ${workspaceOperations.metadata}->>'parentSnapshotId' = ${row.id}::text)`);
 
+// A parent is only needed until its child is committed. A base is needed until the save that names it is deleted.
+const namesBase = (row: PinRow) => and(sql`${pinSource.baseSnapshotId} = ${row.id}`, ne(pinSource.status, "deleted"));
+
 const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`,
-  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`, sql`${pinSource.parentSnapshotId} = ${row.id}`,
-  inArray(pinSource.status, ["pending", "uploaded"]));
+  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`,
+  or(and(sql`${pinSource.parentSnapshotId} = ${row.id}`, inArray(pinSource.status, ["pending", "uploaded"])), namesBase(row)));
 
 const runReference = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`,
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' = ${row.workspaceId}::text`,
@@ -137,6 +140,14 @@ const recoveryPin = (row: PinRow) => and(sql`${issueRecoveryActions.companyId} =
     or ${issueRecoveryActions.evidence}->>'snapshotId' = ${row.id}::text
     or ${issueRecoveryActions.evidence}->>'workspaceId' = ${row.workspaceId}::text
     or ${issueRecoveryActions.evidence}->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)`);
+
+/** A save that can't be read without this one. While there is one, the database refuses to delete this save. */
+async function neededAsBase(db: ReadDb, row: Snapshot): Promise<Pin | null> {
+  const ref = literalPinRow(row, null);
+  const [save] = await db.select({ id: pinSource.id }).from(pinSource).where(and(sql`${pinSource.companyId} = ${ref.companyId}`,
+    sql`${pinSource.executionWorkspaceId} = ${ref.workspaceId}`, namesBase(ref))).limit(1);
+  return save ? { kind: "child", snapshotId: save.id } : null;
+}
 
 async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
   const [workspace] = await db.select({ sourceIssueId: executionWorkspaces.sourceIssueId, metadata: executionWorkspaces.metadata })
@@ -311,7 +322,10 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
 }) {
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
   const { mode = "off", excludedCompanyIds = [] } = options;
-  const allowed = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
+  // An unfinished save that names a base is a later build's. This build can't finish it, and its upload can hold the only
+  // copy of a file, so it is never selected for deletion, whatever became of its operation.
+  const allowed = and(excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined,
+    or(isNull(snapshot.baseSnapshotId), notInArray(snapshot.status, ["pending", "uploaded"])));
   const dryRun = mode === "dry-run";
   let previewStartedAt: Date | null = null;
   let after: string | null = null;
@@ -416,8 +430,9 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
-          const pin = await pinned(tx, row);
-          if (!dryRun && !(pin && row.status === "committed")
+          // A base that a save still names is not up for deletion, so nothing has to replace it.
+          const needed = await neededAsBase(tx, row), pin = needed ?? await pinned(tx, row);
+          if (!dryRun && !needed && !(pin && row.status === "committed")
             && !await canRelease(tx, options.storage, row, restored, signal)) {
             await restoreCommitted(tx, row);
             return null;
@@ -469,12 +484,13 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           for (const key of keys) {
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
+          const needed = await neededAsBase(tx, current);
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, restored, signal)) {
+          if (!needed && !await canRelease(tx, options.storage, current, restored, signal)) {
             await restoreCommitted(tx, current);
             return false;
           }
-          const pin = await pinned(tx, current);
+          const pin = needed ?? await pinned(tx, current);
           if (pin) {
             const published = !unpublished(current);
             await tx.update(snapshot).set({ deleteAfter: null, ...(published ? { status: "superseded" as const } : {}),
