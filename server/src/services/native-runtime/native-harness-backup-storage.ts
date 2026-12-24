@@ -18,7 +18,7 @@ import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
 import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
-import { readBeforeRemoval, storeCheckOf, uploadWithStoreSum } from "./native-harness-backup-store-check.fork.js";
+import { bookReading, readBeforeRemoval, storeCheckOf, uploadWithStoreSum } from "./native-harness-backup-store-check.fork.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -274,6 +274,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
           return;
         }
       }
+      if (storeCheck) await bookReading(tx);
       await tx.update(nativeHarnessBackups).set({ status: "superseded", updatedAt: new Date() })
         .where(and(scope(ref), eq(nativeHarnessBackups.status, "current")));
       await tx.update(nativeHarnessBackups).set({ status: "current", updatedAt: new Date(), ...(storeCheck ? { reference: { ...ref, storeCheck } } : {}) })
