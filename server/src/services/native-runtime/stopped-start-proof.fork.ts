@@ -19,13 +19,6 @@ export async function startEndedByStop(db: Db, start: Start): Promise<typeof hea
   return run?.resultJson?.providerStartEndedByStop === true ? run : null;
 }
 
-/** Fork: the same Stop, and nothing on record says how the Runner stopped: the server let go of the start while it launched that Runner. No turn, no event of
- * work and no result here either. Whether the Runner put its state in order, only the sandbox can say (`startSuspendedInOrder`). */
-export async function startStoppedWithoutNote(db: Db, start: Start): Promise<typeof heartbeatRuns.$inferSelect | null> {
-  const run = await stoppedWithoutWork(db, start);
-  return run && run.resultJson?.providerStartEndedByStop !== true ? run : null;
-}
-
 /** Fork: the same Stop came even earlier: at most a Runner was asked for. None is on record as running or heard from, and none was sent a
  * command: each stands in the journal before it is sent. A Runner writes its state before all else, so an empty place in the sandbox says it too. */
 export async function startStoppedBeforeRunner(db: Db, start: Start): Promise<typeof heartbeatRuns.$inferSelect | null> {

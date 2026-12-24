@@ -71,7 +71,6 @@ import {
   isUserCommentContinuationReason,
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
-import { freshAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { personStoppedStart } from "../native-runtime/stopped-start.fork.js";
 import { personStartupStopDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
@@ -1409,7 +1408,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // else's message, the conversation is not opened from what that start left behind.
       if (stoppedStart && stoppedNativeContinuation && !(commentId && requestedByActorId
         && await personStartupStopDidNoProviderWork(db, { companyId: run.companyId, runId: run.id, userId: requestedByActorId, commentId })))
-        context = { ...context, ...freshAfterUnfinishedRun(context) };
+        context = { ...context, forceFreshSession: true };
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],

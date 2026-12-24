@@ -288,13 +288,13 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", ...times === "twice" ? ["cancelled"] : [], "succeeded"]);
     }, 500_000);
 
-  // The Stop comes while the order to launch the start's Runner is under way, or just after that Runner wrote its first state. By then the server has let
-  // go of the start, so it never notes how the Runner stopped. The Runner itself says so: its own state lies in the place, suspended in order.
+  // The Stop comes while the order to launch the start's Runner is under way, or just after that Runner wrote its first state. Nobody confirms the Stop
+  // before that order is answered, so this Runner still opens the saved conversation, and only then it is told to end. No turn is under way in it.
   boxIt.each([["goes on in the same conversation", "the order to launch its Runner is under way", "the server that has the files takes the message"],
     ["goes on in the same conversation", "the order to launch its Runner is under way", "a server without files takes the message"],
     ["goes on in the same conversation", "its Runner writes its first state", "the server that has the files takes the message"],
     ["goes on in the same conversation", "its Runner writes its first state", "a server without files takes the message"],
-    // Nothing but that word lets it go on: another state, or one that did more, and somebody else's message begin a new conversation.
+    // Another state, or one that did more, and somebody else's message begin a new conversation.
     ["begins a new conversation", "its Runner writes its first state", "that state isn't suspended"], ["begins a new conversation", "its Runner writes its first state", "that state has done one thing more"],
     ["begins a new conversation", "its Runner writes its first state", "another person writes"]] as const)(
     "%s when the Stop comes while %s: %s", async (goesOn, when, who) => {
