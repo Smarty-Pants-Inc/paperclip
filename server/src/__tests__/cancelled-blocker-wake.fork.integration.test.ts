@@ -386,6 +386,28 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     expect(told(await f.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
   }, 60_000);
 
+  it.each([false, true].flatMap(shared => ([["other agent"], ["again"], ["again", "other agent"], ["opened and cancelled"]] as const).map(steps => ({ shared, steps, names: steps.join(", ") }))))(
+    "tells one cancellation once when a sweep that began before is late: $names; work shared with other servers: $shared", async ({ shared, steps }) => {
+    const f = await seed(shared);
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    // While its agent is paused nobody is told. Then a sweep finds the cancellation and is held just before it asks for the turn.
+    await h.db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, f.workerId));
+    await f.patch(f.issueB, { status: "cancelled" });
+    await h.db.update(agents).set({ status: "idle", pauseReason: null }).where(eq(agents.id, f.workerId));
+    const found = Promise.withResolvers<void>(), go = Promise.withResolvers<void>();
+    const late = wakeWaitersOfStalledIssues(h.db as unknown as Db, async (agentId, wake) => { found.resolve(); await go.promise; return f.heartbeat.wakeup(agentId, wake); },
+      { companyId: f.companyId, cancelledBlockerId: f.issueB });
+    try {
+      await found.promise;
+      if (steps[0] === "opened and cancelled") for (const status of ["todo", "cancelled"]) await f.patch(f.issueB, { status });
+      else await meddle(f, steps as readonly ("again" | "other agent")[]);
+      await sweep(f);
+      expect(told(await f.runs()).map(run => run.status)).toEqual(["succeeded"]);
+    } finally { go.resolve(); await late; }
+    await sweep(f);
+    expect(told(await f.runs()).map(run => run.status)).toEqual(["succeeded"]);
+  }, 60_000);
+
   it.each([false, true])("counts the failed turns of one cancellation together, however it goes on between them; work shared with other servers: %s", async shared => {
     const f = await seed(shared);
     await h.db.update(agents).set({ adapterConfig: { ...processAgent.adapterConfig, args: ["-e", "process.exit(1)"] } }).where(eq(agents.id, f.workerId));
