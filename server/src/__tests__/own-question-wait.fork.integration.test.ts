@@ -29,15 +29,16 @@
 // the change: on the first reads after the person's act, and to the case's end where the server reaches one within
 // minutes. The change must leave all of that as it was. The L cases also read that no check mark carries the flag
 // `ownQuestionOnly`. The T cases start covered, let one fact change, and read the view on the next request, with no check
-// in between: it is again the view from before the change, and the cover is back once the fact is taken back. What waits
+// in between: it is again the view from before the change, and the cover is back once the fact is taken back. The W cases
+// read what the server tells the agent of a task that waits for this one: at each moment the same text as before. What waits
 // for the fallback's hourly check (S2, S3's second answer, a cancelled or withdrawn question, each hold's second check, a
 // check that never comes) is followed on the real server by a drive, not here.
 // The reads are written to the probe file ($OWN_QUESTION_PROBE, or a file under the temp directory).
 //
-// The release writes a second hold in R1's shape when the system took over the file save before the release ran. A
-// reader's row lock decides which goes first, so a case gets the one hold or the two it asks for. A case is made again
-// (in another company) when the other form came all the same, or when it has a run more than its shape has; the probe
-// file names each such try.
+// R1's shape leaves two holds: the file save's, and the release's own, which has the receipt of the block. R2's leaves
+// one. A reader's row lock decides whether the system takes the file save over before the release runs. A case is made
+// again (in another company) when one of the two holds was settled as restored meanwhile, or when it has a run more than
+// its shape has; the probe file names each such try.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -146,6 +147,8 @@ const CASES: Record<string, CaseSpec> = {
   L5: { name: "L5", status: "in_review", cut: "restart", cards: ["earlier_run_question", "earlier_run_confirmation"] },
   L10a: { name: "L10a", status: "in_review", cut: "restart", cards: [] },
   L10b: { name: "L10b", status: "in_review", cut: "none", cards: ["earlier_run_question"] },
+  W1: { name: "W1", status: "in_review", cut: "restart", cards: ["earlier_run_question"] },
+  W2: { name: "W2", status: "in_review", cut: "restart", cards: ["earlier_run_question"] },
   T1late: { name: "T1late", status: "in_review", cut: "restart", cards: ["earlier_run_question", "board_question"] },
   ...Object.fromEntries(AFTER_MARK.map(name => [name, { name, status: "in_review", cut: "restart", cards: ["earlier_run_question"],
     ...(name === "T5reopened" ? { prerequisite: true } : {}) } satisfies CaseSpec])),
@@ -164,8 +167,8 @@ type BoxSpec = {
   /** A linked prerequisite: open, or done when the run is cut. */
   dependency?: "open" | "done";
   otherAgent?: boolean;
-  /** Two: the save's takeover comes before the release, so the release writes a hold of its own. */
-  holds?: 2;
+  /** The system has taken the file save over before the release of the run writes its own hold. */
+  saveFirst?: true;
   /** Runs once, when one of the two holds has the question verdict and the other has none yet. */
   betweenChecks?: (made: Seeded, api: Server["api"]) => Promise<unknown>;
 };
@@ -188,11 +191,11 @@ const BOX_CASES: Record<string, BoxSpec> = {
   L7: { script: "ask-hold", cut: "reattach", dependency: "open" },
   L8: { script: "hold", cut: "box_silent", card: { instead: false, by: "agent", body: () => own } },
   L9: { script: "hold", cut: "replay_conflict", card: { instead: false, by: "agent", body: () => own } },
-  R1two: { script: "ask-hold", cut: "reattach", holds: 2 },
+  R1two: { script: "ask-hold", cut: "reattach", saveFirst: true },
   // The newest check decides, whichever hold it is on: a board user's question is open at one of the two checks only.
-  newerNo: { script: "ask-hold", cut: "reattach", holds: 2, betweenChecks: async (made, api) => {
+  newerNo: { script: "ask-hold", cut: "reattach", saveFirst: true, betweenChecks: async (made, api) => {
     made.cardIds.push((await api<Json>("POST", `/issues/${made.issueId}/interactions`, boardQuestion)).id as string); } },
-  newerYes: { script: "ask-hold", cut: "reattach", holds: 2, card: { instead: false, by: "board", body: () => boardQuestion },
+  newerYes: { script: "ask-hold", cut: "reattach", saveFirst: true, card: { instead: false, by: "board", body: () => boardQuestion },
     betweenChecks: async (made, api) => {
       const cards = await api<Json[]>("GET", `/issues/${made.issueId}/interactions`);
       await api("POST", `/issues/${made.issueId}/interactions/${cards.find(card => card.createdByUserId)!.id}/cancel`, {}); } },
@@ -384,10 +387,9 @@ describeDatabase("the agent's own open question beside a native run that was cut
 
   /** R1's cut: the Runner hangs once its run waits for the answer. The server's close ends it and records that
    * (`runner_retirement`); from then until the lease has run out this reader keeps the run's coordinator row busy.
-   * Then it decides which of the server's next two writers goes first. For one hold it holds the new file-save hold's row
-   * until the release waits for it. For two it holds the task's row until the system has taken the save over, and the
-   * release then writes a second hold. It locks rows and edits none. */
-  async function cutWhileWaiting(companyId: string, runId: string, providerLeaseId: string, holds: 1 | 2) {
+   * Then it keeps the new file-save hold's row busy until a writer waits for it. With `saveFirst` it keeps the task's row
+   * busy instead, until the system has taken the save over, so the release comes last. It locks rows and edits none. */
+  async function cutWhileWaiting(companyId: string, runId: string, providerLeaseId: string, saveFirst: boolean) {
     for (const pid of runnersOf(providerLeaseId)) process.kill(pid, "SIGSTOP");
     const connection = await reader!.$client.reserve();
     const holding = async (label: string, lock: () => Promise<Json | undefined>, release: (row: Json) => Promise<boolean>) => {
@@ -408,7 +410,7 @@ describeDatabase("the agent's own open question beside a native run that was cut
         async row => Date.now() >= Number(row.lease_ends) + 1_500);
       const fileSave = async () => (await reader!.$client`select source_issue_id as task, status, evidence ? 'systemRecovery' or evidence ? 'nativeFailureBlock' as settled
         from issue_recovery_actions where company_id = ${companyId} and fingerprint = ${`native-workspace:${runId}`}`)[0];
-      if (holds === 2) await holding("the settled file-save hold", async () => {
+      if (saveFirst) await holding("the settled file-save hold", async () => {
         const hold = await fileSave();
         return hold?.status === "resolved" ? (await connection`select id from issues where company_id = ${companyId} and id = ${hold.task} for update`)[0] : undefined;
       }, async () => (await fileSave())!.settled as boolean);
@@ -429,7 +431,10 @@ describeDatabase("the agent's own open question beside a native run that was cut
       box!.environmentId ??= (await environmentOnce(companyId)) as string;
       const agentBody = { adapterType: "paperclip_runner", defaultEnvironmentId: box!.environmentId,
         adapterConfig: { provider: "codex", env: { OPENAI_API_KEY: { type: "plain", value: "own-question-fixture-not-a-key" } } } };
-      const agent = await server!.api<Json>("POST", `/companies/${companyId}/agents`, { ...agentBody, name: "Task agent" });
+      // With a skill of its own, so that the server starts this turn's Runner again after the cut, on the older state.
+      const skill = spec.cut === "replay_conflict" ? await server!.api<Json>("POST", `/companies/${companyId}/skills`, { name: "Finish line", slug: "finish-line",
+        markdown: "---\nname: finish-line\ndescription: How to name a finish line.\n---\n\nName the finish line in one sentence.\n" }) : null;
+      const agent = await server!.api<Json>("POST", `/companies/${companyId}/agents`, { ...agentBody, name: "Task agent", ...(skill ? { desiredSkills: [skill.key] } : {}) });
       const other = spec.card || spec.otherAgent ? await server!.api<Json>("POST", `/companies/${companyId}/agents`, { ...agentBody, name: "Reviewer" }) : null;
       const token = (await server!.api<Json>("POST", `/agents/${agent.id}/keys`, { name: "own-question" })).token as string;
       await until(`${key} agent ready`, 90_000, () => server!.api<Json>("GET", `/agents/${agent.id}`), current => current.lifecycleState === "ready");
@@ -463,7 +468,7 @@ describeDatabase("the agent's own open question beside a native run that was cut
       };
       const made: Seeded = { companyId, agentId: agent.id, issueId, cutRunId, earlierRunId: "", cardIds: [], otherAgentId: other?.id };
       if (spec.dependency) made.prerequisiteId = await linkPrerequisite(server!, companyId, issueId, spec.dependency === "done" ? "done" : "todo");
-      if (spec.cut === "reattach") await Promise.all([raiseCard(), cutWhileWaiting(companyId, cutRunId, providerLeaseId, spec.holds ?? 1)]);
+      if (spec.cut === "reattach") await Promise.all([raiseCard(), cutWhileWaiting(companyId, cutRunId, providerLeaseId, spec.saveFirst === true)]);
       else if (spec.cut === "box_silent") {
         await raiseCard();
         while (!(await latestRun())!.starting) { if (Date.now() >= deadline) throw new Error(`${key}: the run did not start its Runner`); await delay(5); }
@@ -477,11 +482,12 @@ describeDatabase("the agent's own open question beside a native run that was cut
         cpSync(saved, early, { recursive: true });
         const acked = () => JSON.parse(readFileSync(path.join(saved, "runner-state.json"), "utf8")).ackedSourceSeq as number;
         const copied = JSON.parse(readFileSync(path.join(early, "runner-state.json"), "utf8")).nextSourceSeq as number;
-        await raiseCard();
         await until(`${key} later events accepted`, 60_000, async () => { try { return acked(); } catch { return 0; } }, value => value >= copied); // The first event after the copy, or a later one.
         const pids = runnersOf(providerLeaseId);
         for (const pid of pids) process.kill(pid, "SIGSTOP");
         for (const entry of readdirSync(early)) if (statSync(path.join(early, entry)).isFile()) cpSync(path.join(early, entry), path.join(saved, entry));
+        // Raised only now, while the Runner stands still: an event accepted after the card would park the turn, and no Runner would start on the older state.
+        await raiseCard();
         for (const pid of pids) process.kill(pid, "SIGKILL");
       }
       let between = spec.betweenChecks;
@@ -497,8 +503,8 @@ describeDatabase("the agent's own open question beside a native run that was cut
         !(hold.status === "active" || hold.replay === "blocked") || (spec.cut === "replay_conflict" ? hold.status === "resolved" && current.status === "blocked"
           : hold.check !== null && hold.check.kind !== "exact_recovery_pending")) && current.status === "blocked");
       made.cardIds = (await read`select id from issue_thread_interactions where company_id = ${companyId} and issue_id = ${issueId} order by created_at`).map(card => card.id as string);
-      // The server can also settle one of two holds as restored. It is no longer checked then, so that is not the asked shape.
-      const holdsAsked = seen.holds.length === (spec.holds ?? 1) && stillBlocking(seen).length === seen.holds.length && between === undefined;
+      // The server can also settle one of the two holds as restored. It is no longer checked then, so that is not the asked shape.
+      const holdsAsked = seen.holds.length === 2 && stillBlocking(seen).length === 2 && between === undefined;
       // On a loaded host the server can interrupt a run while it starts, and continue it in a second one.
       const ownRunsOnly = seen.runs.length === (spec.script === "ask-end-then-ask-hold" ? 2 : 1);
       probe("made_in_box", { case: name, attempt, holdsAsked, ownRunsOnly, issueId, cutRunId, holds: seen.holds, marks: seen.marks });
@@ -556,7 +562,7 @@ describeDatabase("the agent's own open question beside a native run that was cut
         check: hold.evidence?.freshContinuationCheck ? { kind: hold.evidence.freshContinuationCheck.kind,
           reason: hold.evidence.freshContinuationCheck.reason,
           nextCheckInMinutes: Math.round((hold.evidence.freshContinuationCheck.nextCheckAt - hold.evidence.freshContinuationCheck.checkedAt) / 60_000) } : null,
-        continuationRunId: hold.evidence?.freshContinuation?.continuationRunId ?? null })),
+        continuationRunId: hold.evidence?.freshContinuation?.continuationRunId ?? null })).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint)),
       runs: runs.map(run => ({ id: (run.runId ?? run.id) as string, status: run.status as string, errorCode: (run.errorCode ?? null) as string | null,
         startedAt: (run.startedAt ?? null) as string | null, createdAt: run.createdAt as string,
         retryOfRunId: (run.retryOfRunId ?? null) as string | null })),
@@ -658,9 +664,16 @@ describeDatabase("the agent's own open question beside a native run that was cut
     return { s, seen, atOnce };
   }
 
+  /** The server's sweep can look at the task between the end of the card and this read. When no wake is saved yet, it
+   * continues the cut run, with and without the view under test. The task is then no longer Blocked. */
+  async function atOnceOrContinued(s: Seeded, atOnce: View, expected: Partial<View>) {
+    if (atOnce.facts.activity.includes("issue.continued_automatically")) expect((await view(s)).status).not.toBe("blocked");
+    else expect({ ...atOnce, inbox: boxInbox(atOnce) }).toMatchObject(expected);
+  }
+
   it("N1, R2 dismissed: at once the base's view comes back, the blocker item and the Retry with it", async () => {
-    const { atOnce } = await endWithoutAnswer("N1", "dismiss");
-    expect({ status: atOnce.status, inbox: atOnce.inbox, interruption: atOnce.interruption, holds: atOnce.holds }).toEqual({
+    const { s, atOnce } = await endWithoutAnswer("N1", "dismiss");
+    await atOnceOrContinued(s, atOnce, {
       status: "blocked", inbox: ["blocker_attention"], interruption: { state: "failed", canRetry: true, userAction: null }, holds: verdictHold });
   }, 600_000);
 
@@ -674,15 +687,13 @@ describeDatabase("the agent's own open question beside a native run that was cut
   }, 600_000);
 
   it("N2, R2 cancelled by the person: at once the blocker item stays, and the settled hold keeps its verdict", async () => {
-    const { atOnce } = await endWithoutAnswer("N2cancel", "cancel");
-    expect({ status: atOnce.status, inbox: atOnce.inbox, holds: atOnce.holds }).toEqual({
-      status: "blocked", inbox: ["blocker_attention"], holds: verdictHold });
+    const { s, atOnce } = await endWithoutAnswer("N2cancel", "cancel");
+    await atOnceOrContinued(s, atOnce, { status: "blocked", inbox: ["blocker_attention"], holds: verdictHold });
   }, 600_000);
 
   it("N2, R2 withdrawn by the board: at once the blocker item stays, and the settled hold keeps its verdict", async () => {
-    const { atOnce } = await endWithoutAnswer("N2withdraw", "withdraw");
-    expect({ status: atOnce.status, inbox: atOnce.inbox, holds: atOnce.holds }).toEqual({
-      status: "blocked", inbox: ["blocker_attention"], holds: verdictHold });
+    const { s, atOnce } = await endWithoutAnswer("N2withdraw", "withdraw");
+    await atOnceOrContinued(s, atOnce, { status: "blocked", inbox: ["blocker_attention"], holds: verdictHold });
   }, 600_000);
 
   /** L cases: shape R2 with one thing changed. The person's view and the hold rows are the base's. */
@@ -785,7 +796,8 @@ describeDatabase("the agent's own open question beside a native run that was cut
   async function changeAfterMark(name: (typeof AFTER_MARK)[number], shape: "R1" | "R2", s: Seeded, seen: View) {
     readCover(seen);
     // The note's two values stand together: only the question waits, and when the holds it read were last written.
-    expect.soft(seen.marks.map(mark => [(mark as Json).ownQuestionOnly, typeof (mark as Json).ownQuestionHoldsWrittenAt])).toEqual([[true, "number"]]);
+    const both = [true, "number"];
+    expect.soft(seen.marks.map(mark => [(mark as Json).ownQuestionOnly, typeof (mark as Json).ownQuestionHoldsWrittenAt])).toEqual(shape === "R1" ? [both, both] : [both]);
     const undo = await afterMark[name].act(s);
     const atOnce = await view(s);
     let back: View | null = null;
@@ -809,6 +821,44 @@ describeDatabase("the agent's own open question beside a native run that was cut
     probe("after_mark", { case: "T1late", shape: "R2", atOnce: after, back: null });
     expect(viewAfter(after)).toEqual(uncovered);
   }, 600_000);
+
+  /** What the server tells the other agent, whose own task waits for this one. Its wake is the server's; the text is made
+   * anew at each call, as at the delivery of the wake. */
+  async function waitingAgent(s: Seeded) {
+    await server!.api("POST", `/companies/${s.companyId}/issues`, { title: "Release the record", status: "blocked", assigneeAgentId: s.otherAgentId, blockedByIssueIds: [s.issueId] });
+    const agentId = s.otherAgentId!, companyId = s.companyId;
+    const run = await until("the waiting agent's wake", 300_000, async () => (await fixture!.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))).find(row => row.contextSnapshot?.blockerStall), row => row !== undefined);
+    const [{ buildPaperclipWakePayload }, { renderPaperclipWakePrompt }] = await Promise.all([import("../services/heartbeat.js"), import("@paperclipai/adapter-utils/server-utils")]);
+    return async (moment: string) => {
+      const prompt = renderPaperclipWakePrompt(await buildPaperclipWakePayload({ db: fixture!, companyId, agentId, runId: run!.id, contextSnapshot: run!.contextSnapshot! }));
+      const told = prompt.slice(prompt.indexOf("## Stalled dependency")).split("\n## ")[0]!;
+      probe("waiting_agent", { case: s.issueId, moment, told });
+      return told;
+    };
+  }
+  const hasACard = (told: string) => {
+    expect.soft(told).toContain("The user already has a card for it, so do not ask them again.");
+    expect.soft(told).toContain("- the user's card says: Needs human attention.");
+    expect.soft(told).not.toContain("Escalate:");
+  };
+  it.each([["W1", "cancelled"], ["W2", "answered"]] as const)("%s: an agent that waits for the task is told that the person has a card, while the question is open, with another card beside it, and once it is %s", async (name, end) => {
+    const { s, seen } = await afterCheckMark(name);
+    readCover(seen);
+    const told = await waitingAgent(s);
+    hasACard(await told("open"));
+    readCover(await view(s));
+    const other = await byPerson("POST", `/issues/${s.issueId}/interactions`, boardQuestion);
+    hasACard(await told("another card beside it"));
+    expect.soft((await view(s)).blockerAttention).toBe("needs_attention");
+    await byPerson("POST", `/issues/${s.issueId}/interactions/${other.id}/cancel`, {});
+    await byPerson("POST", `/issues/${s.issueId}/interactions/${s.cardIds[0]}/${end === "answered" ? "respond" : "cancel"}`,
+      end === "answered" ? { answers: [{ questionId: "finish", optionIds: ["a"] }] } : {});
+    const text = await told(end), after = await view(s);
+    probe("waiting_agent_end", { case: name, view: after });
+    if (after.status === "blocked") hasACard(text);
+    else expect(text).not.toContain("Escalate:");
+  }, 900_000);
 
   it("L10a control: with no question, the cut run continues in a fresh run from saved work", async () => {
     const s = seeded.get("L10a")!;
@@ -834,21 +884,23 @@ describeDatabase("the agent's own open question beside a native run that was cut
     probe("after_check_mark", { case: name, ...seen });
     return { s, seen };
   }
-  const saveHold = [expect.objectContaining({ fingerprint: "native-workspace", cause: "native_continuation_requires_reconciliation", ownerType: "system",
-    status: "resolved", outcome: "blocked", replay: "blocked", check: { kind: "person_owned", reason: "question_pending", nextCheckInMinutes: 60 } })];
+  /** Shape R1's holds at the verdict: the release's own, and the file save's. */
+  const bothHolds = [["native-continuation", "board"], ["native-workspace", "system"]].map(([fingerprint, ownerType]) => expect.objectContaining({ fingerprint, ownerType,
+    cause: "native_continuation_requires_reconciliation", status: "resolved", outcome: "blocked", replay: "blocked",
+    check: { kind: "person_owned", reason: "question_pending", nextCheckInMinutes: 60 } }));
 
-  itInBox("R1: the failed re-attachment leaves one system hold with a complete save, and the person sees only the question for 60 seconds", async () => {
+  itInBox("R1: the failed re-attachment leaves a hold with a complete save and one with the block, and the person sees only the question for 60 seconds", async () => {
     const { s, seen } = await boxVerdict("R1");
     // 1 and 2. The run failed with that code, and its error names the fence that a server which stays up meets.
     expect(seen.runs.find(run => run.id === s.cutRunId)).toMatchObject({ status: "failed", errorCode: "native_continuation_requires_reconciliation" });
     const run = await server!.api<Json>("GET", `/heartbeat-runs/${s.cutRunId}`);
     expect(run.error).toContain("runner_state_identity_mismatch: authority_indeterminate");
-    // 3 and 6. One settled hold, the file save's, system-owned, with the verdict.
-    expect(seen.holds).toEqual(saveHold);
-    // 4. The save is complete, and the run's own work is in the task's folder on the host.
-    const [hold, ...others] = await reader!.$client`select evidence->'systemRecovery'->>'state' as save, evidence->'nativeFailureBlock'->>'runId' as receipt from issue_recovery_actions where company_id = ${s.companyId} and source_issue_id = ${s.issueId}`;
-    expect(others).toEqual([]);
-    expect(hold).toEqual({ save: "complete", receipt: s.cutRunId });
+    // 3 and 6. Two settled holds with the verdict: the file save's, system-owned, and the release's own.
+    expect(seen.holds).toEqual(bothHolds);
+    // 4. The save is complete, and the run's own work is in the task's folder on the host. The receipt of the block is on the release's hold alone.
+    const rows = await reader!.$client`select evidence->'systemRecovery'->>'state' as save, evidence->'nativeFailureBlock'->>'runId' as receipt from issue_recovery_actions
+      where company_id = ${s.companyId} and source_issue_id = ${s.issueId} order by fingerprint`;
+    expect(rows.map(row => ({ ...row }))).toEqual([{ save: null, receipt: s.cutRunId }, { save: "complete", receipt: null }]);
     expect(seen.facts.activity).toContain("issue.workspace_recovered");
     // 5. The base blocked the task from In progress, and the block's own row is there.
     expect(seen.status).toBe("blocked");
@@ -877,7 +929,7 @@ describeDatabase("the agent's own open question beside a native run that was cut
 
   itInBox("S3, R1 with two own questions: both stay covered until the first answer, and the base's view follows it", async () => {
     const { s, seen } = await boxVerdict("S3");
-    expect(seen.holds).toEqual(saveHold);
+    expect(seen.holds).toEqual(bothHolds);
     expect(boxInbox(seen).filter(kind => kind === "issue_thread_interaction").length).toBe(2);
     readCover(seen); // S3a
     await server!.api("POST", `/issues/${s.issueId}/interactions/${s.cardIds[0]}/respond`, { answers: [{ questionId: "finish", optionIds: ["lesson-layout"] }] });
@@ -887,12 +939,12 @@ describeDatabase("the agent's own open question beside a native run that was cut
     probe("s3b_record", { case: "S3", wakes: after.wakes, view: after.seen });
     expect(after.wakes.map(wake => ({ ...wake }))).toEqual([{ reason: "issue_commented", status: "deferred_issue_execution", actor: "user" }]);
     expect({ status: after.seen.status, inbox: boxInbox(after.seen), holds: after.seen.holds }).toEqual({
-      status: "blocked", inbox: ["blocker_attention", "issue_thread_interaction"], holds: saveHold });
+      status: "blocked", inbox: ["blocker_attention", "issue_thread_interaction"], holds: bothHolds });
   }, 1_500_000);
 
   async function endBoxQuestion(name: string, ending: "dismiss" | "skip" | "cancel" | "withdraw") {
     const { s, seen } = await boxVerdict(name);
-    expect(seen.holds).toEqual(saveHold);
+    expect(seen.holds).toEqual(bothHolds);
     await server!.api("POST", `/issues/${s.issueId}/interactions/${s.cardIds[0]}/${ending}`, ending === "dismiss" ? {} : { reason: "Not needed now." });
     const atOnce = await view(s);
     probe("ending_at_once", { case: name, ending, view: atOnce, runsSince: runsSince(seen, atOnce, s.cutRunId) });
@@ -900,10 +952,9 @@ describeDatabase("the agent's own open question beside a native run that was cut
   }
 
   itInBox("N1, R1 dismissed: at once the base's view comes back, the blocker item and the Retry with it", async () => {
-    // The sweep continues the cut run later, on its next look at this company. No event in this test bounds that time.
-    const { atOnce } = await endBoxQuestion("R1dismissed", "dismiss");
-    expect({ status: atOnce.status, inbox: boxInbox(atOnce), interruption: atOnce.interruption, holds: atOnce.holds }).toEqual({
-      status: "blocked", inbox: ["blocker_attention"], interruption: { state: "failed", canRetry: true, userAction: null }, holds: saveHold });
+    const { s, atOnce } = await endBoxQuestion("R1dismissed", "dismiss");
+    await atOnceOrContinued(s, atOnce, {
+      status: "blocked", inbox: ["blocker_attention"], interruption: { state: "failed", canRetry: true, userAction: null }, holds: bothHolds });
   }, 1_500_000);
 
   itInBox("N2, R1 skipped: the cut run continues from saved work, and nothing is left for the person", async () => {
@@ -916,19 +967,19 @@ describeDatabase("the agent's own open question beside a native run that was cut
     const [last, ...earlier] = runsSince(seen, settled, s.cutRunId);
     expect(last).toMatchObject({ status: "succeeded", started: true });
     expect(earlier.filter(run => run.status !== "failed" || run.errorCode !== "native_continuation_requires_reconciliation")).toEqual([]);
-    expect(settled.holds).toEqual([expect.objectContaining({ fingerprint: "native-workspace", status: "resolved", outcome: "restored" })]);
+    expect(settled.holds.map(hold => [hold.fingerprint, hold.status, hold.outcome])).toEqual([["native-continuation", "resolved", "restored"], ["native-workspace", "resolved", "restored"]]);
     expect(settled.inbox).toEqual([]);
   }, 1_800_000);
 
-  itInBox.each([["R1cancelled", "cancel"], ["R1withdrawn", "withdraw"]] as const)("N2, %s: at once the blocker item stays, and the settled hold keeps its verdict", async (name, ending) => {
-    const { atOnce } = await endBoxQuestion(name, ending);
-    expect({ status: atOnce.status, inbox: boxInbox(atOnce), holds: atOnce.holds }).toEqual({ status: "blocked", inbox: ["blocker_attention"], holds: saveHold });
+  itInBox.each([["R1cancelled", "cancel"], ["R1withdrawn", "withdraw"]] as const)("N2, %s: at once the blocker item stays, and the settled holds keep their verdict", async (name, ending) => {
+    const { s, atOnce } = await endBoxQuestion(name, ending);
+    await atOnceOrContinued(s, atOnce, { status: "blocked", inbox: ["blocker_attention"], holds: bothHolds });
   }, 1_500_000);
 
   itInBox("N3, R1 with two own questions and one dismissed: the other one is still the whole view, and nothing starts", async () => {
     const { s, seen, atOnce } = await endBoxQuestion("N3", "dismiss");
     expect(runsSince(seen, atOnce, s.cutRunId)).toEqual([]);
-    expect(atOnce.holds).toEqual(saveHold);
+    expect(atOnce.holds).toEqual(bothHolds);
     expect(boxInbox(atOnce)).toContain("issue_thread_interaction");
     readCover(atOnce);
   }, 1_500_000);
@@ -938,11 +989,9 @@ describeDatabase("the agent's own open question beside a native run that was cut
     await changeAfterMark(name, "R1", s, seen);
   }, 1_500_000);
 
-  itInBox("R1 with the release's own hold beside the file save's: the person sees only the question for 60 seconds", async () => {
+  itInBox("R1 with the save taken over before the release: the person sees only the question for 60 seconds", async () => {
     const { s, seen } = await boxVerdict("R1two");
-    // The save's hold has no receipt of the block. The release's own hold carries it.
-    expect(seen.holds.map(hold => [hold.fingerprint, hold.status, hold.outcome, hold.check?.reason]).sort()).toEqual([
-      ["native-continuation", "resolved", "blocked", "question_pending"], ["native-workspace", "resolved", "blocked", "question_pending"]]);
+    expect(seen.holds).toEqual(bothHolds);
     await onlyTheQuestion("R1two", s);
   }, 1_500_000);
 
@@ -967,7 +1016,7 @@ describeDatabase("the agent's own open question beside a native run that was cut
   ] as const)("%s, shape R1 with %s: the blocker item and the Retry stay", async (name, _what, inbox) => {
     const { seen } = await boxVerdict(name);
     expect(seen.flagged).toEqual([]);
-    expect({ status: seen.status, inbox: boxInbox(seen), canRetry: seen.canRetry, holds: seen.holds }).toEqual({ status: "blocked", inbox, canRetry: true, holds: saveHold });
+    expect({ status: seen.status, inbox: boxInbox(seen), canRetry: seen.canRetry, holds: seen.holds }).toEqual({ status: "blocked", inbox, canRetry: true, holds: bothHolds });
   }, 1_500_000);
 
   itInBox("L8: an unclear state of the run beside the file save keeps its recovery card and the Retry", async () => {
