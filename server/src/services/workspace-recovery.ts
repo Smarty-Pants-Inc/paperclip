@@ -302,7 +302,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         const { environment, remoteCwd } = source;
         let { lease } = source;
         /** Fork: a provider also says "destroyed" of a sandbox that it can't find, and with a wrong key it finds none. Where its list can be
-         * asked, that word is no more than an answer to a resume: `judgeSandboxAbsence` decides. Null: the list has the sandbox. */
+         * asked, that word is no more than an answer to a resume: `judgeSandboxAbsence` decides. True: it can't be asked. False: its list has the sandbox. */
         const destroyed = async (gone: typeof lease) => {
           const asked = { environmentRuntime: input.environmentRuntime, environment: environment as unknown as Environment, lease: gone as EnvironmentLease };
           const listed = await listedSandbox(asked, gone.providerLeaseId!);
@@ -570,7 +570,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
       // Asked while the claim still holds. If the questions themselves fail, the answer counts as any other passing fault.
       const gone = absent as { environment: Environment; lease: EnvironmentLease } | null;
-      const absence = gone && await judgeSandboxAbsence(db, { ...input, ...gone, tried: current!.failure }).catch(askError => {
+      const absence = gone && await judgeSandboxAbsence(db, { ...input, ...gone, tried: current! }).catch(askError => {
         logger.warn({ err: askError, runId: input.runId }, "Could not judge a provider's answer that a sandbox no longer exists");
         return null;
       });
@@ -600,12 +600,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
-      const failed = failSystemRecovery(current!, failure, {
+      const failed = failSystemRecovery(absence ? absence.tried : current!, failure, {
         immediate: databaseTransient && current!.retriesUsed === 0,
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),
         ...(cause ? { cause } : {}),
         ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
-        ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt } : {}),
+        ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt, notBefore: absence.notBefore } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;

@@ -4,28 +4,51 @@
 //
 // One such answer can be wrong. With a wrong key a provider finds no sandbox at all, and a resume is also answered with "expired" when the
 // sandbox stands and only its marker is another one. So it counts, whichever way it came, when
-//  - it is given twice for the same sandbox, at least 60 seconds apart, with no other answer in between;
-//  - the provider's own list, asked without starting anything, says "destroyed" as well;
-//  - the same key sees another sandbox of the same environment, if there is one;
-//  - no third sandbox was reported gone within ten minutes.
+//  - it is given twice for the same sandbox, at least 60 seconds apart, with no other answer in between, and each time the provider's own
+//    list, asked without starting anything, says "destroyed" as well. "Unknown", an error and silence count for nothing;
+//  - the same key sees another sandbox of the same environment. A key of the wrong account finds none, and its list is just as empty: an
+//    empty list proves nothing, also where there is no other sandbox;
+//  - fewer than three sandboxes were first reported gone within ten minutes. This one only postpones.
 // Then the files count as not to be found, and the task goes on from its last save (workspace-recovery-fallback.ts). Otherwise the tries go
-// on, and then a person decides. A receipt that the list contradicts is taken back, and the files are fetched. Nothing is deleted for any of
-// it, and the sandbox's lease keeps its record. A provider whose list can't be asked is taken at its word as before.
+// on. A doubt about the key or the provider is no fault of the task and uses up none of its five tries: the provider is asked at growing
+// distances for more than two hours. Then a person decides. A receipt that the list contradicts is taken back, and the files are fetched.
+// Nothing is deleted for any of it, and the sandbox's lease keeps its record. A provider whose list can't be asked is treated as before: its
+// "expired" is a passing fault with five tries, and its "destroyed" is believed.
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
-import { SystemRecoveryFailure, type RecoveryFailureCause, type SystemRecoveryState } from "./system-recovery-state.js";
+import { readSystemRecovery, SystemRecoveryFailure, type RecoveryFailureCause, type SystemRecoveryState } from "./system-recovery-state.js";
+import { updateSystemRecovery } from "./system-recovery.js";
 
 const LABEL = "sandbox_absent";
 /** How long after the first answer the provider is asked again, at the earliest. A person's Retry starts with a first answer again. */
 export const ABSENCE_ASKED_AGAIN_AFTER_MS = 60_000;
-/** So many sandboxes gone within so long: that is the key or the provider, and none of them counts as gone. */
+/** So many sandboxes gone within so long: that can be the key or the provider, and until that time is over none of them counts as gone. */
 export const ABSENT_AT_ONCE = 3, ABSENT_AT_ONCE_WITHIN_MS = 10 * 60_000;
 /** How many of the environment's other sandboxes are asked for, the last used first, until one stands. */
 const OTHERS_ASKED = 3;
+
+/** What speaks of the key or the provider, and not of this task's sandbox. */
+const DOUBTS = ["SEVERAL_AT_ONCE", "KEY_SEES_NO_OTHER", "LIST_GAVE_NO_ANSWER"];
+/** So long the provider is asked while in doubt: for two hours at least, with the last distance on top. */
+const DOUBT_LASTS_MS = 2 * 60 * 60_000, DOUBT_STEP_MAX_MS = 20 * 60_000;
+export const inDoubtOfSandbox = (state: Pick<SystemRecoveryState, "failure"> | null | undefined) =>
+  state?.failure?.cause?.label === LABEL && DOUBTS.includes(state.failure.cause.code ?? "");
+
+/** A person who has mended the key presses Retry: the provider is asked again at once, or when 60 seconds have passed since the last question.
+ * The newest run is often a later message's start that waited for these files, so all files of the task that wait in doubt count. */
+export async function askInDoubtNow(tx: Db, task: { companyId: string; issueId: string }, now = Date.now()) {
+  const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, task.companyId),
+    eq(issueRecoveryActions.sourceIssueId, task.issueId), sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'scheduled'`)).for("update");
+  for (const { id, evidence } of holds) {
+    const state = readSystemRecovery(evidence), due = Math.max(now, state?.providerCooldownAt ?? 0);
+    if (state && inDoubtOfSandbox(state) && (state.nextAttemptAt ?? 0) > due) await updateSystemRecovery(tx,
+      { ...task, runId: state.sourceRunId, actionId: id }, state, { ...state, revision: state.revision + 1, nextAttemptAt: due });
+  }
+}
 
 const fingerprint = (sandbox: string) => createHash("sha256").update(`${LABEL}:${sandbox}`).digest("hex");
 
@@ -74,54 +97,61 @@ export async function takeBackDestroyedReceipt(db: Db, lease: typeof environment
   return back ?? null;
 }
 
-/** Null: the environment has no other sandbox on record that could be asked for. One that was reported destroyed within a day isn't asked for,
- * but it isn't nothing either: with a wrong key every stop is answered so. */
-async function sameKeySeesAnother(db: Db, input: Asked): Promise<boolean | null> {
+/** Whether the key finds any other sandbox that the environment has on record. */
+async function sameKeySeesAnother(db: Db, input: Asked): Promise<boolean> {
   const { environment, lease } = input;
-  const said = sql`${environmentLeases.metadata}->'remoteExecutionTermination'`;
-  const others = await db.selectDistinctOn([environmentLeases.providerLeaseId], { id: environmentLeases.providerLeaseId, used: environmentLeases.lastUsedAt,
-    destroyed: sql<boolean>`coalesce(${said}->>'state' = 'destroyed', false)` })
+  const others = await db.selectDistinctOn([environmentLeases.providerLeaseId], { id: environmentLeases.providerLeaseId, used: environmentLeases.lastUsedAt })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.environmentId, environment.id),
       eq(environmentLeases.provider, lease.provider!), ne(environmentLeases.providerLeaseId, lease.providerLeaseId!),
-      inArray(environmentLeases.status, ["active", "retained", "released"]), 
-      sql`(${said}->>'state' is distinct from 'destroyed' or ${said}->>'confirmedAt' > ${new Date(Date.now() - 24 * 60 * 60_000).toISOString()})`))
+      inArray(environmentLeases.status, ["active", "retained", "released"]),  sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' is distinct from 'destroyed'`))
     .orderBy(environmentLeases.providerLeaseId, desc(environmentLeases.lastUsedAt));
-  for (const { id } of others.filter(other => !other.destroyed).sort((a, b) => b.used.getTime() - a.used.getTime()).slice(0, OTHERS_ASKED)) {
+  for (const { id } of others.sort((a, b) => b.used.getTime() - a.used.getTime()).slice(0, OTHERS_ASKED)) {
     if (id && ["active", "stopped"].includes(await listedSandbox(input, id))) return true;
   }
-  return others.length ? false : null;
+  return false;
 }
 
-/** How many other sandboxes of the company the provider has reported gone just now. */
+/** How many other sandboxes of the company were first reported gone within the last ten minutes. Not when they were last asked for: a bad
+ * night only postpones, and each goes on by the other rules once ten minutes have passed. */
 async function othersAbsentJustNow(db: Db, companyId: string, mine: string, now: number) {
-  const found = sql<string>`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,evidenceFingerprint}'`;
+  const recovery = sql`${issueRecoveryActions.evidence}->'systemRecovery'`, found = sql<string>`${recovery}#>>'{failure,evidenceFingerprint}'`;
   return (await db.selectDistinct({ found }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
-    gt(issueRecoveryActions.updatedAt, new Date(now - ABSENT_AT_ONCE_WITHIN_MS)),
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' = ${LABEL}`, sql`${found} <> ${mine}`))).length;
+    gt(issueRecoveryActions.updatedAt, new Date(now - ABSENT_AT_ONCE_WITHIN_MS)), sql`${recovery}#>>'{failure,cause,label}' = ${LABEL}`,
+    sql`coalesce(${recovery}#>>'{failure,cause,code}', '') not in ('STILL_LISTED', 'LIST_GAVE_NO_ANSWER', 'NO_LIST_TO_ASK')`,
+    sql`(${recovery}->>'firstFailureAt')::numeric > ${now - ABSENT_AT_ONCE_WITHIN_MS}::numeric`, sql`${found} <> ${mine}`))).length;
 }
 
-/** How this try ends when the provider has said that the sandbox no longer exists. The first answer is a passing fault, as before. The second
- * is the last word, unless something speaks against it: then the cause names what. */
-export async function judgeSandboxAbsence(db: Db, input: { companyId: string; runId: string; tried: SystemRecoveryState["failure"];
-  environmentRuntime: EnvironmentRuntimeService; environment: Environment; lease: EnvironmentLease }, now = Date.now()): Promise<{ failure: SystemRecoveryFailure; evidenceFingerprint: string;
-  cause: RecoveryFailureCause; retryAfterAt?: number }> {
-  const evidenceFingerprint = fingerprint(input.lease.providerLeaseId!);
-  const waits = (code: string | null) => ({ failure: new SystemRecoveryFailure("provider_unavailable", "retry_transient"), evidenceFingerprint,
-    cause: { label: LABEL, code, status: null }, retryAfterAt: now + ABSENCE_ASKED_AGAIN_AFTER_MS });
-  if (input.tried?.cause?.label !== LABEL || input.tried.evidenceFingerprint !== evidenceFingerprint) return waits(null);
-  const facts = { runId: input.runId, environmentId: input.environment.id, providerLeaseId: input.lease.providerLeaseId };
-  const others = await othersAbsentJustNow(db, input.companyId, evidenceFingerprint, now);
-  if (others + 1 >= ABSENT_AT_ONCE) {
-    logger.error({ ...facts, sandboxes: others + 1 }, "The provider reports several sandboxes gone at once. None of them is given up: check the provider and its key");
-    return waits("SEVERAL_AT_ONCE");
-  }
+/** How this try ends when the provider has said that the sandbox no longer exists. That counts only when its list says "destroyed" in the same
+ * try. The first time is a passing fault, as before. The second is the last word, unless something speaks against it: then the cause names
+ * what. A list that gives no answer, or says that it doesn't know, counts for nothing: neither as gone nor as another answer in between. */
+export async function judgeSandboxAbsence(db: Db, input: Asked & { companyId: string; runId: string; tried: SystemRecoveryState }, now = Date.now()):
+  Promise<{ failure: SystemRecoveryFailure; evidenceFingerprint: string | undefined; cause: RecoveryFailureCause; retryAfterAt?: number; notBefore?: number; tried: SystemRecoveryState }> {
+  const { tried } = input, mine = fingerprint(input.lease.providerLeaseId!), before = tried.failure?.cause?.label === LABEL && tried.failure.evidenceFingerprint === mine;
+  const since = tried.firstFailureAt ?? now;
+  const waits = (code: string | null, counts = true) => ({ failure: new SystemRecoveryFailure("provider_unavailable", "retry_transient"),
+    evidenceFingerprint: counts ? mine : undefined, cause: { label: LABEL, code, status: null }, tried, retryAfterAt: now + ABSENCE_ASKED_AGAIN_AFTER_MS });
+  const doubts = (code: string, counts = true) => ({ ...waits(code, counts),
+    // Our own patience, no wish of the provider: a person who has mended the key and presses Retry doesn't wait for it.
+    notBefore: now + Math.min(DOUBT_STEP_MAX_MS, (now - since) / 2),
+    // This try is given back, and the window reaches over the last question.
+    tried: { ...tried, retriesUsed: Math.max(0, tried.retriesUsed - 1), firstFailureAt: since,
+      deadlineAt: Math.max(tried.deadlineAt ?? 0, since + DOUBT_LASTS_MS + DOUBT_STEP_MAX_MS) } });
   const listed = await listedSandbox(input, input.lease.providerLeaseId!);
-  if (listed !== "destroyed") return waits(listed === "active" || listed === "stopped" ? "STILL_LISTED" : "LIST_GAVE_NO_ANSWER");
-  if (await sameKeySeesAnother(db, input) === false) {
+  if (listed === "active" || listed === "stopped") return waits("STILL_LISTED", false);
+  if (listed === "never asked") return waits("NO_LIST_TO_ASK", false);
+  if (listed !== "destroyed") return doubts("LIST_GAVE_NO_ANSWER", before);
+  if (!before) return waits(null);
+  const facts = { runId: input.runId, environmentId: input.environment.id, providerLeaseId: input.lease.providerLeaseId };
+  const others = await othersAbsentJustNow(db, input.companyId, mine, now);
+  if (others + 1 >= ABSENT_AT_ONCE) {
+    logger.error({ ...facts, sandboxes: others + 1 }, "The provider reports several sandboxes gone at once. None of them is given up for now: check the provider and its key");
+    return doubts("SEVERAL_AT_ONCE");
+  }
+  if (!await sameKeySeesAnother(db, input)) {
     logger.error(facts, "The provider reports a sandbox gone, and its key sees no other sandbox either. It is not given up: check the provider and its key");
-    return waits("KEY_SEES_NO_OTHER");
+    return doubts("KEY_SEES_NO_OTHER");
   }
   logger.warn(facts, "The provider reports a sandbox gone for the second time. The task goes on from its last save");
-  return { failure: new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"), evidenceFingerprint,
-    cause: { label: LABEL, code: null, status: null } };
+  return { failure: new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"), evidenceFingerprint: mine,
+    cause: { label: LABEL, code: null, status: null }, tried };
 }

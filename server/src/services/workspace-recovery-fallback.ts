@@ -367,7 +367,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const gone = lostWithTheirSandbox(current.system.failure), saves = gone ? await savesBehindRun(tx as unknown as Db, input) : null;
     const lost = saves && { files: saves.folder?.createdAt ?? null, conversation: saves.conversation?.createdAt ?? null };
     const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
-      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location!, sandboxGone: gone });
+      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location!,
+      // A conversation without a save begins anew, and for that its folder may be a new one, as before.
+      keepPath: gone && saves?.conversation != null });
     const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
