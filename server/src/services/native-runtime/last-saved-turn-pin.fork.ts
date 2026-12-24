@@ -5,7 +5,8 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" };
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted"
+  /** Nothing was lost: somebody ordered the way back into this conversation (ordered-way-back.fork.ts). */ | "ordered" };
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
@@ -40,6 +41,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
   if (!pin) return null;
   if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
     + "its files are in your folder and may be half done. Look at them before you go on.";
+  if (pin.sandbox === "ordered") return pin.answers
+    ? `Another conversation worked here since (run ${pin.lostRunId}). What was said in it is in the messages of this turn. Look at your files before you go on.`
+    : "You are back in this conversation. Nobody has worked on the task since your last turn. What was written since is in the messages of this turn.";
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
     : `${one ? "it was" : "they were"} not saved, and the sandbox with ${one ? "it" : "them"} can't be reached right now`;
@@ -54,6 +58,7 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
  */
 export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
   if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+  if (sandbox === "ordered") return `Your agent is back in the earlier conversation of this task, as it was ordered.${answers ? " It gets what was said in the other one since." : ""}`;
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
 }

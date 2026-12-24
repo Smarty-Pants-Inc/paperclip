@@ -3503,6 +3503,11 @@ export function heartbeatService(
         delete context.executionContinuation;
         delete context.paperclipContinuationSummary;
       }
+      // Fork: an operator can have ordered this task back into its earlier conversation (native-runtime/ordered-way-back.fork.ts).
+      if (issueId && taskSession && agent.adapterType === "paperclip_runner" && !run.nativeSessionId && !context.requireSameSession && !context.resumeSessionParams) {
+        const { takeUpWayBack } = await import("./native-runtime/ordered-way-back.fork.js");
+        taskSession = await takeUpWayBack(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, person: run.responsibleUserId, context, taskSession }) ?? taskSession;
+      }
       const taskSessionDecodedParams = normalizeSessionParams(
         sessionCodec.deserialize(context.workspaceSelectionChanged ? null : taskSession?.sessionParamsJson ?? null),
       );
