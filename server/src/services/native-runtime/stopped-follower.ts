@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest, nativeExecutionHasStopped } from "../acknowledged-native-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
@@ -149,7 +149,16 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, bootId: nativeRunFinalizations.controllerBootId })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
-    return coordinator?.attempt === 0 && coordinator.bootId == null;
+    if (coordinator?.attempt === 0 && coordinator.bootId == null) return true;
+    // Fork: the start was claimed, and the Stop came before any Runner of it was heard from. One that was asked for may still come up, so its
+    // sandbox has to be on record as stopped. The next start looks into it before it opens anything there.
+    const [start] = await db.select({ agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+    if (!start?.sessionId) return false;
+    const { startStoppedBeforeRunner } = await import("./stopped-start-proof.fork.js");
+    const stopped = await startStoppedBeforeRunner(db as Db, { companyId: run.companyId, agentId: start.agentId, issueId: run.nativeIssueId,
+      normalizedSessionId: start.sessionId, runId: run.id });
+    return stopped !== null && await nativeExecutionHasStopped(db as Db, stopped);
   } catch {
     return false;
   }

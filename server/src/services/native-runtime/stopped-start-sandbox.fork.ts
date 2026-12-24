@@ -1,12 +1,24 @@
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { and, desc, eq, ne } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { remoteRunnerStateDirectory } from "./native-session-executor.js";
 import { conversationBehindStoppedStart, putBackStateSetAside } from "./runner-authority-collision.fork.js";
 import { personStoppedStart } from "./stopped-start.fork.js";
 import { runBeforeStoppedStarts, startEndedByStop, startStoppedBeforeRunner } from "./stopped-start-proof.fork.js";
+
+const LETS_GO_WITHIN_MS = 15_000;
+
+/** Fork: for the task a stopped run is over a moment before the server that ran it lets go of it. Until then nothing about it is proved, so wait
+ * for that. Not for a server that died: its hold runs out, and after 15 seconds the answer is the one without proof. */
+async function letGo(db: Db, companyId: string, runId: string): Promise<void> {
+  for (const until = Date.now() + LETS_GO_WITHIN_MS; Date.now() < until; await new Promise(done => setTimeout(done, 250))) {
+    const [held] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, runId), isNotNull(nativeRunFinalizations.leaseOwner), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`)));
+    if (!held) return;
+  }
+}
 
 /**
  * Fork: the run before this one is a start that a person's Stop ended, in this very sandbox. The conversation goes on only when it is on
@@ -25,6 +37,7 @@ export async function sandboxKeptConversation(db: Db, input: { companyId: string
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, issueId), ne(heartbeatRuns.id, runId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (before?.status !== "cancelled") return null;
+  if (before.driverKind === "pi_rpc" && before.sessionId === sessionId && personStoppedStart(before)) await letGo(db, companyId, before.id);
   const selection = { companyId, agentId: binding.agentId, issueId, normalizedSessionId: sessionId, currentRunId: runId, beforeCreatedAt: createdAt };
   const didNothing = async (from: Db, start: Parameters<typeof startEndedByStop>[1]) => await startEndedByStop(from, start) ?? await startStoppedBeforeRunner(from, start);
   const stopped = await didNothing(db, { ...selection, runId: before.id }), noted = stopped?.resultJson?.providerStartEndedByStop === true;

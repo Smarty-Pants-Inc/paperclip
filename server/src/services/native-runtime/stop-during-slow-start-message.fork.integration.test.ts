@@ -114,8 +114,11 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000 }).toBe("succeeded").catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
     const [owner] = await t.db.select({ pid: nativeRunFinalizations.controllerPid }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, (await t.runs()).at(-1)!.id));
     console.log(`heard after ${seconds.toFixed(1)} s, ${new Set((await t.turns()).map(turn => turn.thread)).size === 1 ? "the same" : "a new"} conversation, by ${taker(owner?.pid)}`);
+    // The run's end and the end of the stopped start's hold are two steps, and a second server can take the last one.
+    const open = async () => (await t.holds()).filter(hold => ["active", "escalated"].includes(hold.status)).length;
+    await expect.poll(open, { timeout: 60_000, interval: 250 }).toBe(0).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
     expect({ seconds: seconds < within, times: await t.heard(words), conversations: new Set((await t.turns()).map(turn => turn.thread)).size, turns: (await t.turns()).length,
-      open: (await t.holds()).filter(hold => ["active", "escalated"].includes(hold.status)).length }, await report())
+      open: await open() }, await report())
       .toEqual({ seconds: true, times: 1, conversations: conversation === "the same" ? 1 : 2, turns: 2, open: 0 });
     return taker(owner?.pid);
   }
@@ -283,6 +286,21 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       await heardOnce("Only April, please.", "the same");
       expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", ...times === "twice" ? ["cancelled"] : [], "succeeded"]);
     }, 500_000);
+
+  // For the task a stopped run is over a moment before the server that ran it lets go of it, on a busy machine seconds before. A message that comes
+  // in between waits for that. A server that never lets go, because it died, keeps nobody waiting for long.
+  boxIt.each([["after three seconds", "the same"], ["never", "a new"]] as const)("is heard when the message comes before the stopped start's server lets go of it, which it does %s", async (letsGo, conversation) => {
+    await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    await allEnded();
+    const held = (leaseOwner: string | null) => t.db.update(nativeRunFinalizations).set({ leaseOwner, leaseExpiresAt: leaseOwner ? new Date(Date.now() + 300_000) : null })
+      .where(eq(nativeRunFinalizations.runId, slow)).then(() => undefined);
+    await held("the server that ran it");
+    const released = letsGo === "never" ? null : new Promise(done => setTimeout(done, 3_000)).then(() => held(null));
+    await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", conversation);
+    await released;
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
 
   // The sandbox is slow: the server has sent the order to start the Runner, got no answer in time, and the Stop is confirmed. By then the journal names
   // what that Runner was to do, so nobody can say that this start did nothing: nothing is put back in the empty place. The order arrives after all,
