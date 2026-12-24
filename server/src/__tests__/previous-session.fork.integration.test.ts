@@ -114,7 +114,8 @@ async function turn(input) {
     record({ kind: 'lost', first: lost });
     said('assistant', lost);
     await gate('turn');
-  } else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
+  } else if (offered && raw.includes('LEAVE-UNREAD')) replies.push('I will leave that session unopened.');
+  else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
   if (raw.includes('TRY-SELECT') && offered) await read({ runId: randomUUID() });
   if (!replies.length) replies.push('Read done.');
   record({ kind: 'finish', result: await call('paperclip_finish', { schema: 'paperclip.run_result.v1',
@@ -146,7 +147,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
   else if (method === 'thread/start' || method === 'thread/resume') {
     threadId = method === 'thread/resume' && params?.threadId ? params.threadId : randomUUID();
     tools = (params?.dynamicTools ?? []).map(tool => tool.name);
-    record({ kind: 'open', method, threadId, tools, offered: tools.includes('read_previous_session') });
+    const restored = method === 'thread/resume' && sessionDir && existsSync(sessionDir + '/session.jsonl')
+      ? readFileSync(sessionDir + '/session.jsonl', 'utf8') : undefined;
+    record({ kind: 'open', method, threadId, tools, offered: tools.includes('read_previous_session'), restored });
     await gate('open');
     if (!existsSync(root + '/transcripts/' + threadId + '.jsonl')) transcript({ type: 'session', id: threadId });
     send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? 'stand-in', modelProvider: 'stand-in' } });
@@ -211,7 +214,7 @@ function value(result: unknown): Record<string, unknown> {
   return (result ?? {}) as Record<string, unknown>;
 }
 
-type ProviderRecord = { run: string | null; kind: string; method?: string; threadId?: string; offered?: boolean; text?: string; raw?: string;
+type ProviderRecord = { run: string | null; kind: string; method?: string; threadId?: string; offered?: boolean; text?: string; raw?: string; restored?: string;
   pid?: number; runner?: number; tools?: string[]; callId?: string; args?: unknown; result?: unknown; first?: string; second?: string };
 
 async function freePort() {
@@ -541,6 +544,12 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
   }
 
   const refusal = "No previous session is available to this run. Continue from the task's current state.";
+  const instruction = "Read your previous session with read_previous_session to pick up where you left off.";
+  function expectHandoff(input: string, ids: string[], sentence = instruction) {
+    for (const id of ids) expect(input.includes(id), "earlier run ID in provider input").toBe(false);
+    expect(input.includes("Previous runs:")).toBe(false);
+    expect(input.includes(sentence), sentence).toBe(true);
+  }
   /** What a run gets of a conversation that it may not see: one sentence. Its first input has no run ID, session ID or start time of the
    * earlier runs, and none of the text that only the earlier conversation holds. There is no reader, no offer and no audit row. The
    * task's own messages and summary stay. */
@@ -608,12 +617,12 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
   /** The tool results that the provider's saved conversation holds. */
   const conversation = async (threadId: string) => (await readFile(join(root, "transcripts", `${threadId}.jsonl`), "utf8")).split("\n")
     .filter(line => line.includes('"role":"toolResult"')).join("\n");
-  async function verifyPages(c: Company, firstId: string, runId: string, named = [firstId]) {
+  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId]) {
     const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
     const { markers } = await records(firstId);
     expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
     expect(inputs).toHaveLength(1);
-    expect(inputs[0]!.raw!.includes("Read your previous session (runs: " + named.join(", ") + ") with " + tool)).toBe(true);
+    expectHandoff(inputs[0]!.raw!, earlier);
     expect(unexpected).toHaveLength(0);
     expect(finishes).toHaveLength(1);
     expect(requests.map(row => row.args)).toEqual([{ limit: 2 }, { offset: 2 }]);
@@ -703,7 +712,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       const prior = await records(run.id);
       expect(prior.requests).toHaveLength(1);
       expect(prior.reads).toHaveLength(later ? 1 : 0);
-      expect(prior.inputs[0]!.raw!.includes(first.id)).toBe(true);
+      expectHandoff(prior.inputs[0]!.raw!, [first.id]);
       expect((await owner(c)).controllerBootId).toBe(before.controllerBootId);
       const runner = Number(await readFile(join(root, "runner-pid"), "utf8"));
       expect(runner).toBeGreaterThan(1);
@@ -752,7 +761,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
         namesLost: input.includes(run.id), results: follow.reads.map(entry => entry.result.code), audits: (await c.audits(retry.id)).length });
       expect(follow.opens[0]!.offered).toBe(true);
       // Selection policy: the interrupted conversation wins, not the older sealed one.
-      expect(input.includes("there is no sealed backup. Previous runs: " + run.id), "names the interrupted conversation").toBe(true);
+      expectHandoff(handoffOf(follow.inputs[0]!.text!), [run.id, first.id], "Your previous session exists but cannot be opened because there is no sealed backup.");
       expect(input.includes(first.id)).toBe(false);
       expect(follow.reads.map(entry => entry.result)).toEqual([{ outcome: "failed", code: "no_backup",
         message: "Your previous session exists but cannot be opened because there is no sealed backup." }]);
@@ -869,7 +878,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await verifyRefused(c, current, [first, mixed]);
   }, CASE_MS);
 
-  it("names a person's own session when another person's run came before it", async () => {
+  it("offers a person's own session when another person's run came before it", async () => {
     const c = await company(), other = await c.firstTurn();
     // This conversation is the second person's alone. Only the run before it was somebody else's.
     await c.comment("CHOOSE-MARKERS for the second span.", secondUser);
@@ -903,7 +912,34 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       else expect(opens.map(open => [open.method, open.offered])).toEqual([["thread/resume", false]]);
     }, CASE_MS);
 
-  it("rechecks the person if a second person's comment joins before the first read", async () => {
+  it("resumes an unused offer on a shared account without the earlier run ID", async () => {
+    const c = await company("pi_rpc", false, false, true), first = await c.firstTurn();
+    await c.comment("LEAVE-UNREAD for now.");
+    const before = await c.ended(c.issueId, 2), offered = await records(before.id);
+    expect(before.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(offered.opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
+    expect(offered.requests).toHaveLength(0);
+    expect(await c.audits(before.id)).toHaveLength(0);
+
+    await c.comment("What did you find?", secondUser);
+    const next = await c.ended(c.issueId, 3), resumed = await records(next.id);
+    expect([before, next].map(run => run.responsibleUserId)).toEqual([firstUser.id, secondUser.id]);
+    expect(next.nativeSessionId).toBe(before.nativeSessionId);
+    expect(resumed.opens.map(row => [row.method, row.threadId, row.offered])).toEqual([["thread/resume", offered.opens[0]!.threadId, false]]);
+    expect(resumed.requests).toHaveLength(0);
+    expect(await c.audits(next.id)).toHaveLength(0);
+    expect(resumed.inputs).toHaveLength(1);
+    expect(resumed.inputs[0]!.raw!.includes(first.id)).toBe(false);
+    const restored = resumed.opens[0]!.restored!;
+    expect(restored.includes("LEAVE-UNREAD")).toBe(true);
+    expectHandoff(restored, [first.id]);
+    expectHandoff(offered.inputs[0]!.raw!, [first.id]);
+  }, CASE_MS);
+
+  it.each([
+    ["rechecks the person if a second person's comment joins before the first read", false],
+    ["refuses a mixed run even after the original person writes again", true],
+  ] as const)("%s", async (_, returns) => {
     const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0");
     await c.comment("Check the second span.");
     await ask.reached;
@@ -913,19 +949,25 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await c.comment("Here is the inspection sheet.", secondUser);
     await waitForCondition("the second person's accepted steer", async () =>
       (await c.runs(c.issueId)).find(row => row.id === live.id)?.responsibleUserId === secondUser.id, STEP_MS);
+    if (returns) {
+      await c.comment("Please go on with the inspection.", firstUser);
+      await waitForCondition("the original person's accepted steer", async () =>
+        (await c.runs(c.issueId)).find(row => row.id === live.id)?.responsibleUserId === firstUser.id, STEP_MS);
+    }
     await ask.remove();
     const finished = await c.ended(c.issueId, 2), after = await records(finished.id);
     expect(finished.id).toBe(live.id);
-    expect(after.inputs[0]!.raw!.includes(first.id)).toBe(true);
+    expect(finished.responsibleUserId).toBe(returns ? firstUser.id : secondUser.id);
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours", message: refusal }]);
     expect(await c.audits(finished.id)).toHaveLength(0);
+    expectHandoff(after.inputs[0]!.raw!, [first.id]);
   }, CASE_MS);
 
   it("keeps a same-person legacy reference without a native record", async () => {
     const c = await company("legacy"), first = await c.firstTurn();
     await c.comment("Inspect the second span.");
     const next = await c.ended(c.issueId, 2), after = await records(next.id);
-    expect(after.inputs[0]!.raw!.includes("there is no native session record. Previous runs: " + first.id)).toBe(true);
+    expectHandoff(after.inputs[0]!.raw!, [first.id], "Your previous session exists but cannot be opened because there is no native session record.");
     expect(after.opens.map(row => row.offered)).toEqual([true]);
     expect(after.reads.map(row => row.result.code)).toEqual(["no_backup"]);
     expect(await c.audits(next.id)).toHaveLength(0);
@@ -999,7 +1041,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(faultCount).toBeGreaterThan(0);
     expect(after.opens.map(row => row.offered)).toEqual([true]);
     const message = "Your previous session exists but cannot be opened because " + why + ".";
-    expect(after.inputs[0]!.raw!.includes(mode === "refuse" ? message + " Previous runs: " + first.id : "Read your previous session (runs: " + first.id + ")")).toBe(true);
+    expectHandoff(after.inputs[0]!.raw!, [first.id], mode === "refuse" ? message : instruction);
     // The person's own turn that could not be saved: the reason for the new conversation stands beside why the old one can't be opened.
     expect(handoffOf(after.inputs[0]!.text!).includes(why)).toBe(mode === "refuse");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
@@ -1088,7 +1130,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(first.driverKind).toBe("codex_app_server");
     await c.comment("Check the second span.");
     const next = await c.ended(c.issueId, 2), after = await records(next.id);
-    expect(after.inputs[0]!.raw!.includes("its saved format is not supported. Previous runs: " + first.id)).toBe(true);
+    expectHandoff(after.inputs[0]!.raw!, [first.id], "Your previous session exists but cannot be opened because its saved format is not supported.");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "unsupported_format",
       message: "Your previous session exists but cannot be opened because its saved format is not supported." }]);
     expect(await c.audits(next.id)).toHaveLength(0);

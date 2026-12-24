@@ -81,11 +81,11 @@ async function previousConversation(db: Db, caller: SessionCaller) {
   const { companyId, agentId, issueId, runId } = caller;
   const [current] = await db.execute<{
     generation: number; person: string | null; boundary: string | null; cutoff: string;
-    started_by_another: boolean; work_mode: string; scope: unknown;
+    same_person: boolean; work_mode: string; scope: unknown;
   }>(sql`
     select i.conversation_session_generation generation, r.responsible_user_id person,
       b.created_at boundary, coalesce(r.started_at,r.created_at) cutoff,
-      ${startedByAnother(sql`r.responsible_user_id`)} started_by_another, i.work_mode,
+      ${actedOnlyFor(sql`r.responsible_user_id`)} same_person, i.work_mode,
       jsonb_build_object('paperclipAgentJwtScope', r.context_snapshot->'paperclipAgentJwtScope',
         'paperclipSkillTest', r.context_snapshot->'paperclipSkillTest',
         'paperclipIssue', jsonb_build_object('workMode', r.context_snapshot#>'{paperclipIssue,workMode}')) scope
@@ -107,7 +107,8 @@ async function previousConversation(db: Db, caller: SessionCaller) {
       and r.agent_id = ${agentId} and ${earlier}
     order by created_at desc, id desc limit 64`, issueId, undefined);
   if (!prior) return null;
-  if (current.started_by_another) return { allowed: false } as const;
+  // The active person can change back after somebody else steered this run.
+  if (!current.same_person) return { allowed: false } as const;
   // Native backups are cumulative: check the entire lineage, including steers.
   // A legacy witness has only its own issue-bound row, not a native issue ID.
   const lineage = prior.nativeSessionId
