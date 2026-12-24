@@ -27,34 +27,35 @@ async function letGo(db: Db, companyId: string, runId: string): Promise<void> {
  * conversation's is put back there. Asked before the start chooses, so that a start that can't go on begins a new conversation at once and
  * doesn't fail first. Null: no such start, or the sandbox gave no answer, and the start itself asks again.
  */
+const zy = <T,>(at: string, value: T): T => { console.log(`ZZ sandbox return ${at} = ${value} ${Date.now()}`); return value; };
 export async function sandboxKeptConversation(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; sessionId: string;
   createdAt: Date; target: AdapterExecutionTarget | null | undefined }): Promise<boolean | null> {
   const { target, sessionId, createdAt, ...binding } = input, { companyId, issueId, runId } = binding;
   if (target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask || !target.runner || target.sandboxLeaseAcquisition?.outcome !== "resumed"
-    || !target.sandboxLeaseAcquisition.providerLeaseId) return null;
+    || !target.sandboxLeaseAcquisition.providerLeaseId) return zy("1", null);
   const [before] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId, status: heartbeatRuns.status,
     resultJson: heartbeatRuns.resultJson, driverKind: heartbeatRuns.driverKind, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, issueId), ne(heartbeatRuns.id, runId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (before?.status !== "cancelled") return null;
-  if (before.driverKind === "pi_rpc" && before.sessionId === sessionId && personStoppedStart(before)) await letGo(db, companyId, before.id);
+  if (before?.status !== "cancelled") return zy("2", null);
+  if (before.driverKind === "pi_rpc" && before.sessionId === sessionId && personStoppedStart(before)) { const zt = Date.now(); await letGo(db, companyId, before.id); console.log(`ZZ let go after ${Date.now() - zt} ms ${Date.now()}`); }
   const selection = { companyId, agentId: binding.agentId, issueId, normalizedSessionId: sessionId, currentRunId: runId, beforeCreatedAt: createdAt };
   const didNothing = async (from: Db, start: Parameters<typeof startEndedByStop>[1]) => await startEndedByStop(from, start) ?? await startStoppedBeforeRunner(from, start);
   const stopped = await didNothing(db, { ...selection, runId: before.id }), noted = stopped?.resultJson?.providerStartEndedByStop === true;
   if (!noted) {
     // Nothing says that its Runner stopped in order. When that was asked to open the conversation, nobody opens it from what is left there.
-    if (before.driverKind !== "pi_rpc" || before.sessionId !== sessionId || !personStoppedStart(before)) return null;
-    if ((await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: before.id }))?.workCommandIds.length) return false;
+    if (before.driverKind !== "pi_rpc" || before.sessionId !== sessionId || !personStoppedStart(before)) return zy("3", null);
+    if ((await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: before.id }))?.workCommandIds.length) return zy("4", false);
   }
   // Without an earlier run there is no conversation to go on with.
   const { run } = await runBeforeStoppedStarts(db, selection, didNothing);
-  if (!run || run.id === before.id) return null;
+  if (!run || run.id === before.id) return zy("5", null);
   const [lease] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
     eq(environmentLeases.heartbeatRunId, before.id), eq(environmentLeases.providerLeaseId, target.sandboxLeaseAcquisition.providerLeaseId)));
   const header = await loadNativeRunnerCheckpointHeader(db, { companyId, issueId, runId: run.id });
   const prior = header ? inspectDurablePrpCheckpointHeader(header) : null;
   const proved = stopped && prior?.runId === run.id ? prior : null;
-  if (typeof lease?.metadata?.remoteCwd !== "string" || noted && !proved) return null;
+  if (typeof lease?.metadata?.remoteCwd !== "string" || noted && !proved) return zy("6", null);
   const stateDirectory = remoteRunnerStateDirectory(lease.metadata.remoteCwd, sessionId);
   const { runner } = target, look = () => runner.execute({ command: "node", args: ["-e", `
 const fs = require('node:fs');
@@ -62,18 +63,20 @@ const stat = fs.lstatSync(process.argv[1], { throwIfNoEntry: false });
 process.stdout.write(!stat ? 'none' : stat.isFile() && stat.size <= 16777216 ? fs.readFileSync(process.argv[1]).toString('base64') : '');
 `, `${stateDirectory}/runner-state.json`], bypassSession: true, timeoutMs: 10_000 }).then(read => read.exitCode === 0 && !read.timedOut ? read.stdout : null).catch(() => null);
   let read = await look();
-  if (read === null) return null;
+  console.log(`ZZ look 1 = ${read === null ? null : read.slice(0, 8)} stopped=${!!stopped} noted=${noted} proved=${!!proved} ${Date.now()}`);
+  if (read === null) return zy("7", null);
   if (read === "none") {
     // The start itself can't go on from an empty place. It fails, and the message would not be heard.
     const put = proved && await putBackStateSetAside({ runner, stateDirectory, prior: proved });
+    console.log(`ZZ put = ${put} ${Date.now()}`);
     read = put === "taken" ? await look() : null;
-    if (read === null || read === "none") return put === "back";
+    if (read === null || read === "none") return zy("8", put === "back");
   }
   // Without the note a state in the place is for the start itself to judge.
-  if (!noted || !proved) return null;
+  if (!noted || !proved) return zy("9", null);
   let live: Record<string, unknown>;
-  try { live = JSON.parse(Buffer.from(read, "base64").toString("utf8")) as Record<string, unknown>; } catch { return false; }
-  if (live?.runId === proved.runId) return true;
-  return conversationBehindStoppedStart({ runner, stateDirectory, prior: proved, live: live ?? {},
-    current: { db, execution: { binding, provider: { kind: "pi_rpc" }, session: { normalizedSessionId: sessionId } } } });
+  try { live = JSON.parse(Buffer.from(read, "base64").toString("utf8")) as Record<string, unknown>; } catch { return zy("10", false); }
+  if (live?.runId === proved.runId) return zy("11", true);
+  return zy("behind", await conversationBehindStoppedStart({ runner, stateDirectory, prior: proved, live: live ?? {},
+    current: { db, execution: { binding, provider: { kind: "pi_rpc" }, session: { normalizedSessionId: sessionId } } } }));
 }

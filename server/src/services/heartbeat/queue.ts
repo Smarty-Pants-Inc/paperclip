@@ -7685,6 +7685,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          console.log(`ZZ admission explicit=${JSON.stringify(explicitContinuation ?? null)?.slice(0, 160)} asked=${opts.contextSnapshot?.forceFreshSession} fresh=${enrichedContextSnapshot.forceFreshSession} pin=${!!enrichedContextSnapshot.preTurnRetrySession} handback=${!!afterSessionHandback} by=${opts.requestedByActorType} reason=${opts.reason} key=${opts.idempotencyKey} ${Date.now()}`);
           if (opts.queuedCommentInterruptId && issue.status === "done") {
             const reopened = await issuesSvc.updateForCompany(issue.id, issue.companyId,
               { status: "todo", executionState: null }, tx, issueActivityPublications, issuePostCommitActions);

@@ -314,6 +314,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     const held = (leaseOwner: string | null) => t.db.update(nativeRunFinalizations).set({ leaseOwner, leaseExpiresAt: leaseOwner ? new Date(Date.now() + 300_000) : null })
       .where(eq(nativeRunFinalizations.runId, slow)).then(() => undefined);
     await held("the server that ran it");
+    console.log(`ZZ holds ${JSON.stringify((await t.holds()).map(hold => [hold.fingerprint.slice(0, 26), hold.status]))} of ${slow} written ${Date.now()}`);
     const released = letsGo === "never" ? null : new Promise(done => setTimeout(done, 3_000)).then(() => held(null));
     await as(t.owner).write("Only April, please.");
     await heardOnce("Only April, please.", conversation);
