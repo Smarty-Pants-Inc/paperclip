@@ -106,7 +106,9 @@ export async function homeLeftOutTurnNotice(db: Db, turn: { companyId: string; i
       sql`${environmentLeases.metadata} ? ${HOME_LEFT_OUT_KEY}`, sql`${field("session")} = ${session}`)).orderBy(desc(field("savedAt"))).limit(1);
   if (!row) return null;
   const mark = row.metadata![HOME_LEFT_OUT_KEY] as Mark, here = row.providerLeaseId === turn.providerLeaseId, only = mark.paths.filter(({ again }) => !again).length;
-  const until = row.held && mark.until ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).format(new Date(mark.until)) : null;
+  // The provider can remove a stopped sandbox after 14 days. Count from the save for both notices, not from our longer cleanup deadline.
+  const until = row.held && mark.until ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" })
+    .format(Date.parse(mark.savedAt) + 14 * 86_400_000) : null;
   if (!here && only) await tellPerson(db, { companyId, issueId, clientRequestId: `home-left-out:${row.providerLeaseId}:${session}` }, homeLeftOutPersonNotice(only, until))
     .catch(error => { logger.warn({ ...boundedErrorFields(error), issueId }, "could not say in the task what of the agent's home did not come along; the next turn tries again"); });
   // A turn that didn't succeed may never have reached the agent.

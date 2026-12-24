@@ -30,6 +30,7 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
     t.provider.uploadsReplaceFolder = true;
+    t.provider.reopenRecordedFolder = true;
   });
   afterEach(async () => { Object.assign(nativeHomeLimit, real); await t?.close(); }, 180_000);
 
@@ -210,8 +211,15 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     const ask = (issueId: string, session: string) => homeLeftOutTurnNotice(t.db, { companyId: t.companyId, issueId, session, providerLeaseId: "a new sandbox" });
     expect(await ask(other.issueId, other.session)).toBeNull();
     expect(await told(other.issueId)).toEqual([]);
-    expect(await ask(t.issueId, mine.nativeSessionId!)).toContain("- `~/reports/private forecast.pdf` (only copy)");
+    const notice = await ask(t.issueId, mine.nativeSessionId!);
+    expect(notice).toContain("- `~/reports/private forecast.pdf` (only copy)");
     expect(await told()).toHaveLength(1);
+    const { savedAt, until } = _mark as { savedAt: string; until: string };
+    const day = new Date(savedAt);
+    day.setUTCDate(day.getUTCDate() + 14);
+    const shown = `until ${day.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" })}`;
+    expect([notice, ...(await told()), Date.parse(until) - Date.parse(savedAt)])
+      .toEqual([expect.stringContaining(shown), expect.stringContaining(shown), 30 * 86_400_000]);
     expect(t.boxes.has(box)).toBe(true);
   }, 280_000);
 
