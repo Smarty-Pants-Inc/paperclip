@@ -164,7 +164,10 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
       eq(environmentLeases.heartbeatRunId, row.id)));
     if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
     const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
-    if (!saved || (saved.lastRunId !== row.inherited && saved.lastRunId !== row.id) || saved.sessionId !== row.sessionId ||
+    // The last run on record can also be a start that fell while Pi opened the conversation: it changed nothing in it.
+    const writer = saved?.lastRunId === row.inherited || saved?.lastRunId === row.id || (saved?.lastRunId != null
+      && await (await import("./fallen-start.fork.js")).runFellOpeningConversation(db, { companyId: row.companyId, runId: saved.lastRunId }));
+    if (!saved || !writer || saved.sessionId !== row.sessionId ||
         !saved.providerSessionId || saved.providerSessionId !== checkpoint.providerSessionId || saved.threadId !== checkpoint.sessionId) return null;
     if (!row.journal) {
       const retry = record(row.contextSnapshot?.preTurnRetrySession);
