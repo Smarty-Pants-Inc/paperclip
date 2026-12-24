@@ -257,8 +257,8 @@ export async function preTurnRetrySession(db: AttemptReader, input: Required<Sou
   if (fromScheduler && source.mode === "legacy" && source.errorCode === "process_lost") return null;
   // Fork: a failed opening may already carry somebody else's instruction.
   // Only the interrupted person's own comments qualify for this exception, and
-  // what an agent wrote in a run for that person. The comment keeps whom its run
-  // worked for when it was written. Nobody can edit an agent's comment.
+  // what an agent wrote in a run, whoever that run worked for: this same start
+  // was let in with it, for this person. Nobody can edit an agent's comment.
   const context = source.contextSnapshot;
   const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context?.wakeCommentId, context?.commentId]
     .filter((id): id is string => typeof id === "string" && !!id))];
@@ -267,7 +267,7 @@ export async function preTurnRetrySession(db: AttemptReader, input: Required<Sou
     const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
       or(and(eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, source.person)),
-        and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId), eq(issueComments.onBehalfOfUserId, source.person))),
+        and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId))),
       isNull(issueComments.deletedAt)));
     if (own.length !== ids.length) return null;
   }

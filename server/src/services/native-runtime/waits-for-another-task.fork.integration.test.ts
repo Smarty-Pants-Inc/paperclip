@@ -109,8 +109,13 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
     await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId });
   }
 
-  boxIt.each(["person", "agent for the same person", "agent for the same person, whose run went on for another"] as const)("is taken up again by the server when the other task is done, in the same conversation: %s", async author => {
-    const { first, otherTask } = await failedStart([author]);
+  // An agent's comment stays with the conversation whoever its run worked for: the failed start was let in with it, for this same person.
+  boxIt.each([["person", ["person"]], ["agent for the same person", ["agent for the same person"]],
+    ["agent for the same person, whose run went on for another", ["agent for the same person, whose run went on for another"]],
+    ["agent for another person", ["agent for another person"]], ["agent for nobody known", ["agent for nobody known"]],
+    ["agent for the same person, next to one for another", ["agent for another person", "agent for the same person"]],
+  ] as const)("is taken up again by the server when the other task is done, in the same conversation: %s", async (_, authors) => {
+    const { first, otherTask } = await failedStart(authors);
     await waiting();
     await finish(otherTask);
     expect(await nextRun()).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
@@ -122,14 +127,8 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
     expect(await t.runs(), "once").toHaveLength(3);
   }, 300_000);
 
-  // An agent that worked for somebody else, or for nobody known, brings that access along. Its comment gets a conversation of its own.
-  boxIt.each([
-    ["agent for another person", ["agent for another person"]],
-    ["agent for nobody known", ["agent for nobody known"]],
-    ["agent without a run on record", ["agent without a run"]],
-    ["agent for the same person, next to one for another", ["agent for another person", "agent for the same person"]],
-  ] as const)("is answered in a new conversation when the failed start carried the comment of an %s", async (_, authors) => {
-    const { first, otherTask } = await failedStart(authors);
+  boxIt("is answered in a new conversation when the failed start carried an agent's comment without a run on record", async () => {
+    const { first, otherTask } = await failedStart(["agent without a run"]);
     await waiting();
     await finish(otherTask);
     const run = await nextRun();

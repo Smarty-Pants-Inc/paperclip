@@ -303,6 +303,45 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.answerCount()).toBe(2);
   }, 180_000);
 
+  boxIt.each(["an agent's, for the chat's person", "an agent's, for another person", "an agent's, in no run", "another person's, next to this person's"] as const)("a message in a chat whose start ended before its turn: %s", async whom => {
+    await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" })
+      .where(eq(issues.id, t.issueId));
+    const first = await firstTurn(true);
+    await t.upgradePack();
+    let failures = 0;
+    t.provider.refusePack = phase => phase === "extract" && failures < 1 && ++failures > 0 && 1;
+    const peer = randomUUID(), review = randomUUID(), other = randomUUID(), agent = whom.startsWith("an agent's"), kept = agent && !whom.endsWith("in no run");
+    await t.db.insert(authUsers).values({ id: other, name: "Second", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    await t.db.insert(agents).values({ id: peer, companyId: t.companyId, name: "Peer", role: "engineer", status: "running", adapterType: "paperclip_runner" });
+    const onBehalfOfUserId = whom.endsWith("for another person") ? other : t.owner;
+    await t.db.insert(heartbeatRuns).values({ id: review, companyId: t.companyId, agentId: peer, status: "running", responsibleUserId: onBehalfOfUserId, startedAt: new Date() });
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: WORDS,
+      ...(agent ? { authorType: "agent" as const, authorAgentId: peer, createdByRunId: kept ? review : null, onBehalfOfUserId }
+        : { authorType: "user" as const, authorUserId: other }) }).returning();
+    // This person's start has taken in what somebody else wrote, as well as this person's own message.
+    const [own] = agent ? [] : await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "And the year.",
+      authorType: "user", authorUserId: t.owner }).returning();
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: agent ? "agent" : "user", requestedByActorId: agent ? peer : t.owner,
+      payload: { issueId: t.issueId, commentId: (own ?? comment!).id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: (own ?? comment!).id, ...(own ? { wakeCommentIds: [comment!.id, own.id] } : {}), source: "issue.comment", wakeReason: "issue_commented",
+        conversationSessionGeneration: 0 } });
+    let last = (await t.drain()).at(-1)!;
+    const fallen = last;
+    expect(fallen.responsibleUserId).toBe(t.owner);
+    expect(last.error).toContain("runner_remote_provider_archive_extract_failed");
+    expect(await t.heard(WORDS)).toBe(0);
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
+    // The next start works for the same person, also when the agent wrote for somebody else.
+    expect(last.responsibleUserId).toBe(fallen.responsibleUserId);
+    if (kept) return expectSameConversation(first);
+    // Another person's own message, or an agent's that no run stands behind, doesn't go into this person's conversation.
+    expect(last.status, last.error ?? "next reply").toBe("succeeded");
+    expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 180_000);
+
   boxIt.each(["upload in chat without input", "upload in chat and comment", "upload after earlier crash and comment",
     "upload with unverified folder and card", "upload and agent comment",
     "upload and Retry racing the save may begin anew", "sign-in and Retry racing the save may begin anew",
