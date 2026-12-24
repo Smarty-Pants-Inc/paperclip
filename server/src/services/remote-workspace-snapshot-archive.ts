@@ -41,11 +41,10 @@ export async function workspaceArchive(input: {
   maxManifestBytes?: number;
   singlePass?: boolean;
   /**
-   * Restore only: give the archive's space back while extracting. Files are
-   * written from the last body to the first and the archive is truncated
-   * behind each one, so the archive and the restored tree together need about
-   * one workspace of space plus the largest file. The archive is unusable
-   * afterwards; use this only for a disposable copy of a durably saved archive.
+   * Restore only: reclaim space from the end of the archive. Release each
+   * buffered round before writing it, but keep a streamed file until it is
+   * written. Only use a disposable copy of a durably saved archive: even a
+   * failed restore can leave it truncated.
    */
   consumeArchive?: boolean;
   /**
@@ -56,7 +55,7 @@ export async function workspaceArchive(input: {
   compressFiles?: boolean;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
-  const { createReadStream } = await import("node:fs");
+  const { createReadStream, openSync, writeFileSync, fchmodSync, closeSync } = await import("node:fs");
   const path = await import("node:path");
   const os = await import("node:os");
   const crypto = await import("node:crypto");
@@ -66,7 +65,7 @@ export async function workspaceArchive(input: {
   // The list names this schema in both formats; the archive's first bytes tell the formats apart.
   const schema = "paperclip.remote-workspace-archive.v1" as const, compressedSchema = "paperclip.remote-workspace-archive.v2" as const;
   const magic = Buffer.from("PCWS1\n"), compressedMagic = Buffer.from("PCWS2\n");
-  const totalBytes = 8, rowBytes = 7, chunkBytes = 1024 * 1024;
+  const totalBytes = 8, rowBytes = 7, chunkBytes = 1024 * 1024, roundBytes = 8 * chunkBytes;
   const singlePass = input.singlePass === true || input.kind === "check";
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
@@ -971,23 +970,19 @@ export async function workspaceArchive(input: {
     if (!Number.isSafeInteger(bodySize) || !Number.isSafeInteger(archiveSize) || (await archive.stat()).size !== archiveSize) fail("size_mismatch");
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
-    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs
-    // in the sandbox, on the workspace's own) it must leave this much room, or nothing is written.
+    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs in
+    // the sandbox) it must leave 5% of the disk free, 256 MiB at least, or nothing is written.
     if (compressed && input.consumeArchive !== true) {
       const disk = await fs.statfs(parent);
-      if (bodySize > disk.bavail * disk.bsize - 256 * 1024 * 1024) fail("no_room_to_expand");
+      if (bodySize > disk.bavail * disk.bsize - Math.max(2 ** 28, disk.blocks * disk.bsize / 20)) fail("no_room_to_expand");
     }
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
     check();
-    // A consuming restore writes the bodies last to first and truncates the archive behind each.
     const consume = input.consumeArchive === true;
-    const ordered = consume
-      ? [...manifest.entries.filter(entry => entry.type !== "file"), ...[...files].reverse()]
-      : manifest.entries;
-    const buffer = Buffer.alloc(chunkBytes);
+    const buffer = Buffer.alloc(roundBytes);
     async function* storedBytes(body: { offset: number; size: number }) {
       for (let done = 0; done < body.size;) {
-        check(); const read = await archive.read(buffer, 0, Math.min(buffer.length, body.size - done), body.offset + done);
+        check(); const read = await archive.read(buffer, 0, Math.min(chunkBytes, body.size - done), body.offset + done);
         if (!read.bytesRead) fail("truncated");
         done += read.bytesRead; yield buffer.subarray(0, read.bytesRead);
       }
@@ -1000,14 +995,6 @@ export async function workspaceArchive(input: {
       throw error;
     };
     async function* inflated(entry: Entry, body: { offset: number; size: number }) {
-      if (Math.max(entry.size!, body.size) <= chunkBytes) {
-        const stored = Buffer.allocUnsafe(body.size); let used = 0;
-        for await (const part of storedBytes(body)) used += part.copy(stored, used);
-        const { buffer: whole, engine } = zlib.inflateRawSync(stored, { maxOutputLength: entry.size!, info: true }) as unknown as
-          { buffer: Buffer; engine: { bytesWritten: number } };
-        if (engine.bytesWritten !== body.size) fail("file_hash_mismatch");
-        yield whole; return;
-      }
       const inflate = zlib.createInflateRaw({ chunkSize: 256 * 1024 });
       const settled = pipeline(async function* () { for await (const part of storedBytes(body)) yield Buffer.from(part); }, inflate).catch(() => undefined);
       let size = 0;
@@ -1020,28 +1007,83 @@ export async function workspaceArchive(input: {
         if (inflate.bytesWritten !== body.size) fail("file_hash_mismatch");
       } finally { inflate.destroy(); await settled; }
     }
-    // Hands over one file's own bytes, and fails unless they are exactly the listed ones.
+    // Hands over one large file's own bytes, and fails unless they are exactly the listed ones.
     const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>) => {
-      const body = bodies.get(entry)!, digest = crypto.createHash("sha256");
+      const body = bodies.get(entry)!, digest = crypto.createHash("sha256"); let size = 0;
       try {
-        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); }
+        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); size += part.length; }
       } catch (error) { inflateFailed(error as { code?: unknown }); }
-      if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+      if (size !== entry.size || digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
     };
-    // Every compressed file is expanded and checked once before anything is written.
-    for (const entry of files) if (bodies.get(entry)!.deflated) await readBody(entry);
+    // The same for a small file, whose stored bytes are at hand.
+    const wholeBody = (entry: Entry, stored: Buffer) => {
+      let whole = stored;
+      if (bodies.get(entry)!.deflated) {
+        try {
+          const { buffer: expanded, engine } = zlib.inflateRawSync(stored, { maxOutputLength: entry.size!, info: true }) as unknown as
+            { buffer: Buffer; engine: { bytesWritten: number } };
+          if (engine.bytesWritten !== stored.length) fail("file_hash_mismatch");
+          whole = expanded;
+        } catch (error) { inflateFailed(error as { code?: unknown }); }
+      }
+      if (whole.length !== entry.size || crypto.createHash("sha256").update(whole).digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+      return whole;
+    };
+    // A file above 1 MiB, stored or expanded, is a round of its own. Small neighbors share rounds of up to 8 MiB,
+    // where each counts as 4 KiB at least, so a round has at most 2,048 files.
+    const weight = (entry: Entry) => Math.max(entry.size!, bodies.get(entry)!.size, 4096);
+    const rounds: Entry[][] = []; let room = 0;
+    for (const entry of files) {
+      const size = weight(entry), large = size > chunkBytes;
+      if (large || size > room) { rounds.push([]); room = large ? 0 : roundBytes; }
+      rounds.at(-1)!.push(entry); room -= size;
+    }
+    rounds.reverse();
+    // Writes the files into `folder`, the last round first; without one it only checks the compressed ones. Small
+    // files take one read, then synchronous calls: waiting for the thread pool at each step of each file took
+    // most of a restore. A stop gets its turn between two rounds.
+    const eachFile = async (folder?: string) => {
+      for (const round of rounds) {
+        await new Promise(resolve => setImmediate(resolve)); check();
+        const first = round[0]!, start = bodies.get(first)!.offset;
+        if (weight(first) > chunkBytes) {
+          if (folder) {
+            const target = path.join(folder, first.path), output = await fs.open(target, "wx", 0o600);
+            try { await readBody(first, part => output.writeFile(part)); } finally { await output.close(); }
+            await fs.chmod(target, first.mode!);
+          } else if (bodies.get(first)!.deflated) await readBody(first);
+          if (consume) await archive.truncate(start);
+        } else {
+          const last = bodies.get(round.at(-1)!)!, stored = last.offset + last.size - start;
+          for (let done = 0; done < stored;) {
+            const { bytesRead } = await archive.read(buffer, done, stored - done, start + done);
+            if (!bytesRead) fail("truncated");
+            done += bytesRead;
+          }
+          // The whole tail is in memory. Give its space back before the first write, even for compressed files.
+          if (consume) await archive.truncate(start);
+          for (const entry of round) {
+            const { offset, size, deflated } = bodies.get(entry)!;
+            if (!folder && !deflated) continue;
+            const whole = wholeBody(entry, buffer.subarray(offset - start, offset - start + size));
+            if (!folder) continue;
+            const output = openSync(path.join(folder, entry.path), "wx", 0o600);
+            try { writeFileSync(output, whole); fchmodSync(output, entry.mode!); } finally { closeSync(output); }
+          }
+        }
+      }
+    };
+    // On the server every compressed file is checked before anything is written. A consuming restore, in the
+    // sandbox, expands each file once and finds a damaged one on the way, as in the first format.
+    if (compressed && !consume) await eachFile();
     staging = await fs.mkdtemp(path.join(parent, ".workspace-restore-"));
-    for (const entry of ordered) {
+    for (const entry of manifest.entries) {
+      if (entry.type === "file") continue;
       check(); const target = path.join(staging, entry.path);
       if (entry.type === "directory") { await fs.mkdir(target, { mode: 0o700 }); stagedDirectories.push(target); }
-      else if (entry.type === "symlink") await fs.symlink(entry.target!, target);
-      else {
-        const output = await fs.open(target, "wx", 0o600);
-        try { await readBody(entry, part => output.writeFile(part)); } finally { await output.close(); }
-        await fs.chmod(target, entry.mode!);
-        if (consume) await archive.truncate(bodies.get(entry)!.offset);
-      }
+      else await fs.symlink(entry.target!, target);
     }
+    await eachFile(staging);
     for (const entry of manifest.entries.filter(entry => entry.type === "directory").reverse()) {
       check(); await fs.chmod(path.join(staging, entry.path), entry.mode!);
     }
