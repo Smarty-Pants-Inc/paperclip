@@ -173,12 +173,13 @@ const CONTINUE_FROM_SAVED_STATE = "You can use Retry to save them once more, or 
   + "for recovery, not applied.";
 
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
-function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | null {
+function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | "unreadable_file" | null {
   const system = asObject(action.evidence.systemRecovery);
   const failure = asObject(system.failure);
   if (system.state !== "exhausted" || failure.retryClass !== "user_action_required") return null;
   const label = asObject(failure.cause).label;
-  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "unsupported_git_setting" ? label : null;
+  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "unsupported_git_setting"
+    || label === "unreadable_file" ? label : null;
 }
 
 /** The server-checked text of a refused Git setting: the repository's path and the setting's key or file. */
@@ -461,6 +462,9 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
           + (refusedGitSetting(current ?? action) ? ` (${refusedGitSetting(current ?? action)})` : "")
           + ", so the save cannot finish." + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
+      : userActionSaveRest === "unreadable_file" && !waiting
+        ? "The workspace has a file or folder that Paperclip is not allowed to read, so the save cannot finish."
+          + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
         : waiting ? "File recovery is queued. Waiting for verified saved files."
