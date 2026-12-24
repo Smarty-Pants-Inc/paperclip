@@ -92,7 +92,7 @@ import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "..
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
-import { isUnreadSave, savedConversationRetry } from "../native-runtime/unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave, savedConversationRetry } from "../native-runtime/unread-saved-conversation.fork.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -2318,8 +2318,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
-        // Fork: such a start changed no file. With the folder handed on, its next try finds no hold for unsaved files.
-        if (isUnreadSave(err)) preserveFailedWorkspace = !await releaseUnchangedFallbackWorkspace(db, livenessRun).catch(() => false);
+        // Fork: such a start changed no file. With the folder handed on, its next try finds no hold for unsaved files. Nor does a Retry
+        // of the start that gave the conversation up.
+        if (isUnreadSave(err) || isLostSave(err)) preserveFailedWorkspace = !await releaseUnchangedFallbackWorkspace(db, livenessRun).catch(() => false);
         const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
           // Fork: a start that couldn't read its saved conversation has already settled its coordinator (unread-saved-conversation.fork.ts).
           && (nativeTerminalFailureCode === null || isUnreadSave(err))
