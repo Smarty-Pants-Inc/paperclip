@@ -1266,65 +1266,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return issuesSvc.listDependencyReadiness(companyId, issueIds);
   }
 
-  /** Fork: whether the claim lets this run begin although its task has open blockers. The order of the agents asks the same. */
-  async function mayBeginWhileBlocked(run: Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "wakeupRequestId" | "contextSnapshot" | "retryOfRunId"
-    | "scheduledRetryReason">, issueId: string, context: Record<string, unknown>): Promise<boolean> {
-    if (allowsIssueInteractionWake(context, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)) return true;
-    // A removal restores a new wait at the locked claim instead of dropping the run.
-    if (savedDecision(run) || await removalForRun(db, run)) return true;
-    const blockerStallVerified = await verifyBlockerStallWake(db, {
-      companyId: run.companyId, issueId, contextSnapshot: context,
-      requestedByActorType: context.wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON && run.wakeupRequestId
-        ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
-          .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
-        : null,
-    });
-    return allowsDependencyBlockedWake(
-      context,
-      ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-      blockerStallVerified,
-      await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
-        issueId, agentId: run.agentId, context }),
-      await verifyIssueMonitorWake(db, {
-        companyId: run.companyId,
-        issueId,
-        agentId: run.agentId,
-        contextSnapshot: context,
-        wakeupRequestId: run.wakeupRequestId,
-      }),
-    );
-  }
-
   /**
-   * Fork: of `runs`, oldest first, the ones that wait for open blockers of their task and are older than the first run of their agent that
-   * may begin. Only the order of the agents uses it: the claim decides, and an agent with nothing else is still asked.
+   * Fork: of these runs, the ones whose task has open blockers. The agent's own line (queued-run-line.ts) asks the same question and puts
+   * them last, so none of them holds a place for its agent. Only the order of the agents uses it: the claim decides what begins.
    */
-  async function heldByBlockers(runs: Array<{ id: string; agentId: string; companyId: string; issueId: string | null }>): Promise<Set<string>> {
-    const held = new Set<string>(), begins = new Set<string>();
-    if (new Set(runs.map(run => run.agentId)).size < 2) return held;
-    const blocked = new Set<string>();
-    for (const companyId of new Set(runs.map(run => run.companyId))) {
-      const issueIds = runs.flatMap(run => run.companyId === companyId && run.issueId && isUuidLike(run.issueId) ? [run.issueId] : []);
-      if (issueIds.length) for (const [issueId, readiness] of await issuesSvc.listDependencyReadiness(companyId, issueIds)) {
-        if (!readiness.isDependencyReady) blocked.add(issueId);
+  async function runsBehindOpenBlockers(runs: Array<{ id: string; agentId: string; companyId: string; issueId: string | null }>): Promise<Set<string>> {
+    const waiting = new Set<string>();
+    if (new Set(runs.map(run => run.agentId)).size < 2) return waiting;
+    try {
+      for (const companyId of new Set(runs.map(run => run.companyId))) {
+        const own = runs.filter(run => run.companyId === companyId && run.issueId && isUuidLike(run.issueId));
+        if (!own.length) continue;
+        const readiness = await issuesSvc.listDependencyReadiness(companyId, own.map(run => run.issueId!));
+        for (const run of own) if (readiness.get(run.issueId!)?.isDependencyReady === false) waiting.add(run.id);
       }
+      return waiting;
+    } catch (err) {
+      logger.warn({ err }, "could not read which queued runs wait for other tasks; asking the agents in the order of their oldest runs");
+      return new Set();
     }
-    for (const run of runs) {
-      if (run.issueId && blocked.has(run.issueId)) { if (!begins.has(run.agentId)) held.add(run.id); }
-      else begins.add(run.agentId);
-    }
-    if (!held.size) return held;
-    const excused = new Set<string>();
-    for (const run of await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      wakeupRequestId: heartbeatRuns.wakeupRequestId, contextSnapshot: heartbeatRuns.contextSnapshot, retryOfRunId: heartbeatRuns.retryOfRunId,
-      scheduledRetryReason: heartbeatRuns.scheduledRetryReason }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, [...held]))
-      .orderBy(heartbeatRuns.createdAt, heartbeatRuns.id)) {
-      const context = parseObject(run.contextSnapshot), issueId = readNonEmptyString(context.issueId);
-      if (excused.has(run.agentId) || issueId && !await mayBeginWhileBlocked(run, issueId, context)) continue;
-      excused.add(run.agentId);
-      held.delete(run.id);
-    }
-    return held;
   }
 
   async function countRunningRunsForAgent(agentId: string) {
@@ -2418,7 +2378,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
         const readiness = dependencyReadiness?.get(issueId);
         const unresolvedBlockerCount = readiness?.unresolvedBlockerCount ?? 0;
-        if (unresolvedBlockerCount > 0 && !await mayBeginWhileBlocked(run, issueId, context)) {
+        const blockerStallVerified = unresolvedBlockerCount > 0 && await verifyBlockerStallWake(db, {
+          companyId: run.companyId, issueId, contextSnapshot: context,
+          requestedByActorType: run.wakeupRequestId
+            ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
+            : null,
+        });
+        const monitorWakeVerified = unresolvedBlockerCount > 0 && await verifyIssueMonitorWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          contextSnapshot: context,
+          wakeupRequestId: run.wakeupRequestId,
+        });
+        if (
+          unresolvedBlockerCount > 0 &&
+          !allowsDependencyBlockedWake(
+            context,
+            ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+            blockerStallVerified,
+            await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
+              issueId, agentId: run.agentId, context }),
+            monitorWakeVerified,
+          ) &&
+          // A removal restores a new wait at the locked claim instead of dropping the run.
+          !savedDecision(run) && !await removalForRun(db, run)
+        ) {
           await cancelQueuedRunForBlockedDependencies(
             run,
             issueId,
@@ -4118,13 +4104,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // The reserved runs first, and only those: an agent's other runs do not come ahead with its reserved run. Then the
     // other runs, each agent in the order of its oldest such run. An agent with only reserved runs needs no second pass.
-    // Fork: under a run limit a run that waits for its task's blockers gives its agent no place in that order.
+    // Fork: under a run limit a run behind open blockers does not count there; an agent with nothing else is asked last.
     const agentsOf = (runs: typeof queuedRuns) => new Set(runs.map(run => run.agentId));
     for (const agentId of agentsOf(queuedRuns.filter(run => run.reserved))) {
       await startNextQueuedRunForAgent(agentId, true, true, undefined, { reservedOnly: true });
     }
-    const others = queuedRuns.filter(run => !run.reserved), held = limited ? await heldByBlockers(others) : new Set<string>();
-    for (const agentId of agentsOf([...others.filter(run => !held.has(run.id)), ...others.filter(run => held.has(run.id))])) {
+    const others = queuedRuns.filter(run => !run.reserved), waiting = limited ? await runsBehindOpenBlockers(others) : new Set<string>();
+    for (const agentId of agentsOf([...others.filter(run => !waiting.has(run.id)), ...others.filter(run => waiting.has(run.id))])) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }
   }

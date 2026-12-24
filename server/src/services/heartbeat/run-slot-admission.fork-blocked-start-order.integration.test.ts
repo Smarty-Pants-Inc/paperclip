@@ -1,14 +1,15 @@
-// Fork: a server with a run limit gives a free place to the agent whose oldest queued run has waited longest. A run that waits for its
-// task's open blockers may not begin, so it gives its agent no place in that order; what the claim lets begin all the same does. Real
+// Fork: a server with a run limit gives a free place to the agent whose oldest queued run has waited longest. A run whose task has open
+// blockers comes last inside its agent's own line, so it gives its agent no place among the agents either, whatever made it. Real
 // PostgreSQL, queue, claim and task dependencies; only the run's execution is a stub, so a claimed run keeps its place.
 import type { Db } from "@paperclipai/db";
 import { agents, authUsers, companies, companyMemberships, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRelations, issues, issueThreadInteractions } from "@paperclipai/db";
+  heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
+import { logger } from "../../middleware/logger.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { issueService } from "../issues.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
@@ -84,12 +85,23 @@ describe.skipIf(!support.supported).each([["one process", false], ["servers that
     return { companyId, agent, task, waits, pass, deps };
   }
 
-  it("does not hold a place for a run that waits for another task", async () => {
+  it.each([["the system", {}], ["a person's message", { wakeReason: "issue_commented", wakeCommentId: randomUUID() }]] as const)(
+    "does not hold a place for a run that %s made on a task that waits for another", async (_who, context) => {
     const s = await server(), a = await s.agent("A"), b = await s.agent("B");
-    await s.waits(a, 50, "in_progress");
+    await s.waits(a, 50, "in_progress", context);
     await s.waits(a, 10);
     const oldest = await s.waits(b, 30);
     expect(await s.pass()).toEqual([oldest.id]);
+  }, 60_000);
+
+  it("asks the agents in the order of their oldest runs, and says so, when it cannot read what waits", async () => {
+    const s = await server(), a = await s.agent("A"), b = await s.agent("B"), warned = vi.spyOn(logger, "warn");
+    await s.waits(a, 50, "in_progress");
+    const younger = await s.waits(a, 10);
+    await s.waits(b, 30);
+    s.deps.issuesSvc.listDependencyReadiness.mockRejectedValueOnce(new Error("too many connections"));
+    expect(await s.pass()).toEqual([younger.id]);
+    expect(warned).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("which queued runs wait for other tasks"));
   }, 60_000);
 
   it("counts the run's whole time again once the other task is done", async () => {
@@ -130,20 +142,10 @@ describe.skipIf(!support.supported).each([["one process", false], ["servers that
     expect(s.deps.issuesSvc.listDependencyReadiness.mock.calls.every(([, ids]) => ids.length === 1)).toBe(true);
   }, 60_000);
 
-  it.each([
-    ["a person's message on the blocked task", { wakeReason: "issue_commented", wakeCommentId: randomUUID() }],
-    ["a person's answer to the agent's question on the blocked task", null],
-  ] as const)("keeps the place of %s, which may begin", async (_what, context) => {
-    const s = await server(), a = await s.agent("A"), b = await s.agent("B");
-    const run = await s.waits(a, 50, "in_progress", context ?? {});
-    if (!context) {
-      const [answer] = await db.insert(issueThreadInteractions).values({ companyId: s.companyId, issueId: run.task.id, kind: "ask_user_questions", status: "answered",
-        createdByAgentId: a.id, resolvedByUserId: "anna", resolvedAt: new Date(), payload: { version: 1, questions: [] }, result: { version: 1, answers: [] } } as never).returning();
-      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: run.task.id, taskId: run.task.id, wakeReason: "issue_commented", mutation: "interaction",
-        interactionId: answer!.id, interactionStatus: "answered", interactionKind: "ask_user_questions" } }).where(eq(heartbeatRuns.id, run.id));
-    }
-    await s.waits(b, 30);
-    expect(await s.pass()).toEqual([run.id]);
+  it("lets a person's message on such a task begin, after the agents whose runs wait for nothing", async () => {
+    const s = await server(2), a = await s.agent("A"), b = await s.agent("B");
+    const message = await s.waits(a, 50, "in_progress", { wakeReason: "issue_commented", wakeCommentId: randomUUID() }), other = await s.waits(b, 30);
+    expect(await s.pass()).toEqual([other.id, message.id]);
   }, 60_000);
 
   it("asks the database as often for many waiting runs as for a few", async () => {
