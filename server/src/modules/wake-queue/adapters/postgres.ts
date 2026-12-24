@@ -41,6 +41,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
+import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -1509,6 +1510,7 @@ async function recordNativeTerminalRecoveryIfNeeded(
   const pin = parseObject(run.contextSnapshot?.preTurnRetrySession);
   const refused = run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && pin.receivingRunId === run.id && !!pin.failedStartId;
   const cause = refused ? NATIVE_CHECKPOINT_RESUME_REFUSED : "native_continuation_requires_reconciliation";
+  const unread = await unreadSaveActionOf(tx, run);
   // Fork: a superseded review is never the board's.
   const ownerType = refused || (committed && !supersededReview) ? "board" : "system";
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
@@ -1564,7 +1566,7 @@ async function recordNativeTerminalRecoveryIfNeeded(
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
         ...(supersededReview ? { [AWAITS_REVIEW_STOP_KEY]: true } : {}) }, // Fork: cleared by the proof of its stop.
-      nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
+      nextAction: unread ? unread : refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -2393,6 +2395,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // reconcile; a reconciliation incident would also hide the run's Retry.
         if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
+          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
+        // Fork: a start that only couldn't read the saved conversation, in an outage, tries again by itself.
+        // There is nothing to reconcile, and an incident would cancel that wait.
+        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && await unreadSaveOf(tx, run) === "waits") {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         // The fallback already decided this run's continuation; a reconciliation

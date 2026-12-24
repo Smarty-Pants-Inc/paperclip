@@ -28,6 +28,7 @@ import { archiveWorkAt, lastClaimAt, lastWorkedAt } from "./native-run-order.for
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
+import { notUnreadStart } from "./unread-saved-conversation.fork.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { fellOpeningConversation } from "./fallen-start.fork.js";
 import { preTurnFailure } from "./pre-turn-session.js";
@@ -730,6 +731,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
     eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+    notUnreadStart(), // Fork
   );
   // Fork: the newest state is the one of the run that worked last, not of the run made last. The window sorts plain
   // columns before anything reads a profile or an event.
