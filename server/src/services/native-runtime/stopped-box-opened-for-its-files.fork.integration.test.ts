@@ -8,7 +8,7 @@ import { buffer } from "node:stream/consumers";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { assets, environmentLeases, heartbeatRuns, issueAttachments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { assets, createDb, environmentLeases, heartbeatRuns, issueAttachments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -44,6 +44,11 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
   beforeEach(async () => {
     if (!boxSupported) return;
     asked.length = 0; asleep.clear(); refuses = () => false; unread = 0;
+    // The cases share one database. What the one before asked of it (onHold) ends here, and so do its tasks and runs: a run that it left
+    // unfinished would start again in this case, with this case's sandboxes.
+    const before = createDb(fixture.current.temporary.connectionString);
+    await before.execute(sql.raw("drop function if exists on_hold() cascade; truncate issues, heartbeat_runs cascade"));
+    await before.$client.end();
     const warn = logger.warn;
     vi.spyOn(logger, "warn").mockImplementation(function (this: unknown, ...said: unknown[]) {
       if (String(said[1]).startsWith("Unverified retained files could not be read")) unread++;
@@ -54,8 +59,6 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
     t = await refusingSandboxTask(fixture, { agentFiles: true });
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shares);
     t.provider.reopenRecordedFolder = true;
-    // The cases share one database. What the one before asked of it (onHold) ends here.
-    await t.db.execute(sql.raw("drop function if exists on_hold() cascade"));
     const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
     // As the real provider answers since build 18: a command does not wake a stopped box.
     manager.call = async (plugin, method, params, ...rest) => {
@@ -144,6 +147,8 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
       await t.heartbeat.reconcileStrandedAssignedIssues();
       await t.heartbeat.promoteDueScheduledRetries(now);
+      // A new start of the task is under way by now, and the hold waits for it.
+      if (seen.length > 3) await ended();
       if (seen.length > 5) await advanceStoredTimeBesideWork(t.db, 5 * 60_000);
     }
     throw new Error(`Not settled: ${seen.map(entry => JSON.stringify(entry)).join("\n")}\n${asked.join(" ")}`);
@@ -181,8 +186,8 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
         expect(JSON.stringify((await holds()).find(hold => hold.state === "exhausted")!.evidence.systemRecovery)).toContain("reopened_cwd_mismatch");
       }
       expect(await copies()).toEqual([{ name: `unverified-files-run-${failed.id}.tar`, month: "march 41" }]);
-      // Opened, read and stopped, and no command before; and the lease says when.
-      expect(asked.slice(0, 2)).toEqual(["open", "stop"]);
+      // Opened, read and stopped, and no command before; and the lease says when. The cleanup of its run can stop it once before that.
+      expect(asked.slice(asked[0] === "stop" ? 1 : 0).slice(0, 2)).toEqual(["open", "stop"]);
       expect(asleep.has(box)).toBe(true);
       const lease = await leaseOf(failed.id);
       expect(lease).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" },
@@ -250,6 +255,66 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
     expect(asked.filter(what => what !== "stop")).toEqual(["open"]);
     expect(asleep.has(box)).toBe(true);
     expect(await leaseOf(failed.id)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+  }, 600_000);
+
+  /** The provider opens the box and its answer is lost. From then on it refuses each stop, until it is back. */
+  function openAnswerLost(box: string, state: "running" | "exhausted", message: string) {
+    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call, provider = { lost: false, down: false, stops: 0 };
+    manager.call = async (plugin, method, params, ...rest) => {
+      const opens = method === "environmentResumeLease" && params.leaseStatus === "pending_cleanup";
+      if (provider.down && (opens || method === "environmentStopLease")) throw refusal("boat_unavailable");
+      const now = opens && !provider.lost && (await holds()).some(hold => hold.state === state), answer = await call(plugin, method, params, ...rest);
+      if (provider.lost && method === "environmentStopLease" && (params.providerLeaseId ?? params.lease?.providerLeaseId) === box) provider.stops++;
+      if (!now) return answer;
+      Object.assign(provider, { lost: true, down: true });
+      throw refusal(message);
+    };
+    return provider;
+  }
+  /** What the server does by the clock, for half an hour. */
+  async function laterPasses() {
+    for (let n = 0; n < 6; n++) {
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await advanceStoredTimeBesideWork(t.db, 5 * 60_000);
+    }
+  }
+  const goesOn = { status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" } } };
+
+  boxIt.each([["the copy", "exhausted", "boat_unavailable: the answer was lost"], ["the first attempt", "running", "write /box/.git/index: no space left on device"]] as const)(
+    "is stopped by a later pass when nobody knows whether it was opened for %s, and it couldn't be stopped then", async (_what, state, message) => {
+      const failed = await failedStart(), box = folder(failed).providerLeaseId;
+      if (state === "exhausted") openOnceElsewhere();
+      const provider = openAnswerLost(box, state, message);
+      expect(await settled(failed.id, "unreadable")).toMatchObject({ state: "unreadable" });
+      expect([provider.lost, asleep.has(box)], "it is up").toEqual([true, false]);
+      // Nobody's work waits for it: its earlier stop counts as before.
+      expect(await leaseOf(failed.id)).toMatchObject(goesOn);
+      await laterPasses();
+      expect(await leaseOf(failed.id), "the provider is still away").toMatchObject(goesOn);
+      expect(asleep.has(box)).toBe(false);
+      provider.down = false;
+      await laterPasses();
+      expect(asleep.has(box), "it is stopped once the provider answers again").toBe(true);
+      const lease = await leaseOf(failed.id);
+      expect(lease).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" }, sandboxStopAndRetainReceipt: { confirmedAt: stoppedAt(lease) } } });
+      expect(lease.metadata).not.toHaveProperty("sandboxOpenInDoubt");
+      expect(lease.metadata).not.toHaveProperty("sandboxStopAndRetain");
+      await laterPasses();
+      expect(provider.stops, "and not asked again").toBe(1);
+    }, 600_000);
+
+  boxIt("is not stopped after such an opening once another run has it", async () => {
+    const failed = await failedStart(), box = folder(failed).providerLeaseId, other = (await t.runs())[0]!.id;
+    openOnceElsewhere();
+    const provider = openAnswerLost(box, "exhausted", "boat_unavailable: the answer was lost");
+    expect(await settled(failed.id, "unreadable")).toMatchObject({ state: "unreadable" });
+    expect(await leaseOf(failed.id)).toMatchObject({ ...goesOn, metadata: { ...goesOn.metadata, sandboxOpenInDoubt: { stops: expect.any(Number) } } });
+    await t.db.execute(sql`insert into environment_leases select (jsonb_populate_record(lease, jsonb_build_object('id', gen_random_uuid(), 'status', 'retained', 'heartbeat_run_id', ${other}::text,
+      'acquired_at', now()))).* from environment_leases lease where heartbeat_run_id = ${failed.id}`);
+    provider.down = false;
+    await laterPasses();
+    expect([provider.stops, asleep.has(box)]).toEqual([0, false]);
+    expect((await leaseOf(failed.id)).metadata, "the stop is that run's now").not.toHaveProperty("sandboxOpenInDoubt");
   }, 600_000);
 
   boxIt.each(["is still up", "sleeps all the same"] as const)("is read when no stop of it is on record and it %s", async how => {

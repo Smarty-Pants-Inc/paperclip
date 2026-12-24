@@ -369,7 +369,8 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   const [environment] = await db.select().from(environments).where(eq(environments.id, lease.environmentId));
   if (!environment) return "unconfirmed";
   await input.ownership.assertHeld();
-  const pending = await db.transaction(async tx => {
+  // Fork: it writes the lease twice, and another writer can wait for the same rows the other way round. That says nothing about the sandbox.
+  const pending = await retryTransientLockContention(() => db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
     if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
@@ -381,7 +382,7 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
       ${JSON.stringify({ pendingCleanupAttemptId: input.ownership.token, pendingCleanupInFlight: true,
         pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` }).where(eq(environmentLeases.id, lease.id)).returning();
     return claimed ?? null;
-  });
+  }));
   if (!pending) return "unconfirmed";
   const attemptId = input.ownership.token;
   const settled = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,

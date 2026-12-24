@@ -3,6 +3,7 @@ import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
+import { SANDBOX_OPEN_IN_DOUBT_KEY, sandboxStillInDoubt } from "./sandbox-open-in-doubt.fork.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
@@ -141,6 +142,8 @@ export async function confirmSandboxRecoveryRestart(db: Db, lease: typeof enviro
   return updated ?? null;
 }
 
+/** Fork: the open was never confirmed, and now the stop failed too. The earlier receipt comes back, for nobody's work may wait for this sandbox. But
+ * it can be up all the same, so the lease says so, and the cleanup stops it later (stopSandboxesOpenedInDoubt). */
 export async function restoreSandboxStopAfterFailedRestart(db: Db, lease: typeof environmentLeases.$inferSelect, options: { attemptId: string }) {
   const prior = suspendedSandboxStop(lease);
   if (!prior) return null;
@@ -153,8 +156,8 @@ export async function restoreSandboxStopAfterFailedRestart(db: Db, lease: typeof
     await notifyRetainedNativeSessionCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId! });
     return tx.update(environmentLeases).set({
       status: "released", cleanupStatus: "success", failureReason: null, updatedAt: now,
-      metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt') || ${JSON.stringify({
-        ...restored, pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
+      metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text) || ${JSON.stringify({
+        ...restored, ...sandboxStillInDoubt(lease.metadata, now), pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
       })}::jsonb`,
     }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
@@ -293,8 +296,8 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
   // receipt, and nothing claims its files were retained.
   const gone = receipt?.state === "destroyed";
   const now = new Date();
-  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain'`
-    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt'` : sql``;
+  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text`
+    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text` : sql``;
   const recordedIntent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as Record<string, unknown> | undefined;
   const legacyOrphan = stopped && recordedIntent?.recoveredOrphanedRunLease === true && !lease.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY]
     ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { recoveredOrphanedRunLease: true, ownerProof: recordedIntent.ownerProof ?? null,
