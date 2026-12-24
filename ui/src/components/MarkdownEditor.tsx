@@ -116,6 +116,8 @@ export interface MarkdownEditorProps {
    * no Markdown paste import, no auto-links. Mentions stay chips.
    */
   plainText?: boolean;
+  /** Fork: the editor's own rewrite of the value it loaded, which is not a change. */
+  onNormalize?: (value: string) => void;
 }
 
 export interface MarkdownEditorRef {
@@ -796,6 +798,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   submitKey = "mod-enter",
   readOnly = false,
   plainText = false,
+  onNormalize,
 }: MarkdownEditorProps, forwardedRef) {
   // Plain text is its own editor form; Markdown goes through the editor rewrites.
   const plainTextRef = useRef(plainText);
@@ -1808,7 +1811,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             // dirty tracking as unsaved before any keystroke. `latestValueRef`
             // stays on the parent's value, so the prop-sync effect does not
             // push the original back over the editor.
-            if (initialMarkdownNormalize) return;
+            if (initialMarkdownNormalize) {
+              onNormalize?.(next);
+              return;
+            }
             // `latestValueRef` is compared against `editorValue`, so it has to
             // hold editor space; storing `next` would make every edit containing
             // an escaped bracket look like a pending prop sync and trigger a

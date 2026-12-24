@@ -1,3 +1,4 @@
+import { withCrashStartWait } from "../services/native-runtime/crash-start-waiting.fork.js";
 import {
   hasPluginAvailabilitySubscription,
   lockSubscription,
@@ -26,7 +27,7 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from "../services/tool-content-guards.js";
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
-import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
+import { listStalledDependencies, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -405,6 +406,7 @@ import {
   assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
+  assertInstanceAdmin,
   getAccessibleResource,
   getActorInfo,
   hasCompanyAccess,
@@ -496,7 +498,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { privateRequestActor } from "./private-request-actor.js";
-import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
+import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -11625,7 +11627,7 @@ export function issueRoutes(
       ...(visibleBlockerAttention ? { blockerAttention: visibleBlockerAttention } : {}),
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
-      executionBlocker,
+      executionBlocker: await withCrashStartWait(db, issue, interruption, executionBlocker), // Fork
       interruption,
       scheduledRetry,
       activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, revalidatedActiveRecoveryAction),
@@ -12514,7 +12516,8 @@ export function issueRoutes(
                 eq(issueRelations.companyId, existing.companyId),
                 eq(issueRelations.relatedIssueId, existing.id),
                 eq(issueRelations.type, "blocks"),
-                notInArray(issueRows.status, ["done", "cancelled"]),
+                // Fork: a cancelled blocker is still unresolved.
+                notInArray(issueRows.status, ["done"]),
               ),
             )
             .limit(1);
@@ -15192,6 +15195,7 @@ export function issueRoutes(
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
         visibility: createBody.visibility, parentId: createBody.parentId, projectId: createAssignmentScope.projectId,
+        placedParentId: createAssignmentScope.parentIssueId,
         runId: createBody.originRunId ?? actor.runId,
         rawChannel,
         kvLabels: createBody.kvLabels,
@@ -15668,6 +15672,7 @@ export function issueRoutes(
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
         visibility: createBody.visibility, parentId: parent.id, projectId: childAssignmentScope.projectId,
+        placedParentId: childAssignmentScope.parentIssueId,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -16813,6 +16818,8 @@ export function issueRoutes(
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
+        expectedTitle,
+        expectedDescription,
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
@@ -17109,6 +17116,8 @@ export function issueRoutes(
         return;
       }
     }
+      // The locked write decides again. A move refused here has not stopped a run, saved a comment or made a channel.
+      await assertMoveAllowed(db, existing, { projectId: updateFields.projectId, parentIds: [updateFields.parentId, plannedParentId] });
       if (existing.conversationAgentId && req.actor.type === "board" && commentBody) {
         throw unprocessable("Send conversation messages through the comments endpoint with a clientRequestId");
       }
@@ -17307,9 +17316,11 @@ export function issueRoutes(
       const updateReferenceSummaryBefore = titleOrDescriptionChanged
         ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
         : null;
+      // Fork: a call that also sends a new blocker list is judged by that list, not by the one it replaces.
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
-          ? (await svc.getDependencyReadiness(existing.id))
+          ? (await svc.getDependencyReadiness(existing.id, db, Array.isArray(req.body.blockedByIssueIds)
+              ? { proposedBlockerIssueIds: req.body.blockedByIssueIds as string[] } : {}))
               .unresolvedBlockerCount > 0
           : false;
       if (
@@ -17669,7 +17680,8 @@ export function issueRoutes(
                 and(
                   eq(issueRows.companyId, existing.companyId),
                   inArray(issueRows.id, requestedBlockerIds),
-                  notInArray(issueRows.status, ["done", "cancelled"]),
+                  // Fork: a cancelled blocker is still unresolved.
+                  notInArray(issueRows.status, ["done"]),
                 ),
               )
               .limit(1)
@@ -18203,6 +18215,8 @@ export function issueRoutes(
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedTitle,
+        expectedDescription,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
@@ -18283,6 +18297,8 @@ export function issueRoutes(
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
         );
+        // Fork: the record keeps a replaced text whole; the receipt's copy is cut short.
+        if (changes.description) previous.description = expectedDescription ?? existing.description;
         await logActivity(
           tx as unknown as Db,
           {
@@ -18687,6 +18703,7 @@ export function issueRoutes(
         Object.entries(issueChanges).map(([key, change]) => [key, change.from]),
       );
       const hasFieldChanges = Object.keys(issueChanges).length > 0;
+      if (issueChanges.description) previous.description = expectedDescription ?? existing.description; // Fork: whole.
       let workspaceChange = null;
       if (hasIssueWorkspaceAuditChange(previous)) {
         try {
@@ -19263,6 +19280,20 @@ export function issueRoutes(
         requestedByActorType: actor.actorType,
         requestedByActorId: actor.actorId,
       });
+
+      // Fork: a cancelled blocker stays unresolved; wake each open waiter once past the gate.
+      // Enqueue before responding so the wake is durable and no card or sweep races it.
+      const becameCancelled =
+        existing.status !== "cancelled" && issue.status === "cancelled";
+      if (becameCancelled) {
+        await wakeWaitersOfStalledIssues(
+          db,
+          ((agentId, opts) => heartbeat.wakeup(agentId, opts)) as BlockerStallWakeup,
+          { companyId: issue.companyId, cancelledBlockerId: issue.id },
+        ).catch((err) => {
+          logger.warn({ err, issueId: issue.id }, "failed to wake waiters of cancelled blocker");
+        });
+      }
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
@@ -20024,6 +20055,19 @@ export function issueRoutes(
     });
 
     res.json(stripIssueClaimTokenHash(released));
+  });
+
+  // Fork: an operator orders a task back into the conversation of an earlier run (ordered-way-back.fork.ts). It starts nothing.
+  router.post("/issues/:id/conversation/go-back", async (req, res) => {
+    assertInstanceAdmin(req);
+    if (!req.actor.userId) throw forbidden("User context required");
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    const { runId } = (req.body ?? {}) as { runId?: unknown };
+    if (typeof runId !== "string" || !isUuidLike(runId)) throw badRequest("Name the run whose conversation the task goes back to: { \"runId\": \"<id>\" }.");
+    const { orderWayBack, WAY_BACK_REFUSALS } = await import("../services/native-runtime/ordered-way-back.fork.js");
+    const order = await orderWayBack(db, { companyId: issue.companyId, issueId: issue.id, goodRunId: runId, orderedBy: req.actor.userId });
+    res.status(order.ready ? 200 : 409).json(order.ready ? order : { ...order, error: `Not ready. ${WAY_BACK_REFUSALS[order.reason]}` });
   });
 
   router.post("/issues/:id/admin/force-release", async (req, res) => {

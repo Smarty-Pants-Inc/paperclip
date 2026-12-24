@@ -2168,6 +2168,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .limit(1)
             .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
+      // Fork: the finish handoff still treats a cancelled blocker as an explicit unresolved blocker.
       issue
         ? db
             .select({ id: issueRelations.issueId })
@@ -2182,7 +2183,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                 from issues blocker
                 where blocker.id = ${issueRelations.issueId}
                   and blocker.company_id = ${issue.companyId}
-                  and blocker.status not in ('done', 'cancelled')
+                  -- Fork: a cancelled blocker stays unresolved, matching admission.
+                  and blocker.status not in ('done')
                   and blocker.hidden_at is null
               )`,
               ),

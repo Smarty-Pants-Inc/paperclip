@@ -19,6 +19,8 @@ describeAttentionEmbeddedPostgres("a task summary after its dependency is cancel
   async function seedBoardCompany() {
     const company = await h.seedCompany("SAC");
     await h.db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.id, company.errorAgentId));
+    // The waiting task's agent is paused. An agent at work would be told of the cancellation first, and a person only after it.
+    await h.db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, company.workerId));
     await h.db.insert(companyMemberships).values({
       companyId: company.companyId,
       principalType: "user",

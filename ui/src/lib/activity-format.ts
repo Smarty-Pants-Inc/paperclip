@@ -1,3 +1,4 @@
+import { historyCutActivityCopy } from "./history-cut-copy.fork";
 import { googleWorkspaceToolTitle, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "./company-members";
 import { formatReviewPolicyValue } from "./review-policy";
@@ -58,10 +59,12 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.accepted_plan_decomposition_updated": "updated accepted-plan decomposition on",
   "issue.recovery_action_opened": "opened a recovery action on",
   "issue.workspace_recovered": "recovered saved work for",
+  "issue.conversation_way_back_ordered": "ordered the way back to the earlier conversation of",
   "issue.retry_continued_from_saved_work": "continued from saved work on",
   "issue.workspace_recovery_requested": "requested workspace recovery for",
   "issue.previous_run_files_waiting": "is still working to save the previous run's files on",
   "issue.previous_run_files_lost": "continued from the last save on",
+  "issue.history_cut_continued": "could not save the conversation in time and continues",
   "issue.recovery_action_resolved": "resolved the recovery action on",
   "issue.recovery_action_escalated": "escalated the recovery action on",
   "agent.created": "created",
@@ -176,6 +179,7 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.attribution_spoof_rejected": "tried to choose its own responsible user",
   "issue.recovery_action_opened": "Opened a source-scoped recovery action",
   "issue.workspace_recovered": "Saved work recovered.",
+  "issue.conversation_way_back_ordered": "ordered the way back to this task's earlier conversation",
   "issue.retry_continued_from_saved_work": "Retry continued from saved work.",
   "issue.workspace_recovery_requested": "Requested workspace recovery",
   "issue.previous_run_files_waiting": "Still working to save the previous run's unsaved files. New runs start once they are saved. Paperclip keeps trying on its own.",
@@ -592,6 +596,8 @@ export function formatIssueActivityAction(
 
   const outcomeLabel = formatInteractionOutcomeLabel(action, details);
   if (outcomeLabel) return outcomeLabel;
+
+  if (action === "issue.history_cut_continued") return historyCutActivityCopy(details);
 
   if (action.startsWith("issue.monitor_") && details) {
     const serviceName = typeof details.serviceName === "string" && details.serviceName.trim()

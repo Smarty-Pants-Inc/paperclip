@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { SchemaBlock } from "@paperclipai/shared";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
-import { projectHumanInteractionResponse } from "../execution-continuation.js";
+import { isMonitorTurn, projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
 import { workProductReferenceForms } from "../work-product-references.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
@@ -363,6 +363,25 @@ async function completedChildAttachment(db: Db, binding: { companyId: string; is
   return attachment !== undefined;
 }
 
+// A check's objective is its own instructions, not the comments it must also answer.
+// Test the saved requests separately: history must not create a publication obligation.
+function monitorRequests(snapshot: unknown, runId: string): string[] {
+  const context = record(snapshot);
+  const continuation = record(context.executionContinuation);
+  const trigger = record(continuation.trigger);
+  if (typeof trigger.reason !== "string" || !isMonitorTurn(trigger.reason,
+    typeof trigger.retriedReason === "string" ? trigger.retriedReason : null)) return [];
+  const joined = record(context.firstTurnQueuedInput);
+  const ids = new Set(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []);
+  if (joined.runId === runId && Array.isArray(joined.commentIds)) for (const id of joined.commentIds) ids.add(id);
+  if (!ids.size || !Array.isArray(continuation.messages)) return [];
+  return continuation.messages.flatMap(value => {
+    const message = record(value);
+    return ids.has(message.id) && message.authorType === "user" && !message.createdByRunId && !message.deleted &&
+      typeof message.body === "string" ? [message.body] : [];
+  });
+}
+
 /** Files cited as completed output must be reachable outside the agent workspace. */
 export async function validateNativeDeliverableEvidence(
   db: Db,
@@ -371,6 +390,7 @@ export async function validateNativeDeliverableEvidence(
     issueId: string;
     runId: string;
     objective: string;
+    contextSnapshot?: unknown;
     semanticToolReceipts: unknown;
     lockSources?: boolean;
     authoritativeDone?: true;
@@ -397,9 +417,10 @@ export async function validateNativeDeliverableEvidence(
       throw new NativeDeliverableEvidenceError(error.message);
     }
   }
-  const fileRequested = explicitlyRequestsFileOutput(binding.objective);
-  const taskDocumentRequested = explicitlyRequestsTaskDocumentOutput(binding.objective) &&
-    !await declinedTaskDocumentNotRequired(db, binding);
+  const requests = monitorRequests(binding.contextSnapshot, binding.runId);
+  const fileRequested = explicitlyRequestsFileOutput(binding.objective) || requests.some(explicitlyRequestsFileOutput);
+  const taskDocumentRequested = requests.some(explicitlyRequestsTaskDocumentOutput) ||
+    (explicitlyRequestsTaskDocumentOutput(binding.objective) && !await declinedTaskDocumentNotRequired(db, binding));
   const artifactRefs = new Set(evidence.artifacts);
   const refs = new Set(evidence.refs);
   const citesTaskDocument = [...refs].some(ref => /^\/[^/?#]+\/issues\/[^/?#]+#document-[^/?#]+$/u.test(ref.trim()));

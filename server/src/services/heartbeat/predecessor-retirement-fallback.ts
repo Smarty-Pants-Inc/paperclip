@@ -114,7 +114,9 @@ async function replacementAlreadyMissed(db: Db, run: Pick<typeof heartbeatRuns.$
  * marked sandbox is never replaced.
  */
 export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
-  nativeCandidate?: { issueId: string; fallback: PredecessorRetirementFallback }): Promise<boolean> {
+  nativeCandidate?: { issueId: string; fallback: PredecessorRetirementFallback },
+  /** Wait for a concurrent write of the run's row as a candidate does, without the candidate's own checks. */
+  waitForWriter = false): Promise<boolean> {
   const runScope = and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id));
   const [current] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(runScope);
   if (!current || current.profile?.nativeWorkspaceSync != null) return false;
@@ -123,11 +125,19 @@ export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
   if (!reference.success) return false;
   if (reference.data.state !== "prepared") return true;
   return db.transaction(async tx => {
-    if (nativeCandidate) {
+    if (nativeCandidate || waitForWriter) {
       // A concurrent accounting write can hold the writer row without settling its workspace.
       // Wait only in parent order; the shared release below keeps its SKIP LOCKED default.
       await tx.execute(sql`set local lock_timeout = '1s'`);
-      await lockWorkspaceRunParents(tx, run.companyId, run.id, nativeCandidate.issueId);
+      await lockWorkspaceRunParents(tx, run.companyId, run.id, nativeCandidate?.issueId);
+    }
+    if (waitForWriter) {
+      // The write waited for can be the hand-over itself.
+      const [settled] = await tx.select({ state: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}'` })
+        .from(heartbeatRuns).where(runScope);
+      if (settled?.state === "saved") return true;
+    }
+    if (nativeCandidate) {
       const [lockedRun] = await tx.select().from(heartbeatRuns).where(runScope);
       const profile = lockedRun?.runnerProfileJson;
       const lockedReference = remoteWorkspaceRunReferenceSchema.safeParse(profile?.remoteWorkspace);
