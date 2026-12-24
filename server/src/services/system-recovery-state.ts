@@ -1,3 +1,4 @@
+import { onlySandboxLostText } from "./only-sandbox-lost.fork.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -119,7 +120,7 @@ export function reserveSystemRecoveryAttempt(state: SystemRecoveryState, now = D
 /** The caller persists this timestamp. A restart must not recalculate jitter. */
 export function failSystemRecovery(
   state: SystemRecoveryState, failure: SystemRecoveryFailure,
-  options: { now?: number; retryAfterAt?: number; immediate?: boolean; evidenceFingerprint?: string; cause?: RecoveryFailureCause; refusal?: string } = {},
+  options: { now?: number; retryAfterAt?: number; notBefore?: number; immediate?: boolean; evidenceFingerprint?: string; cause?: RecoveryFailureCause; refusal?: string } = {},
 ): SystemRecoveryState {
   const now = options.now ?? Date.now();
   const firstFailureAt = state.firstFailureAt ?? now;
@@ -127,7 +128,7 @@ export function failSystemRecovery(
   const retryNumber = state.retriesUsed + 1;
   const entropy = createHash("sha256").update(`${state.generationId}:${retryNumber}`).digest().readUInt32BE(0) / 0xffffffff;
   const delay = infrastructureRetryDelayMs(retryNumber, entropy);
-  const nextAttemptAt = options.immediate ? now : Math.max(now + delay, options.retryAfterAt ?? 0);
+  const nextAttemptAt = options.immediate ? now : Math.max(now + delay, options.retryAfterAt ?? 0, options.notBefore ?? 0);
   const retryable = ["retry_transient", "recheck_evidence"].includes(failure.retryClass);
   const retry = retryable && retryNumber <= SYSTEM_RECOVERY_MAX_RETRIES && nextAttemptAt < deadlineAt;
   const sourceVerification = workspaceSourceVerificationFailureSchema.safeParse(failure.sourceVerification);
@@ -203,6 +204,8 @@ export function stopProofRearmPending(state: SystemRecoveryState, evidence: Reco
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
+  const onlySandbox = onlySandboxLostText({ ...evidence, systemRecovery: state });
+  if (onlySandbox) return onlySandbox;
   // R53: a refused Git-state Retry already restored the saved files; only a message continues.
   if (evidence?.gitStateRestored !== undefined) return GIT_STATE_RESTORED_TEXT;
   // Another Retry cannot release a copyback owner that stopped without reporting.

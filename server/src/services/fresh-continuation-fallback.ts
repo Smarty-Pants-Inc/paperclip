@@ -39,6 +39,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { inDoubtOfSandbox } from "./lost-sandbox.fork.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -1138,6 +1139,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
   const filesWait = await failedWriterFilesWait(tx, { run, now, recheck, step, waitBounded, progressAt, savedWorkSignature });
   if (filesWait) return filesWait;
+  // Fork: while a provider's word that the sandbox is gone is in doubt, this run's files may still be fetched. That wait has its own end
+  // (lost-sandbox.fork.ts). After it only a person goes on without them.
+  const doubted = holds.map(hold => readSystemRecovery(hold.evidence)).find(inDoubtOfSandbox);
+  if (doubted && EXACT_RECOVERY_STATES.includes(doubted.state)) return { kind: "exact_recovery_pending", reason: "sandbox_absence_in_doubt", progressAt, savedWorkSignature,
+    retryAt: new Date(Math.max(recheck.getTime(), doubted.nextAttemptAt ?? 0)) };
+  if (doubted?.state === "exhausted" && !personAsked) return { kind: "person_owned", reason: "retry_needed" };
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
   if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed" && !returnedHold)

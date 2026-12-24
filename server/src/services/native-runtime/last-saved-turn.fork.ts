@@ -15,6 +15,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { givenUpByPerson, savesBehindRun, workspaceWithoutLostFiles } from "../lost-sandbox.fork.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
@@ -137,9 +138,13 @@ async function isDestroyed(db: Db, lease: typeof environmentLeases.$inferSelect,
  * turn can't be reached any more: its own sandbox is destroyed, or was replaced, and no run is ever started in a replaced one.
  * Otherwise that sandbox holds the turn, and is ahead of every save. A Runner that still lives in a replaced sandbox can save
  * the turn yet. This server closes its own first, with the usual wait for that save. Another server's is left to it.
+ *
+ * The newest turn can also be one that never ended, or that somebody ended: when the provider sees its sandbox destroyed, nothing of it can
+ * be at work any more, and nothing of it is left. Then the conversation goes on as after a cut turn (crashedTurn), for the same person only.
+ * "lost": it can't, because it is another person or no turn is saved. Its only copy of that turn is gone, so a new conversation answers.
  */
-export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: string; createdAt: Date; target: AdapterExecutionTarget | null | undefined;
-  inspect?: Inspect; /** The agent's files are prepared; that closes the same session. */ prepared?: Promise<unknown> }): Promise<void> {
+export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: string; createdAt: Date; target: AdapterExecutionTarget | null | undefined; context?: Record<string, unknown>;
+  inspect?: Inspect; /** The agent's files are prepared; that closes the same session. */ prepared?: Promise<unknown> }): Promise<"lost" | void> {
   const { companyId, agentId, issueId, sessionId, runId, target } = input;
   const box = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined;
   if (!box) return;
@@ -148,18 +153,26 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, newest.id)));
   const left = leases.filter(reusableSandboxKeptAfterReplacement);
   if (!leases.length || leases.some(lease => lease.providerLeaseId === box || !left.includes(lease) && !["released", "expired"].includes(lease.status))) return;
-  const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id });
-  if (!await look()) return;
-  for (const lease of leases) if (!left.includes(lease) && !await isDestroyed(db, lease, input.inspect)) return;
+  const [ending] = await db.select({ status: heartbeatRuns.status, actedFor: heartbeatRuns.responsibleUserId, phase: nativeRunFinalizations.phase,
+    resultId: nativeRunFinalizations.resultId }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, companyId))).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, newest.id)));
+  const cut = ending?.phase === "terminal_failure" && !ending.resultId;
+  const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id, cut });
+  if (cut ? left.length : !await look()) return;
+  // A person who went on without that sandbox has answered what the provider does not say. Nobody uses it any more.
+  const leftByPerson = cut && await givenUpByPerson(db, { companyId, issueId, runId: newest.id });
+  for (const lease of leases) if (!left.includes(lease) && !leftByPerson && !await isDestroyed(db, lease, input.inspect)) return;
+  if (cut && !await actsForTheSamePerson(db, { companyId, runId, context: input.context ?? {} }, ending.actedFor)) return "lost";
   if (left.length) {
     if (await anotherServerHoldsWarmSession(db, companyId, newest.id)) return;
     await input.prepared?.catch(() => undefined);
     if (!await retireWarmSessionInReplacedSandbox({ db, companyId, agentId, runId, ownerRunId: newest.id, target: target! })) return;
   }
   const found = await look();
-  if (!found) return;
+  if (!found) return cut ? "lost" : undefined;
   const { from, ...turns } = found;
-  await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox: left.length ? "unreachable" : "destroyed" }, from);
+  await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox: left.length ? "unreachable" : "destroyed",
+    ...(cut ? { ended: await howTurnWasEnded(db, companyId, newest.id), filesSavedAt: (await savesBehindRun(db, { companyId, runId: newest.id })).folder?.createdAt.toISOString() } : {}) }, from);
 }
 
 /** How a turn ends. When only the connection to its Runner broke, this server writes a "turn.failed" itself, in the Runner's name: that is no end. */
@@ -212,6 +225,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
       eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  // Somebody ended the newest run, or it failed, and its files are given up because its sandbox no longer exists: goBackToLastSavedTurn decides, as for a
+  // message that waited. No event need tell of its turn.
+  const [newest] = earlier;
+  if (!kept && newest && ["cancelled", "failed"].includes(newest.status) && newest.driver === "pi_rpc" && await workspaceWithoutLostFiles(db, { companyId, issueId, runId: newest.id })
+    && await actsForTheSamePerson(db, input, newest.actedFor)) return "again";
   // A start that failed without a turn can stand between.
   const cut = earlier.find(run => run.turn !== null);
   if (!cut || cut.driver !== "pi_rpc") return null;

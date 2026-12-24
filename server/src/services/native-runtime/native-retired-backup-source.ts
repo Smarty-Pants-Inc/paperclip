@@ -6,6 +6,7 @@ import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js"
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
@@ -48,6 +49,10 @@ export function nativeHarnessBackupManifestSha256(manifestBytes: Buffer | string
  * checkpointed state, so restoring the backup continues the same session. The
  * source is claimed as superseded first, so it is never resumed with that
  * older state after the restored lease moves on.
+ *
+ * Fork: a source that this very start has seen destroyed is the fourth. The start has already decided to go on without the turn that was in
+ * it, and says so (last-saved-turn.fork.ts). So work after the backup is no reason to refuse, and nothing can resume that sandbox. The same
+ * when the backup came from an earlier sandbox, and none of the turns that the start does without ever ran there: it holds nothing newer.
  */
 export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: {
   companyId: string;
@@ -60,6 +65,12 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
 }): Promise<boolean> {
   if (!input.manifest.sourceProviderLeaseId || input.manifest.normalizedSessionId !== input.normalizedSessionId
     || input.manifest.sourceProviderLeaseId === input.targetProviderLeaseId) return false;
+  const back = await readLastSavedTurnPin(db, input.currentRunId);
+  if (back?.sandbox === "destroyed") {
+    const ranThere = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+      inArray(environmentLeases.heartbeatRunId, back.missingRunIds), eq(environmentLeases.providerLeaseId, input.manifest.sourceProviderLeaseId)));
+    if (!ranThere.length || ranThere.some(({ runId }) => runId === back.lostRunId)) return true;
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const leases = await db.select().from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId),

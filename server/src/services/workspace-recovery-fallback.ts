@@ -10,6 +10,10 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { lostWithTheirSandbox, savesBehindRun } from "./lost-sandbox.fork.js";
+import { SANDBOX_LEFT_KEY, type SandboxLeft } from "./left-sandbox.fork.js";
+import { filesLeftText, readOnlySandboxLost } from "./only-sandbox-lost.fork.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
@@ -69,13 +73,21 @@ export function isUnverifiableSourceFailure(failure: SystemRecoveryState["failur
     && (PERMANENT_SOURCE_RETRY_CLASSES as readonly string[]).includes(failure.retryClass));
 }
 
+/** When a save was made, as a person reads it. */
+const savedAtText = (at: Date) => `${at.toLocaleString("en-US", { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC`;
+
 /** Text the agent receives with its continuation. It names no person who must act. */
-export function retainedSourceFallbackNote(input: { runId: string; snapshotId: string | null; quarantine: Quarantine; fromRecipe?: boolean }) {
+export function retainedSourceFallbackNote(input: { runId: string; snapshotId: string | null; quarantine: Quarantine; fromRecipe?: boolean;
+  lost?: { files: Date | null; conversation: Date | null } | null }) {
   const from = input.snapshotId ? `the last saved version of the workspace (snapshot ${input.snapshotId})`
     : input.fromRecipe ? "the exact original repository commits, not the current branch tips" : "the workspace's original source";
   const files = input.quarantine.state === "captured"
     ? `They are attached to this task as ${input.quarantine.filename} (attachment ${input.quarantine.attachmentId}), without secrets, repository metadata or dependency directories. Inspect them and re-apply anything still needed deliberately.`
     : "They could not be read, so they are not available.";
+  if (input.lost) return `The sandbox of run ${input.runId} no longer exists, and its unsaved file changes are gone with it. `
+    + `This task continues from ${from}${input.lost.files ? `, saved at ${input.lost.files.toISOString()}` : ""}. `
+    + (input.lost.conversation ? `The conversation was last saved at ${input.lost.conversation.toISOString()}. ` : "The conversation was never saved, so this is a new one; what was said before is in the messages of the task. ")
+    + "What was done after that is missing. Check which work needs redoing. Completed external actions remain recorded and must not be repeated.";
   return `Paperclip could not verify the unsaved file changes of run ${input.runId}, so they were not applied. `
     + `This task continues from ${from}. ${files} Check which work from that run needs redoing. `
     + "Its completed external actions remain recorded and must not be repeated.";
@@ -345,7 +357,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   if (sourceLease && !hasRemoteTerminationReceipt(sourceLease) && !hasRecoveredCleanupStopReceipt(sourceLease)
     && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
   // Read before stopping: a stopped sandbox cannot be read without resuming it.
-  const quarantine = await quarantineRetainedRoot(db, input, initial);
+  const quarantine = lostWithTheirSandbox(initial.system.failure) ? unreadable("sandbox_absent") : await quarantineRetainedRoot(db, input, initial);
   const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
   if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
   await input.ownership.assertHeld();
@@ -355,8 +367,17 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     if (current.system.generationId !== initial.system.generationId || current.system.revision !== initial.system.revision)
       return { result: { kind: "ineligible" as const, reason: "source_changed" }, publication: null };
     const { issue, run, action, reference } = current;
+    const gone = lostWithTheirSandbox(current.system.failure), saves = gone ? await savesBehindRun(tx as unknown as Db, input) : null;
+    const lost = saves && { files: saves.folder?.createdAt ?? null, conversation: saves.conversation?.createdAt ?? null };
     const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
-      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
+      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location!,
+      // A conversation without a save begins anew, and for that its folder may be a new one, as before.
+      keepPath: gone && saves?.conversation != null, keepSandbox: gone });
+    if (gone) {
+      const { issueService } = await import("./issues.js");
+      await issueService(tx as unknown as Db).addComment(issue.id, filesLeftText({ sandbox: reference.providerLeaseId, at: new Date(), savedAt: lost?.files ?? null,
+        byPerson: Boolean(readOnlySandboxLost(action.evidence)?.decision) }), {}, { authorType: "system", presentation: systemNoticePresentation({ tone: "warning", title: "Files left in a sandbox" }) });
+    }
     const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
@@ -364,7 +385,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       outcome: RETAINED_SOURCE_FALLBACK_OUTCOME, workspaceId: reference.workspaceId, abandonedEpoch: reference.epoch,
       epoch: abandoned.authority.epoch, snapshotId: reference.snapshotId, quarantine };
     const decision: ExecutionReconciliation = { runId: run.id, providerStopped: true, actionOutcome: "completed",
-      outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine, fromRecipe: abandoned.fromRecipe }),
+      outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine, fromRecipe: abandoned.fromRecipe, lost }),
       // The workspace repair that a restore failure requires before continuing:
       // the unverified epoch is abandoned and the next writer restores the last
       // committed save into a new root.
@@ -389,19 +410,22 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const withdrawn = !heldForPerson && await refuseCapRetry(tx as unknown as Db, run);
     const dispatchable = !heldForPerson && !withdrawn && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
-    const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
+    const saved = lost?.files ? `the last saved version, of ${savedAtText(lost.files)}` : "the last saved version";
+    const could = gone ? "no longer has" : isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
     const continues = stopped
-      ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
+      ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from ${saved}.`
       : supersededReview
-      ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
+      ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from ${saved}.`
       : withdrawn
       ? `Paperclip ${could} the previous run's unsaved files. Recovery kept the last save without starting another run.`
-      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
+      : `Paperclip ${could} the previous run's unsaved files, so the task continues from ${saved}.`;
     const userText = quarantine.state === "captured"
       ? `${continues} Those files are attached to the task, unapplied.`
-      : `${continues} Those files could not be read.`;
+      : `${continues} ${gone ? "Their sandbox no longer exists." : "Those files could not be read."}`
+        + (lost && !lost.conversation ? " The conversation was not saved either, so the answer comes in a new one. The earlier messages are still in the task." : "");
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
       retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
+      ...(gone ? { [SANDBOX_LEFT_KEY]: { leaseId: reference.leaseId, at: now.toISOString(), looks: 0 } satisfies SandboxLeft } : {}),
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
       executionReconciliation: { ...decision, actorId: "workspace-recovery", recordedAt: now.toISOString() },
       // Saved user input continues the task through normal admission.
@@ -414,6 +438,8 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: action.returnOwnerAgentId ?? run.agentId,
       resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, nextAction: userText, wakePolicy: null, monitorPolicy: null, evidence,
     }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id)));
+    // Fork: as after a save. The run's own hold may look again only in some minutes, or in twenty after a long doubt.
+    await (await import("./fresh-continuation-fallback.js")).expediteFreshContinuationChecks(tx as unknown as Db, input);
     // The abandoned source must never be replayed or replaced automatically.
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(

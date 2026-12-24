@@ -11882,7 +11882,7 @@ export function issueRoutes(
     }
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
+      ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source, ownPress: !agentRetry,
       prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
       // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
       validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,

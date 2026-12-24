@@ -6,6 +6,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readNativeWorkspaceSyncReference, type NativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { readMigratedLegacyWorkspaceSourcesForRuns } from "./legacy-workspace-recovery-migration.js";
 import { readSnapshot } from "./workspace-recovery-snapshot.js";
+import { onlySandboxLostText, sandboxReportedGoneText } from "./only-sandbox-lost.fork.js";
 import { exhaustedSystemRecoveryAction, isCapturePolicyRearmable, readSystemRecovery } from "./system-recovery-state.js";
 import {
   evaluateUnchangedRestoredSnapshot,
@@ -102,8 +103,8 @@ export function workspaceRecoveryDisplay(evidence: Record<string, unknown>, runI
   const state = readWorkspaceRecovery(evidence);
   if (!state || state.runId !== runId) return undefined;
   return { status: state.status, stage: state.stage,
-    canRetry: state.status === "blocked" && state.retryable === true,
-    message: state.status === "queued" || state.status === "recovering" ? "Recovering saved work…"
+    canRetry: (state.status === "blocked" || onlySandboxLostText(evidence) !== null) && state.retryable === true,
+    message: state.status === "queued" || state.status === "recovering" ? onlySandboxLostText(evidence) ?? `Recovering saved work…${sandboxReportedGoneText(evidence)}`
       : state.status === "recovered" ? recoveredWorkMessage(run?.status, run?.retryOffered ?? false)
         : blockedWorkspaceRecoveryMessage(evidence) ?? state.message ?? "Recovery of this task's saved work has not finished.",
   };
