@@ -40,23 +40,39 @@ function done(tx: IDBTransaction) {
 // write must be possible synchronously, including an explicit commit.
 type Slot = { db: IDBDatabase; key: number };
 
+// A page the browser puts into its back/forward memory stops in the middle of whatever it was doing. An unfinished
+// reservation would keep its lock there, and the browser discards the page as soon as the next chat asks for the same
+// lock. So a page takes its unfinished reservation back when it leaves, and makes it once it has returned.
+let shown = Promise.resolve();
+let reserving: IDBTransaction | undefined;
+window.addEventListener("pagehide", event => {
+  if (!event.persisted) return;
+  shown = new Promise(resolve => window.addEventListener("pageshow", () => resolve(), { once: true }));
+  try { reserving?.abort(); } catch { /* It has committed already. */ }
+});
+
 async function reserve(placeholder: Sample, ready: (slot: Slot) => void) {
   const db = await connect();
-  try {
-    const tx = db.transaction([NEXT, STORE], "readwrite");
-    const cursor = tx.objectStore(NEXT);
-    const next = cursor.get(0);
-    next.onsuccess = () => {
-      const key = Number.isInteger(next.result) && next.result >= 0 && next.result < LIMIT ? next.result : 0;
-      cursor.put((key + 1) % LIMIT, 0);
-      // Keep an interrupted write distinguishable from zero work and from the old slot.
-      tx.objectStore(STORE).put(placeholder, key);
-      ready({ db, key });
-    };
-    await done(tx);
-  } catch (error) {
-    db.close();
-    throw error;
+  for (;;) {
+    await shown;
+    try {
+      const tx = reserving = db.transaction([NEXT, STORE], "readwrite");
+      const cursor = tx.objectStore(NEXT);
+      const next = cursor.get(0);
+      next.onsuccess = () => {
+        const key = Number.isInteger(next.result) && next.result >= 0 && next.result < LIMIT ? next.result : 0;
+        cursor.put((key + 1) % LIMIT, 0);
+        // Keep an interrupted write distinguishable from zero work and from the old slot.
+        tx.objectStore(STORE).put(placeholder, key);
+        tx.commit?.(); // Otherwise the lock is held until this page runs again.
+        ready({ db, key });
+      };
+      return await done(tx);
+    } catch (error) {
+      if (!error) continue; // Taken back on leaving: a transaction that failed by itself names an error.
+      db.close();
+      throw error;
+    }
   }
 }
 

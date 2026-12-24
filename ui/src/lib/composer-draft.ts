@@ -325,6 +325,11 @@ function mayWriteDraft(draftKey: string, attemptId?: string) {
   return !pending || pending.attemptId === attemptId;
 }
 
+/** Fork: whether what is stored for this draft is this text (storage may be full, or refuse this page's writes). */
+export function isDraftSaved(draftKey: string, value: string): boolean {
+  try { return (draftStorage(draftKey).getItem(draftKey) ?? "") === (value.trim() ? value : ""); } catch { return false; }
+}
+
 export function saveDraft(draftKey: string, value: string, attemptId?: string) {
   try {
     if (draftOwnerChangedSinceRead(draftKey) || !mayWriteDraft(draftKey, attemptId)) return;

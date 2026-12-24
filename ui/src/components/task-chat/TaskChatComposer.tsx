@@ -32,6 +32,7 @@ import {
   clearDraft,
   draftOwnerChangedSinceRead,
   loadDraft,
+  isDraftSaved,
   loadDraftAttachments,
   saveDraft,
   saveRestoredDraft,
@@ -49,6 +50,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
+import { KEPT_DRAFT, keepDraftAcrossBack } from "@/lib/kept-page-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
@@ -390,6 +392,10 @@ function trimMessage(body: string): string {
   return lines.includes("\n") ? lines : lines.trim();
 }
 
+const savedAttachments = (draftKey: string): ComposerAttachment[] => loadDraftAttachments(draftKey).map((item) => ({
+  ...item, id: `receipt:${item.attachmentId}`, status: "attached",
+}));
+
 export function TaskChatComposer({
   composerRef,
   onAdd,
@@ -447,6 +453,8 @@ export function TaskChatComposer({
     useState<ComposerDraftSubmission | null>(() =>
       draftKey ? loadDraftSubmission(draftKey) : null,
     );
+  const uncertainSubmissionRef = useRef(uncertainSubmission);
+  uncertainSubmissionRef.current = uncertainSubmission;
   const mountedTaskKey = useRef(draftKey);
   const unsavedConfirmedDraft = useRef<{ draftKey: typeof draftKey; attemptId: string } | null>(null);
   useEffect(() => {
@@ -482,11 +490,7 @@ export function TaskChatComposer({
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
-        ? loadDraftAttachments(draftKey).map((item) => ({
-            ...item,
-            id: `receipt:${item.attachmentId}`,
-            status: "attached",
-          }))
+        ? savedAttachments(draftKey)
         : [],
   );
   const attachmentsRef = useRef(attachments);
@@ -703,13 +707,7 @@ export function TaskChatComposer({
 
   useEffect(() => {
     if (!draftKey) return;
-    setAttachments(
-      loadDraftAttachments(draftKey).map((item) => ({
-        ...item,
-        id: `receipt:${item.attachmentId}`,
-        status: "attached",
-      })),
-    );
+    setAttachments(savedAttachments(draftKey));
   }, [draftKey]);
 
   useEffect(() => {
@@ -773,12 +771,24 @@ export function TaskChatComposer({
 
   useEffect(() => {
     if (!draftKey) return;
-    const flushDraft = () => {
-      if (!queuedEditRef.current && !submittingRef.current)
+    return keepDraftAcrossBack({
+      save: () => {
+        if (queuedEditRef.current || submittingRef.current) return false;
+        if (draftTimer.current) clearTimeout(draftTimer.current);
+        draftTimer.current = null;
         saveDraft(draftKey, bodyRef.current);
-    };
-    window.addEventListener("beforeunload", flushDraft);
-    return () => window.removeEventListener("beforeunload", flushDraft);
+        return isDraftSaved(draftKey, bodyRef.current);
+      },
+      isPlain: () => !queuedEditRef.current && !submittingRef.current && !heldSendRef.current && !unsavedConfirmedDraft.current &&
+        !uncertainSubmissionRef.current && !loadDraftSubmission(draftKey) &&
+        attachmentsRef.current.every((item) => item.status === "attached"),
+      readAgain: () => { // As when the chat is opened: a message a later page has sent may still be on its way.
+        setUncertainSubmission(loadDraftSubmission(draftKey));
+        bodyRef.current = loadDraft(draftKey);
+        setBody(bodyRef.current);
+        setAttachments(savedAttachments(draftKey));
+      },
+    });
   }, [draftKey]);
 
   const canAcceptFiles =
@@ -1682,6 +1692,7 @@ export function TaskChatComposer({
   const composerInput = (
     <div
       data-testid="task-chat-composer-input"
+      {...(draftKey && !creation ? { [KEPT_DRAFT]: "" } : {})}
       className={phoneRow ? undefined : "min-h-(--sz-48px)"}
       onScrollEndCapture={phoneRow ? (event) => {
         const field = event.target;

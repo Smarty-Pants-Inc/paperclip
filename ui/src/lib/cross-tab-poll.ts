@@ -1,4 +1,5 @@
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { mayKeepPage } from "./kept-page-draft.fork";
 /**
  * Cross-tab shared polling coordination (PAP-12557 / Phase 2 of PAP-12542).
  *
@@ -524,7 +525,9 @@ function createBrowserLeaseStore(companyId: string): LeaseStore | null {
  */
 export class SharedPollingCoordinator {
   readonly tabId: string;
-  private readonly channel: SharedChannel;
+  private readonly openChannel: () => SharedChannel;
+  /** Open only while the page is active: null before start, in the back/forward cache, and after stop. */
+  private channel: SharedChannel | null = null;
   private readonly election: LeaderElection;
   private readonly localOnlyFallback: boolean;
   private readonly tickMs: number;
@@ -556,7 +559,7 @@ export class SharedPollingCoordinator {
 
   constructor(companyId: string, options: SharedPollingCoordinatorOptions = {}) {
     this.tabId = options.tabId ?? getSharedPollingTabId();
-    this.channel = options.channel ?? createSharedChannel(sharedPollingChannelName(companyId));
+    this.openChannel = () => options.channel ?? createSharedChannel(sharedPollingChannelName(companyId));
     this.tickMs = options.tickMs ?? DEFAULT_COORDINATOR_TICK_MS;
     this.publishDebounceMs = options.publishDebounceMs ?? DEFAULT_PUBLISH_DEBOUNCE_MS;
     this.now = options.now ?? (() => Date.now());
@@ -584,14 +587,25 @@ export class SharedPollingCoordinator {
   }
 
   start(): void {
-    if (this.intervalId != null) return;
-    this.unsubscribeChannel = this.channel.subscribe((message) => this.handleMessage(message));
-    this.tick();
-    this.intervalId = setInterval(() => this.tick(), this.tickMs);
+    if (this.channel) return;
+    this.connect();
     this.attachReleaseListeners();
   }
 
   stop(): void {
+    this.disconnect();
+    for (const release of this.releaseListeners) release();
+    this.releaseListeners = [];
+  }
+
+  private connect(): void {
+    this.channel = this.openChannel();
+    this.unsubscribeChannel = this.channel.subscribe((message) => this.handleMessage(message));
+    this.tick();
+    this.intervalId = setInterval(() => this.tick(), this.tickMs);
+  }
+
+  private disconnect(): void {
     if (this.intervalId != null) {
       clearInterval(this.intervalId);
       this.intervalId = null;
@@ -599,10 +613,9 @@ export class SharedPollingCoordinator {
     this.unsubscribeChannel?.();
     this.unsubscribeChannel = null;
     this.clearPendingPublishes();
-    for (const release of this.releaseListeners) release();
-    this.releaseListeners = [];
     this.election.release();
-    this.channel.close();
+    this.channel?.close();
+    this.channel = null;
     this.setSnapshot({ isLeader: false });
   }
 
@@ -633,7 +646,7 @@ export class SharedPollingCoordinator {
   }
 
   request(key: string): void {
-    this.channel.post({
+    this.channel?.post({
       type: "request",
       key,
       from: this.tabId,
@@ -688,7 +701,7 @@ export class SharedPollingCoordinator {
     };
     this.setLastPublished(key, { dataUpdatedAt, fingerprint, sentAt, lastAccessedAt: sentAt });
     this.setLatestResult(key, message);
-    this.channel.post(message);
+    this.channel?.post(message);
   }
 
   private flushPendingPublish(key: string): void {
@@ -725,7 +738,7 @@ export class SharedPollingCoordinator {
     if (message.type === "request") {
       if (!this.snapshot.isLeader) return;
       const latest = this.getLatestResult(message.key);
-      if (latest) this.channel.post({ ...latest, from: this.tabId });
+      if (latest) this.channel?.post({ ...latest, from: this.tabId });
       return;
     }
 
@@ -817,12 +830,31 @@ export class SharedPollingCoordinator {
   private attachReleaseListeners(): void {
     if (typeof window === "undefined" || this.releaseListeners.length > 0) return;
     const release = () => this.election.release();
-    const visibilityChanged = () => this.tick();
-    window.addEventListener("pagehide", release);
+    // `visibilitychange` follows `pagehide`; a page that has left must not claim the lease again.
+    const visibilityChanged = () => { if (this.channel) this.tick(); };
+    // A message delivered to a page in the back/forward cache makes the browser discard that page
+    // (`broadcastchannel-message`), and the next page of the same company posts as soon as it mounts.
+    // So a page leaves the channel when it is hidden, and on a restore it joins again and asks for
+    // what it missed, as it does when it mounts.
+    // A page that holds more than a plain draft stays on it, and the browser gives it up, as it did before.
+    const leave = (event: PageTransitionEvent) => {
+      if (event.persisted && !mayKeepPage()) release();
+      else this.disconnect();
+    };
+    const returned = () => {
+      if (this.channel) return; // The first `pageshow` follows an ordinary load.
+      // Still hidden: this browser belongs to somebody else by now, and the page is being loaded anew (kept-page-owner.ts).
+      if (document.documentElement.hasAttribute("data-kept-page")) return;
+      this.connect();
+      for (const key of this.resourceListeners.keys()) this.request(key);
+    };
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", returned);
     window.addEventListener("beforeunload", release);
     window.addEventListener("visibilitychange", visibilityChanged);
     this.releaseListeners = [
-      () => window.removeEventListener("pagehide", release),
+      () => window.removeEventListener("pagehide", leave),
+      () => window.removeEventListener("pageshow", returned),
       () => window.removeEventListener("beforeunload", release),
       () => window.removeEventListener("visibilitychange", visibilityChanged),
     ];
