@@ -123,6 +123,7 @@ import { githubBoardRetryOrigin } from "../chat-channels/github/task-retry-autho
 import { GITHUB_REVIEW_REQUESTER_MISMATCH, GITHUB_REVIEW_SOURCE_UNAVAILABLE } from "../task-retry-eligibility.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { recordExecutionWait } from "../execution-wait.js";
 import {
   getNativeReviewAssignment,
@@ -266,6 +267,7 @@ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedPlaceFreeSql, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
+  evaluateAgentInvokabilityFromDb,
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
@@ -6664,18 +6666,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // claimed running run. If zero rows matched, leave
           // `activeExecutionRun` populated so the defer path runs
           // normally against the now-running holder.
-          if (
-            activeExecutionRun &&
-            !manualExecutionHold &&
-            activeExecutionRun.status !== "running" &&
-            issue.assigneeAgentId &&
-            activeExecutionRun.agentId !== issue.assigneeAgentId
-          ) {
-            await notifyInstructionCollection(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
-            await notifyExternalAgentSettlement(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
-            await notifyCancelledWorkspacePreservation(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
-            await notifyUnsafeWorkspaceExportRunChange(tx, activeExecutionRun);
-            await notifyChatRunMilestones(tx, { companyId: activeExecutionRun.companyId, issueId: issue.id });
+          const releaseReassignedHolder = async (holder: typeof heartbeatRuns.$inferSelect) => {
+            await notifyInstructionCollection(tx, { companyId: holder.companyId, runId: holder.id });
+            await notifyExternalAgentSettlement(tx, { companyId: holder.companyId, runId: holder.id });
+            await notifyCancelledWorkspacePreservation(tx, { companyId: holder.companyId, runId: holder.id });
+            await notifyUnsafeWorkspaceExportRunChange(tx, holder);
+            await notifyChatRunMilestones(tx, { companyId: holder.companyId, issueId: issue.id });
             const cancelled = await tx
               .update(heartbeatRuns)
               .set({
@@ -6688,14 +6684,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               })
               .where(
                 and(
-                  eq(heartbeatRuns.id, activeExecutionRun.id),
-                  eq(heartbeatRuns.status, activeExecutionRun.status),
+                  eq(heartbeatRuns.id, holder.id),
+                  eq(heartbeatRuns.status, holder.status),
                 ),
               )
               .returning();
             if (cancelled.length > 0) {
               cancelledRunsToEmit.push(cancelled[0]);
-              if (activeExecutionRun.wakeupRequestId) {
+              if (holder.wakeupRequestId) {
                 await tx
                   .update(agentWakeupRequests)
                   .set({
@@ -6708,12 +6704,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .where(
                     eq(
                       agentWakeupRequests.id,
-                      activeExecutionRun.wakeupRequestId,
+                      holder.wakeupRequestId,
                     ),
                   );
               }
-              activeExecutionRun = null;
+              return true;
             }
+            return false;
+          };
+          if (
+            activeExecutionRun &&
+            !manualExecutionHold &&
+            activeExecutionRun.status !== "running" &&
+            issue.assigneeAgentId &&
+            activeExecutionRun.agentId !== issue.assigneeAgentId &&
+            (await releaseReassignedHolder(activeExecutionRun))
+          ) {
+            activeExecutionRun = null;
           }
 
           if (!activeExecutionRun && issue.executionRunId) {
@@ -6731,7 +6738,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           if (!activeExecutionRun) {
-            const legacyRun = await tx
+            const readBoundRun = () => tx
               .select(holderFields)
               .from(heartbeatRuns)
               .where(
@@ -6749,6 +6756,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               )
               .limit(1)
               .then((rows) => rows[0] ?? null);
+            // Fork: without the pointer, an unstarted run of the task's earlier agent ends as it would with it; it does not
+            // take the task back. An agent with a free place, on a server that has one too, ends the run itself
+            // as soon as it takes it up, and the wake that waits goes on then. A reviewer works on another agent's task by right.
+            const takesUpNow = async ({ id, agentId }: typeof heartbeatRuns.$inferSelect) => {
+              if (await serverRunAtCapacity(tx) && !(await readReservedRunIds(tx, [id])).has(id)) return false;
+              const [earlier] = await tx.select().from(agents).where(and(eq(agents.companyId, issue.companyId), eq(agents.id, agentId)));
+              if (!earlier || !(await evaluateAgentInvokabilityFromDb(tx as unknown as Db, earlier)).invokable) return false;
+              const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
+              return Number(running?.count ?? 0) < parseHeartbeatPolicy(earlier).maxConcurrentRuns;
+            };
+            const releaseEarlierAgentsRun = async (run: typeof heartbeatRuns.$inferSelect) => {
+              if (run.status === "running" || !issue.assigneeAgentId || run.agentId === issue.assigneeAgentId) return false;
+              if (run.status === "queued" && await takesUpNow(run)) return false;
+              const [review] = issue.status === "in_review" ? await tx.select({ state: issues.executionState }).from(issues)
+                .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))) : [];
+              if (parseIssueExecutionState(review?.state)?.currentParticipant?.agentId === run.agentId ||
+                await getNativeReviewAssignment(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+                  agentId: run.agentId, contextSnapshot: run.contextSnapshot }) ||
+                await nativeManualAdmissionHoldsExecution(tx as unknown as Db, { companyId: issue.companyId, runId: run.id, issueId: issue.id })) return false;
+              return run.status === "queued" ? releaseReassignedHolder(run) : cancelStaleScheduledRetry(run);
+            };
+            let legacyRun = await readBoundRun();
+            while (legacyRun && await releaseEarlierAgentsRun(legacyRun)) legacyRun = await readBoundRun();
 
             if (legacyRun) {
               if (await cancelStaleScheduledRetry(legacyRun)) {
