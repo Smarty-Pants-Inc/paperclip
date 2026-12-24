@@ -23,6 +23,7 @@ import {
 import { nativeSha256 } from "./canonical.js";
 import { sameModelRoute } from "../heartbeat/model-route.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -450,6 +451,8 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Fork: runs that the caller has proved to have left the conversation as they found it. */
+  passOver?: string[];
 };
 
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
@@ -462,7 +465,13 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
+  const back = input.currentRunId ? await readLastSavedTurnPin(db, input.currentRunId) : null;
+  if (back) {
+    const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
+    return saved?.id === back.savedRunId ? saved : null;
+  }
+  const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
