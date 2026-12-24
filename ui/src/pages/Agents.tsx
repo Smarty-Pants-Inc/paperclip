@@ -1,3 +1,5 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
@@ -15,6 +17,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { AgentStatusBadge } from "../components/StatusBadge";
 import { agentDisplayStatus } from "../lib/agent-status-presentation";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
@@ -204,6 +207,13 @@ export function filterOrgTree(nodes: OrgNode[], tab: FilterTab, builtInAgentIds:
 export type AgentsView = "list" | "org";
 
 export function Agents({ initialView = "list" }: { initialView?: AgentsView } = {}) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "agents");
+  if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
+  return <AgentsContent initialView={initialView} />;
+}
+
+function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = {}) {
   const agentChatPins = useAgentChatPins();
   const [query, setQuery] = useState("");
   const chartActionsRef = useRef<OrgChartActions | null>(null);
@@ -648,15 +658,17 @@ function AgentMetaColumns({
   showEnvironment: boolean;
 }) {
   const model = getConfiguredModel(agent);
+  // Fork: print the model that answers; the saved name stays on hover.
+  const answer = modelAnswer(useModelAnswers(), model);
   const adapterLabel = getAdapterLabel(agentDisplayAdapterType(agent));
   return (
     <>
       <div className="w-44 min-w-0 leading-tight">
         <div
           className="truncate font-mono text-xs text-muted-foreground"
-          title={model ?? undefined}
+          title={answer ? savedNameNote(answer) : model ?? undefined}
         >
-          {model ?? "—"}
+          {answer?.shown ?? model ?? "—"}
         </div>
         <div className="truncate font-mono text-(length:--text-micro) text-muted-foreground/70" title={adapterLabel}>
           {adapterLabel}

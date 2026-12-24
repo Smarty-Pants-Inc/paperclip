@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
 import { gitHubRepositoryHint } from "../git-credentials.js";
+import { logger } from "../../middleware/logger.js"; // Fork: the count of credential requests.
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
@@ -32,6 +33,8 @@ const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
 const RECHECKS_BEFORE_ANONYMOUS = 3;
 const FIRST_CHECK_TIMEOUT_MS = 10_000;
 const RECHECK_TIMEOUT_MS = 25_000;
+/** Fork: how long a run's start waits for the queue its session's last run left. A request in it is given up by then. */
+const QUEUE_CLEAR_MAX_MS = 35_000;
 
 /** A process-lifetime transport, with authority only while its controller owns a run.
  * No run token or GitHub credential is stored in the provider's environment/files.
@@ -69,6 +72,7 @@ export async function createNativeGitHubAccess(input: {
   const launcherDirectory = githubOperationLauncherDirectory(launcherLocation);
   const launcherOwner = Symbol("GitHub launcher owner");
   let active: Binding | null = null;
+  let credentialRequests = 0; // Fork: of the active run.
   let stopped = false;
   let ready = true;
   // False only while a deferred transport check has not passed.
@@ -77,6 +81,18 @@ export async function createNativeGitHubAccess(input: {
   // Ends a wait between deferred checks when the session stops.
   const stopWaits = new AbortController();
   let stopping: Promise<void> | undefined;
+  // Fork: a session whose run has ended does not ask its sandbox for requests: each call wakes the sandbox and undoes
+  // its stop. Nothing is torn down, so the session's next run takes the same bridge up again.
+  let paused = false;
+  let endPause: (() => void) | undefined;
+  const pause = () => { paused = true; bridge?.pause?.(); };
+  const resume = async (options?: { refuseQueued?: boolean }) => {
+    paused = false;
+    endPause?.();
+    await bridge?.resume?.(options);
+  };
+  // What the run before left in the queue after its end was asked for that run's person. It is refused before the next run begins.
+  let queueCleared: Promise<void> = Promise.resolve();
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
@@ -116,6 +132,7 @@ export async function createNativeGitHubAccess(input: {
       reply(403, { error: "No active GitHub run" });
       return;
     }
+    credentialRequests += 1; // Fork: see `activate`.
     try {
       // Bind at receipt; body/headers cannot select a run or responsible user.
       const requested = req.headers["x-paperclip-github-repository"];
@@ -143,6 +160,7 @@ export async function createNativeGitHubAccess(input: {
     stopped = true;
     active = null;
     stopWaits.abort();
+    endPause?.();
     server.closeAllConnections();
     // A deferred check may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
@@ -157,6 +175,19 @@ export async function createNativeGitHubAccess(input: {
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
     }
+  })();
+  /** Another controller has the run, and with it the sandbox: end on this side only. A later `stop` adds nothing. */
+  const abandon = () => stopping ??= (async () => {
+    stopped = true;
+    active = null;
+    stopWaits.abort();
+    endPause?.();
+    server.closeAllConnections();
+    if (launcherOwners.get(launcherDirectory) === launcherOwner) launcherOwners.delete(launcherDirectory);
+    await Promise.allSettled([
+      bridge?.abandon ? bridge.abandon() : stopBridge(),
+      new Promise<void>(resolve => server.close(() => resolve())),
+    ]);
   })();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -182,6 +213,7 @@ export async function createNativeGitHubAccess(input: {
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
       }
+      if (paused) bridge?.pause?.();
       return bridge;
     };
     const checkTransport = async (started: NonNullable<typeof bridge>, timeoutMs = FIRST_CHECK_TIMEOUT_MS) => {
@@ -233,9 +265,22 @@ export async function createNativeGitHubAccess(input: {
             binding.issueId !== input.scope.issueId) throw new Error("GitHub session scope mismatch");
         const owner = { ...binding };
         active = owner;
-        return () => { if (active === owner) active = null; };
+        credentialRequests = 0;
+        if (paused) queueCleared = Promise.race([resume({ refuseQueued: true }),
+          delay(QUEUE_CLEAR_MAX_MS, undefined, { ref: false })]);
+        return () => {
+          if (active !== owner) return;
+          active = null;
+          // Fork: each request of a `gh` or `git` command is several calls to the sandbox provider, so a script that asks in a loop shows here.
+          if (credentialRequests > 0) logger.info({ runId: owner.runId, agentId: owner.agentId, credentialRequests }, "GitHub credentials that a run's commands asked for");
+        };
       },
+      /** Resolves when a request of the run just activated is served. Await it before that run's agent works. */
+      get queueCleared() { return queueCleared; },
+      pause,
+      resume,
       stop,
+      abandon,
     });
     const giveUpTransport = async () => {
       // GitHub remains optional. Stage anonymous wrappers for this session;
@@ -363,6 +408,8 @@ export async function createNativeGitHubAccess(input: {
         const owned = () => launcherOwners.get(launcherDirectory) === launcherOwner;
         let anonymous = false;
         for (let failed = 1; !passed; failed++) {
+          // Fork: a paused bridge answers no check, and a check is a call too.
+          while (paused && !stopped) await new Promise<void>(resolve => { endPause = resolve; });
           if (stopped) return;
           if (!bridge) {
             // No bridge is left to check: the session has no managed access.

@@ -3,7 +3,7 @@ import { Writable } from "node:stream";
 import express from "express";
 import pino from "pino";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, approvals, authUsers, companies, companyMemberships, createDb, issueComments, issues, userCompanyPreferences } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
@@ -14,6 +14,11 @@ import { onboardingSeedRoutes } from "../routes/onboarding-seed.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const captured = vi.hoisted((): Error[] => []);
+vi.mock("../sentry.js", async (original) => ({
+  ...await original<typeof import("../sentry.js")>(), captureException: (error: Error) => { captured.push(error); },
+}));
 
 // A member's writes into another person's chat with their primary agent, and answers for that agent, are refused.
 // The real gate and routes, on a real database, behind the real HTTP logger: the refused request's text (a marker
@@ -176,6 +181,28 @@ describePg("failure logs of refused writes for another person's primary agent", 
     expect(output).not.toContain("first line");
     const [line] = output.trim().split("\n").filter(Boolean).map((entry) => JSON.parse(entry));
     expect(line.errorContext.name, "the failure's type stays").toBeTruthy();
+  });
+
+  it("keeps a link route's failed statement out of the log line and the error sink: people, a claim, a message, the other server's text", async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    const paths = [`/api/companies/${randomUUID()}/primary-agent-account-links`, `/api/companies/${randomUUID()}/primary-agent-links/me/x/stop`,
+      "/api/agents/me/primary-agent-links/x/messages", "/api/primary-agent-link-exchange"];
+    app.post(paths, async (req) => {
+      await db.insert(issueComments).values({ companyId: randomUUID(), issueId: randomUUID(), body: (req.body as { body: string }).body });
+    });
+    app.use(errorHandler);
+    captured.length = 0;
+    for (const path of paths) expect((await request(app).post(path).send({ body: `first line\n${MARKER}` })).status).toBe(500);
+    expect(chunks.join("")).not.toContain(MARKER);
+    expect(captured).toHaveLength(paths.length);
+    for (const error of captured) {
+      expect([error.message, String(error.stack).includes(MARKER), error.cause]).toEqual(["Request failed", false, undefined]);
+      expect(error.stack, "the stack frames stay").toMatch(/\n\s+at /);
+    }
   });
 
   it("keeps the root cause of a server fault on such a route, without its text", async () => {

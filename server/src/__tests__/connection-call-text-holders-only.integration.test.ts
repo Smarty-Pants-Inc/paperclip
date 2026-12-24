@@ -310,6 +310,51 @@ describe("a connection's call text is read only by the agents that hold it", () 
     }
   }, 180_000);
 
+  it("hands over an approved call's long result as the same cut that a connection whose results are kept gives", async () => {
+    const { server, f, cookie, connect, call, stored } = await setUp();
+    // One text, far longer than a kept result's cut, from a connection that holds another party's data and from one that does not.
+    const end = `end of the long result ${randomUUID()}`;
+    const secret = randomUUID().replaceAll("-", "");
+    const long = `${CLIENT_TEXT} Authorization: Bearer ${secret} ${"a \"quoted\" line of the plan. ".repeat(2_000)}${end}`;
+    const client = await startMcpServer("/mcp/paperclip", long);
+    const own = await startMcpServer("/mcp", long);
+    try {
+      const note = `argument ${randomUUID()}`;
+      const repeat = async (connection: { id: string; entryId: string }) => {
+        await server.db.insert(toolPolicies).values({ companyId: f.companyId, name: `Ask first ${connection.id}`, policyType: "require_approval",
+          selectors: { connectionId: connection.id, agentId: f.agentId }, priority: 0 });
+        const asked = await call(connection, note);
+        expect(asked, JSON.stringify(asked)).toMatchObject({ status: 409 });
+        const actionRequestId = asked.body?.details?.actionRequestId ?? asked.body?.actionRequestId;
+        const approved = await fetch(`${server.apiUrl}/api/tool-gateway/action-requests/${actionRequestId}/approve`, {
+          method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" }, body: JSON.stringify({ companyId: f.companyId }) });
+        expect(approved.status, await approved.text()).toBe(200);
+        const repeated = await call(connection, note);
+        expect(repeated, JSON.stringify(repeated).slice(0, 2000)).toMatchObject({ status: 200 });
+        return repeated.body.result as unknown;
+      };
+      const clientConnection = await connect("Client org", client.url);
+      const kept = await repeat(await connect("Own workspace", own.url));
+      const held = await repeat(clientConnection);
+      expect(kept, "the kept result's cut").toEqual(expect.stringContaining(CLIENT_TEXT));
+      expect((kept as string).length).toBeLessThanOrEqual(4_000);
+      expect(kept as string).toMatch(/\.\.\.$/);
+      expect(JSON.stringify(held), "a secret near the start of the result").not.toContain(secret);
+      expect(JSON.stringify(held), "what the agent's run is given").not.toContain(end);
+      expect(held).toEqual(kept);
+
+      // It is still handed over once, and still kept nowhere.
+      expect(JSON.stringify((await call(clientConnection, note)).body)).not.toContain(CLIENT_TEXT);
+      expect(client.calls()).toBe(1);
+      const { invocations, events } = await stored(clientConnection.id);
+      expect(invocations).toHaveLength(1);
+      expect(JSON.stringify([invocations, events]), "the stored log of the client connection").not.toContain(CLIENT_TEXT);
+    } finally {
+      client.server.close();
+      own.server.close();
+    }
+  }, 120_000);
+
   it("tells the agent to collect an unkept approved result when its wake carries it past the first eight outcomes", async () => {
     const { server, f, cookie, connect, call, runCall, runSession } = await setUp();
     const client = await startMcpServer("/mcp/paperclip", CLIENT_TEXT);

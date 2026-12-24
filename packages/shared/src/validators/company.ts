@@ -77,6 +77,11 @@ export const updateCompanyBrandingSchema = z
 
 export type UpdateCompanyBranding = z.infer<typeof updateCompanyBrandingSchema>;
 
+/** Its own route: only a signed-in owner of the company or a signed-in instance admin may send it. */
+export const updateCompanyPrimaryAgentsCrossCompanySchema = z.object({ enabled: z.boolean() }).strict();
+
+export type UpdateCompanyPrimaryAgentsCrossCompany = z.infer<typeof updateCompanyPrimaryAgentsCrossCompanySchema>;
+
 export const emergencyStopCompanySchema = z.object({
   reason: z.string().trim().max(500).optional().nullable(),
 });

@@ -68,6 +68,14 @@ export interface Company {
   feedbackDataSharingConsentAt: Date | null;
   feedbackDataSharingConsentByUserId: string | null;
   feedbackDataSharingTermsVersion: string | null;
+  /**
+   * Whether each person's primary agent in this company may message that
+   * person's primary agents in their other companies. On by default for every
+   * company. Only a signed-in owner of the company or a signed-in instance
+   * admin changes it, through its own route; the general update never does.
+   * The server always sends it; a copy saved before it existed reads as on.
+   */
+  primaryAgentsCrossCompanyEnabled?: boolean;
   logoAssetId: string | null;
   logoUrl: string | null;
   createdAt: Date;

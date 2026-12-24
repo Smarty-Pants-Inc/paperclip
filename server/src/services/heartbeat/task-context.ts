@@ -20,6 +20,7 @@ import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQua
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
+import { loadPrimaryAgentLinkGuidance } from "../primary-agent-link-guidance.js";
 import { loadDashboardConversationGuidance } from "../responsibility-dashboard-guidance.js";
 import { loadStatusRefreshReminder, loadStatusUpdateGuidance } from "../responsibility-status-guidance.js";
 import { loadResponsibilityStandardsForIssueInTx } from "../coordination/responsibility-access.js";
@@ -56,6 +57,8 @@ export interface HeartbeatTaskContextInput {
     trustPreset: Pick<TrustPresetResolution, "kind">;
     experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean };
   };
+  /** Fork: the start's own table, when its caller opened one (keepMaskedTexts). */
+  providerExcerpts?: ProviderExcerpts;
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
     getPinnedSkillTestContext: RunPreparation["getPinnedSkillTestContext"];
@@ -148,6 +151,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     agent.companyId,
     readNonEmptyString(context.issueId),
     commentIds,
+    agent.id,
   );
   const issueRedactionValuesPromise = issueRef
     ? createRunSecretRedactionRegistry(db).redactionValuesForIssue(agent.companyId, issueRef.id)
@@ -156,7 +160,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
-  const providerExcerpts: ProviderExcerpts = new WeakMap();
+  const providerExcerpts: ProviderExcerpts = input.providerExcerpts ?? new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,
@@ -249,9 +253,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             }
           : null,
         exposeLowTrustRaw,
-        simplifiedEnglishInteractions:
-          experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
-          true,
+        // Fork: no run is told how to write. A saved "on" for this setting is ignored, and no screen offers it.
+        simplifiedEnglishInteractions: false,
       }),
     ]);
     if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;
@@ -283,6 +286,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     standingChecksResult,
     issueRedactionValuesResult,
     heldElsewhereResult,
+    primaryAgentLinkGuidanceResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -409,6 +413,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       : Promise.resolve(null),
     issueRedactionValuesPromise,
     tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null }),
+    issueContext
+      ? loadPrimaryAgentLinkGuidance(db, { companyId: agent.companyId, agentId: agent.id, issue: {
+          id: issueContext.id, originKind: issueContext.originKind ?? null, assigneeAgentId: issueContext.assigneeAgentId ?? null,
+          conversationAgentId: issueContext.conversationAgentId ?? null, conversationUserId: issueContext.conversationUserId ?? null } })
+      : Promise.resolve(null),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -485,6 +494,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Only a successful empty read (null) clears prior advice. Omit a failed read from both openings.
   const heldElsewhere = heldElsewhereResult.status === "fulfilled" ? heldElsewhereResult.value : undefined;
   if (heldElsewhereResult.status === "rejected") logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
+  // A link that cannot be read never holds up the person's own task: the prompt leaves it out.
+  const primaryAgentLinkGuidance = primaryAgentLinkGuidanceResult.status === "fulfilled" ? primaryAgentLinkGuidanceResult.value : null;
+  if (primaryAgentLinkGuidanceResult.status === "rejected") logger.warn({ runId: run.id }, "The person's primary agent links could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
   if (!paperclipWakePayload) delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
   else context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhere !== undefined
@@ -604,6 +616,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     responsibilityBarGuidance,
     // The automation conversation's instructions, rebuilt from the task being automated each wake.
     automationConversationGuidance,
+    // The person's links to their primary agents in other companies, rebuilt from the link rows each wake.
+    primaryAgentLinkGuidance,
     // A status update request's instructions, rebuilt from the responsibility each wake.
     responsibilityStatusUpdateGuidance,
     // The dashboard conversation's instructions, rebuilt from the person's dashboard each wake; they differ by mode.
@@ -623,6 +637,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           title: issueRef.title,
           titleNeedsGeneration: issueContext?.titleNeedsGeneration,
           workMode: issueRef.workMode,
+          visibility: issueContext?.visibility,
+          originKind: issueContext?.originKind,
           conversationAgentId: issueContext?.conversationAgentId,
           executionPolicy: issueContext?.executionPolicy,
           description: issueRef.description,
