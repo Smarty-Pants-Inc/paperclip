@@ -133,6 +133,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
+import { isUnreadSave, unreadSaveError, type UnreadStart } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -10929,7 +10930,7 @@ async function restorePerTurnRunnerdController(input: {
   }
   const interruptedStart = input.restartRecovery !== undefined && startsInOwnSandbox(input.runnerExecutionTarget);
   const restoreHarness = () => interruptedStart
-    ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root);
+    ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root, undefined, input);
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
     await restoreHarness();
@@ -11263,7 +11264,7 @@ async function restoreWarmRunnerdController(input: {
   }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
-    await restoreDurableHarnessForExecution(input.db, input.execution, root);
+    await restoreDurableHarnessForExecution(input.db, input.execution, root, undefined, input);
   }
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
@@ -11273,7 +11274,7 @@ async function restoreWarmRunnerdController(input: {
       allowLocalUnsupportedFallback: durableIdentityMatchesSession(reference, input.execution) || retiredContinuityBreak,
     })) {
       if (retiredContinuityBreak) {
-        await restoreDurableHarnessForExecution(input.db, input.execution, root);
+        await restoreDurableHarnessForExecution(input.db, input.execution, root, undefined, input);
       }
       await restoreRemoteSuspendedRunnerCheckpoint(input, root);
       return;
@@ -12012,19 +12013,20 @@ export function nativeSessionScopeInitializing(execution: NativeExecutionInput):
 export const interruptedStartDownloadLimits = { idleMs: 60_000, totalMs: 13 * 60_000 };
 
 async function restoreInterruptedStartHarness(input: {
-  db: Db; execution: NativeExecutionInput; onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  db: Db; execution: NativeExecutionInput; restartRecovery?: NativeRestartRecoveryClaim;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }, root: string, options: { replaceLocal?: boolean } = {}): Promise<void> {
   try {
-    await restoreDurableHarnessForExecution(input.db, input.execution, root, { ...interruptedStartDownloadLimits, ...options });
+    await restoreDurableHarnessForExecution(input.db, input.execution, root, { ...interruptedStartDownloadLimits, ...options }, input);
   } catch (error) {
-    if (nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal.aborted) throw error;
+    if (nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal.aborted || isUnreadSave(error)) throw error;
     await input.onLog?.("stderr", "[paperclip-runner] The saved session could not be loaded in time after the restart; a new run continues the task.\n");
     throw new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: error });
   }
 }
 
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string,
-  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }) {
+  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart = {}) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
   // Stop or lease loss during startup aborts this source, including before this
@@ -12038,7 +12040,9 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
     backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
     onRestored: timings => logger.info({ runId: execution.binding.runId, provider: execution.provider.kind, ...timings },
-      "Native harness backup downloaded") });
+      "Native harness backup downloaded") }).catch(async (error: unknown) => {
+    throw stop?.aborted ? error : await unreadSaveError(db, storage, execution.binding, start, error);
+  });
 }
 
 async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecutionInput,
