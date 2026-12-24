@@ -1,4 +1,4 @@
-import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { diskRestoringNote, sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { runnerStageSyncMinimumTimeoutMs } from "./runner-stage-sync-budget.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import { environmentLeases, type Db } from "@paperclipai/db";
@@ -127,6 +127,7 @@ function sandboxLeaseAcquisitionFromMetadata(
       ? { previousProviderLeaseId: candidate.previousProviderLeaseId }
       : {}),
     ...(reason ? { reason } : {}),
+    ...diskRestoringNote(leaseMetadata), // Fork
     ...sandboxRestartMetadata({ metadata: { ...candidate,
       handledProcessRestartKey: leaseMetadata?.handledProcessRestartKey ?? candidate.handledProcessRestartKey } }),
   };

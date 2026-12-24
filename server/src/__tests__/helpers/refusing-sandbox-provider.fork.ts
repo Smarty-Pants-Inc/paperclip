@@ -211,10 +211,21 @@ createServer(outer => {
     const stopped = new Promise(resolve => init.once("close", resolve));
     try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
     await stopped;
-  } };
+  }, signalRunners: (signal: "SIGSTOP" | "SIGCONT") => signalRunners(pid, signal) };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
 type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+
+/** The Runners of this box stop answering, and live (SIGSTOP), or go on (SIGCONT). */
+function signalRunners(pid: number, signal: "SIGSTOP" | "SIGCONT"): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return 0;
+  const ids = readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })());
+  for (const id of ids) process.kill(Number(id), signal);
+  return ids.length;
+}
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
 export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -268,10 +279,18 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    /** Stands around a command of the server: the sandbox runs it when `run` is called, once, late or never. */
+    around?: (args: string[], run: () => ReturnType<typeof execute>) => ReturnType<typeof execute>;
+    /** The sandbox's answer to a command, in place of the command's own. */
+    answersCommand?: (args: string[]) => { exitCode: number; stdout?: string; stderr?: string; timedOut?: boolean } | undefined;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** What the provider says of the sandbox's own disk when it hands the sandbox over again. */
+    hydrated?: boolean;
+    /** The provider fails to stop a sandbox. */
+    refuseStop?: boolean;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -312,6 +331,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
     if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
+    const answer = provider.answersCommand?.(args);
+    if (answer) return { signal: null, stdout: "", stderr: "", timedOut: false, ...answer };
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -364,10 +385,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
-      return { providerLeaseId: id, metadata: { remoteCwd } };
+      return { providerLeaseId: id, metadata: { remoteCwd, ...(provider.hydrated === undefined ? {} : { boatHydration: { hydrated: provider.hydrated } }) } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
+      if (provider.refuseStop) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "stop refused" });
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
@@ -378,7 +400,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { state: "destroyed", providerLeaseId: id };
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
-    if (method === "environmentExecute") return execute(boxOf(id), params);
+    if (method === "environmentExecute") return provider.around ? provider.around(params.args ?? [], () => execute(boxOf(id), params)) : execute(boxOf(id), params);
     if (method === "environmentSyncIn") return sync(id, "in", params.operations);
     if (method === "environmentSyncOut") return sync(id, "out", params.operations);
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
@@ -422,14 +444,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
 
   const others: ChildProcess[] = [];
   /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
-  async function otherServer() {
+  async function otherServer(options: { sharesWork?: boolean | "later" } = {}) {
     const own = join(root, `server${others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
       env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
         PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
-        SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
+        ...(options.sharesWork ? { SERVER_PROCESS_SHARES_WORK: String(options.sharesWork) } : {}), SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
     const asked = new Map<number, (error?: string) => void>();
     let ask = 0;
@@ -437,14 +459,23 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       child.once("exit", code => reject(new Error(`The other server stopped (${code})`)));
       child.on("message", (message: any) => {
         if (message.ready) return resolve();
+        if (message.sharing) return;
         if (message.asked) return asked.get(message.asked)?.(message.error);
         void call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
+    const share = (word: "begun" | "ended") => new Promise<void>(resolve => {
+      const answered = (message: any) => { if (message.sharing === word) { child.off("message", answered); resolve(); } };
+      child.on("message", answered).send(word === "begun" ? { beginSharing: true } : { endSharing: true });
+    });
     return {
       child,
+      /** With `sharesWork: "later"`: it is up, and from now on it takes its share of the work. */
+      beginSharing: () => share("begun"),
+      /** This server finishes what it does of the shared work, and takes no more of it. It stays up. */
+      endSharing: () => share("ended"),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());

@@ -21,6 +21,12 @@ const call = (plugin: string, method: string, params: unknown) => new Promise<un
   answers.set(id, ({ value, error }) => error ? reject(new JsonRpcCallError(error)) : resolve(value));
   process.send!({ call: id, plugin, method, params });
 });
+// Before anything asks: the work that this server takes over at its start can already be a question to the provider.
+process.on("message", (message: Partial<Reply>) => {
+  if (message.reply === undefined) return;
+  answers.get(message.reply)?.(message as Reply);
+  answers.delete(message.reply);
+});
 const supportedMethods = JSON.parse(process.env.SERVER_PROCESS_METHODS!) as string[];
 const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }), call } as unknown as PluginWorkerManager;
 
@@ -32,19 +38,29 @@ const db = createDb(process.env.DATABASE_URL!) as unknown as Db;
 await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) }),
   { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
+// A queue that is made in the mode in which servers share their work first waits for the table of plug-ins that index.ts keeps. This process has none.
+const mode = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+if (process.env.SERVER_PROCESS_SHARES_WORK) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
+if (process.env.SERVER_PROCESS_SHARES_WORK) {
+  if (mode !== undefined) process.env.PAPERCLIP_CROSS_PROCESS_WORK = mode;
+  let sharing: Promise<() => Promise<void>> | undefined;
+  const share = () => sharing ??= import("../helpers/shared-server-work.fork.js").then(work => work.startSharedServerWork(db, heartbeat, pluginWorkerManager, process.env.DATABASE_URL!));
+  if (process.env.SERVER_PROCESS_SHARES_WORK !== "later") await share();
+  process.on("message", (message: { beginSharing?: boolean; endSharing?: boolean }) => {
+    if (message.beginSharing) void share().then(() => process.send!({ sharing: "begun" }));
+    if (message.endSharing) void Promise.resolve(sharing).then(end => end?.()).then(() => process.send!({ sharing: "ended" }));
+  });
+}
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
-  if ("reply" in message) {
-    answers.get(message.reply)?.(message);
-    answers.delete(message.reply);
-    return;
-  }
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+  if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
   })().then(() => process.send!({ asked: message.ask }), error => process.send!({ asked: message.ask, error: String(error?.stack ?? error) }));
 });
+if (process.env.SERVER_PROCESS_SANDBOX_CLOCK) (await import("../helpers/faster-sandbox-clock.fork.js")).fasterSandboxClock(Number(process.env.SERVER_PROCESS_SANDBOX_CLOCK));
 process.on("disconnect", () => process.exit(0));
 process.send!({ ready: true });

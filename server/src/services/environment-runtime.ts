@@ -47,7 +47,7 @@ import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
-import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
+import { runLeftNoTurnInSandbox } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
@@ -4844,7 +4844,7 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   const termination = lease.metadata?.remoteExecutionTermination;
   if (isRecord(termination) && termination.state === "destroyed") return false;
   let startedAt = ownStart;
-  if (!startedAt || await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) {
+  if (!startedAt || await runLeftNoTurnInSandbox(db, lease.heartbeatRunId, lease.companyId)) {
     // Fork: this run did nothing in the sandbox. The last one before it that did can have left its last turn there.
     startedAt = options.earlierRuns ? await lastRunnerStartInSandbox(db, lease) : null;
     if (!startedAt) return false;
