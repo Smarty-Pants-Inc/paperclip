@@ -495,6 +495,8 @@ export interface WakeAdmissionWriter {
       requestedByActorId: string | null;
       idempotencyKey: string | null;
       durableReceipt?: DurableWakeAdmissionReceipt;
+      /** The application's request timestamp, so saved-receipt Stop checks share one clock. */
+      requestedAt?: Date;
     },
   ): Promise<void>;
 }

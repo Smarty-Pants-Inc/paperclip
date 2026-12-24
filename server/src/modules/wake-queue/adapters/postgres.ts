@@ -1854,8 +1854,10 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
     async insertNewDeferredWake(input) {
       assertAdmissionCompany(admittedCompanyId, input.companyId);
       await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
+      const requestedAt = input.durableReceipt?.requestedAt ?? input.requestedAt;
       await tx.insert(agentWakeupRequests).values({
         ...input.durableReceipt,
+        ...(requestedAt ? { requestedAt } : {}),
         companyId: input.companyId,
         agentId: input.agentId,
         source: input.source,

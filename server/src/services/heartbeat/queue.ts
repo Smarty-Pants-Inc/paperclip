@@ -7344,6 +7344,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     requestedAt: receiptRequest.requestedAt,
                   }
                 : undefined,
+              requestedAt: wakeRequestedAt,
               resumedReceipt: Boolean(receiptRequest && executionWaitRequestId === receiptRequest.id),
               reason,
               // Fork: a run that waits for its own resume, or that is live on another server, is no zombie.
