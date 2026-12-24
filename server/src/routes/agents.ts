@@ -1,3 +1,4 @@
+import { stopCrashStart } from "../services/native-runtime/crash-start-stopped.fork.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -256,7 +257,7 @@ import {
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
-import { admitPersonStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
+import { admitPersonStop, keepReceiptOfLateStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
 import { renderOrgChartSvg, renderOrgChartPng, type OrgNode, type OrgChartStyle, ORG_CHART_STYLES } from "./org-chart-svg.js";
 import {
   instanceSettingsService,
@@ -8370,6 +8371,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const provider = asRecord(asRecord(asRecord(existing.runnerProfileJson)?.nativeExecutionInput)?.provider);
     const preparing = existing.status === "running" && existing.runtimeMode === "legacy" && !existing.runtimeModeResolvedAt && existing.executionStage === "preparing" && claimedAdapterType(existing) === "paperclip_runner" && asRecord(existing.runnerProfileJson)?.nativeExecutionInput == null;
     const agent = preparing ? await svc.getById(existing.agentId) : null;
+    // Fork: this run fell while it opened the conversation, and the server still owes the task a start in it. Stop ends that.
+    if (existing.status === "failed") await stopCrashStart(db, existing, { userId: req.actor.userId ?? null, pressedAt });
     // Setup may have failed before this request even read the run. Stop still
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
@@ -8382,6 +8385,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const withdrawn = await withdrawRetry(existing);
         // The same Stop pressed again: the first one is written and told already.
         if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
+        if (existing.status === "cancelled") await keepReceiptOfLateStop(db, existing);
         // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
         if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
       }
@@ -8436,6 +8440,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
         if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
+        if (admitted.kind === "no_op") await keepReceiptOfLateStop(db, existing);
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
@@ -8444,7 +8449,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
-      await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      await claim(); await keepReceiptOfLateStop(db, existing); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
