@@ -1380,6 +1380,14 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       }
       body = { ...body, serviceAccountUserIds };
     }
+    // The default responsible person carries work and attribution, so it must
+    // also be a person who is an active member of this company.
+    if (typeof body.defaultResponsibleUserId === "string") {
+      const membership = await access.getMembership(companyId, "user", body.defaultResponsibleUserId);
+      if (membership?.status !== "active") {
+        throw unprocessable("Default responsible person must be an active member of this company");
+      }
+    }
 
     if (req.actor.type !== "agent") {
       if (body.feedbackDataSharingEnabled === true && !existingCompany.feedbackDataSharingEnabled) {
