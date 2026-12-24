@@ -566,6 +566,48 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
         { generation_id: first.receipt!.generation_id, generation_digest: first.receipt!.generation_digest, run_id: first.runId }] })]);
     });
 
+    it("is named with the one before it, which the box keeps beside the selected one", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      const first = await f.say();
+      pageText = "We write again.";
+      await f.say(keysEnded); // stages the new one, and the next run selects it
+      const next = await f.say(keysEnded);
+      const set = (receipt: typeof first.receipt) => ({ generation_id: receipt!.generation_id, generation_digest: receipt!.generation_digest });
+      expect(set(next.receipt)).not.toEqual(set(first.receipt));
+      await f.pages.take();
+      f.box.silence.of = "publisher";
+      const after = await f.say();
+      expect(after.heldAtStart).toEqual([]);
+      const [event] = await noted(after.runId);
+      expect((event as { sets: unknown[] }).sets).toHaveLength(2);
+      expect((event as { sets: unknown[] }).sets).toEqual(expect.arrayContaining([set(first.receipt), set(next.receipt)]));
+    });
+
+    it("does not come back by a late write of the box's earlier user, also when the server has no publisher", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      // What the publication sent to the box, in its order. A slow provider can deliver such a command long after it was given up.
+      const late = f.box.commands.filter(command => command.args.some(arg => ["stage", "switch"].includes(arg)));
+      expect(late).toHaveLength(2);
+      await f.pages.take();
+      const file = process.env.PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE!, program = (path: string) => vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE", path);
+      program("");
+      cleanups.push(() => program(file));
+      const after = await f.say(async () => {
+        for (const command of late) expect(JSON.parse((await f.box.runner.execute(command)).stdout)).toMatchObject({ ok: false, error: "epoch_mismatch" });
+        expect(f.box.held()).toEqual([]);
+      });
+      expect(after.heldAtStart).toEqual([]);
+      // The record went along: with the publisher and the page tools back, the box serves the agent's pages again.
+      program(file);
+      await f.pages.give();
+      await f.say(keysEnded);
+      expect((await f.say(keysEnded)).prompt).toContain(HINDSIGHT_PAGES_LINE);
+      expect(Object.values(f.box.readable() ?? {})).toEqual(["We write short."]);
+    });
+
     it("is only this company's: another company's records and box of the same name stay as they are", async () => {
       const theirs = await conversation();
       await theirs.pages.give();

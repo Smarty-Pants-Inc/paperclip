@@ -33,6 +33,8 @@ type Generation = {
 /** The off-box record for one box (no page bytes). Retention: current (accepted) plus previous. */
 export type PagesBoxRecord = {
   schema: 1; box: string; epoch: number;
+  /** The epoch of the last proven wipe, where the server has raised it since (noteSets); else that is `epoch`. */
+  wipedAt?: number;
   /** The owner is the agent and its entitlement: a reused box gets a new lease row each run, so the creating row
    * (and its lease8, in generation names) is kept, never compared. rev rises on every save, across lease rows. */
   owner: { agentId: string; leaseId: string; scope: string }; lease8: string; rev: number;
@@ -40,6 +42,8 @@ export type PagesBoxRecord = {
   nextN: number; isolated: string | null; unconfirmedRuns: string[];
   /** An accepted generation that failed a run-start check: reported once, then replaced, never selected again. */
   distrusted?: string | null;
+  /** The digest of `previous`. */
+  previousDigest?: string;
   /** Why the guard deselected the accepted generation before a first input; the next publication reports it as replaced. */
   deselected?: string | null;
   /** Whose pages (ownerKey) the box may hold beside this record's own: those there when its wipe failed, and those a restored disk
@@ -59,8 +63,10 @@ export type PagesBoxRecord = {
 type PagesSetNote = { generation_id: string; generation_digest: string; run_id?: string };
 /** Every set the box may hold by this record, by id and digest. */
 const setsOf = (record: PagesBoxRecord): PagesSetNote[] => {
-  const left = record.leftSets ?? [], named = [record.accepted, record.pending].filter(gen => gen !== null)
-    .map(gen => ({ generation_id: gen.gen, generation_digest: gen.genDigest }));
+  const left = record.leftSets ?? [], named = [...[record.accepted, record.pending].filter(gen => gen !== null)
+    .map(gen => ({ generation_id: gen.gen, generation_digest: gen.genDigest })),
+  ...(record.previous ? [{ generation_id: record.previous, generation_digest: record.previousDigest ?? "" }] : [])]
+    .filter((set, at, all) => all.findIndex(one => one.generation_id === set.generation_id) === at);
   return [...left, ...named.filter(set => !left.some(one => one.generation_id === set.generation_id))];
 };
 
@@ -289,7 +295,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     if (!switched.ok || !switched.readback) switched = await guest.call("readback", [E]); // settle by readback only
     const why2 = switched.ok ? await accept(gen, switched.readback, "selected") : `readback:${switched.error}`;
     if (why2) return `accept2:${why2}`;
-    rec.previous = rec.accepted?.gen ?? rec.previous;
+    if (rec.accepted) { rec.previous = rec.accepted.gen; rec.previousDigest = rec.accepted.genDigest; }
     rec.accepted = gen;
     rec.pending = null;
     rec.deselected = null;
@@ -358,7 +364,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const cleared = rb.ok ? await guest.call("recover", [E, rb.readback?.selector_token ?? "-", "-", ...kept.slice(0, 3)]) : rb;
     if (!cleared.ok) return finish(null, `${why};deselect:${cleared.error}`, rec);
     receipt.replaced = why;
-    rec.previous = rec.accepted?.gen ?? rec.previous;
+    if (rec.accepted) { rec.previous = rec.accepted.gen; rec.previousDigest = rec.accepted.genDigest; }
     rec.accepted = null;
     rec.pending = null;
     await input.store.save(rec);
@@ -474,7 +480,7 @@ async function guardBox(input: { runner: PagesGuestRunner; program: HindsightPag
     const kept = [...new Set([accepted.gen, record.pending?.gen, record.previous].filter((g): g is string => typeof g === "string" && GEN.test(g)))];
     const cleared = rb.ok ? await guest.call("recover", [record.epoch, rb.readback?.selector_token ?? "-", "-", ...kept.slice(0, 3)]) : rb;
     if (!cleared.ok) return `deselect:${cleared.error}`; // no line for this run
-    await input.store.save({ ...record, accepted: null, previous: accepted.gen, deselected: rejected });
+    await input.store.save({ ...record, accepted: null, previous: accepted.gen, previousDigest: accepted.genDigest, deselected: rejected });
     return null;
   }
   if (lease8.length !== 8) return "lease_id_unusable";
@@ -553,7 +559,7 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
     async mayHoldPagesOfAnother(owner) {
       const { records, back } = await readRestored(), mine = owner && ownerKey(owner);
       if (back) return back.some(holder => holder !== mine);
-      const emptyAt = Math.max(0, ...records.filter(r => !r.isolated).map(r => r.epoch)); // such a record began with a proven wipe at its epoch
+      const emptyAt = Math.max(0, ...records.filter(r => !r.isolated).map(r => r.wipedAt ?? r.epoch)); // such a record began with a proven wipe at that epoch
       return records.some(r => r.epoch >= emptyAt && holdersOf(r).some(holder => holder !== mine));
     },
     async stillCurrent(record) {
@@ -816,13 +822,22 @@ export async function prepareHindsightPagesTurnInput(input: {
   };
   /** Which sets the server is about to take away itself, saved in this run's events first. */
   const noteSets = (refused: string) => async () => {
-    const { record } = await store.load(), sets = record ? setsOf(record).filter(set => !record.notedSets?.includes(set.generation_id)) : [];
-    if (record && sets.length > 0) {
-      await input.onEvent?.({ eventType: "hindsight_pages.sets_removed", level: "warn", message: "Memory pages are taken off this computer by the server itself",
+    const said = new Set<string>();
+    for (let attempt = 1; ; attempt += 1) {
+      const { record } = await store.load();
+      if (!record) return { epoch: 0 };
+      const sets = setsOf(record).filter(set => !record.notedSets?.includes(set.generation_id) && !said.has(set.generation_id));
+      if (sets.length > 0) await input.onEvent?.({ eventType: "hindsight_pages.sets_removed", level: "warn", message: "Memory pages are taken off this computer by the server itself",
         payload: { box, refused, sets, unconfirmed_runs: record.unconfirmedRuns } });
-      await store.save({ ...record, notedSets: [...(record.notedSets ?? []), ...sets.map(set => set.generation_id)].slice(-40) }).catch(() => undefined); // else it is said twice
+      for (const set of sets) said.add(set.generation_id);
+      // The box takes a new epoch, whatever the refusal was: a late write of the box's earlier user still names the record's present one.
+      const epoch = record.epoch + 1;
+      const saved = await store.save({ ...record, epoch, wipedAt: record.wipedAt ?? record.epoch, everHeld: heldBefore(record),
+        notedSets: [...(record.notedSets ?? []), ...said].slice(-40) }).then(() => true, () => false);
+      // Another writer may have moved the record on: read again. A record that cannot be saved at all holds nothing back. The sets are
+      // then named twice, and the next guard finds an epoch on the box that no record has, and counts its pages as anyone's.
+      if (saved || attempt === 3) return { epoch };
     }
-    return { epoch: record?.epoch ?? 0 };
   };
   const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).catch(() => undefined).then(() => remembered).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
