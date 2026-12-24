@@ -147,7 +147,10 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
       // explicit null (not corrupt identity) and the stopped lease as well.
       if (retired.incarnation
         ? exit.nonce !== retired.incarnation.nonce || exit.pid !== retired.incarnation.pid
-        : record(row.retirement).incarnation !== null || row.detail.beforeFirstTurn !== true || exit.observed !== "not_running") return null;
+        // The server itself can be cut off during that upload. The one that takes over cannot write the startup receipt,
+        // and records instead that the start was interrupted. What follows proves that no Runner ever got its attach.
+        : record(row.retirement).incarnation !== null || exit.observed !== "not_running"
+          || (row.detail.beforeFirstTurn !== true && row.detail.originalFailureCode !== "native_session_interrupted")) return null;
     } else if (!beforeRegistration || row.retirement != null) return null;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
       eq(environmentLeases.heartbeatRunId, row.id)));
