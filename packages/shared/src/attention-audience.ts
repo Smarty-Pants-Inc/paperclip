@@ -71,8 +71,11 @@ export function attentionReceiptText(input: {
   outcome: AttentionReceiptOutcome;
   actorLabel: string;
   transferredToLabel?: string | null;
+  /** A person's own primary agent acted for them: "Answered by <agent>, for <person>". */
+  forLabel?: string | null;
 }): string {
   const verb = ATTENTION_RECEIPT_OUTCOME_TEXT[input.outcome];
+  if (input.forLabel) return `${verb} by ${input.actorLabel}, for ${input.forLabel}`;
   if (input.outcome === "transferred" && input.transferredToLabel) {
     return `${verb} to @${input.transferredToLabel} by @${input.actorLabel}`;
   }

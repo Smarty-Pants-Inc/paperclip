@@ -64,7 +64,12 @@ import type {
   CodexTraceInterpretation,
   CodexTransportProcessInfo,
 } from "../drivers/codex/app-server-transport.js";
-import { withRunnerDelivery } from "../drivers/codex/app-server-transport.js";
+import {
+  CODEX_INVALID_REQUEST,
+  CODEX_METHOD_NOT_FOUND,
+  CodexRpcError,
+  withRunnerDelivery,
+} from "../drivers/codex/app-server-transport.js";
 import { createSanitizedCodexEnvironment } from "../drivers/codex/app-server-transport.js";
 import { CODEX_SKILLLESS_PERMISSION_PROFILE, CODEX_PLANNING_PERMISSION_PROFILE } from "../drivers/codex/codex-security-config.js";
 import {
@@ -4736,6 +4741,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    */
   #heldAfterSourceSeqs = new Set<number>();
   #threadId = "";
+  #failedGoalProbeRunId: string | null = null;
   #observedProviderModel: string | undefined;
   #sessionId: string | null = null;
   #providerIdentity: Record<string, unknown> | null = null;
@@ -5411,7 +5417,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       };
     }
     if (method === "thread/goal/get") {
-      const result = await this.#commandResult("session.goal.get", params);
+      const result = await this.#commandResult("session.goal.get", params).catch((error: unknown) => {
+        // runnerd sends its opening events before a failed command result,
+        // not necessarily before we ask. Its generic rejection alone cannot
+        // distinguish a denied API from a failed probe.
+        if (error instanceof Error && "runnerCommandResult" in error) {
+          const reason = this.#openingGoalReason();
+          if (reason === "codex_goal_unknown_method") {
+            throw new CodexRpcError("Goal method not found", CODEX_METHOD_NOT_FOUND);
+          }
+          if (reason === "codex_goal_policy_disabled") {
+            throw new CodexRpcError("Goals disabled by policy", CODEX_INVALID_REQUEST);
+          }
+        }
+        throw error;
+      });
       return {
         goal: appServerThreadGoal(result.goal, this.#threadId),
       };
@@ -5855,6 +5875,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return true;
   }
 
+  #openingGoalReason(): unknown {
+    if ((this.options.provider ?? "codex") !== "codex") return undefined;
+    const opening = this.#core?.store.state.committedEvents.findLast(
+      event => event.eventType === "session.capabilities.updated",
+    );
+    const payload = record(record(opening?.envelope.payload).payload);
+    return record(payload.sessionGoals).reasonCode;
+  }
+
+  goalProbeFailedOnAttach(runId: string): boolean {
+    return this.#failedGoalProbeRunId === runId;
+  }
+
   attachRun(input: {
     runId: string;
     turnId: string;
@@ -6118,6 +6151,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
       if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
 
+      // run.attach commits its opening events under the old authority.
+      // Carry only this probe's failure across rotation, never the old goal.
+      this.#failedGoalProbeRunId = this.#openingGoalReason() === "codex_goal_probe_failed" ? desired.runId : null;
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
       this.#restartConnection = connection;

@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { beforeTurnStops } from "../services/message-credential.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
 import { resumeClaimedPauseMember, resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
@@ -202,6 +203,9 @@ export function issueTreeControlRoutes(
     const runCancellationTasks: Promise<void>[] = [];
     if (result.hold.mode === "pause" || result.hold.mode === "cancel") {
       const interruptedRunIds = [...new Set(result.preview.activeRuns.map((run) => run.id))];
+      // Fork: the press counts for a cancel too, also when a run's own cancel fails (message-credential.ts). A pause does this in
+      // stopTaskPauseTurn. Here and not in the loop below: that goes on after the answer when the statuses can't be changed.
+      if (result.hold.mode === "cancel") await beforeTurnStops(db, root.companyId, interruptedRunIds).catch(() => undefined);
       for (const heartbeatRunId of interruptedRunIds) {
         const cancellationTask = (async () => {
           try {

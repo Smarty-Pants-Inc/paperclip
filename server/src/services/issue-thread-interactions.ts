@@ -9,6 +9,8 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
+import { beforeCardDecision } from "./message-credential.js";
+import { recordCardOwner } from "./owner-answer-record.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -239,6 +241,12 @@ type InteractionActor = {
   resolutionDetails?: Record<string, unknown>;
   /** Set only by resolveConfirmationFromComment for its verified reply author. */
   relayedHumanUserId?: string | null;
+  /**
+   * Set only by the answer routes after the owner-primary-agent check passed (the person's own switch on, the
+   * person's own message started the run): the person this agent answers for. Recorded as resolved_for_user_id;
+   * resolved_by_user_id stays empty.
+   */
+  ownerPrimaryAgentForUserId?: string | null;
 };
 
 async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; companyId: string }, actor: InteractionActor, texts: string[] = []) {
@@ -515,6 +523,8 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  /** The asker's marker for the person's own click: it wins over a looser policy in the same request. */
+  ownClickRequired?: boolean;
   /** An agent raised an ask_user_questions card on a task owned by a person. */
   agentQuestionOnPersonTask?: boolean;
 }) {
@@ -536,6 +546,8 @@ export function resolveInteractionPolicy(args: {
   if (args.hasToolAction || args.hasSecretProposal) {
     effectiveResolverPolicy = "human_only";
     effectiveResolverPolicySource = "governed_action";
+  } else if (args.ownClickRequired) {
+    effectiveResolverPolicy = "human_only";
   } else if (kindGovernance?.cap) {
     const cap = normalizeIssueThreadInteractionResolverPolicy(
       kindGovernance.cap,
@@ -565,6 +577,7 @@ function resolverActor(actor: InteractionActor) {
       agentId: actor.agentId,
       runId: actor.runId,
       relayedHumanUserId: actor.relayedHumanUserId ?? null,
+      ownerPrimaryAgentForUserId: actor.ownerPrimaryAgentForUserId ?? null,
     };
   }
   if (actor.userId) return { type: "user" as const, userId: actor.userId };
@@ -642,7 +655,7 @@ async function assertRequestConfirmationResolutionAllowedUnderLock(
   if (!isReviewVerdict) return;
 
   const verdictActor = actor.agentId
-    ? { type: "agent" as const, id: actor.agentId }
+    ? { type: "agent" as const, id: actor.agentId, forUserId: actor.ownerPrimaryAgentForUserId ?? null }
     : actor.userId
       ? { type: "user" as const, id: actor.userId }
       : null;
@@ -730,6 +743,7 @@ function isEquivalentCreateRequest(
     (row.sourceRunId ?? null) === (input.sourceRunId ?? null) &&
     (row.title ?? null) === (input.title ?? null) &&
     (row.summary ?? null) === (input.summary ?? null) &&
+    Boolean(row.ownClickRequired) === (input.ownClickRequired === true) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
     isDeepStrictEqual(row.payload, input.payload)
@@ -1242,7 +1256,8 @@ function shouldReturnAcceptedConfirmationToCreatorAgent(args: {
 }) {
   if (!isRequestConfirmationLikeKind(args.current.kind)) return false;
   if (!args.current.createdByAgentId) return false;
-  if (!args.actor.userId) return false;
+  // A person's acceptance returns the task to the agent that asked; so does their own primary agent's, for them.
+  if (!args.actor.userId && !args.actor.ownerPrimaryAgentForUserId) return false;
   if (isTerminalIssueStatus(args.issue.status)) return false;
   if (args.issue.assigneeAgentId) {
     return (
@@ -2261,6 +2276,12 @@ function resolveRequestItemVerdictSubmissions(args: {
     if (newlyResolvedById.has(submitted.id)) {
       continue;
     }
+    // An item with a quality review stays on the card for a person, as the relay leaves it.
+    if (args.actor.ownerPrimaryAgentForUserId
+      && args.interaction.payload.items.find((item) => item.id === submitted.id)?.qualityReview) {
+      throw issueThreadInteractionResolutionError(403, "interaction_human_only",
+        "This item has a quality review, so it waits for a person's own verdict.", { itemId: submitted.id });
+    }
     newlyResolvedById.set(submitted.id, {
       id: submitted.id,
       verdict: submitted.verdict,
@@ -2268,6 +2289,8 @@ function resolveRequestItemVerdictSubmissions(args: {
       ...(args.actor.userId ? { resolvedByUserId: args.actor.userId } : {}),
       ...(args.actor.agentId ? { resolvedByAgentId: args.actor.agentId } : {}),
       ...(args.actor.runId ? { resolvedByRunId: args.actor.runId } : {}),
+      // Each item a person's own primary agent decided records the person it decided for.
+      ...(args.actor.ownerPrimaryAgentForUserId ? { resolvedForUserId: args.actor.ownerPrimaryAgentForUserId } : {}),
       resolvedAt: args.now,
     });
     newlyResolvedItemIds.push(submitted.id);
@@ -2561,11 +2584,13 @@ async function expireStaleRequestConfirmationTarget(
         resolvedByAgentId: args.actor.agentId ?? null,
         resolvedByRunId: args.actor.runId ?? null,
         resolvedByUserId: args.actor.userId ?? null,
+        resolvedForUserId: args.actor.ownerPrimaryAgentForUserId ?? null,
         resolvedAt: now,
         updatedAt: now,
       })
       .where(
         and(
+          eq(issueThreadInteractions.companyId, args.row.companyId),
           eq(issueThreadInteractions.id, args.row.id),
           eq(issueThreadInteractions.status, "pending"),
         ),
@@ -2644,7 +2669,7 @@ function claimIdMatches(claimId: string) {
   return sql`${issueThreadInteractions.result} ->> 'claimId' = ${claimId}`;
 }
 
-export function issueThreadInteractionService(
+function interactionService(
   db: Db,
   opts: IssueThreadInteractionServiceOptions = {},
 ) {
@@ -3301,11 +3326,13 @@ export function issueThreadInteractionService(
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
           resolvedByUserId: args.actor.userId ?? null,
+          resolvedForUserId: args.actor.ownerPrimaryAgentForUserId ?? null,
           resolvedAt: now,
           updatedAt: now,
         })
         .where(
           and(
+            eq(issueThreadInteractions.companyId, lockedCurrent.companyId),
             eq(issueThreadInteractions.id, lockedCurrent.id),
             eq(issueThreadInteractions.status, "pending"),
           ),
@@ -3363,7 +3390,10 @@ export function issueThreadInteractionService(
       if (restoreProjectPreparation) {
         const readiness = await issueService(tx as unknown as Db).listDependencyReadiness(args.issue.companyId, [args.issue.id]);
         if (readiness.get(args.issue.id)?.isDependencyReady === true) {
-          const resumed = await issueService(db).update(args.issue.id, { status: "in_progress", actorUserId: args.actor.userId ?? null }, tx, postCommitActivityPublications);
+          // Each of the four task updates of an accept (resume, complete, return, start) names who answered: a person,
+          // or an agent (a person's own primary agent, for that person: the route's task record says for whom).
+          const resumed = await issueService(db).update(args.issue.id, { status: "in_progress",
+            actorAgentId: args.actor.agentId ?? null, actorUserId: args.actor.userId ?? null }, tx, postCommitActivityPublications);
           if (resumed) continuationIssue = { id: resumed.id, status: resumed.status,
             assigneeAgentId: resumed.assigneeAgentId, assigneeUserId: resumed.assigneeUserId };
         }
@@ -3666,11 +3696,13 @@ export function issueThreadInteractionService(
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
           resolvedByUserId: args.actor.userId ?? null,
+          resolvedForUserId: args.actor.ownerPrimaryAgentForUserId ?? null,
           resolvedAt: now,
           updatedAt: now,
         })
         .where(
           and(
+            eq(issueThreadInteractions.companyId, lockedCurrent.companyId),
             eq(issueThreadInteractions.id, lockedCurrent.id),
             eq(issueThreadInteractions.status, "pending"),
           ),
@@ -5673,6 +5705,7 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        ownClickRequired: data.ownClickRequired === true,
         agentQuestionOnPersonTask,
       });
       const inheritedQuestionPolicy = data.kind === "ask_user_questions" && !data.resolverPolicy;
@@ -6039,7 +6072,7 @@ export function issueThreadInteractionService(
             await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
           }
           if (data.kind === "request_confirmation") await notifyMergeConfirmationWork(tx, { companyId: issue.companyId, issueId: issue.id });
-          const [row] = await tx
+          const [inserted] = await tx
             .insert(issueThreadInteractions)
             .values({
               companyId: issue.companyId,
@@ -6063,10 +6096,15 @@ export function issueThreadInteractionService(
               addresseeAgentId: data.addresseeAgentId ?? null,
               addresseeUserId: data.addresseeUserId ?? null,
               createdByUserId: actor.userId ?? null,
+              // The asker's own marker: only the person's own click answers it. Nothing clears it later.
+              ownClickRequired: data.ownClickRequired === true,
               payload: data.payload,
             })
             .returning();
 
+          // Whose card it is, once, while this transaction holds the task's lock.
+          const row = inserted!;
+          await recordCardOwner(tx as unknown as Db, row);
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
           if (!agentNamedUserId && (row.addresseeAgentId || row.addresseeUserId)) { // Fork: a person an agent named already has access.
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
@@ -6255,7 +6293,7 @@ export function issueThreadInteractionService(
           // Accepting suggest_tasks only creates follow-up issues; it does not
           // approve code state or move the source workspace forward, so the
           // workspace_finalize gate (PAPA-440) does not apply here.
-          return issueThreadInteractionService(db).acceptSuggestedTasks(
+          return interactionService(db).acceptSuggestedTasks(
             issue,
             interactionId,
             data,
@@ -6449,11 +6487,13 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -6584,7 +6624,7 @@ export function issueThreadInteractionService(
       assertInteractionResolutionAllowed(current, actor);
       switch (current.kind) {
         case "suggest_tasks":
-          return issueThreadInteractionService(db).rejectSuggestedTasks(
+          return interactionService(db).rejectSuggestedTasks(
             issue,
             interactionId,
             data,
@@ -6621,8 +6661,9 @@ export function issueThreadInteractionService(
       assertIssueOpenForInteractionResolution(issue);
       const data = submitIssueThreadInteractionVerdictsSchema.parse(input);
       const submission = await db.transaction(async (tx) => {
-        await mutationOptions.beforeResolveInTransaction?.(tx);
+        // Fork: takes the task's lock first, as for confirmations, so the check below reads what holds after the wait.
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
+        await mutationOptions.beforeResolveInTransaction?.(tx);
         // Match completion/confirmation ordering: issue -> interaction -> output.
         // A pending multi-item review can contain already-approved output slots,
         // so a replay must not lock those outputs ahead of task completion.
@@ -6722,14 +6763,17 @@ export function issueThreadInteractionService(
           .set({
             status: complete ? "answered" : "pending",
             result,
+            // The card's own fields name whoever completed it; each item keeps its own author in the result.
             resolvedByAgentId: complete ? (actor.agentId ?? null) : null,
             resolvedByRunId: complete ? (actor.runId ?? null) : null,
             resolvedByUserId: complete ? (actor.userId ?? null) : null,
+            resolvedForUserId: complete ? (actor.ownerPrimaryAgentForUserId ?? null) : null,
             resolvedAt: complete ? now : null,
             updatedAt: now,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -6851,11 +6895,13 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -6955,11 +7001,13 @@ export function issueThreadInteractionService(
           resolvedByAgentId: actor.agentId ?? null,
           resolvedByRunId: actor.runId ?? null,
           resolvedByUserId: actor.userId ?? null,
+          resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
           resolvedAt: new Date(),
           updatedAt: new Date(),
         })
         .where(
           and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.id, interactionId),
             eq(issueThreadInteractions.status, "pending"),
           ),
@@ -7049,11 +7097,13 @@ export function issueThreadInteractionService(
               result: buildSupersededByCommentResult(row, comment.id),
               resolvedByAgentId: actor.agentId ?? null,
               resolvedByUserId: actor.userId ?? null,
+              resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
               resolvedAt: now,
               updatedAt: now,
             })
             .where(
               and(
+                eq(issueThreadInteractions.companyId, row.companyId),
                 eq(issueThreadInteractions.id, row.id),
                 eq(issueThreadInteractions.status, "pending"),
               ),
@@ -7377,11 +7427,13 @@ export function issueThreadInteractionService(
               result: buildStaleTargetResult(row, target),
               resolvedByAgentId: actor.agentId ?? null,
               resolvedByUserId: actor.userId ?? null,
+              resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
               resolvedAt: now,
               updatedAt: now,
             })
             .where(
               and(
+                eq(issueThreadInteractions.companyId, row.companyId),
                 eq(issueThreadInteractions.id, row.id),
                 eq(issueThreadInteractions.status, "pending"),
               ),
@@ -7523,11 +7575,13 @@ export function issueThreadInteractionService(
                 result: buildAdministrativeOutcomeResult(row, "issue_closed"),
                 resolvedByAgentId: actor.agentId ?? null,
                 resolvedByUserId: actor.userId ?? null,
+                resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
                 resolvedAt: now,
                 updatedAt: now,
               })
               .where(
                 and(
+                  eq(issueThreadInteractions.companyId, row.companyId),
                   eq(issueThreadInteractions.id, row.id),
                   eq(issueThreadInteractions.status, "pending"),
                 ),
@@ -7655,11 +7709,13 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt: now,
             updatedAt: now,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -7785,11 +7841,13 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -7988,11 +8046,13 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt: now,
             updatedAt: now,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -8069,11 +8129,13 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -8094,6 +8156,34 @@ export function issueThreadInteractionService(
       const cancelled = hydrateInteraction(updated);
       await emitInteractionResolvedTelemetry(db, cancelled);
       return cancelled;
+    },
+  };
+}
+
+/**
+ * Fork: the card service, where every decision of a card goes through one of the eight below, whoever calls. Each first ends
+ * the marks of the chat when it is made under a person's name with no sign-in that may answer (beforeCardDecision).
+ */
+export function issueThreadInteractionService(db: Db, opts: IssueThreadInteractionServiceOptions = {}) {
+  const service = interactionService(db, opts);
+  const decided = <Issue extends { id: string; companyId: string }, Input, Rest extends unknown[], Result>(
+    decide: (issue: Issue, interactionId: string, input: Input, actor: InteractionActor, ...rest: Rest) => Promise<Result>,
+  ) => async (issue: Issue, interactionId: string, input: Input, actor: InteractionActor, ...rest: Rest): Promise<Result> => {
+    await beforeCardDecision(db, actor, issue);
+    return decide(issue, interactionId, input, actor, ...rest);
+  };
+  return {
+    ...service,
+    acceptInteraction: decided(service.acceptInteraction),
+    rejectInteraction: decided(service.rejectInteraction),
+    answerQuestions: decided(service.answerQuestions),
+    submitItemVerdicts: decided(service.submitItemVerdicts),
+    submitDecisionView: decided(service.submitDecisionView),
+    skipInteraction: decided(service.skipInteraction),
+    cancelQuestions: decided(service.cancelQuestions),
+    dismissInteraction: async (...[issue, interactionId, actor, ...rest]: Parameters<typeof service.dismissInteraction>) => {
+      await beforeCardDecision(db, actor, issue);
+      return service.dismissInteraction(issue, interactionId, actor, ...rest);
     },
   };
 }

@@ -1,7 +1,8 @@
 import { Router, type Request, type Response } from "express";
-import { eq } from "drizzle-orm";
-import { responsibilities, routines, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { recordRequirements, responsibilities, routines, type Db } from "@paperclipai/db";
 import {
+  isUuidLike,
   createCoordinatedTasksSchema,
   decideRecordReviewSchema,
   inspectWorkFrontierQuerySchema,
@@ -294,6 +295,9 @@ export function coordinationRoutes(
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const body = setRecordRequirementsSchema.parse(req.body);
+    const settlements = () => db.select({ id: recordRequirements.id, outcome: recordRequirements.overrideOutcome, at: recordRequirements.resolvedAt }).from(recordRequirements)
+      .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.recordId, req.params.recordId as string)));
+    const before = isUuidLike(req.params.recordId as string) ? await settlements() : [];
     const items = await setRecordRequirements(
       db,
       companyId,
@@ -302,13 +306,17 @@ export function coordinationRoutes(
       actor,
       { heartbeat, checkIssueReady },
     );
+    // Fork: which requirements this waived, called not applicable or took off the record (person-decided-since.ts). A row that is gone says nothing.
+    const after = new Map(before.length ? (await settlements()).map((row) => [row.id, row] as const) : []);
+    const settled = before.filter((row) => !after.has(row.id)
+      || (after.get(row.id)!.outcome !== null && after.get(row.id)!.at?.getTime() !== row.at?.getTime())).map((row) => row.id);
     await logCoordActivity(
       req,
       companyId,
       "coordination.record_requirements_updated",
       "record",
       req.params.recordId as string,
-      { mode: body.mode, itemCount: body.items.length },
+      { mode: body.mode, itemCount: body.items.length, ...(settled.length ? { settledRecordRequirementIds: settled } : {}) },
     );
     res.json({ requirements: items });
   });

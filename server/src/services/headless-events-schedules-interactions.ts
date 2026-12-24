@@ -75,6 +75,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { beforeCardDecision } from "./message-credential.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 export {
@@ -735,6 +736,8 @@ async function resolveInteractionOnIssue(
       sourceCommentId: string | null;
       actor: HeadlessActorContext;
     }) => Promise<void>;
+    /** Fork: the kind of sign-in that decides (message-credential.ts). */
+    credential?: string | null;
   } = {},
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.resolve" });
@@ -757,6 +760,7 @@ async function resolveInteractionOnIssue(
       issue,
       actor,
     );
+    await beforeCardDecision(tx as unknown as Db, { userId: actor.userId, agentId: actor.agentId }, issue, opts.credential);
 
     let interaction: typeof issueThreadInteractions.$inferSelect | undefined;
     if (input.interactionId) {
