@@ -813,6 +813,7 @@ type QueuedDispatchRequest = {
   inLine: boolean; // Fork: the line of waiting runs asked for this pass.
   onlyRunId?: string; // Fork: and for this run alone.
   exceptRunIds?: ReadonlySet<string>; // Fork: and for one run of the agent that is none of these.
+  cannotStart?: Set<string>; // Fork: gets the agent when it has no free place or may not work: none of its runs can start now.
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -4127,11 +4128,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // One whose task still waits goes last in the line: the claim closes it, or starts it when that has changed.
     const line = inLine ? [...new Set([...await agentsInLine(others.filter(run => !isEarly.has(run))), ...agentsOf(early.filter(run => !exceptRunIds.has(run.id)))])]
       : [...agentsOf(others)];
+    const cannotStart = new Set<string>();
     while (before.length + line.length > 0) {
+      // One answer is enough for all the runs of an agent that has no free place: each question reads its whole queue.
+      if (before.length > 0 && cannotStart.has(before[0]!.agentId)) { before.shift(); continue; }
       if (inLine && await serverRunAtCapacity(db)) break;
       const run = lineIsNext && line.length > 0 ? undefined : before.shift(), agentId = run?.agentId ?? line.shift()!;
       // The place of the line is not for a run that goes before it, and while such runs wait it is one place.
-      const started = await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run?.id,
+      const started = await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run?.id, cannotStart,
         exceptRunIds: !run && before.length > 0 ? exceptRunIds : undefined });
       if (!inLine || !started.length) continue;
       lineIsNext = Boolean(run);
@@ -4366,7 +4370,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
-    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds">> = {},
+    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds, cannotStart }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds" | "cannotStart">> = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -4378,6 +4382,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       inLine,
       onlyRunId,
       exceptRunIds,
+      cannotStart,
     });
   }
 
@@ -4397,6 +4402,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         inLine: (current.inLine && !current.onlyRunId) || (next.inLine && !next.onlyRunId),
         onlyRunId: undefined,
         exceptRunIds: undefined,
+        cannotStart: undefined,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
       track: (pass) => {
@@ -4409,7 +4415,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds, cannotStart }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -4499,6 +4505,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const companyAgents = companyAgentsResult.value;
       const invokability = evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents);
       if (!invokability.invokable) {
+        cannotStart?.add(agentId); // Fork
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
           cancellationReason = `Cancelled because the agent is not invokable: ${invokability.reason}`;
@@ -4508,6 +4515,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (runningCountResult.status === "rejected") throw runningCountResult.reason;
       const policy = parseHeartbeatPolicy(agent);
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCountResult.value);
+      if (availableSlots <= 0) cannotStart?.add(agentId); // Fork
       if (availableSlots <= 0) return [];
 
       if (queuedRunsResult.status === "rejected") throw queuedRunsResult.reason;

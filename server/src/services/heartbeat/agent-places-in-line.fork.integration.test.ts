@@ -79,7 +79,9 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
       const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, runs.map(row => row.id)));
       return runs.map(row => rows.find(saved => saved.id === row.id)!.status);
     };
-    return { company: company!, agent, task, run, waiting, running, end, drain, settle, queue, statuses };
+    /** How often a pass asked whether this agent can start something. Each question reads the agent's whole queue. */
+    const asked = (id: string) => deps.getAgent.mock.calls.filter(([agentId]) => agentId === id).length;
+    return { asked, company: company!, agent, task, run, waiting, running, end, drain, settle, queue, statuses };
   }
 
   describe.each([["one server", false], ["several servers share the line", true]])("%s", (_name, shared) => {
@@ -254,6 +256,20 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     await f.end(waits.id);
     await f.drain();
     expect(await f.statuses(blocked)).toEqual(["cancelled"]);
+  }, 60_000);
+
+  it.each([["has no free place", { maxConcurrentRuns: 1 }, {}], ["is paused", {}, { status: "paused", pauseReason: "manual", pausedAt: new Date() }]] as const)("asks an agent that %s once, however many critical runs of it wait", async (_why, heartbeat, state) => {
+    const f = await server({ limit: 3, free: 1 }), full = await f.agent("Full", heartbeat), idle = await f.agent("Idle");
+    await f.run(full.id, { status: "running", startedAt: new Date(), runtimeMode: "legacy", controllerBootId: currentControllerBootId() });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.running[0]!.id));
+    if ("status" in state) await db.update(agents).set(state).where(eq(agents.id, full.id));
+    const critical = [];
+    for (let n = 0; n < 12; n++) critical.push(await f.run(full.id, { createdAt: minutesAgo(50 - n) }, await f.task(full.id, { priority: "critical" })));
+    const waits = await f.run(idle.id, { createdAt: minutesAgo(5) });
+    await f.drain();
+    expect(f.asked(full.id)).toBeLessThanOrEqual(2);
+    expect(await f.statuses(waits)).toEqual(["running"]);
+    if (!("status" in state)) expect((await f.statuses(...critical)).filter(status => status !== "queued")).toEqual([]);
   }, 60_000);
 
   it("takes every place when nobody waits in the line", async () => {
