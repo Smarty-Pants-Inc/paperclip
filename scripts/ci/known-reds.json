@@ -1377,14 +1377,6 @@
    "seen": "51034799339, 51037556169, 51049228121, 51049316943 and 166 more"
   },
   {
-   "title": "@paperclipai/server src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a conversation lost only when the program starts: the person reads that the last turn could not be saved, where that is so (true)",
-   "file": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts",
-   "error": "AssertionError: [\"native_session_recovery_failed: resume_failed\",\"native_session_interrupted\"]: expected 'failed' to be 'succeeded' // Object.is equality",
-   "at": "expect(next!.row.status, JSON.stringify([next!.row.error, next!.…",
-   "since": "2026-12-22",
-   "seen": "51078967948, 51081191858, 51096346980, 51107699574 and 39 more"
-  },
-  {
    "title": "@paperclipai/server src/__tests__/warm-turn-prepare-cache.test.ts > WarmTurnPrepareCache fail-closed validation and fast path > caches Turn 1 cold prepare and hits in <50ms on Turn 2 while skipping heavy subsystems",
    "file": "server/src/__tests__/warm-turn-prepare-cache.test.ts",
    "error": "AssertionError: expected # to be less than #",
@@ -1431,22 +1423,6 @@
    "at": "expect(bridge.spent()).toEqual(words.flatMap(() => [\"poll\", \"read\"…",
    "since": "2026-12-23",
    "seen": "51133520302, 51186738237, 51193012693, 51214742365 and 1 more"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/photon/channel.integration.test.ts > iMessage Photon channel control plane > a lost active-reconnect retirement reply preserves queued Photon admission and idempotent retry",
-   "file": "server/src/__tests__/photon/channel.integration.test.ts",
-   "error": "Error: Photon receiver is no longer current",
-   "at": "if (!(await runtimeCallbackEndpoint(tx, endpointId, context, [\"v…",
-   "since": "2026-12-23",
-   "seen": "51072331256, 51243787969"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/pause-stops-every-run.integration.test.ts > a Stop that fails on one run still reaches the agent's other runs > a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged run when its terminal write succeeds",
-   "file": "server/src/__tests__/pause-stops-every-run.integration.test.ts",
-   "error": "AssertionError: expected undefined to match object { …(#) }",
-   "at": "expect(intent).toMatchObject({ ...budgetScope, deliveredAt: expe…",
-   "since": "2026-12-23",
-   "seen": "51058605870, 51077412210, 51104720738, 51121546593 and 2 more"
   },
   {
    "title": "@paperclipai/server src/services/peer-ipc.test.ts > peer-ipc multi-process mesh and cross-process run control (embedded Postgres) > cancels a live run owned by Peer B (worker) from Peer A (web) in <50ms after persisting durable DB state",
@@ -1545,22 +1521,6 @@
    "seen": "51104720738, 51118522864, 51127572734, 51140767289 and 3 more"
   },
   {
-   "title": "@paperclipai/server src/__tests__/chat-channels/github-review-publications.integration.test.ts > chat channels: github review publications > GitHub agent review publications > stops the stale run and preserves the replacement wake (dispatch)",
-   "file": "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts",
-   "error": "AssertionError: expected Error: This automatic review was requeste… { …(#) } to match object { details: { …(#) } }",
-   "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
-   "since": "2026-12-23",
-   "seen": "#3819, #3830: green in the repeat"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/chat-channels/github-review-publications.integration.test.ts > chat channels: github review publications > GitHub agent review publications > stops the stale run and preserves the replacement wake (retry)",
-   "file": "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts",
-   "error": "AssertionError: expected Error: This automatic review was requeste… { …(#) } to match object { details: { …(#) } }",
-   "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
-   "since": "2026-12-23",
-   "seen": "#3819, #3830: green in the repeat"
-  },
-  {
    "title": "@paperclipai/ui src/components/prompt-injection-prevention/PromptInjectionPreventionSettings.test.tsx > defers fetching models on passive mount until the model input is interacted with or connection changes",
    "file": "ui/src/components/prompt-injection-prevention/PromptInjectionPreventionSettings.test.tsx",
    "error": "AssertionError: expected to have a length of 1 but got fewer",
@@ -1609,44 +1569,12 @@
    "seen": "ten runs since Dec 22, #3756"
   },
   {
-   "title": "@paperclipai/server src/services/native-runtime/streamed-text.fork-restart.integration.test.ts > streamed text on the native controller > keeps the pending provider FIFO exactly once on stop",
-   "file": "server/src/services/native-runtime/streamed-text.fork-restart.integration.test.ts",
-   "error": "AssertionError: expected undefined to be '#' // Object.is equality",
-   "at": "expect(spec.environment[setting]).toBe(interval);",
-   "since": "2026-12-23",
-   "seen": "six runs since Dec 22, #3756"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/last-blocker-removal.fork.integration.test.ts > removing the last dependency of a blocked task > still backs off on failures with an unchanged, already completed blocker",
-   "file": "server/src/__tests__/last-blocker-removal.fork.integration.test.ts",
-   "error": "AssertionError: expected [ { …(#) } ] to deeply equal []",
-   "at": "expect(await wakes()).toEqual([]);",
-   "since": "2026-12-23",
-   "seen": "five runs since Dec 22, #3807"
-  },
-  {
    "title": "[chromium] › tests/e2e/signoff-policy.spec.ts › Signoff execution policy › happy path: executor → review → approval → done",
    "file": "tests/e2e/signoff-policy.spec.ts",
    "error": "Error: Fixture run # ended as failed (errorCode=adapter_failed)",
    "at": "expect([\"queued\", \"running\"], `Fixture run ${runId} ended as ${status} (errorCode=${run!.errorCode ?? \"unavailable\"})`).toContain(status);",
    "since": "2026-12-23",
    "seen": "same error in 51052340826, 51056475999, 51140266119, 51156315957"
-  },
-  {
-   "title": "[chromium] › tests/e2e/chat-adapters-ui-messaging.spec.ts › Board send delivery refresh › opens external task links in their own organization and uploads safely (uuid, classic=false)",
-   "file": "tests/e2e/chat-adapters-ui-messaging.spec.ts",
-   "error": "Error: expect(locator).toBeVisible() failed | Error: element(s) not found",
-   "at": "await expect(page.getByTestId(\"task-chat-history-content\")).toBeVisible({ timeout: 30_000 });",
-   "since": "2026-12-23",
-   "seen": "51240833758, 51268607837, 51319853505"
-  },
-  {
-   "title": "[chromium] › tests/e2e/chat-adapters-ui-messaging.spec.ts › Board send delivery refresh › opens external task links in their own organization and uploads safely (uppercase-uuid, classic=false)",
-   "file": "tests/e2e/chat-adapters-ui-messaging.spec.ts",
-   "error": "Error: expect(locator).toBeVisible() failed | Error: element(s) not found",
-   "at": "await expect(page.getByTestId(\"task-chat-history-content\")).toBeVisible({ timeout: 30_000 });",
-   "since": "2026-12-23",
-   "seen": "51268607837, 51319853505"
   },
   {
    "title": "@paperclipai/ui src/pages/Search.perf.test.tsx > Search page scope tab dedup and preserved counts > fires exactly 1x GET /search per scope tab click and preserves sibling tab counts on a 0-hit Projects tab",
@@ -1657,20 +1585,20 @@
    "seen": "51058078981, 51121766409, 51319853505"
   },
   {
-   "title": "@paperclipai/server src/__tests__/photon/channel.integration.test.ts > iMessage Photon channel control plane > recovers a Photon transport loss through the receiver worker and cancels fatal recovery",
-   "file": "server/src/__tests__/photon/channel.integration.test.ts",
-   "error": "AggregateError: Photon failure responsibility remains unconfirmed",
-   "at": "...[...this.failureDebt].map(([error, reportingError]) => new Ag…",
+   "title": "@paperclipai/server src/__tests__/chat-channels/github-review-publications.integration.test.ts > chat channels: github review publications > GitHub agent review publications > stops the stale run and preserves the replacement wake (dispatch)",
+   "file": "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts",
+   "error": "AssertionError: expected Error: This automatic review was requeste… { …(#) } to match object { details: { …(2) } }",
+   "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
    "since": "2026-12-23",
-   "seen": "51052340826, 51096346980, 51099353258, 51105632062, 51109777884, 51305935023, 51322872218"
+   "seen": "bare line 4 of 6 under load: the test looks between the commit of the new wake and the one that marks its request done; the outdated review is refused all the same, and the agent is told to leave the task open. The same flag is asserted in github-superseded-first-review.fork.integration.test.ts"
   },
   {
-   "title": "@paperclipai/server src/__tests__/budgets-overview-fast-path.test.ts > budgetService.overview single-statement fast path > prunes unrelated-scope unpriced_events and pending_runs, deduplicates lost_receipt_run probes, and skips unused MTD grouping sets",
-   "file": "server/src/__tests__/budgets-overview-fast-path.test.ts",
-   "error": "AssertionError: expected # to be less than or equal to 1",
-   "at": "expect(projectMtdCompanyScans).toBeLessThanOrEqual(1);",
+   "title": "@paperclipai/server src/__tests__/chat-channels/github-review-publications.integration.test.ts > chat channels: github review publications > GitHub agent review publications > stops the stale run and preserves the replacement wake (retry)",
+   "file": "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts",
+   "error": "AssertionError: expected Error: This automatic review was requeste… { …(#) } to match object { details: { …(2) } }",
+   "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
    "since": "2026-12-23",
-   "seen": "51153308749, 51180232337, 51322872218"
+   "seen": "bare line 4 of 6 under load: the test looks between the commit of the new wake and the one that marks its request done; the outdated review is refused all the same, and the agent is told to leave the task open. The same flag is asserted in github-superseded-first-review.fork.integration.test.ts"
   }
  ],
  "byDesign": [],

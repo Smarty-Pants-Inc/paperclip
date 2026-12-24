@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { agentDirectionCommentIds } from "./agent-direction.fork.js";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
@@ -20,7 +21,9 @@ export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
 export async function undeliveredLegacyUserCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql());
+  // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is.
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(),
+    others => agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }));
 }
 
 export async function undeliveredPersonCommentIds(
@@ -37,7 +40,7 @@ function signedInAuthorSql() {
 }
 
 async function undeliveredCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL,
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL, alsoOwed?: (ids: string[]) => Promise<string[]>,
 ): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -47,6 +50,8 @@ async function undeliveredCommentIds(
     sql`nullif(trim(${issueComments.body}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
+  const others = alsoOwed ? commentIds.filter(id => !valid.has(id)) : [];
+  if (others.length) for (const id of await alsoOwed!(others)) valid.add(id);
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
   const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
@@ -505,7 +510,7 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
       join ${issueComments} report_reply on report_reply.company_id = answered.company_id
         and report_reply.id = answered.response_comment_id
       join ${issues} chat on chat.company_id = report_reply.company_id and chat.id = report_reply.issue_id
-      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status = 'delivered'
+      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status in ('delivered', 'superseded')
         and report_reply.created_by_run_id = ${run.id} and report_reply.author_agent_id = ${run.agentId}
         and report_reply.deleted_at is null
         and report_reply.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
