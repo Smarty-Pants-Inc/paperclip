@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
@@ -97,7 +97,11 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
     await new Promise<void>(resolve => { objectStorage.server.close(() => resolve()); objectStorage.server.closeAllConnections(); });
     await db?.$client.end({ timeout: 1 });
     await database?.cleanup();
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) {
+      // The server can leave read-only files in its home.
+      execFileSync("chmod", ["-R", "u+rwX", home]);
+      await rm(home, { recursive: true, force: true });
+    }
   }, 120_000);
 
   async function api(method: string, path: string, body?: unknown): Promise<any> {
