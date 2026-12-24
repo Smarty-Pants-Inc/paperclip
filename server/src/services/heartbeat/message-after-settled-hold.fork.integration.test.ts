@@ -188,4 +188,18 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
         expect(task).toMatchObject(change);
       }
     }, 60_000);
+
+  // The server's pass over saved messages comes to the same door later. It must find the task as it is then.
+  it.each([["handed over", { assigneeAgentId: otherAgentId }], ["closed", { status: "done" }], ["cancelled", { status: "cancelled" }]] as const)(
+    "starts nothing when the task is %s while the pass lets the message in, and keeps the message saved", async (_what, change) => {
+      for (const wait of ["none", "nameless"] as const) {
+        const t = await saved({ hold: "restored", wait });
+        let changed = 0;
+        beforeAdmission.change = async () => { changed += (await db.update(issues).set(change).where(eq(issues.id, t.issueId)).returning({ id: issues.id })).length; };
+        await t.pass();
+        expect(changed, "the pass let the message in").toBe(1);
+        expect(await t.starts()).toEqual([]);
+        expect(await t.request()).toEqual({ status: "deferred_issue_execution", runId: null });
+      }
+    }, 60_000);
 });

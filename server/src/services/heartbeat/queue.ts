@@ -3668,6 +3668,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
           idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
           queuedCommentRequestId: wake.id,
+          // Fork: a message whose wait names a hold is checked again under the task's lock. One that names none is checked here in the same way: whoever
+          // took the task over or closed it since has the last word.
+          ...(typeof parseObject(wake.payload?.executionWait).recoveryActionId === "string" ? {}
+            : { issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["backlog", "todo", "in_progress", "in_review", "blocked"] } }),
         }, wake.id, wake.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
         });
