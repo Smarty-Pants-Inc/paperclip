@@ -261,9 +261,28 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "target",
 ]);
 
+// Fork: upstream copies failureCheck into the span as written. Keep only a closed leading code.
+// Closed set of check codes a run span may carry. A check can arrive from
+// sandbox output or include manifest keys and artifact names after a colon, so
+// only a fixed leading code from this list is kept.
+const NATIVE_RUN_FAILURE_CHECK_CODES: ReadonlySet<string> = new Set([
+  "acpx_profile", "artifact", "artifact_digest", "candidate_digest",
+  "compatibility_revision", "contract_digest", "contract_digest_missing",
+  "dist_digest", "exact_identity", "expected_compatibility_missing",
+  "expected_contract_digest_missing", "installation_root",
+  "installation_unprotected", "installed_manifest_invalid", "link_failed",
+  "manifest_digest", "manifest_invalid", "manifest_mismatch", "manifest_missing",
+  "manifest_unreadable", "node_version", "opencode_pin_missing",
+  "opencode_proxy", "opencode_verifier_failed", "opencode_verifier_unavailable",
+  "opencode_version", "pack_verifier_failed", "pack_verifier_unavailable",
+  "package_version", "schema", "target", "verifier_timeout", "verify_failed",
+]);
+
 export function nativeRunFailureCheck(error: unknown): string | undefined {
   const check = (error as { failureCheck?: unknown } | null)?.failureCheck;
-  return typeof check === "string" && /^[A-Za-z0-9_.:,@/-]{1,120}$/.test(check) ? check : undefined;
+  if (typeof check !== "string" || !/^[A-Za-z0-9_.:,@/-]{1,120}$/.test(check)) return undefined;
+  const code = check.split(":", 1)[0] ?? "";
+  return NATIVE_RUN_FAILURE_CHECK_CODES.has(code) ? code : "unrecognized_check";
 }
 
 function finiteMs(value: number): number {
