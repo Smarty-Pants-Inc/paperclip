@@ -820,7 +820,7 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 }
 
 // The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
-// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
+// most 131,071 bytes there. With the built helper and this script the string has about 123,000.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
