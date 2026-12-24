@@ -56,6 +56,7 @@ import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
 } from "./run-preparation.js";
+import { executionEnvNamesLeftOut } from "../execution-environment-bindings.js";
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
@@ -668,7 +669,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   await publishHeldConfiguration();
   // Fingerprinting, resolution and the dispatch fence share the same content snapshot
   // (the environment and project env were replaced from configurationRows above).
-  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
+  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, envNamesLeftOut: workEnvNamesLeftOut } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       db,
       managedAiCredentials: stripAiEnv,
@@ -690,6 +691,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
       secretsSvc,
       trustPreset,
     }));
+  // Fork: say which saved names this run doesn't take, never their values.
+  const launchTask = input.task.issueLaunchConfiguration;
+  const taskEnv = launchTask?.assigneeAgentId === agent.id
+    ? parseObject(parseObject(parseObject(launchTask.assigneeAdapterOverrides).adapterConfig).env) : {};
+  const envNamesLeftOut = [...new Set([...workEnvNamesLeftOut, ...executionEnvNamesLeftOut(taskEnv)])].sort();
+  if (envNamesLeftOut.length > 0) {
+    await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
+      message: `This run doesn't use ${envNamesLeftOut.join(", ")} from its task, project or routine. Set ${envNamesLeftOut.length === 1 ? "it" : "them"} on the agent or its environment.`,
+      payload: { code: "SCOPED_ENVIRONMENT_NAMES_LEFT_OUT", names: envNamesLeftOut } });
+  }
   const assertConfigurationCurrent = configurationFence(secretManifest);
   const assertReplacementLaunchCurrent = configurationFence(secretManifest, undefined, true);
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));

@@ -411,6 +411,7 @@ import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
+import { assertAgentMaySaveTaskEnv } from "../services/scoped-environment-names.js";
 import { shouldWakeAssigneeOnCheckout } from "./issues-checkout-wakeup.js";
 import {
   formatAttachmentSize,
@@ -14838,6 +14839,8 @@ export function issueRoutes(
         req,
         collectIssueWorkspaceCommandPaths(req.body),
       );
+      // Fork: some names in a task's environment are for a person to set.
+      if (req.actor.type === "agent") assertAgentMaySaveTaskEnv(null, req.body.assigneeAdapterOverrides);
       const sanitizedBody = await sanitizeIssueCreateAttribution(
         db,
         req,
@@ -15507,6 +15510,8 @@ export function issueRoutes(
         req,
         collectIssueWorkspaceCommandPaths(req.body),
       );
+      // Fork: some names in a task's environment are for a person to set.
+      if (req.actor.type === "agent") assertAgentMaySaveTaskEnv(null, req.body.assigneeAdapterOverrides);
       const sanitizedBody = await sanitizeIssueCreateAttribution(
         db,
         req,
@@ -15856,6 +15861,8 @@ export function issueRoutes(
           req,
           collectIssueWorkspaceCommandPaths(childBody),
         );
+        // Fork: some names in a task's environment are for a person to set.
+        if (req.actor.type === "agent") assertAgentMaySaveTaskEnv(null, childBody.assigneeAdapterOverrides);
         if (childBody.assigneeAgentId || childBody.assigneeUserId) {
           await assertCanAssignTasks(req, sourceIssue.companyId, {
             projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
@@ -16714,6 +16721,8 @@ export function issueRoutes(
         req,
         collectIssueWorkspaceCommandPaths(req.body),
       );
+      // Fork: some names in a task's environment are for a person to set.
+      if (req.actor.type === "agent") assertAgentMaySaveTaskEnv(existing.assigneeAdapterOverrides, req.body.assigneeAdapterOverrides);
 
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
         await auditAgentIssueCommentAttributionSpoof({

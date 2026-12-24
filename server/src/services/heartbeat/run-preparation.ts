@@ -134,7 +134,7 @@ import {
   isUuidLike,
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
-import { mergeExecutionEnv, readRoutineExecutionEnvironment, readRoutineExecutionEnvironmentForLaunch } from "../execution-environment-bindings.js";
+import { executionEnvNamesLeftOut, isAgentScopeName, mergeExecutionEnv, readRoutineExecutionEnvironment, readRoutineExecutionEnvironmentForLaunch } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { readLimitFromEnv } from "../env-limits.js";
 
@@ -243,6 +243,8 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 //    binding; adapters enforce this at env-merge time.
 // 3. Any other PAPERCLIP_*-named binding is user data and flows through to
 //    the run env like any non-prefixed binding.
+// Fork: 4. PAPERCLIP_PI_* (but not PAPERCLIP_PI_PROVIDERS) is taken from the agent and its environment only
+//    (isAgentScopeName in execution-environment-bindings.ts).
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
   CONFIGURED_ENVIRONMENT_KEYS,
@@ -556,7 +558,8 @@ export async function resolveExecutionRunAdapterConfig(input: {
     : { env: {}, secretKeys: new Set<string>(), manifest: [] };
   if (Object.keys(projectEnvResolution.env).length > 0) {
     for (const key of projectEnvResolution.secretKeys) {
-      secretKeys.add(key);
+      // Fork: the merge leaves such a name out, so it doesn't mark the agent's own value as a secret (also below).
+      if (!isAgentScopeName(key)) secretKeys.add(key);
     }
   }
   const routineEnvResolution = routineEnv
@@ -581,7 +584,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
     : { env: {}, secretKeys: new Set<string>(), manifest: [] };
   if (Object.keys(routineEnvResolution.env).length > 0) {
     for (const key of routineEnvResolution.secretKeys) {
-      secretKeys.add(key);
+      if (!isAgentScopeName(key)) secretKeys.add(key);
     }
   }
   if ([environmentEnvResolution, projectEnvResolution, routineEnvResolution]
@@ -663,6 +666,8 @@ export async function resolveExecutionRunAdapterConfig(input: {
   }
   return {
     resolvedConfig,
+    // Fork: told in the run's log by the caller.
+    envNamesLeftOut: executionEnvNamesLeftOut(projectEnvResolution.env, routineEnvResolution.env),
     // Capture resolved task values before provider credential injection or host
     // inheritance. Native-only launch limits are checked at native dispatch.
     configuredTaskEnvironment: Object.fromEntries(

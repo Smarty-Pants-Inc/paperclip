@@ -103,6 +103,7 @@ import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
 import { secretService } from "./secrets.js";
+import { agentScopedEnvRefusal } from "./scoped-environment-names.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import {
   PORTABLE_CATALOG_PROVENANCE_STRING_KEYS,
@@ -771,6 +772,8 @@ type ImportMode = "board_full" | "agent_safe";
 type ImportBehaviorOptions = {
   actorAgentId?: string | null;
   actorAgentCompanyId?: string | null;
+  /** Fork: an agent asked for this import or preview, also where the caller does not pass actorAgentId. */
+  requestedByAgent?: boolean;
   interactionTransaction?: boolean;
   interactionPublications?: ActivityPublication[];
   mode?: ImportMode;
@@ -5255,6 +5258,22 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           plannedTitle: manifestIssue.title,
           reason: manifestIssue.recurring ? "Recurring task will be imported as a routine." : null,
         });
+      }
+    }
+
+    // Fork: some names are for a person to set. Refused here, before the import writes anything: the values in the
+    // package, and those the request supplies for the package's inputs.
+    if (options?.requestedByAgent || options?.actorAgentId) {
+      const supplied = (input as { secretValues?: Record<string, string> | null }).secretValues;
+      for (const planned of projectPlans) {
+        if (planned.action === "skip") continue;
+        const env: Record<string, unknown> = { ...manifest.projects.find((project) => project.slug === planned.slug)?.env };
+        for (const envInput of manifest.envInputs ?? []) {
+          const value = envInput.projectSlug === planned.slug ? envInputValue(envInput, supplied) : null;
+          if (value?.trim()) env[envInput.key] = value;
+        }
+        const refusal = agentScopedEnvRefusal(null, env);
+        if (refusal) errors.push(refusal);
       }
     }
 
