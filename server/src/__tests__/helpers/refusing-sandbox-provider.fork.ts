@@ -279,6 +279,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    /** Stands around a command of the server: the sandbox runs it when `run` is called, once, late or never. */
+    around?: (args: string[], run: () => ReturnType<typeof execute>) => ReturnType<typeof execute>;
     /** The sandbox's answer to a command, in place of the command's own. */
     answersCommand?: (args: string[]) => { exitCode: number; stdout?: string; stderr?: string; timedOut?: boolean } | undefined;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
@@ -398,7 +400,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { state: "destroyed", providerLeaseId: id };
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
-    if (method === "environmentExecute") return execute(boxOf(id), params);
+    if (method === "environmentExecute") return provider.around ? provider.around(params.args ?? [], () => execute(boxOf(id), params)) : execute(boxOf(id), params);
     if (method === "environmentSyncIn") return sync(id, "in", params.operations);
     if (method === "environmentSyncOut") return sync(id, "out", params.operations);
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
