@@ -111,7 +111,7 @@ async function fetchVerifiedRun(
   candidateRunId: string | null | undefined,
   agentId: string,
   issueId: string,
-): Promise<{ id: string; status: string; errorCode: string | null } | null> {
+): Promise<{ id: string; status: string; errorCode: string | null; createdAtMs: number | null } | null> {
   if (!candidateRunId) return null;
   const runRes = await board.get(`${BASE_URL}/api/heartbeat-runs/${candidateRunId}`);
   if (!runRes.ok()) return null;
@@ -121,7 +121,13 @@ async function fetchVerifiedRun(
   if (context.issueId !== issueId && context.taskId !== issueId) return null;
   const errorCode = typeof candidateRun.errorCode === "string" && /^[a-z][a-z0-9_.-]{0,79}$/i.test(candidateRun.errorCode)
     ? candidateRun.errorCode : null;
-  return { id: candidateRunId, status: candidateRun.status, errorCode };
+  const createdAtMs = typeof candidateRun.createdAt === "string" ? Date.parse(candidateRun.createdAt) : Number.NaN;
+  return {
+    id: candidateRunId,
+    status: candidateRun.status,
+    errorCode,
+    createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : null,
+  };
 }
 
 /**
@@ -162,26 +168,42 @@ async function invokeHeartbeat(
     blockingRunReadFailed: false,
   };
 
-  // A stage transition can invoke the next participant before the prior
-  // stage's run releases the issue's execution lock. The server names the
-  // run that holds the lock for two skip reasons: `issue_execution_deferred`
-  // (an active execution run) and `execution_reconciliation_required` (an
-  // execution blocker). Both name the blocking run in the same two fields,
-  // so this code handles them the same way.
-  // A third reason, `wakeup_skipped`, can also carry an `executionRunId`,
-  // but only when that run already finished. A finished run is never this
-  // agent's turn. So for `wakeup_skipped`, this code ignores `executionRunId`
-  // and falls through to the verified wait below.
+  // A wake that arrives while another run holds this issue's execution lock
+  // is saved behind that run and only becomes its own run once the blocker
+  // releases the issue. The server names the blocker in `executionRunId` for
+  // `issue_execution_deferred`, `execution_reconciliation_required`, and for
+  // `wakeup_skipped` when the blocker finished while the response was built.
+  // Never adopt that blocker as the answer: it can already be a finished run
+  // from this same agent (for example an automatic retry), while the deferred
+  // wake is promoted to a distinct successor moments later. Returning the
+  // blocker lets the caller send its decision PATCH early, racing and
+  // cancelling the promoted fixture run. Wait for the blocker to settle, then
+  // require a run created after it.
+  let excludedRunId: string | null = null;
+  let runCreatedAfterMs: number | null = null;
+  const blockingRunId = typeof run.executionRunId === "string" ? run.executionRunId : null;
   if (
-    (lastSeen.reason === "issue_execution_deferred" || lastSeen.reason === "execution_reconciliation_required") &&
-    typeof run.executionRunId === "string"
+    blockingRunId &&
+    (lastSeen.reason === "issue_execution_deferred" ||
+      lastSeen.reason === "execution_reconciliation_required" ||
+      lastSeen.reason === "wakeup_skipped")
   ) {
-    if (run.executionAgentId === agentId) {
-      // A run for this same agent on this same issue already holds the lock
-      // (for example one started when the issue was assigned). Verify it
-      // before this code treats it as the agent's current turn.
-      const verified = await fetchVerifiedRun(board, run.executionRunId, agentId, issueId);
-      if (verified) return verified.id;
+    const sameAgentBlocker = run.executionAgentId === agentId ||
+      (run.executionAgentId == null && await fetchVerifiedRun(board, blockingRunId, agentId, issueId) !== null);
+    if (sameAgentBlocker) {
+      // Wait for this same agent's blocking run to settle, then look only for
+      // the distinct run promoted from this deferred wake.
+      excludedRunId = blockingRunId;
+      const blocker = await fetchVerifiedRun(board, blockingRunId, agentId, issueId);
+      while (Date.now() < deadline) {
+        const current = await fetchVerifiedRun(board, blockingRunId, agentId, issueId);
+        lastSeen.blockingRunStatus = current?.status ?? null;
+        if (!current || (current.status !== "queued" && current.status !== "running")) break;
+        await new Promise((resolve) => setTimeout(resolve, WAKEUP_POLL_INTERVAL_MS));
+      }
+      const settled = await fetchVerifiedRun(board, blockingRunId, agentId, issueId);
+      const createdAtMs = settled?.createdAtMs ?? blocker?.createdAtMs ?? null;
+      if (createdAtMs !== null) runCreatedAfterMs = createdAtMs;
     } else {
       // A different agent holds the lock (the prior stage's participant, or
       // the blocker's owner). Wait for that run to finish. It promotes this
@@ -189,7 +211,7 @@ async function invokeHeartbeat(
       // waits for that instead of guessing how long the release takes.
       let consecutiveRunReadFailures = 0;
       while (Date.now() < deadline) {
-        const runRes = await board.get(`${BASE_URL}/api/heartbeat-runs/${run.executionRunId}`);
+        const runRes = await board.get(`${BASE_URL}/api/heartbeat-runs/${blockingRunId}`);
         if (runRes.ok()) {
           consecutiveRunReadFailures = 0;
           const blockingRun = await runRes.json();
@@ -224,10 +246,15 @@ async function invokeHeartbeat(
       return issueRunLock.executionRunId ?? issueRunLock.checkoutRunId ?? "";
     }
 
+    const eligibleRun = (verified: { id: string; createdAtMs: number | null } | null) =>
+      verified !== null &&
+      verified.id !== excludedRunId &&
+      (runCreatedAfterMs === null || verified.createdAtMs === null || verified.createdAtMs > runCreatedAfterMs);
+
     const verifiedCheckout = await fetchVerifiedRun(board, issueRunLock.checkoutRunId, agentId, issueId);
-    if (verifiedCheckout) return verifiedCheckout.id;
+    if (eligibleRun(verifiedCheckout)) return verifiedCheckout!.id;
     const verifiedExecution = await fetchVerifiedRun(board, issueRunLock.executionRunId, agentId, issueId);
-    if (verifiedExecution) return verifiedExecution.id;
+    if (eligibleRun(verifiedExecution)) return verifiedExecution!.id;
 
     const recentRunsRes = await board.get(
       `${BASE_URL}/api/companies/${issueRunLock.companyId}/heartbeat-runs?agentId=${agentId}&limit=20`,
@@ -245,7 +272,10 @@ async function invokeHeartbeat(
           // A prior signoff stage can leave a cancelled run in recent history.
           // Re-read a viable candidate: it may have settled since the list read.
           const verified = await fetchVerifiedRun(board, recentRun.id, agentId, issueId);
-          if (verified && ["queued", "running", "succeeded"].includes(verified.status)) return verified.id;
+          if (
+            eligibleRun(verified) &&
+            ["queued", "running", "succeeded"].includes(verified!.status)
+          ) return verified!.id;
         }
       }
     }
