@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
@@ -30,6 +31,8 @@ export type RunDatabaseBackupOptions = {
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
+  /** Fork: pg_dump is ended when it has sent nothing for this long. Default: ten minutes. */
+  silenceTimeoutSeconds?: number;
   /** Optional durability gate. A rejected archive must not prune history. */
   verifyBeforePrune?: (backupFile: string) => Promise<void>;
 };
@@ -308,9 +311,17 @@ function appendCapturedStderr(previous: string, chunk: Buffer | string): string 
 
 async function waitForChildExit(child: ReturnType<typeof spawn>, label: string): Promise<void> {
   let stderr = "";
+  // Fork: only the end of a long output is kept, and that can begin in the middle of a row. So its first words are kept beside it.
+  let begin = "";
   child.stderr?.on("data", (chunk) => {
+    if (begin.length < 300) begin = `${begin}${String(chunk)}`.slice(0, 300);
     stderr = appendCapturedStderr(stderr, chunk);
   });
+  const said = () => {
+    const end = stderr.trim();
+    if (!end) return "";
+    return stderr.startsWith(begin) ? `: ${end}` : `: ${begin.trim().split("\n", 1)[0]}\n[...]\n${end}`;
+  };
 
   const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
     child.once("error", reject);
@@ -318,17 +329,53 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   });
 
   if (result.signal) {
-    throw new Error(`${label} exited via ${result.signal}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+    throw new Error(`${label} exited via ${result.signal}${said()}`);
   }
   if (result.code !== 0) {
-    throw new Error(`${label} failed with exit code ${result.code ?? "unknown"}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+    throw new Error(`${label} failed with exit code ${result.code ?? "unknown"}${said()}`);
   }
+}
+
+// Fork: a database host that is gone without a word, or a connection that is cut on the way, leaves pg_dump waiting for its next
+// byte for good, and the backup with it. A dump sends rows all the time; only a lock it waits for keeps it silent this long.
+const DEFAULT_BACKUP_SILENCE_SECONDS = 600;
+const BACKUP_CLI_KILL_GRACE_MS = 5_000;
+/** A longer timer runs out at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+/** How long a connection may take to say goodbye. Without a limit it can wait for an answer that a lost server never sends. */
+const BACKUP_CONNECTION_END = { timeout: 5 };
+
+/** pg_dump fell silent or lost its connection: another connection may do better. A full disk or a wrong version stays as it is.
+ * pg_dump names the server's reason on its second line, so the whole message is looked at. */
+const CONNECTION_FAILURE = /sent nothing for|connection to server|server closed the connection|terminating connection|could not (?:connect|receive data|send data)|lost synchronization|SSL (?:error|SYSCALL|connection)|query_wait_timeout/i;
+/** The first line of why an engine failed: its later lines can hold rows. */
+const reasonLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!.slice(0, 300);
+
+/** Ends the child, by force if it does not go, and says whether it was still running. Its exit is still waited for: no backup
+ * reports back while it lives. */
+function endChild(child: ReturnType<typeof spawn>): boolean {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false;
+  child.kill("SIGTERM");
+  const kill = setTimeout(() => child.kill("SIGKILL"), BACKUP_CLI_KILL_GRACE_MS);
+  child.once("exit", () => clearTimeout(kill));
+  return true;
+}
+
+/** Passes the child's output on. When none has come for the given time, the stream fails. */
+function outputUntilSilent(silenceMs: number, label: string): Transform {
+  const output = new Transform({ transform(chunk, _encoding, done) { silence.refresh(); done(null, chunk); } });
+  const silence = setTimeout(() => {
+    output.destroy(new Error(`${label} sent nothing for ${silenceMs / 1000} s; the backup was given up`));
+  }, silenceMs);
+  output.once("close", () => clearTimeout(silence));
+  return output;
 }
 
 async function runPgDumpBackup(opts: {
   connectionString: string;
   backupFile: string;
   connectTimeout: number;
+  silenceMs: number;
 }): Promise<void> {
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
   const child = spawn(
@@ -354,10 +401,13 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
-  await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
-    waitForChildExit(child, pgDumpBin),
-  ]);
+  const exited = waitForChildExit(child, pgDumpBin).then(() => undefined, (error: unknown) => ({ error }));
+  const archive = await pipeline(child.stdout, outputUntilSilent(opts.silenceMs, pgDumpBin), createGzip(), createWriteStream(opts.backupFile))
+    .then(() => undefined, (error: unknown) => ({ error, endedChild: endChild(child) }));
+  const childFailure = await exited;
+  // A child that failed by itself says more than the pipe it closed. One that was ended here only names the signal.
+  const failure = archive?.endedChild ? archive : childFailure ?? archive;
+  if (failure) throw failure.error;
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
@@ -546,7 +596,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const closeSql = async () => {
     if (sqlClosed) return;
     sqlClosed = true;
-    await sql.end();
+    await sql.end(BACKUP_CONNECTION_END);
   };
   mkdirSync(opts.backupDir, { recursive: true });
   // Initial and final sleep checks can run within the same second. A failed
@@ -560,21 +610,38 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
       await sql`SELECT 1`;
       let dumped = false;
+      const dump = async () => {
+        try {
+          await runPgDumpBackup({
+            connectionString: opts.connectionString,
+            backupFile,
+            connectTimeout,
+            silenceMs: Math.min(MAX_TIMER_MS, Math.max(1, opts.silenceTimeoutSeconds ?? DEFAULT_BACKUP_SILENCE_SECONDS) * 1000),
+          });
+        } catch (error) {
+          if (existsSync(backupFile)) {
+            try { unlinkSync(backupFile); } catch { /* ignore */ }
+          }
+          throw error;
+        }
+      };
       try {
         await closeSql();
-        await runPgDumpBackup({
-          connectionString: opts.connectionString,
-          backupFile,
-          connectTimeout,
+        // Fork: a lost connection or a lock that was held too long is often over by the next connection. The second try can take
+        // as long as the first; it is made because the built-in engine's backup is no exact copy.
+        await dump().catch(async (error) => {
+          if (!CONNECTION_FAILURE.test(error instanceof Error ? error.message : String(error))) throw error;
+          console.warn(`Database backup: ${reasonLine(error)}; pg_dump is tried once more`);
+          await dump();
         });
         dumped = true;
       } catch (error) {
-        if (existsSync(backupFile)) {
-          try { unlinkSync(backupFile); } catch { /* ignore */ }
-        }
         if (backupEngine === "pg_dump") {
           throw error;
         }
+        console.warn(`Database backup: ${reasonLine(error)}; the built-in engine makes this backup. It is no exact copy: it leaves out `
+          + "CHECK rules, some values can change (timestamps below a millisecond, empty entries of lists, JSON null, very long numbers), "
+          + "and rows that change while it reads can come from different moments");
         effectiveBackupEngine = "javascript";
         sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
@@ -989,7 +1056,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
           }
         } finally {
-          await copySql.end();
+          await copySql.end(BACKUP_CONNECTION_END);
         }
         await writer.writeRaw("\\.\n");
         emitStatementBoundary();
