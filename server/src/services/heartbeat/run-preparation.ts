@@ -1,5 +1,6 @@
 import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -865,6 +866,9 @@ export interface WakeupOptions {
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
+  /** Asked again under the task's lock, for a saved request. If it no longer
+   * holds, nothing is written and the request stays saved. */
+  stillAdmissible?: (tx: Db) => Promise<boolean>;
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;
@@ -2044,6 +2048,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeFreshSession(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;

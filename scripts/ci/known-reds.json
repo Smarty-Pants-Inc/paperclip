@@ -1691,6 +1691,30 @@
    "twin": "server/src/services/native-runtime/new-provider-key-keeps-box.fork.integration.test.ts > the task goes on in its box and its conversation, and the provider is asked with the new key",
    "since": "2026-12-23",
    "why": "#3861: a new value of the provider's access key no longer costs the task its sandbox; upstream's test expects a new one."
+  },
+  {
+   "title": "[chromium] › tests/e2e/disconnect-resilience.spec.ts › a comment typed during a 20-second outage posts once and loaded task content stays visible",
+   "file": "tests/e2e/disconnect-resilience.spec.ts",
+   "error": "Error: expect(locator).toBeVisible() failed | Error: element(s) not found",
+   "at": "await expect(page.getByText(data.issue.description, { exact: true }).first()).toBeVisible();",
+   "twin": "tests/e2e/task-title-outage.fork.journey.ts > a comment typed during a 20-second outage posts once and loaded task content stays visible",
+   "since": "2026-12-23"
+  },
+  {
+   "title": "[chromium] › tests/e2e/disconnect-resilience.spec.ts › a reload during a 20-second outage restores settings, sidebar and a recent task",
+   "file": "tests/e2e/disconnect-resilience.spec.ts",
+   "error": "Error: expect(locator).toBeVisible() failed | Error: element(s) not found",
+   "at": "await expect(page.getByText(data.issue.description, { exact: true }).first()).toBeVisible();",
+   "twin": "tests/e2e/task-title-outage.fork.journey.ts > a reload during a 20-second outage restores settings, sidebar and a recent task",
+   "since": "2026-12-23"
+  },
+  {
+   "title": "[chromium] › tests/e2e/disconnect-resilience.spec.ts › a restored title draft cannot overwrite an edit made after its cached base",
+   "file": "tests/e2e/disconnect-resilience.spec.ts",
+   "error": "Error: expect(locator).toHaveValue(expected) failed | Error: element(s) not found",
+   "at": "await expect(editor).toHaveValue(draft, { timeout: 30_000 });",
+   "twin": "tests/e2e/task-title-outage.fork.journey.ts > a restored title draft cannot overwrite an edit made after its cached base",
+   "since": "2026-12-23"
   }
  ],
  "jobs": [],

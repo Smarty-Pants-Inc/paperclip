@@ -29,6 +29,15 @@ export function sharedGrantOtherPerson(stored: unknown, current: string): string
   return user.length > 0 && user !== person && !user.includes(":") ? user : null;
 }
 
+/** Fork: an account as a run names it. Null: it has no credential to name. Two readers, one form (native-runtime/ordered-way-back.fork.ts). */
+export function managedAiSessionIdentity({ connection, grant, agySignIn, person, secret }: { connection: { id: string; config: Record<string, unknown> };
+  grant: { id: string }; agySignIn?: unknown; person: string | null; secret: { secretId: string; epoch: number } | null }): string | null {
+  const routing = record(record(connection.config.ai).routing);
+  const account = agySignIn || routing.auth === "none" ? "no-auth" : routing.kind === "plugin" ? `plugin-ai:${routing.pluginKey}:${connection.id}`
+    : secret ? `${secret.secretId}:${secret.epoch}` : null;
+  return account && `${grant.id}:${person ?? "shared"}:${account}`;
+}
+
 export function managedAiSessionIdentityCompatible(
   stored: unknown,
   sessionIdentity: string,
