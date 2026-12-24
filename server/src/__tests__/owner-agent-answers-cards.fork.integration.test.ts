@@ -43,6 +43,7 @@ import {
   ownerAnswerRecords,
   principalPermissionGrants,
   projects,
+  decisions,
   recordRequirements,
   runIdentityContexts,
   toolActionRequests,
@@ -3256,6 +3257,50 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "an approval of its on his own task: he writes No into the text": [null, async (w: World, sp: Turn) => change(w, (await linked(w, sp)).issueId, { description: NO })],
     });
     refused["a record's review that another agent had asked for first, and then his own: he sends it back"] = [null, async w => record(w, "changes_requested", NO, w.X, w.SP)];
+    /** Fixture: a record's review that SP asks for, alone or after X, and the approval that the server keeps for both. */
+    const reviewOf = async (w: World, first = w.X) => {
+      const [requirementRow, recordId] = [randomUUID(), randomUUID()];
+      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: first, payload: { title: "Review" } }).returning();
+      await ctx.db.transaction(async tx => {
+        await tx.execute(sql`set local session_replication_role = replica`);
+        await tx.insert(recordRequirements).values({ id: requirementRow, companyId: w.companyId, recordId, requirementId: randomUUID(), approvalId: approval!.id });
+      });
+      await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "agent", actorId: w.SP, agentId: w.SP, action: "coordination.record_review_requested",
+        entityType: "record", entityId: recordId, details: { recordRequirementIds: [requirementRow], note: null } });
+      return approval!.id;
+    };
+    const onApproval = (w: World, id: string, verb: string, body: Record<string, unknown> = {}) => go(w.asP, "post", `/approvals/${id}/${verb}`, body);
+    const unlink = async (w: World, x: { issueId: string; id: string }) =>
+      expect((await request(app(w.asK)).delete(`/api/issues/${x.issueId}/approvals/${x.id}`)).status).toBeLessThan(300);
+    Object.assign(refused, {
+      ...Object.fromEntries(([["rejects it", "reject", {}], ["asks for a revision", "request-revision", { decisionNote: NO }], ["approves it with a note", "approve", { decisionNote: NO }],
+        ["writes under it", "comments", { body: NO }]] as const).map(([what, verb, body]) =>
+        [`a review that another agent had asked for first, and then his own: he ${what}`, [null, async (w: World) => onApproval(w, await reviewOf(w), verb, body)]])),
+      // Fixture: what asking again leaves of the approval.
+      "a review of its: he approves it with a note, and it is asked for again": [null, async (w: World) => {
+        const id = await reviewOf(w, w.SP); await onApproval(w, id, "approve", { decisionNote: NO });
+        await ctx.db.update(approvals).set({ status: "pending", decisionNote: null, decidedByUserId: null, decidedAt: null }).where(eq(approvals.id, id)); }],
+      "an approval of its on his own task: he writes No into the text, and the link is taken away": [null, async (w: World, sp: Turn) => {
+        const x = await linked(w, sp); await change(w, x.issueId, { description: NO }); await unlink(w, x); }],
+      "an approval of its on his own task: he writes a document there, and the link is taken away": [null, async (w: World, sp: Turn) => {
+        const x = await linked(w, sp); await doc(w.asP, x.issueId, NO); await unlink(w, x); }],
+      "an approval of its that he links to his own task: he writes there, and his agent deletes the task": [null, async (w: World, sp: Turn) => {
+        const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+        const { id } = await go(sp.actor, "post", `/companies/${w.companyId}/approvals`, { type: "request_board_approval", payload: { title: ASK, summary: ASK, recommendedAction: "Approve." } });
+        await go(w.asP, "post", `/issues/${issueId}/approvals`, { approvalId: id }); await write(w, issueId); await wipe(sp.actor, issueId); }],
+      "a hire of its that names his own task: he writes there, and the task is deleted": [null, async (w: World, sp: Turn) => {
+        await ctx.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, w.companyId));
+        await ctx.db.insert(principalPermissionGrants).values(([["agent", w.SP], ["user", w.P]] as const).map(([principalType, principalId]) =>
+          ({ companyId: w.companyId, principalType, principalId, permissionKey: "agents:create" as const }))).onConflictDoNothing();
+        const issueId = await task(w, madeBy(w.P));
+        await go(sp.actor, "post", `/companies/${w.companyId}/agent-hires`, { name: `Helper ${randomUUID().slice(0, 6)}`, role: "general", adapterType: "process", adapterConfig: {}, sourceIssueIds: [issueId] });
+        await write(w, issueId); await wipe(w.asP, issueId); }],
+      "a decision of its on his own task: he writes No into the text": [null, async (w: World, sp: Turn) => {
+        const issueId = await task(w, madeBy(w.P));
+        const { id } = await go(sp.actor, "post", `/companies/${w.companyId}/decisions`, { title: ASK, body: ASK, options: [{ id: "yes", label: "Do it", effects: [] }, { id: "no", label: "Leave it", effects: [] }] });
+        await ctx.db.update(decisions).set({ originIssueId: issueId }).where(eq(decisions.id, id));
+        await change(w, issueId, { description: NO }); }],
+    });
     /** In the chat itself: a message of SP's to vote on, and a document on the chat's own task. */
     const vote = async (w: World, body: Record<string, unknown>) => {
       const [said] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorAgentId: w.SP, authorType: "agent", body: ASK }).returning();
@@ -3288,6 +3333,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         await write(w, issueId); await wipe(w.asP, issueId); }],
       "a comment of its on his own task: he closes the task without a word": [null, async (w, sp) => change(w, (await inComment(w, sp)).issueId, { status: "done" })],
       "a card of its on his own task: he only changes the priority": [null, async (w, sp) => change(w, await byCard(w, sp), { priority: "high" })],
+      "a review that another agent had asked for first, and then his own: he approves it without a word": [null, async w => onApproval(w, await reviewOf(w), "approve")],
       "a task of his own that it never touched: he writes there": [w => task(w, madeBy(w.P)), (w, _sp, issueId) => write(w, issueId)],
       "a document of his own: he changes it": [async w => { const issueId = await task(w, madeBy(w.P)); await doc(w.asP, issueId, "Mine."); return issueId; }, async (w, _sp, issueId) => {
         const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return doc(w.asP, issueId, "Mine, again.", read.body.latestRevisionId); }],
@@ -3567,11 +3613,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         const asked = await waiting(w);
         const sp = await nextTurn(w);
         await piTurn(w, sp.runId, ["turn.started"]);
-        // The agent's own Pause has answered by then; the chat's waits for that worker, so only its press is awaited here.
+        // The agent's own Pause and its end are awaited whole; the chat's Pause waits for that worker, so only its press is awaited here.
         let answered = false;
         const pressed = pause(w).finally(() => { answered = true; });
-        await expect.poll(async () => answered || (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments)
-          .where(eq(issueComments.id, sp.commentId)))[0]!.mark === "session:stopped", { timeout: 60_000 }).toBe(true);
+        await expect.poll(async () => answered || (name === "the chat" && (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments)
+          .where(eq(issueComments.id, sp.commentId)))[0]!.mark === "session:stopped"), { timeout: 60_000 }).toBe(true);
         const now = await answersNow(w, sp.http, asked);
         const [run] = await ctx.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, sp.runId));
         outcomes[name] = [run!.status, now];
