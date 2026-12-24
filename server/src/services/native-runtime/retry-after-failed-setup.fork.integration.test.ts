@@ -73,6 +73,8 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
       await t.db.execute(sql`update ${sql.identifier(table)} set ${sql.join(columns.map(({ column_name: name }) =>
         sql`${sql.identifier(name)} = ${sql.identifier(name)} - interval '5 minutes'`), sql`, `)}`);
     }
+    // The order of starts goes by when each was claimed, so the claims grow older with their runs.
+    await t.db.execute(sql`update native_run_finalizations set created_at = created_at - interval '5 minutes'`);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
