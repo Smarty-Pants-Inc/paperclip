@@ -58,6 +58,7 @@ import {
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
 } from "../acknowledged-native-stop.js";
+import { rebuildStoppedRunLog, savedStopMessageMayStart, waitForStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
   environmentLeaseReleased,
@@ -1328,6 +1329,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       run.errorCode === "github_review_superseded" && !run.resultJson?.cancelledByActorType && !run.resultJson?.cancelledByUserId;
     const newestChat = newestReviewFirst ? pending.filter(chatWake).reverse() : [];
     const ordered = newestReviewFirst ? pending.map(wake => chatWake(wake) ? newestChat.shift()! : wake) : pending;
+    // The save no longer keeps any of these messages: each names what it waits on now, before the first one starts.
+    const stopMessages = new Map<string, SavedStopMessage>();
+    for (const wake of ordered) {
+      const message = await savedStopMessage(run.companyId, issueId, wake);
+      if (!message) continue;
+      stopMessages.set(wake.id, message);
+      await recordWaitForStart(wake, message.holdId);
+    }
     for (const wake of ordered) {
       if (chatWake(wake)) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
@@ -1361,7 +1370,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         requestedByActorId = author?.id ?? null;
       }
-      if (legacyContinuation || stoppedNativeContinuation) {
+      const stopMessage = stopMessages.get(wake.id);
+      if (stopMessage) {
+        // Admission decides again under its own lock and lifts the hold's block there; nothing is written here.
+        // A later run that owns the task takes its saved messages itself.
+        if (ownerLive || activeRunExecutions.has(run.id)) break;
+        if (!stopMessage.start || !commentId || !requestedByActorId) continue;
+      } else if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
         const [comment] = await db.select().from(issueComments).where(and(
@@ -1406,6 +1421,25 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+  }
+
+  /** Nothing calls the recovery callback again for certain once a hold is settled. So the message's wait says once that
+   * it only waits for its start, and the periodic pass over resolved holds sends it when this callback does not start
+   * it. A Pause keeps its own wait: its Resume sends the message. */
+  async function recordWaitForStart(wake: typeof agentWakeupRequests.$inferSelect, holdId: string) {
+    const wait = parseObject(parseObject(wake.payload).executionWait);
+    if (wait.trigger === "pause_lifted" || (wait.awaitsStart === true && wait.recoveryActionId === holdId)) return;
+    await writeDeferredExecutionWait(db, { companyId: wake.companyId, requestId: wake.id }, waitForStart(holdId));
+  }
+
+  /** Whether a message saved behind a stopped run's workspace hold may start, once that run's log could be made final. */
+  async function savedStopMessage(companyId: string, issueId: string, wake: typeof agentWakeupRequests.$inferSelect) {
+    const decide = () => db.transaction(tx => savedStopMessageMayStart(tx as unknown as Db, { companyId, issueId, wake }));
+    const message = await decide();
+    // Also when something else refuses the message first, such as a person's block: that can end later, without this callback.
+    if (!message || message.start) return message;
+    await rebuildStoppedRunLog(db, companyId, message.stoppedRunId);
+    return decide();
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored

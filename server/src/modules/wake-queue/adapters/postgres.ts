@@ -17,7 +17,8 @@ import { canonicalExecutionUuid } from "../../../services/execution-identity.js"
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { applyReleasingRetry, explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { savedStopMessageMayStart } from "../../../services/saved-stop-message.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -150,6 +151,8 @@ export type IssueAdmissionTarget = {
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
   deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
+  /** Asked once, after every gate, when admission starts nothing: false rolls back what the gates wrote. */
+  keepsRefusal?: (tx: IssueAdmissionDbTransaction) => Promise<boolean>;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -376,7 +379,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds = [] }) {
+      const passedOver = [...excludedWakeIds];
       while (true) {
         const row = await tx
           .select()
@@ -388,7 +392,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-              excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              passedOver.length ? notInArray(agentWakeupRequests.id, passedOver) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -412,7 +416,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             row.reason === "issue_execution_deferred" && !row.payload?.executionWait;
           const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);
           let decision: SavedDecision | null = null;
-          if (dependency && onlyWakeIds) {
+          // A person's message saved behind a stopped run's workspace hold. The drain promotes it, but never lifts the
+          // hold's block: the recovery callback and the resolved-hold pass hand that message to admission.
+          const stopMessage = await savedStopMessageMayStart(tx, { companyId, issueId, wake: row, releasedBy: run });
+          if (stopMessage) {
+            // This message alone waits for its person: the requests behind it do not.
+            if (!stopMessage.start && stopMessage.reason === "changed_since_hand_back") { passedOver.push(row.id); continue; }
+            if (!stopMessage.start || stopMessage.lift) return null;
+            decision = stopMessage.decision;
+          } else if (dependency && onlyWakeIds) {
             decision = { kind: "dependency", sourceRunId: run.id, wakeId: row.id, status: task.status,
               statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
           } else if (dependency && sourceRunId !== run.id &&
@@ -438,13 +450,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             if (!decision) return null;
           }
           if (decision) {
-            if (run.status === "succeeded" && run.agentId === row.agentId && decision.kind !== "dependency") {
-              const at = await explicitRetryAt(tx, run, issueId);
-              if (at && (!decision.explicitRetryAt || at > decision.explicitRetryAt)) {
-                decision.explicitRetryAt = at;
-                decision.explicitRetryRunId = run.id;
-              }
-            }
+            await applyReleasingRetry(tx, decision, run, issueId, row.agentId);
             if (!await savedReceiptCurrent(tx, task, row.agentId, decision)) return null;
             decisions.set(row.id, decision);
           }
@@ -1925,14 +1931,14 @@ export type IssueWakeContinuationResult = NonNullable<Awaited<ReturnType<typeof 
 
 export class FreshIssueAdmissionRollbackError extends Error {
   constructor() {
-    super("wake-queue: fresh issue admission aborted after continuation write");
+    super("wake-queue: issue admission started no run and is rolled back");
     this.name = "FreshIssueAdmissionRollbackError";
   }
 }
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused, keepsRefusal }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -1985,7 +1991,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
-        return evaluate(tx, {
+        const outcome = await evaluate(tx, {
           lockedIssue,
           lockIssue,
           recovery: {
@@ -2028,6 +2034,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           writer: createWakeAdmissionWriter(tx, companyId),
           fresh: createFreshIssueRunStore(tx, companyId),
         });
+        if ((outcome.kind === "skipped" || outcome.kind === "deferred") && await keepsRefusal?.(tx) === false)
+          throw new FreshIssueAdmissionRollbackError();
+        return outcome;
       }));
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
