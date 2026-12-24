@@ -63,6 +63,13 @@ export const agentWakeupRequests = pgTable(
       .on(table.companyId, table.runId)
       .concurrently()
       .where(sql`${table.runId} IS NOT NULL`),
+    // Bound the index entry even when an old payload contains an oversized task id.
+    // The lookup still compares the full value before granting authority.
+    humanAssignmentIdx: index("agent_wakeup_requests_human_assignment_idx")
+      .on(table.companyId, table.agentId, sql`left(coalesce(${table.payload}->>'issueId', ${table.payload}->>'taskId',
+        ${table.payload}->'_paperclipWakeContext'->>'issueId', ${table.payload}->'_paperclipWakeContext'->>'taskId'), 36)`)
+      .where(sql`${table.runId} IS NULL AND ${table.reason} = 'issue_human_assignment' AND ${table.status} = 'completed'`)
+      .concurrently(),
     reviewPathRecoveryIdempotencyUq: uniqueIndex(
       "agent_wakeup_requests_review_path_recovery_idempotency_uq",
     )

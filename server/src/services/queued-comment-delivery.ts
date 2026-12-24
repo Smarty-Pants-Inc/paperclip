@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { agentDirectionCommentIds } from "./agent-direction.fork.js";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
@@ -11,13 +12,18 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
 
+/** Fork: how far a run's saved end can lie before a message that the run did take (see firstTurnDeliveredSql). */
+export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
+
 /** Validate the whole saved queue, preserving order and original authors.
  * Call again under the task lock before adopting IDs into a new run.
  */
 export async function undeliveredLegacyUserCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql());
+  // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is.
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(),
+    others => agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }));
 }
 
 export async function undeliveredPersonCommentIds(
@@ -34,7 +40,7 @@ function signedInAuthorSql() {
 }
 
 async function undeliveredCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL,
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL, alsoOwed?: (ids: string[]) => Promise<string[]>,
 ): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -44,6 +50,8 @@ async function undeliveredCommentIds(
     sql`nullif(trim(${issueComments.body}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
+  const others = alsoOwed ? commentIds.filter(id => !valid.has(id)) : [];
+  if (others.length) for (const id of await alsoOwed!(others)) valid.add(id);
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
   const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
@@ -199,6 +207,8 @@ function replacedSwarmRequestSql(companyId: string) {
 export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[]; conversationSessionGeneration?: number | null;
   commentCondition?: SQL;
+  /** Fork: the only runs that can have taken these messages, when the caller knows them. No other run's context is opened. */
+  runIds?: string[];
 }): Promise<Array<{ id: string; runId: string; turnId: string | null }>> {
   if (input.commentIds.length === 0) return [];
   return tx.select({ id: issueComments.id, runId: heartbeatRuns.id,
@@ -213,6 +223,7 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`, input.commentCondition,
     )).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      input.runIds ? sql`${heartbeatRuns.id} = any(${sql.param(input.runIds)}::uuid[])` : undefined, // Fork
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
       eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
       // A message the run's end released back to its wake was not delivered by this run.
@@ -499,7 +510,7 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
       join ${issueComments} report_reply on report_reply.company_id = answered.company_id
         and report_reply.id = answered.response_comment_id
       join ${issues} chat on chat.company_id = report_reply.company_id and chat.id = report_reply.issue_id
-      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status = 'delivered'
+      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status in ('delivered', 'superseded')
         and report_reply.created_by_run_id = ${run.id} and report_reply.author_agent_id = ${run.agentId}
         and report_reply.deleted_at is null
         and report_reply.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
@@ -524,8 +535,14 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
  * this agent on this task, and not edited after that run sealed its input.
  */
 function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string) {
+  // Fork: a run that ended before the comment's last change cannot have taken it (claimedAt is asked for below), so its
+  // end decides first and its saved context and result, often hundreds of KB, stay closed. Whatever takes a finished run up
+  // again clears its end, so a saved end lies before the run's claim only by the difference of two servers' clocks. Two
+  // hours is far beyond that. An end still earlier would have the message delivered a second time, never dropped.
+  // "offset 0" keeps this a check per comment. Without it the planner joins, and reads every run's JSON before the end.
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
+        and (first_turn_run.finished_at is null or first_turn_run.finished_at >= ${issueComments.updatedAt} - ${RUN_END_CLOCK_DIFFERENCE})
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and not coalesce(first_turn_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
@@ -538,7 +555,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
         and ${firstTurnJoinAnsweredSql({ id: sql`first_turn_run.id`, companyId: sql`first_turn_run.company_id`,
           agentId: sql`first_turn_run.agent_id`, contextSnapshot: sql`first_turn_run.context_snapshot`,
           finishedAt: sql`first_turn_run.finished_at`, resultJson: sql`first_turn_run.result_json`,
-          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` }, sql`${issueComments.id}`)})`;
+          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` }, sql`${issueComments.id}`)} offset 0)`;
 }
 
 /**

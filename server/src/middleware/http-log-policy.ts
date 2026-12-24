@@ -1,3 +1,5 @@
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
+
 const SILENCED_SUCCESS_METHODS = new Set(["GET", "HEAD"]);
 
 const SILENCED_SUCCESS_API_PATHS = [
@@ -42,6 +44,7 @@ function normalizePath(url: string): string {
  * Labels come from this closed list, never from the request URL.
  */
 export type SecretSensitiveRouteFamily =
+  | "person_text"
   | "ephemeral_enrollment"
   | "provider_webhook"
   | "muse"
@@ -56,6 +59,7 @@ export type SecretSensitiveRouteFamily =
   | "mcp_oauth"
   | "api_mcp"
   | "chat_endpoint_setup"
+  | "environment_write"
   | "local_ai_login_code";
 
 const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteFamily, RegExp]> = [
@@ -63,6 +67,10 @@ const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteF
   ["mcp_oauth", /^\/mcp\/(?:oauth|paperclip)(?:\/|$)/],
   ["api_mcp", /^\/api\/mcp(?:\/|$)/],
   ["chat_endpoint_setup", /^\/api\/chat-endpoints\/[^/]+\/setup(?:-secret)?(?:\/|$)/],
+  // An environment's variables are plain values under caller-chosen names, bound into JSONB: a database error's message
+  // and fields repeat them, and so can a provider's. Named-field redaction cannot cover those, so the route's failure
+  // logs carry generic error metadata (the error handler wraps the error pino-http serializes as `res.err`).
+  ["environment_write", /^\/api\/(?:companies\/[^/]+\/)?environments(?:\/|$)/],
 ];
 const SECRET_SENSITIVE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH"]);
 
@@ -96,13 +104,29 @@ const PERSON_TEXT_HTTP_PATHS = [
   /^\/api\/companies\/[^/]+\/imports(?:\/|$)/i,
 ];
 
+/** Collection and plugin writes that can carry a private-work request. */
+const PRIVATE_WORK_HTTP_PATHS = [
+  /^\/api\/companies\/[^/]+\/(?:issues|projects|channels)\/?$/i,
+  /^\/api\/projects\/[^/]+\/?$/i,
+  /^\/api\/companies\/[^/]+\/(?:responsibility-dashboard\/conversation|skills\/[^/]+\/test-runs|records\/[^/]+\/reviews\/request)\/?$/i,
+  /^\/api\/responsibilities\/[^/]+\/(?:bar-conversation|status-report\/request)\/?$/i,
+  /^\/api\/plugins\/(?:tools\/execute|[^/]+\/(?:bridge\/(?:data|action)|(?:data|actions|webhooks)\/[^/]+|api(?:\/.*)?))\/?$/i,
+];
+
+export function isPrivateWorkHttpRequest(method: string | undefined, url: string | undefined): boolean {
+  if (!url || !method || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
+  return PRIVATE_WORK_HTTP_PATHS.some(pattern => pattern.test(pathname));
+}
+
 export function isPrivatePersonTextHttpRequest(method: string | undefined, url: string | undefined): boolean {
   if (!url || !method || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return false;
   // Express routes are case-insensitive and also accept absolute-form URLs.
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
   // The issue itself: its update (title, description) and delete.
   if (/^\/api\/issues\/[^/]+\/?$/i.test(pathname)) return ["PATCH", "PUT", "DELETE"].includes(method.toUpperCase());
-  return PERSON_TEXT_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+  return PERSON_TEXT_HTTP_PATHS.some((pattern) => pattern.test(pathname))
+    || (PRIVATE_WORK_HTTP_PATHS.some(pattern => pattern.test(pathname)) && newPrivateRootsDisabled());
 }
 
 const TOOL_CALL_HTTP_PATHS = [
@@ -121,6 +145,50 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
   if (!url) return false;
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
   return TOOL_CALL_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+}
+
+const CHAT_MESSAGE_HTTP_PATHS = [
+  /^\/api\/agents\/me\/chat\/messages\/?$/i,
+  /^\/api\/board\/chat\/stream\/?$/i,
+];
+
+/**
+ * A chat message is private until it is posted, and a failed send posted
+ * nothing. Its failed-request log line keeps the route and status only: not
+ * the body, and not an error text, which can quote it (a failed query's text
+ * carries its parameters).
+ */
+export function isPrivateChatMessageHttpRequest(url: string | undefined): boolean {
+  if (!url) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  return CHAT_MESSAGE_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+}
+
+/**
+ * Primary agent links: the exchange between servers (a signed statement and a message), and the admin and person
+ * routes (people, companies and servers). Their headers, bodies and error text are never logged, on any method,
+ * including validation failures: only the method, a fixed route name and the status.
+ */
+const PRIMARY_AGENT_LINK_HTTP_PATHS = [
+  /^\/api\/primary-agent-link-exchange(?:\/|$)/i,
+  /^\/api\/companies\/[^/]+\/primary-agent-links(?:\/|$)/i,
+  /^\/api\/companies\/[^/]+\/primary-agent-account-links(?:\/|$)/i,
+  /^\/api\/agents\/me\/primary-agent-links(?:\/|$)/i,
+];
+
+export function isPrivatePrimaryAgentLinkHttpRequest(url: string | undefined): boolean {
+  if (!url) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
+  return PRIMARY_AGENT_LINK_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+}
+
+/** The fixed name a private link request is logged under. */
+export function primaryAgentLinkLogUrl(url: string | undefined): string {
+  const pathname = normalizePath(url ?? "").replace(/^https?:\/\/[^/]*/i, "");
+  if (/^\/api\/primary-agent-link-exchange/i.test(pathname)) return "/api/primary-agent-link-exchange";
+  if (/^\/api\/agents\/me\//i.test(pathname)) return "/api/agents/me/primary-agent-links";
+  if (/^\/api\/companies\/[^/]+\/primary-agent-account-links/i.test(pathname)) return "/api/companies/:companyId/primary-agent-account-links";
+  return "/api/companies/:companyId/primary-agent-links";
 }
 
 /** Destination credentials stay private even on malformed settings requests. */

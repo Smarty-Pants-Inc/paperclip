@@ -27,9 +27,10 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { blockedBesideUnreceiptedHold, holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
+  interruptionOwnsRetiredAttach, RETIRED_ATTACH_DEFERRED,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -172,6 +173,21 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
     eq(statusDecisionEffects.decisionId, coordinator.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]))).limit(1) : [];
   if (effect) return refuse("side_effect_pending");
   if (await uncertainExternalAction(db, run)) return refuse("external_action_uncertain");
+  // Fork: do not quarantine or abandon a stopped, undelivered attachment
+  // ahead of its own interruption hold. Its continuation rechecks the
+  // journal, pointer and unchanged files together under the task lock.
+  if (run.status === "failed" && (run.errorCode === "native_continuation_requires_reconciliation" || run.errorCode === "runner_ingress_startup_failed" ||
+      (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null))) {
+    const [sibling] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id), interruptionOwnsRetiredAttach()));
+    if (sibling) {
+      const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+      const proof = await preTurnFailure(db, { companyId: run.companyId, issueId: issue.id, runId: run.id });
+      if (proof && "retiredLeases" in proof && proof.retiredLeases.some(l => l.id === reference.leaseId && l.providerLeaseId === reference.providerLeaseId)) {
+        return refuse(RETIRED_ATTACH_DEFERRED);
+      }
+    }
+  }
   return { kind: "eligible" as const, issue, coordinator, run, action, system, reference, workspace, authority };
 }
 
@@ -300,6 +316,20 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** Fork: whether the task's Blocked status still comes from this run. Its interruption may have blocked the task and left the
+ * run to this hold; the receipt of the block is then on the interruption's own hold. Where the run has a receipt it decides alone. Holds
+ * from before the receipts go by the block's timing, which can't see a later note: a task that names who unblocks it is not the run's. */
+async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+    eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
+  if (action.evidence.workspaceFinalizationBlock !== undefined) receipts.push(action);
+  // While another hold of the run is open, the block is still that one's: its own next start knows why a saved conversation can't go on.
+  if (receipts.some(hold => hold.id !== action.id && ["active", "escalated"].includes(hold.status))) return false;
+  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run))
+    : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run);
+}
+
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
 const STOPPED_RUN_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
@@ -360,7 +390,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // holds saved before receipts existed, a block set by this run's terminal
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
-    const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
+    const ownsBlock = await runBlockedTask(tx as unknown as Db, action, issue, run);
     // A GitHub review the system stopped as superseded is never continued automatically, with or without its
     // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
     // with no continuation, and the task keeps its block; a person's message continues it.
@@ -409,7 +439,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
     // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
     // route); a newer status decision keeps its own block and route.
-    if (ownsBlock && heldForPerson && issue.status === "blocked") {
+    // Fork: a hold of a superseded review without a receipt does not prove that the block is its own, so the block is
+    // never undone. The person still needs the way on, unless the block already names one.
+    const namesRoute = ownsBlock || (supersededReview && issue.unblockDescriptor === null && blockedBesideUnreceiptedHold(action, issue, run));
+    if (namesRoute && heldForPerson && issue.status === "blocked") {
       await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: stopped ? STOPPED_RUN_MESSAGE_ROUTE : SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
         .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }
@@ -541,7 +574,7 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
     // so saved input and normal wakes continue the task. An export hold's
     // status stays with its own result finalization. A newer decision's
     // Blocked status is kept.
-    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && holdOwnsBlockedStatus(action, issue, run)) {
+    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && await runBlockedTask(tx as unknown as Db, action, issue, run)) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);

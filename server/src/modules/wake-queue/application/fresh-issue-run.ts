@@ -107,6 +107,9 @@ type FreshIssueRunInput = {
   reconciledRestoreRetryCount: number | null;
   initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
+  authorizeAdoption?(adopted: readonly DeferredCommentCandidate[]): Promise<boolean>;
+  /** Fork: this run takes the saved reports of children that are done with it, because nothing else delivers them. Asked only when one is saved. */
+  takesChildReports?(): Promise<boolean>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
@@ -120,6 +123,23 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
+}
+
+/** Fork: the context of a saved wake that carries the report of a child that is done, alone or together with a message. */
+function childReportOf(wake: DeferredCommentCandidate): Record<string, unknown> | null {
+  const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
+  return !wake.idempotencyKey?.startsWith("chat-inbound:") && readNonEmptyString(context.nativeChildCompletionDecisionId) ? context : null;
+}
+
+/** Fork: the run's context with these reports, each child once, as its last report has it. */
+function withChildReports(context: Record<string, unknown>, reports: readonly Record<string, unknown>[]): Record<string, unknown> {
+  if (!reports.length) return context;
+  const all = [context, ...reports], list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+  const last = reports[reports.length - 1]!;
+  return { ...context, completedChildIssueId: last.completedChildIssueId, nativeChildCompletionDecisionId: last.nativeChildCompletionDecisionId,
+    childIssueIds: [...new Set(all.flatMap(one => list(one.childIssueIds)))],
+    childIssueSummaries: [...new Map(all.flatMap(one => list(one.childIssueSummaries)).map(summary => [parseObject(summary).id ?? summary, summary])).values()],
+    childIssueSummaryTruncated: all.some(one => one.childIssueSummaryTruncated === true) };
 }
 
 /** Admit one new run and its saved inputs under the issue admission lock. */
@@ -193,12 +213,32 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
       .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
+    // Validate precisely the receipts that will be consumed, under the same
+    // issue lock and before saving the new run's primary receipt.
+    if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
     const adoptedWakeIds = adopted.map((wake) => wake.id);
+    // Fork: a report that waited alone. One that waited together with an adopted message goes with it.
+    const waitingReports = canCoalesceComments && !input.retryOnlySource ? candidates.filter(wake => !adopted.includes(wake) && wake.id !== savedId && childReportOf(wake)
+      && parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).wakeReason === "issue_children_completed") : [];
+    const takenReports = waitingReports.length && await input.takesChildReports?.() ? waitingReports : [];
+    const childReports = candidates.filter(wake => adopted.includes(wake) || takenReports.includes(wake)).map(childReportOf).filter(report => report !== null);
 
-    const primary = promotedPrimary ?? await store.saveReceipt(savedId
-      ? { kind: "promote", wakeId: savedId, agentId, payload }
-      : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
+    const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);
+    const canOverlapMilestoneNotify = !promotedPrimary && !savedId && !durableReceipt && !needsLegacyCommentFilter;
+    const [primaryRes, milestoneRes, responsibleUserRes, sessionBeforeRes] = await Promise.allSettled([
+      promotedPrimary ? Promise.resolve(promotedPrimary) : store.saveReceipt(savedId
+        ? { kind: "promote", wakeId: savedId, agentId, payload }
+        : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt }),
+      canOverlapMilestoneNotify ? store.notifyRunMilestones(issue.id) : Promise.resolve(),
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
+    if (primaryRes.status === "rejected") throw primaryRes.reason;
+    const primary = primaryRes.value;
     if (!primary) return undefined;
+    if (milestoneRes.status === "rejected") throw milestoneRes.reason;
+    if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
+    if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
@@ -214,7 +254,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       }
     }
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
-    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
+    if (needsLegacyCommentFilter) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
@@ -234,11 +274,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
     }
 
-    await store.notifyRunMilestones(issue.id);
-    const [responsibleUserId, sessionIdBefore] = await Promise.all([
-      input.resolveResponsibleUserId(),
-      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
-    ]);
+    if (!canOverlapMilestoneNotify) await store.notifyRunMilestones(issue.id);
+    const responsibleUserId = responsibleUserRes.value;
+    const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
@@ -250,7 +288,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       responsibleUserId,
       wakeupRequestId: primary.id,
       retryOfRunId,
-      contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
+      contextSnapshot: withChildReports(adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot, childReports),
       sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
       ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),
@@ -265,9 +303,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wakeId: primary.id,
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
-      adopted: adopted.length ? {
-        wakeIds: adoptedWakeIds,
-        payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
+      adopted: adopted.length || takenReports.length ? {
+        wakeIds: [...adoptedWakeIds, ...takenReports.map(wake => wake.id)],
+        payload: adopted.length ? withQueuedCommentIdsInWakePayload(payload, commentIds) : parseObject(payload),
       } : undefined,
     });
     await store.bindCarriedReceipt?.(primary.id, run.id);

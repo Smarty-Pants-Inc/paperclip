@@ -58,6 +58,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    // The label rules say which pull requests this bot reviews at all. One
+    // outside them gets no check, which GitHub would show as not passing,
+    // whichever reason refused it: an earlier rule can give the reason.
+    if (!admitted && (policy.requiredLabels.some(label => !event.labels.includes(label)) ||
+      policy.excludedLabels.some(label => event.labels.includes(label)))) return;
     // GitHub does not merge a draft, and marking it ready sends a new event
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;
@@ -149,7 +154,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
-          const { source, review, run, terminal, state, status } = currentState;
+          const { source, review, run, terminal, state, status, refused } = currentState;
           const policy = review?.policySnapshot ?? {
             ...source.configuration.defaults,
             ...source.configuration.repositories[event.repositoryId],
@@ -171,7 +176,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               : state === "incomplete"
                 ? "Agent finished without a complete assessment"
                 : state === "error"
-                  ? "Review execution did not complete"
+                  ? refused ? "The model refused this review" : "Review execution did not complete" // Fork: the refusal in plain words.
                   : state === "running"
                     ? "Agent is reviewing this commit"
                     : "Queued for agent";
@@ -261,7 +266,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     : {}),
                   output: {
                     title,
-                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : refused ? "The model's provider refused the text of this review, so nothing was said about the pull request. The task in Paperclip names the model and the next step." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
                   },
                 },
               },
@@ -305,7 +310,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
-          const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
+          // Fork: a missing successor must not inherit the five-minute head backoff.
+          const unchangedPolls = !currentState.retryDecisionPending && fresh.status === "received" && fresh.result?.state === state
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
@@ -320,6 +326,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
+                  ...(currentState.retryDecisionPending ? { retryDecisionPending: true } : {}),
                   retryAt: new Date(Date.now() + Math.min(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS, GITHUB_REVIEW_CHECK_HEAD_POLL_MS * 2 ** unchangedPolls)).toISOString(),
                 },
                 updatedAt: new Date(),

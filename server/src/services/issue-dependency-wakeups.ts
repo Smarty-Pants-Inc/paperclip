@@ -6,6 +6,9 @@ import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 
+/** Fork: the end of a blocker did not start a task whose refused text still stands (heartbeat/queue.ts). A person decides. */
+export const REFUSED_TEXT_STANDS_REASON = "issue_refused_text_stands";
+
 export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
 
 /** The settled-hold drain fenced this one wake. A retry with a copied
@@ -201,6 +204,7 @@ function parseWakeCycleDate(blockedTransitionAt: IssueBlockersResolvedWakeCycleI
 function wakeCoversIssueBlockersResolvedReadyState(
   wake: {
     status: string;
+    reason?: string | null;
     idempotencyKey: string | null;
     requestedAt: Date;
   },
@@ -213,6 +217,12 @@ function wakeCoversIssueBlockersResolvedReadyState(
 ): boolean {
   const idempotencyKey = wake.idempotencyKey;
   if (!idempotencyKey) return false;
+
+  // Fork: that skip settled the end of these blockers. A wake for it at every pass would only be skipped again.
+  if (wake.reason === REFUSED_TEXT_STANDS_REASON && wake.status === "skipped") {
+    return idempotencyKey === keys.cycleKey
+      || (keys.legacyKeys.has(idempotencyKey) && keys.blockedTransitionAt !== null && wake.requestedAt.getTime() >= keys.blockedTransitionAt.getTime());
+  }
 
   if (idempotencyKey === keys.cycleKey) {
     return IDEMPOTENT_DEPENDENCY_WAKE_STATUS_SET.has(wake.status);
@@ -277,6 +287,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     .select({
       id: agentWakeupRequests.id,
       status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason,
       idempotencyKey: agentWakeupRequests.idempotencyKey,
       requestedAt: agentWakeupRequests.requestedAt,
       // A person's Stop covers this exact ready cycle even after the wake
@@ -311,7 +322,31 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
   return covering ?? null;
 }
 
+/** A task in progress whose newest run is a queued wake that the dependency gate cancelled. No later run took its place,
+ * so its finished dependencies still owe it a wake. A person's Stop since that wake, or a hold that the board or a
+ * person owns, decides what the task does next instead. Reads heartbeat_runs_company_ctx_issue_created_idx. */
+export const owedDependencyWakeCondition = sql`(${issues.status} = 'in_progress' and exists (
+  select 1 from (
+    select run.status, run.error_code, run.created_at from heartbeat_runs run
+    where run.company_id = ${issues.companyId} and run.context_snapshot->>'issueId' = ${issues.id}::text
+    order by run.created_at desc, run.id desc limit 1
+  ) newest
+  where newest.status = 'cancelled' and newest.error_code = 'issue_dependencies_blocked'
+    and not exists (select 1 from heartbeat_runs stopped
+      where stopped.company_id = ${issues.companyId} and stopped.context_snapshot->>'issueId' = ${issues.id}::text
+        and stopped.finished_at >= newest.created_at
+        and (stopped.error_code = 'operator_interrupted' or stopped.result_json->'personStop' is not null
+          or stopped.result_json->>'cancelledByActorType' in ('user', 'board')))
+    and not exists (select 1 from issue_recovery_actions hold
+      where hold.company_id = ${issues.companyId} and hold.source_issue_id = ${issues.id}
+        and hold.status in ('active', 'escalated') and hold.owner_type in ('board', 'user'))))`;
+
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export async function isOwedDependencyWake(tx: Db | DbTransaction, task: { companyId: string; id: string }): Promise<boolean> {
+  return (await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id), owedDependencyWakeCondition))).length > 0;
+}
 
 export async function hasUnfinishedBlockers(dbOrTx: Db | DbTransaction, task: { companyId: string; id: string }): Promise<boolean> {
   try {

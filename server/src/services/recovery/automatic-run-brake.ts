@@ -247,16 +247,18 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
     const lower = state === "open"
       ? sql`coalesce(${changedAt?.toISOString() ?? null}::timestamptz, now() - ${`${AUTOMATIC_RUN_BRAKE.windowMs} milliseconds`}::interval)`
       : sql`greatest(now() - ${`${AUTOMATIC_RUN_BRAKE.windowMs} milliseconds`}::interval, ${changedAt?.toISOString() ?? null}::timestamptz)`;
+    // Limit each branch before opening large saved values. The path filters non-objects
+    // (including old string snapshots) without a second fetch for a jsonb_typeof guard.
+    // Keep the fields as jsonb: a string "false" is not the boolean false.
     const columns = sql`r.id, r.status, r.error_code, r.runtime_mode, r.execution_stage, r.started_at, r.finished_at, r.created_at,
-      r.last_output_at is not null as has_output, r.result_json #>> '{executionRecovery,providerWorkStarted}' as provider_work_started,
-      r.result_json -> 'nativePreDispatchFailure' as native_pre_dispatch, r.retry_of_run_id, r.scheduled_retry_reason,
-      jsonb_build_object('wakeReason', r.context_snapshot->'wakeReason', 'previousRunId', r.context_snapshot->'previousRunId',
-        'retryReason', r.context_snapshot->'retryReason', 'freshContinuationIsolation', r.context_snapshot->'freshContinuationIsolation',
-        'explicitUserContinuation', r.context_snapshot->'explicitUserContinuation',
-        'taskRetryRequestId', r.context_snapshot->'taskRetryRequestId') as context`;
+      r.last_output_at is not null as has_output, r.retry_of_run_id, r.scheduled_retry_reason, r.context_snapshot, r.result_json`;
     const rows = [...await db.execute<SignalRow & { lower_at: string | Date }>(sql`
       with clock as (select now() as db_now, ${lower} as lower_at)
-      select clock.db_now, clock.lower_at, runs.* from clock left join lateral (
+      select clock.db_now, clock.lower_at, runs.id, runs.status, runs.error_code, runs.runtime_mode, runs.execution_stage,
+        runs.started_at, runs.finished_at, runs.created_at, runs.has_output, runs.retry_of_run_id, runs.scheduled_retry_reason,
+        outcome."executionRecovery"->>'providerWorkStarted' as provider_work_started,
+        outcome."nativePreDispatchFailure" as native_pre_dispatch, to_jsonb(ctx) as context
+      from clock left join lateral (
         (select ${columns} from heartbeat_runs r
           where r.company_id = ${companyId} and r.finished_at is not null and r.finished_at >= clock.lower_at
           order by r.finished_at desc limit ${AUTOMATIC_RUN_BRAKE.rowLimit})
@@ -264,7 +266,12 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
         (select ${columns} from heartbeat_runs r
           where r.company_id = ${companyId} and r.status = 'running'
           order by r.started_at desc nulls last limit ${AUTOMATIC_RUN_BRAKE.runningLimit})
-      ) runs on true`)];
+      ) runs on true
+      cross join lateral jsonb_to_record(jsonb_path_query_first(runs.context_snapshot, 'strict $ ? (@.type() == "object")'))
+        as ctx("wakeReason" jsonb, "previousRunId" jsonb, "retryReason" jsonb, "freshContinuationIsolation" jsonb,
+          "explicitUserContinuation" jsonb, "taskRetryRequestId" jsonb)
+      cross join lateral jsonb_to_record(jsonb_path_query_first(runs.result_json, 'strict $ ? (@.type() == "object")'))
+        as outcome("executionRecovery" jsonb, "nativePreDispatchFailure" jsonb)`)];
     return { rows: rows.filter(row => row.id), now: toDate(rows[0]!.db_now)!, lower: toDate(rows[0]!.lower_at)!.getTime() };
   }
 

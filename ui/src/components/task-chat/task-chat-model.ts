@@ -290,6 +290,8 @@ export interface TaskChatToolItem {
    * next to the tool name — the v7 toolrow "target".
    */
   target?: string;
+  /** Ours: `target` lists the call's raw arguments, because none of them names its subject. */
+  targetIsArguments?: true;
   /**
    * Task the call is about, when its input named one by UUID. Rows show the
    * task's identifier for it; the UUID itself is never rendered.
@@ -508,6 +510,9 @@ export interface TaskChatProviderActivityItem {
   startedAt?: string;
   /** Automatic approval review that let this tool execution run. */
   autoReview?: TaskChatAutoReview;
+  /** Ours: the app tool a wrapper call runs, and whether "Subject" lists its raw arguments (see TaskChatToolItem). */
+  appToolName?: string;
+  subjectIsArguments?: true;
   /** A failed tool execution the agent repeated on the same target and the repeat succeeded. */
   retried?: boolean;
 }

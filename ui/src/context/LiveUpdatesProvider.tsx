@@ -4,6 +4,7 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
+import { leaveChatListToRead } from "../lib/pending-chat-reads";
 import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
@@ -340,7 +341,8 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     // A frozen page may retain its socket but miss delivery. Re-read on wake.
     epoch: state.epoch + resumeEpoch,
-  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
+    wakes: resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch, wakes: resumeEpoch };
 }
 
 function shortId(value: string) {
@@ -2087,7 +2089,7 @@ function buildRunStatusToast(
   // Interrupt is an intentional conversation control. Its caller gives
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
-  if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
+  if (status === "cancelled" && (errorCode === "provider_limit_wait" || payload.scheduledRetrySuppressed === true)) return null;
   if (
     errorCode === "workspace_busy" ||
     errorCode === "agent_directory_busy" ||
@@ -2316,6 +2318,18 @@ function invalidateHeartbeatQueries(
   const runId = readString(payload.runId);
   if (runId) {
     queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
+    if (runStatus === "cancelled" || runStatus === "interrupted") {
+      // The list refresh above cannot supersede a hydrated terminal detail.
+      // Re-read only runs that named this successor: another may take its place.
+      queryClient.invalidateQueries({
+        queryKey: ["heartbeat-run"],
+        predicate: ({ queryKey, state }) => {
+          if (queryKey.length !== 2) return false;
+          const run = state.data as HeartbeatRun | undefined;
+          return run?.companyId === companyId && run.execution?.successorRunId === runId;
+        },
+      });
+    }
   }
 }
 
@@ -2547,12 +2561,16 @@ function invalidateActivityQueries(
     }
     if (readerId && readerId === currentActor.userId) {
       refreshRecentTaskSummaries(queryClient, companyId, entityId, subtaskParents);
+      // This page's own receipt, not yet answered: the answer updates the chat's row in the list.
+      const listWaitsForAnswer = action === "issue.read_marked" && !!entityId
+        && !!queryClient.getQueryData<Issue[]>(chatListKey)?.some((chat) => chat.id === entityId)
+        && leaveChatListToRead(queryClient, companyId, readerId, entityId);
       for (const queryKey of [
         queryKeys.issues.listMineByMe(companyId),
         queryKeys.issues.listTouchedByMe(companyId),
         queryKeys.issues.listUnreadTouchedByMe(companyId),
         queryKeys.sidebarBadges(companyId),
-        queryKeys.agentChats.list(companyId, readerId),
+        ...(listWaitsForAnswer ? [] : [chatListKey]),
       ]) queryClient.invalidateQueries({ queryKey });
     }
     return;
@@ -2655,7 +2673,9 @@ function invalidateActivityQueries(
     const chatListKey = queryKeys.agentChats.list(companyId, currentActor.userId);
     const knownChat = entityId && queryClient.getQueryData<Issue[]>(chatListKey)?.some(chat => chat.id === entityId);
     const ownChatDelivery = readString(details?.conversationUserId) === (currentActor.userId ?? "local-board");
-    if (knownChat || ownChatDelivery || action === "issue.conversation_opened" && ownActorActivity) {
+    // A run's receipts for its own tool calls. What a call changed has its own activity.
+    const toolReceipt = /^(runner\.|tool_gateway\.(discovery|session_created|call_(allowed|completed|denied|failed))$)/.test(action ?? "");
+    if (!toolReceipt && (knownChat || ownChatDelivery || action === "issue.conversation_opened" && ownActorActivity)) {
       queryClient.invalidateQueries({ queryKey: chatListKey });
       queryClient.invalidateQueries({ queryKey: ["agent-chat", companyId, currentActor.userId] });
     }

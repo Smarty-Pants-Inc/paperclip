@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { isReviewedChatRun, refusedInboundChatMessages } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
@@ -178,12 +179,23 @@ export async function hasAutomaticInteractionDeliveryHold(db: Executor, input: {
   const origin = record(record(input.payload)[ORIGIN_KEY]);
   const actorType = origin.actorType === "agent" ? "agent" : input.actorType;
   if (actorType === "user" || actorType === "agent" || commentIds(input.context).length || commentIds(input.payload).length) return false;
-  const [latest] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+  const [latest] = await db.select({ id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return isInteractionDeliveryDeniedRun(latest);
+  if (!latest || !isInteractionDeliveryDeniedRun(latest)) return false;
+  // Fork: the end of the tasks that this one waited for is new work, not the refused delivery once more. The record of that
+  // same run says so. A run that is refused after it is held as before.
+  const recoveryActionId = string(record(input.payload).recoveryActionId);
+  if (!recoveryActionId) return true;
+  const [goesOn] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.id}::text = ${recoveryActionId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,awaitedTasksDone}' = 'true'`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${latest.id}`,
+  )).limit(1);
+  return !goesOn;
 }
 
 export function withInteractionDeliveryOrigin(payload: unknown, actorType?: string, actorId?: string | null, savedOrigin?: unknown, actorCompanyId?: string) {
@@ -281,13 +293,15 @@ export async function queuedCommentInteractionDenial(db: Executor, input: {
 
 export async function filterQueuedInteractionComments(db: Executor, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
-  wake?: Wake | null; lock?: boolean;
+  wake?: Wake | null; lock?: boolean; refusedSenders?: ReadonlySet<string>;
 }): Promise<{ allowedIds: string[]; denials: Record<string, unknown> }> {
   const previous = record(record(input.wake?.payload)[DENIALS_KEY]);
   const denials = { ...previous };
   const allowedIds: string[] = [];
   for (const commentId of input.commentIds) {
-    const denial = previous[commentId] ?? await queuedCommentInteractionDenial(db, { ...input, commentId });
+    const denial = previous[commentId] ?? (input.refusedSenders?.has(commentId)
+      ? { code: "chat_sender_access_ended", operation: "comment", targetAgentId: input.agentId, issueId: input.issueId }
+      : await queuedCommentInteractionDenial(db, { ...input, commentId }));
     if (denial) denials[commentId] = denial;
     else allowedIds.push(commentId);
   }
@@ -424,34 +438,58 @@ async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wa
   return unknownOriginDenial(db, run.companyId, run.agentId, "assign", issueId);
 }
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
+const queuedRunWakes = (db: Executor, run: Run) => db.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
+  eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+  or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
+)).orderBy(asc(agentWakeupRequests.id));
+
+const queuedRunCommentIds = (run: Run, wakes: Wake[]) => [...new Set([...commentIds(run.contextSnapshot), ...wakes.flatMap(wake =>
+  [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
+
+/** Another writer can hold the task while the claim waits for it. After a longer wait the senders are asked about again. */
+const SENDER_ANSWER_LOCK_WAIT_MS = 1_000;
+
+export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = true): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
   const issueId = run.nativeIssueId ?? run.issueId ?? string(record(run.contextSnapshot).issueId);
-  return db.transaction(async tx => {
-    if (issueId) await tx.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
-    const wakes = await tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-      or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
-    )).orderBy(asc(agentWakeupRequests.id)).for("update");
-    const [current] = await tx.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update");
+  // Asked before the task is locked. A message that joins the run after this has just passed the chat's own admission.
+  const refused = issueId && !run.startedAt ? await refusedInboundChatMessages(db, {
+    companyId: run.companyId, issueId, commentIds: queuedRunCommentIds(run, await queuedRunWakes(db, run)),
+  }) : new Set<string>();
+  const askedAt = performance.now();
+  let latest = run;
+  const checked = await db.transaction(async tx => {
+    const [issue] = issueId ? await tx.select({ status: issues.status }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update") : [];
+    const [wakes, currentRows] = await Promise.all([
+      queuedRunWakes(tx, run).for("update"),
+      tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update"),
+    ]);
+    const current = currentRows[0];
     if (!current || current.status !== "queued") return { run: current ?? run, denied: false, denials: {} };
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };
     }
-    const allIds = [...new Set([...commentIds(current.contextSnapshot), ...wakes.flatMap(wake =>
-      [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
+    const allIds = queuedRunCommentIds(current, wakes);
+    // Nothing is written yet, so ending here only lets the locks go: the question must not be asked while the task is held.
+    if (askAgain && issueId && !current.startedAt && allIds.length && performance.now() - askedAt > SENDER_ANSWER_LOCK_WAIT_MS) {
+      latest = current;
+      return null;
+    }
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
+    // A reviewed chat run with no permitted message is left whole: its setup asks the same question, and fails the run.
+    const refusedSenders = isReviewedChatRun(issue?.status, record(current.contextSnapshot).source) && allIds.every(id => refused.has(id))
+      ? undefined : refused;
     if (issueId && allIds.length) {
       const checkedIds = new Set<string>();
       for (const wake of wakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
-          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true, refusedSenders,
         });
         Object.assign(denials, checked.denials);
         for (const id of wakeIds) {
@@ -462,7 +500,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
       const uncheckedAllowed = [...allowed].filter((id) => !checkedIds.has(id));
       if (uncheckedAllowed.length > 0) {
         const remaining = await filterQueuedInteractionComments(tx, {
-          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true,
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true, refusedSenders,
         });
         Object.assign(denials, remaining.denials);
         for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
@@ -488,6 +526,8 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     if (assignment && issueId && allowed.size) await retainAllowedMessages(tx, current, issueId, [...allowed]);
     return { run: updated ?? current, denied, denials };
   });
+  // Once more only, so that a busy task cannot hold up its run's start.
+  return checked ?? recheckQueuedRunInteractions(db, latest, false);
 }
 
 export async function assertQueuedCommentInteractionDelivery(db: Executor, input: {

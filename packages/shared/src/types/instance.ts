@@ -1,3 +1,4 @@
+import type { ReasoningDisplay } from "../workspace-preferences.js"; // Fork: for reasoningDisplayDefault.
 import type { FeedbackDataSharingPreference } from "./feedback.js";
 
 export const DAILY_RETENTION_PRESETS = [3, 7, 14] as const;
@@ -37,6 +38,38 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
+  /**
+   * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
+   * this server in both directions while it is set; absent or `false` means off.
+   */
+  primaryAgentLinksStopped?: boolean;
+  /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
+   * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
+  modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
+}
+
+/** Fork: a company's list, alone or beside what counts as a review there. */
+export type ModelAfterRefusalList = ModelAfterRefusalEntry[] | { models: ModelAfterRefusalEntry[]; reviewers?: ModelAfterRefusalReviewers };
+/** A review of a pull request on GitHub always counts. So does all work of these agents, and a task with this label (`kvLabels`). */
+export interface ModelAfterRefusalReviewers { agents?: string[]; taskLabel?: { key: string; value: string } }
+
+/** Fork: the effort stands beside the model, because an effort of one provider may not exist at the other. */
+export interface ModelAfterRefusalEntry {
+  /** The refusing model as a run names it: route/model. */
+  from: string;
+  to: string;
+  /** Absent = the level of the refused run. */
+  effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** The AI connection the next model runs on, one that the company shares. Absent = the connection of the refused run. */
+  connectionId?: string;
+  /** This entry is for a review. A review takes only such entries, and other work never does. */
+  review?: true;
+  /** How many tokens the next model can hold. A conversation that does not fit it does not go there. Needed with a connection. */
+  contextWindow?: number;
+  /** How many changes this entry may make in 24 hours, in the whole company. After them a refused task is held. Absent = no limit. */
+  perDay?: number;
 }
 
 export interface InstanceExperimentalSettings {
@@ -158,6 +191,11 @@ export interface InstanceExperimentalSettings {
    * instances, which have no trusted cloud tenant path.
    */
   enableOwnerInstanceAdmin: boolean;
+  /**
+   * Guard for links between a person's primary agents in two companies. Off (absent): no link can be made,
+   * and every link is paused as if the kill switch were on. Present only when on.
+   */
+  enablePrimaryAgentLinks?: boolean;
   /**
    * Kill switch for the sandbox duplex command-stream bridge. Default off. The
    * host reads this per run before it selects the callback bridge transport.

@@ -1,6 +1,7 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
+import { CHAT_PROVIDERS } from "@paperclipai/shared";
 import { and, desc, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
@@ -78,6 +79,36 @@ export async function authorizeCommittedChatResponse(
   const authority = committedChatResponseAuthorities.get(db);
   if (!authority) throw new CommittedChatResponseAuthorizationError();
   await authority(tx, input);
+}
+
+type InboundChatSenderAuthority = (input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
+
+const inboundChatSenderAuthorities = new WeakMap<Db, InboundChatSenderAuthority>();
+
+/** The live chat service answers whether the sender of an inbound chat message may still start work. */
+export function registerInboundChatSenderAuthority(db: Db, authority: InboundChatSenderAuthority): () => void {
+  inboundChatSenderAuthorities.set(db, authority);
+  return () => {
+    if (inboundChatSenderAuthorities.get(db) === authority) inboundChatSenderAuthorities.delete(db);
+  };
+}
+
+/** The messages of one run whose senders may no longer start work. An incoming message locks its sender's identity and
+ * then the task, so ask this before the task is locked; each message is asked on its own and holds nothing afterwards. */
+export async function refusedInboundChatMessages(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<Set<string>> {
+  const authority = inboundChatSenderAuthorities.get(db);
+  const refused = new Set<string>();
+  if (!authority) return refused;
+  for (const commentId of input.commentIds) {
+    if (!(await authority({ companyId: input.companyId, issueId: input.issueId, commentId }))) refused.add(commentId);
+  }
+  return refused;
+}
+
+/** A chat run on a task in review is not checked out. When none of its messages may start work, its setup refuses it, not the claim. */
+export function isReviewedChatRun(issueStatus: string | null | undefined, source: unknown): boolean {
+  return issueStatus === "in_review" &&
+    CHAT_PROVIDERS.some((provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`);
 }
 
 export interface FailedChatRunRetryAuthorizationInput {
@@ -248,6 +279,8 @@ export const SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS = 24 * 60 * 60_000;
 export const DEFERRED_CHAT_WAKE_RETRY_KEY = "chatResume";
 export const SILENT_CHAT_WAKE_SETTLEMENT_KEY = "silentSettlement";
 export const DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS = [60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000, 24 * 60 * 60_000];
+/** Fork: a comment still depends on a newer review's saved request (superseded-review-stop.ts). */
+export const REVIEW_COMMENTS_NOT_SEPARATED = "review_comments_not_separated";
 const SETTLED_AUTHORITY_REASONS = new Set<string>(["source_shape", "delivery_binding", "conversation_binding",
   "destination_binding", "source_comment"]);
 const DECLINED_CHAT_INPUT_NOTICE =
@@ -273,26 +306,43 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
+  const taskMissing = "settle" in decline && decline.settle === "task_missing";
   const recorded = await db.transaction(async tx => {
-    const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt })
+    // Fork: the task first, as everybody who adds a comment to this receipt does.
+    if (!taskMissing) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId),
+      eq(issues.id, scope.issueId))).for("update");
+    const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt,
+      agentId: agentWakeupRequests.agentId })
       .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).for("update");
     if (!receipt) return null;
     const previous = receipt.payload?.[DEFERRED_CHAT_WAKE_RETRY_KEY];
-    const attempts = (previous && typeof previous === "object" && !Array.isArray(previous)
-      ? Number((previous as Record<string, unknown>).attempts) || 0 : 0) + 1;
+    const earlier = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
+    // Fork: waiting for joined comments has a count of its own. It is no failed start, so it neither uses up the attempts
+    // of the request nor ends it.
+    const attempt = (reason: string | null) => 1 + (((earlier.reason === REVIEW_COMMENTS_NOT_SEPARATED)
+      === (reason === REVIEW_COMMENTS_NOT_SEPARATED) && Number(earlier.attempts)) || 0);
     const now = new Date();
-    if ("retry" in decline && attempts <= DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) {
-      const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[attempts - 1]!;
+    let retry = "retry" in decline ? decline.retry : null;
+    if (retry !== null && retry !== REVIEW_COMMENTS_NOT_SEPARATED && attempt(retry) > DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) retry = null;
+    // Fork: a review's request is closed only when the comments that joined it have their own requests back. Until then
+    // it stays, however often that takes: closing it would lose what a person wrote.
+    if (retry === null && !taskMissing) {
+      const { keepReviewCommentsOnClose } = await import("./superseded-review-stop.js");
+      if (!await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId })) retry = REVIEW_COMMENTS_NOT_SEPARATED;
+    }
+    const attempts = attempt(retry);
+    if (retry !== null) {
+      const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[Math.min(attempts, DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) - 1]!;
       // A company notification reloads the deadline. A request notification
       // would force an immediate attempt and bypass the backoff.
       await notifyDeferredExecutionWork(tx, { companyId: scope.companyId });
-      await tx.update(agentWakeupRequests).set({ error: decline.retry, updatedAt: now,
+      await tx.update(agentWakeupRequests).set({ error: retry, updatedAt: now,
         payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ [DEFERRED_CHAT_WAKE_RETRY_KEY]: {
-          attempts, reason: decline.retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() } })}::jsonb`,
+          attempts, reason: retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() } })}::jsonb`,
       }).where(eq(agentWakeupRequests.id, scope.requestId));
-      return { outcome: "retry" as const, reason: decline.retry, attempts, nextAttemptAt };
+      return { outcome: "retry" as const, reason: retry, attempts, nextAttemptAt };
     }
     const reason = "settle" in decline ? decline.settle : `retry_exhausted:${decline.retry}`;
     const silent = receipt.createdAt.getTime() < now.getTime() - SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS;

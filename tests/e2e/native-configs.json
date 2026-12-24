@@ -28,6 +28,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-invite-binds-primary.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },
@@ -37,9 +41,8 @@
     },
     {
       "config": "playwright-steer-placement.config.ts",
-      "mode": "report",
-      "native": true,
-      "reason": "New placement journeys. Move to strict after the first passing native run on fix-line."
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-chat-messages-in-a-row.config.ts",

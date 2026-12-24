@@ -58,6 +58,8 @@ export type {
   NativeRunEvent,
   NativeRunResult,
   NativeRuntimeAssetReference,
+  RuntimeSkillDelivery,
+  RuntimeSkillPackage,
   NativeRunnerCheckpointErrorCode,
   NativeRuntimeContextSnapshot,
   NativeSession,
@@ -194,6 +196,7 @@ export const defaultCapabilityRunnerdBinaryAsync =
   runner.defaultCapabilityRunnerdBinaryAsync;
 export const runnerBinaryTarget = runner.runnerBinaryTarget;
 export const coldAdmissionTimeoutMs = runner.coldAdmissionTimeoutMs;
+export const savedProviderIsStopped = runner.savedProviderIsStopped;
 export const unreadSteeredMessageIds = runner.unreadSteeredMessageIds;
 export const executeNativeSession = runner.executeNativeSession;
 export const applyNativeSessionGoalControl =
@@ -250,6 +253,7 @@ export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
 export const NativeProviderProcessCrashedError = runner.NativeProviderProcessCrashedError;
+export const NativeTurnStartRefusedError = runner.NativeTurnStartRefusedError;
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;
 export const nativeRestartInterruptedTurnId = runner.nativeRestartInterruptedTurnId;
 export const nativeRestartContinuationInFlight = runner.nativeRestartContinuationInFlight;
@@ -299,3 +303,4 @@ export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
 export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;
+export const remoteSkillNameFormatter = runner.remoteSkillNameFormatter;

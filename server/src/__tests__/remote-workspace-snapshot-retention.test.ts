@@ -10,7 +10,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS,
   remoteWorkspaceSnapshotRetentionService,
 } from "../services/remote-workspace-snapshot-retention.js";
 import type { StorageService } from "../storage/types.js";
@@ -225,7 +224,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
       },
     ]);
 
-    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => now, batchSize: 3 });
+    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", now: () => now, batchSize: 3 });
 
     const totals = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0 };
     let ticks = 0;
@@ -241,8 +240,9 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     }
 
     expect(ticks).toBe(3);
-    expect(totals).toEqual({ checked: 7, pinned: 1, scheduled: 2, deleted: 4, failed: 0 });
-    expect(deletedKeys).toEqual([dueKey]);
+    expect(totals).toEqual({ checked: 7, pinned: 1, scheduled: 0, deleted: 2, failed: 0 });
+    expect(deletedKeys).toEqual([]);
+    expect(objects.has(dueKey)).toBe(true);
 
     const [staleRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, staleCommittedId));
     expect(staleRow?.status).toBe("committed");
@@ -250,12 +250,10 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     expect(staleRow?.metadata).toMatchObject({ retentionPin: { kind: "workspace" } });
 
     const [orphanedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, orphanedCommittedId));
-    expect(orphanedRow?.status).toBe("superseded");
-    expect(orphanedRow?.deleteAfter?.getTime()).toBe(now.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
+    expect(orphanedRow).toMatchObject({ status: "committed", deleteAfter: null });
 
     const [unpinnedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, unpinnedSupersededId));
-    expect(unpinnedRow?.status).toBe("superseded");
-    expect(unpinnedRow?.deleteAfter?.getTime()).toBe(now.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
+    expect(unpinnedRow).toMatchObject({ status: "committed", deleteAfter: null });
 
     const [pinnedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, pinnedSupersededId));
     expect(pinnedRow?.status).toBe("superseded");
@@ -271,8 +269,11 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
       metadata: { lastFailure: { message: "pinned" }, retiredSave: { at: now.toISOString() } },
     }).where(eq(workspaceOperations.id, pinOpId));
 
-    const releasedTick = await service.tick();
-    expect(releasedTick).toEqual({ checked: 1, pinned: 0, scheduled: 1, deleted: 0, failed: 0, truncated: false });
+    // Four protected orphans are still candidates; the released row can fall on either page.
+    expect(await service.tick()).toEqual({ checked: 3, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: true });
+    expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });
+    const [released] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, pinnedSupersededId));
+    expect(released).toMatchObject({ status: "committed", deleteAfter: null });
   });
 
   it("uses execution_workspace_snapshots_cleanup_idx under force_generic_plan with 20,000+ historical snapshots", async () => {
@@ -358,7 +359,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
       return origPrepare(query, ...rest);
     };
 
-    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => now });
+    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", now: () => now });
     try {
       const tickRes = await service.tick();
       expect(tickRes).toEqual({ checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });

@@ -3,14 +3,18 @@ import type { Request, Response, NextFunction } from "express";
 import type { Db } from "@paperclipai/db";
 import { ZodError } from "zod";
 import { HttpError } from "../errors.js";
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { trackErrorHandlerCrash } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { captureException } from "../sentry.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
-import { logger } from "./logger.js";
+import { contentFreeError, logger } from "./logger.js";
 import {
   isSecretSensitiveHttpRequest,
+  isPrivateChatMessageHttpRequest,
+  isPrivatePersonTextHttpRequest,
   secretSensitiveRouteFamily,
+  isPrivatePrimaryAgentLinkHttpRequest,
 } from "./http-log-policy.js";
 import { SecretSensitiveRequestError } from "./secret-sensitive-request-error.js";
 import {
@@ -85,6 +89,8 @@ function attachErrorContext(
 }
 
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
+  // A failed statement of a link route quotes its values: a message, a person, text the other server chose.
+  if (isPrivatePrimaryAgentLinkHttpRequest(req.originalUrl)) return contentFreeError(error);
   const routeFamily = secretSensitiveRouteFamily(req.method, req.originalUrl);
   if (!routeFamily) return error;
   return new SecretSensitiveRequestError(error, {
@@ -110,9 +116,16 @@ function reportCrash(error: Error, req: Request, reportToSentry = true): void {
   const tc = getTelemetryClient();
   if (tc) trackErrorHandlerCrash(tc, { errorCode: error.name });
   if (reportToSentry) {
+    // With tasks.privacy set, a crash on a route that carries a person's text is reported as it is logged: without its words.
+    const reported = newPrivateRootsDisabled() && (
+      isPrivatePersonTextHttpRequest(req.method, req.originalUrl) || isPrivateChatMessageHttpRequest(req.originalUrl)
+    )
+      ? new SecretSensitiveRequestError(error, { routeFamily: "person_text", method: req.method,
+          routePath: (req.route as { path?: unknown } | undefined)?.path })
+      : error;
     if (req.actor?.type === "agent" && req.actor.runId && req.actor.companyId && req.actor.agentId) {
-      captureException(error, { runId: req.actor.runId, companyId: req.actor.companyId, agentId: req.actor.agentId });
-    } else captureException(error);
+      captureException(reported, { runId: req.actor.runId, companyId: req.actor.companyId, agentId: req.actor.agentId });
+    } else captureException(reported);
   }
 }
 

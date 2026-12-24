@@ -27,6 +27,7 @@ import {
   feedbackVoteValueSchema,
   hidesCompanyPage,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   updateCompanySchema,
 } from "@paperclipai/shared";
 import {
@@ -78,7 +79,7 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
-import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess, maySetReservedRuns } from "./authz.js";
 import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
@@ -684,6 +685,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
+          ...(maySetReservedRuns(req) ? {} : { dropReservedRuns: true }), // Fork
           // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
           // rule could refuse this actor; the rule always lets the others through.)
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
@@ -1467,6 +1469,42 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       entityId: companyId,
       details: body,
     });
+    res.json(company);
+  });
+
+  /**
+   * Whether each person's primary agent in this company may message that person's primary agents in their
+   * other companies. Only a person who is signed in (a browser session, or the local board in local mode)
+   * and is an active owner of this company or an instance admin may change it. Never an agent, never an API
+   * key, never another member; the general settings update cannot change it either.
+   */
+  router.put("/:companyId/primary-agents-cross-company", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    if (req.actor.type !== "board") {
+      throw forbidden("Only a signed-in owner of this organization or an instance admin can change this setting. Agents never can.", {
+        code: "signed_in_person_required",
+      });
+    }
+    const signedIn = req.actor.source === "session" || req.actor.source === "cloud_tenant" || req.actor.source === "local_implicit";
+    if (!signedIn) {
+      throw forbidden("Sign in to change this setting. An API key cannot change it.", { code: "signed_in_person_required" });
+    }
+    const instanceWide = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true;
+    if (!instanceWide) {
+      assertCompanyAccess(req, companyId);
+      const membership = await access.getMembership(companyId, "user", req.actor.userId ?? "");
+      if (membership?.status !== "active" || membership.membershipRole !== "owner") {
+        throw forbidden("Only an owner of this organization or an instance admin can change this setting.", {
+          code: "company_owner_required",
+        });
+      }
+    }
+    const body = updateCompanyPrimaryAgentsCrossCompanySchema.parse(req.body);
+    const company = await svc.setPrimaryAgentsCrossCompany(companyId, body.enabled, req.actor.userId ?? "local-board");
+    if (!company) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
     res.json(company);
   });
 

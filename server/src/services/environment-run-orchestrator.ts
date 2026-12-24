@@ -109,6 +109,16 @@ async function allSettledOrThrow<T extends readonly Promise<unknown>[]>(
 // Error types
 // ---------------------------------------------------------------------------
 
+/**
+ * Same-run plugin task recovery refuses to start a replacement task when a
+ * prior lease is not this run's runner task, or when the prior task's stop is
+ * not confirmed. Both refusals carry a stable code so run-failure reporting
+ * groups each one separately. The message stays the bare code because
+ * restart recovery matches it.
+ */
+const NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH = "native_plugin_recovery_lease_mismatch";
+const NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED = "native_plugin_recovery_termination_unconfirmed";
+
 export type EnvironmentErrorCode =
   | "environment_not_found"
   | "environment_inactive"
@@ -124,6 +134,7 @@ export type EnvironmentErrorCode =
 export class EnvironmentRunError extends Error {
   code: EnvironmentErrorCode;
   environmentId?: string;
+  environmentName?: string; // Fork: names the provider that a waiting task waits for.
   driver?: string;
   provider?: string;
   cause?: unknown;
@@ -133,6 +144,7 @@ export class EnvironmentRunError extends Error {
     message: string,
     details?: {
       environmentId?: string;
+      environmentName?: string;
       driver?: string;
       provider?: string;
       cause?: unknown;
@@ -142,6 +154,7 @@ export class EnvironmentRunError extends Error {
     this.name = "EnvironmentRunError";
     this.code = code;
     this.environmentId = details?.environmentId;
+    this.environmentName = details?.environmentName;
     this.driver = details?.driver;
     this.provider = details?.provider;
     this.cause = details?.cause;
@@ -445,6 +458,7 @@ export function environmentRunOrchestrator(
         `Failed to acquire lease for environment "${input.environment.name}" (${input.environment.driver}): ${err instanceof Error ? err.message : String(err)}`,
         {
           environmentId: input.environment.id,
+          environmentName: input.environment.name,
           driver: input.environment.driver,
           cause: transient
             ? new EnvironmentProviderUnavailableError({ environmentId: input.environment.id, environmentName: input.environment.name,
@@ -615,7 +629,9 @@ export function environmentRunOrchestrator(
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
     reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string;
       /** A retired Runner's exit is owed: on an absence reply, ask the provider whether this allocation terminated. */
-      observeTermination?: true }
+      observeTermination?: true;
+      /** Fork: the run took this allocation, then waited before it brought anything in or started anything there. */
+      stillNew?: true }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
@@ -634,7 +650,9 @@ export function environmentRunOrchestrator(
       ));
       if (prior.some(lease => lease.metadata?.runnerTaskLease !== true || lease.environmentId !== environment.id ||
           lease.issueId !== input.issueId || lease.executionWorkspaceId !== (input.persistedExecutionWorkspace?.id ?? null) ||
-          lease.metadata?.agentId !== input.agentId)) throw new Error("native_plugin_recovery_lease_mismatch");
+          lease.metadata?.agentId !== input.agentId)) {
+        throw Object.assign(new Error(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH), { code: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH });
+      }
       const errors: unknown[] = [];
       await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); });
       const pendingLeaseIds = prior.filter(lease => lease.status === "pending_cleanup").map(lease => lease.id);
@@ -650,7 +668,12 @@ export function environmentRunOrchestrator(
       // Same-run task resume requires every prior lease released with its receipt;
       // a stop recorded before a held release is not enough here.
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
-        throw new Error("native_plugin_recovery_termination_unconfirmed", { cause: errors[0] });
+        throw Object.assign(
+          new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
+          // A plain cleanup error as the cause must not hide this refusal in
+          // run-failure reporting's uncoded catch-all group.
+          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, groupsUncodedCause: true },
+        );
       }
     }
 
@@ -757,7 +780,8 @@ export function environmentRunOrchestrator(
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
-        sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
+        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };

@@ -18,6 +18,7 @@ import { WorkspaceBusyDeferral } from "./retries.js";
 import { remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { currentMissingSave, tellMissingSave } from "../remote-workspace-missing-save.fork.js";
 import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace, type ContinuationReadiness } from "../fresh-workspace-continuation.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
@@ -104,6 +105,7 @@ import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import type { NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/index.js";
 import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-workspace.js";
+import { ownBoxStillNew } from "../native-runtime/obsolete-box-owner.fork.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import type { environmentRunOrchestrator, PredecessorStopPlan } from "../environment-run-orchestrator.js";
 import type { PredecessorStopArbitration } from "../environment-runtime.js";
@@ -2037,7 +2039,9 @@ async function prepareHeartbeatWorkspaceLocked(
       const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
         if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
         try {
-          return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: retainedSandbox });
+          // Fork: a box this run took and never used before it waited for its session's owner is still a new one.
+          const stillNew = await ownBoxStillNew(db, { companyId: run.companyId, runId: run.id, leaseId: retainedSandbox.leaseId });
+          return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: { ...retainedSandbox, ...(stillNew ? { stillNew: true as const } : {}) } });
         } catch (error) {
           // Only proof that the retained sandbox is gone permits ordinary
           // acquisition. A live lease with another scope keeps the failure.
@@ -2248,6 +2252,11 @@ async function prepareHeartbeatWorkspaceLocked(
           assertOwned: assertRemotePreparationOwned }));
       projectRepositoryPaths.push(...repositories.map(repository => repository.relativePath));
       persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, persistedExecutionWorkspace.id);
+    }
+    // Fork: the task's saved files were missing in the store. The person reads it in the task, the agent in its next turn.
+    if (remoteAuthority && issueId && currentMissingSave(persistedExecutionWorkspace?.metadata)) {
+      const savedFolderNotice = await tellMissingSave(db, { companyId: agent.companyId, workspaceId: persistedExecutionWorkspace!.id, issueId, runId: run.id });
+      if (savedFolderNotice) context.paperclipWake = { ...parseObject(context.paperclipWake), savedFolderNotice };
     }
     if (remoteAuthority && persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles) {
       const recorded = persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles;
