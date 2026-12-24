@@ -64,7 +64,7 @@ import {
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { offerRetryWithout, REMOTE_WORKSPACE_SAVE_MISSING } from "./remote-workspace-missing-save-reason.fork.js";
-import { askedByRetry, currentMissingSave, findOlderSave, hasAnotherFolder, isThereAfterAll, recordFetchedRepositories, recordMissingSave, setMissingSaveAside, type MissingSave } from "./remote-workspace-missing-save.fork.js";
+import { askedByRetry, currentMissingSave, findOlderSave, hasAnotherFolder, isThereAfterAll, lookedBefore, recordFetchedRepositories, recordMissingSave, setMissingSaveAside, type MissingSave } from "./remote-workspace-missing-save.fork.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
@@ -761,7 +761,8 @@ export async function prepareRemoteWorkspace(input: {
           if (typeof answer !== "string") return prepareRemoteWorkspace({ ...input, workspace: answer });
           if (answer !== "no_answer") {
             const gone = new RemoteWorkspaceRestoreError(step, false, new Error(REMOTE_WORKSPACE_SAVE_MISSING));
-            if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer === "many_at_once");
+            if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer === "many_at_once",
+              await lookedBefore(input.db, { companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, issueId: input.issueId, snapshotId: saved.id }));
             throw gone;
           }
         }

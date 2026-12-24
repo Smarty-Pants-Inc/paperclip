@@ -4894,7 +4894,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry);
   const noticeExplainsFailure = !issue?.executionBlocker?.workspaceRepairRequired && !issue?.executionBlocker?.savedMessageCount &&
     queuedMessageWait?.reason !== "workspace_repair_required" && issue?.interruption?.retryWait?.reason !== "workspace_repair_required" &&
-    issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
+    // Fork: missing saved files leave a choice, which only the page's notice offers.
+    issue?.interruption?.state === "failed" && !issue.interruption.savedFilesMissing && isConversationRecovery(issue.interruption, interruptionRun?.status);
   // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
   // names; never a person's Stop, nor a run whose agent no longer has the task.
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
@@ -10019,6 +10020,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
                   canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
                   onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
+                  onGoOnWithoutSavedFiles={() => taskRetry.goOnWithoutSavedFiles(verifiedRetry.runId)}
                   optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
               </TaskStatusBoundary>
             </Suspense>

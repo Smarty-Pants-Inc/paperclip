@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { logger } from "../../middleware/logger.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -27,6 +28,8 @@ import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, l
 import { readRemoteWorkspaceArchiveDirectories } from "../remote-workspace-snapshot-archive.js";
 import { taskRepositoryRelativePath } from "../execution-workspace-repositories.js";
 import { projectRepositoryIdentity } from "../managed-project-checkout-name.js";
+import { requestTaskRetry } from "../task-retry.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 
 const exec = promisify(execFile);
@@ -37,7 +40,7 @@ describeEmbeddedPostgres("a task whose saved folder is missing in the store", ()
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, directory: string;
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, directory: string, alone: undefined | (() => Promise<void>);
 
   /** Between the server and its store. It can answer in the store's place, as an outage does. */
   const store = { endpoint: "", own: "", answer: null as null | ((req: IncomingMessage, res: ServerResponse) => boolean), asked: [] as string[] };
@@ -96,7 +99,17 @@ exec $own "$@"
     // Nor do the folders that earlier cases lost count in this one: that was more than an hour ago.
     await t.db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} - interval '61 minutes'` }).where(eq(activityLog.action, "workspace.snapshot_missing"));
   });
-  afterEach(async () => { store.answer = null; await t?.close(); await rm(join(directory, "closed"), { force: true }); });
+  /** From here on the task's server shares its work with others: a run starts a moment after it was asked for. */
+  async function beside(shared: boolean) {
+    if (!shared) return;
+    await t.close(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    t = await refusingSandboxTask(fixture);
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    alone = await shareWork(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+    const { drain } = t;
+    t.drain = async () => { await expect.poll(async () => (await drain()).filter(run => ["queued", "running"].includes(run.status)).length, { timeout: 120_000 }).toBe(0); return t.runs(); };
+  }
+  afterEach(async () => { store.answer = null; await alone?.(); alone = undefined; vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", undefined); await t?.close(); await rm(join(directory, "closed"), { force: true }); });
 
   const git = async (cwd: string, ...args: string[]) => (await exec("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-C", cwd, ...args])).stdout.trim();
   async function remote(name: string) {
@@ -215,8 +228,9 @@ exec $own "$@"
       await t.drain();
     }
   }
-  /** One press of the board's Retry button on the newest run, or the same request from the task's agent, whom a person allowed it. */
-  async function press(by: "person" | "agent" = "person") {
+  /** One press of the board's Retry button on the newest run, or the same request from the task's agent, whom a person allowed it.
+   * "goes on without": the button that is named for it, which gives the missing saved files up. */
+  async function press(by: "person" | "agent" = "person", what: "tries again" | "goes on without" = "tries again") {
     const failed = (await t.runs()).at(-1)!, app = express();
     if (by === "agent") {
       await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalType: "agent", principalId: t.agentId, membershipRole: "member", status: "active" }).onConflictDoNothing();
@@ -231,7 +245,8 @@ exec $own "$@"
     app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http"))),
       { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
-    const response = await request_(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
+    const response = await request_(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID(),
+      ...(what === "goes on without" ? { withoutSavedFiles: true } : {}) });
     expect(response.status, JSON.stringify(response.body)).toBe(202);
     await t.drain();
   }
@@ -246,6 +261,8 @@ exec $own "$@"
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
     await t.drain();
   }
+  /** What the task's page is told of its missing files. */
+  const shown = async () => (await taskInterruptionPresentation(t.db, (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!))?.savedFilesMissing;
   const answered = async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0;
 
   const snapshotRequest = (req: IncomingMessage) => req.url!.includes("/workspace-snapshots/") && (req.method === "GET" || req.method === "HEAD");
@@ -486,7 +503,9 @@ exec $own "$@"
       expect(await t.heard(WORDS)).toBe(0);
     };
     await stopped();
-    expect(await offered()).toContain("the same happened to other tasks within the last hour");
+    expect(await offered()).toContain("the same happened to other folders on this server within the last hour");
+    expect(await shown()).toEqual({ title: "Saved files are missing", message: expect.stringContaining("the same happened to other folders on this server within the last hour"),
+      lost: expect.stringContaining("from an older save") });
     expect(await recorded(newest.id)).toEqual([expect.objectContaining({ objectKey: newest.objectKey, setAside: false, manyAtOnce: true })]);
     expect(log.mock.calls.filter(([, text]) => String(text).includes("Many saved workspaces are missing"))).toHaveLength(1);
     log.mockRestore();
@@ -494,7 +513,11 @@ exec $own "$@"
     await t.db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} - interval '61 minutes'` }).where(eq(activityLog.action, "workspace.snapshot_missing"));
     await t.say("Are you there?"); await t.drain();
     await stopped();
+    // Nor does "Try again", which only looks once more.
     await press();
+    await stopped();
+    expect((await shown())?.lookedAgainAt).toBe((await t.runs()).at(-1)!.finishedAt!.toISOString());
+    await press("person", "goes on without");
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(await t.heard(WORDS)).toBe(1);
     expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in March\n");
@@ -768,6 +791,9 @@ exec $own "$@"
     const turns = await t.turns();
     expect(turns.map(turn => turn.before)).toEqual(turns.map((_, n) => n));
     expect(turns.filter(turn => turn.text!.includes(SAYS_MISSING))).toEqual([]);
+    // The message that had met the refusal is read too.
+    expect(turns.at(-1)!.text).toContain(WORDS);
+    expect(await shown()).toBeUndefined();
   }
   const answers = (status: number, code: string) => (req: IncomingMessage, res: ServerResponse) => {
     if (!snapshotRequest(req)) return false;
@@ -794,7 +820,7 @@ exec $own "$@"
 
   /** What the task says and what its open cards say. */
   const offered = async () => [...await said(), ...(await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction)].join(" ");
-  const WITHOUT = "Press Retry only if you can do without them";
+  const WITHOUT = "Go on without the saved files only if you can do without them";
 
   /** Whatever is asked for isn't there, unless it is spared, and what is written now can be read again. */
   function anotherPrefix(spared: (req: IncomingMessage) => boolean = () => false) {
@@ -836,7 +862,7 @@ exec $own "$@"
   }, 280_000);
 
   boxIt.each([["a message", false, false, true], ["Retry", true, false, true], ["Retry in a folder that tasks share", true, false, false],
-    ["Retry while the store still has none of the company's files", true, true, true]] as const)(
+    ["the choice to go on without the files while the store still has none of the company's", true, true, true]] as const)(
     "goes on at %s after a start that ended for want of the saved folder", async (_, retry, stillWrong, own) => {
     ownFolder = own;
     await withRepositories("main.git", "second.git");
@@ -846,20 +872,74 @@ exec $own "$@"
     expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
     await loseFolder(before.saved);
     store.answer = stillWrong ? anotherPrefix(theConversation) : null;
-    if (retry) await press(); else { await t.say(WORDS); await t.drain(); }
+    if (retry) await press("person", stillWrong ? "goes on without" : "tries again"); else { await t.say(WORDS); await t.drain(); }
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
   }, 280_000);
 
-  boxIt("gives files up only when a person presses Retry, and not when an agent does that they allowed it", async () => {
+  boxIt.each([["alone", false], ["beside others", true]] as const)("gives files up only when a person chooses that, and not at their Retry or when an agent chooses it that they allowed to retry, the server %s", async (_, shared) => {
+    await beside(shared);
     await withRepositories("main.git", "second.git");
     const before = await savedAndBoxGone();
     store.answer = anotherPrefix(theConversation);
     await t.say(WORDS); await t.drain();
-    await press("agent");
-    expect((await t.runs()).length).toBe(4);
-    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
-    await expectNothingGivenUp(before);
-    await press();
+    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.presentation?.title === "Saved files are missing")
+      .map(comment => comment.metadata?.recoveryResponsibility)).toEqual(["user"]);
+    expect(await shown()).toEqual({ title: "Saved files are missing", message: expect.stringContaining("no other saved files of this organization either"),
+      lost: expect.stringContaining("in a new folder") });
+    for (const [n, [by, what]] of ([["agent", "goes on without"], ["person", "tries again"]] as const).entries()) {
+      await press(by, what);
+      expect((await t.runs()).length).toBe(4 + n);
+      expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
+      await expectNothingGivenUp(before);
+      // The page can tell this look from the one before.
+      expect((await shown())?.lookedAgainAt).toBe((await t.runs()).at(-1)!.finishedAt!.toISOString());
+    }
+    await press("person", "goes on without");
+    await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
+  }, 280_000);
+
+  boxIt("keeps the files that a person went on without, also when the new folder has been saved since and the clean-up comes nine days later", async () => {
+    await withRepositories("main.git");
+    const before = await savedAndBoxGone();
+    store.answer = anotherPrefix(theConversation);
+    await t.say(WORDS); await t.drain();
+    await press("person", "goes on without");
+    expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+    // The settings are right again, so the old files are in the store. The task has saved its new folder twice since.
+    store.answer = null;
+    for (const [n, words] of ["Check June.", "Check July."].entries()) {
+      await writeFile(join(await folder(), "new.txt"), `${n}\n`);
+      await t.say(words); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+    }
+    const old = eq(executionWorkspaceSnapshots.id, before.saved.id), given = async () => (await t.db.select().from(executionWorkspaceSnapshots).where(old))[0]!;
+    const later = (await snapshots()).filter(row => row.executionWorkspaceId === before.saved.executionWorkspaceId && row.generation > before.saved.generation);
+    expect(later.length).toBeGreaterThan(1);
+    const date = (column: typeof executionWorkspaceSnapshots.createdAt | typeof executionWorkspaceSnapshots.deleteAfter) => sql`${column} - interval '9 days'`;
+    await t.db.update(executionWorkspaceSnapshots).set({ createdAt: date(executionWorkspaceSnapshots.createdAt), updatedAt: sql`${executionWorkspaceSnapshots.updatedAt} - interval '9 days'`,
+      deleteAfter: date(executionWorkspaceSnapshots.deleteAfter) }).where(eq(executionWorkspaceSnapshots.companyId, t.companyId));
+    const cleaner = remoteWorkspaceSnapshotRetentionService(t.db, { storage: getStorageService(), mode: "on", batchSize: 500 });
+    for (let pass = 1; pass <= 2; pass++) {
+      await cleaner.tick();
+      expect(await given(), `pass ${pass}`).toMatchObject({ status: "committed", deleteAfter: null, objectKey: before.saved.objectKey });
+      expect(await inStore(before.saved), `pass ${pass}`).toBe(true);
+      // The next pass a month on: a date that this one had set would be over.
+      await t.db.update(executionWorkspaceSnapshots).set({ deleteAfter: sql`${executionWorkspaceSnapshots.deleteAfter} - interval '30 days'` }).where(eq(executionWorkspaceSnapshots.companyId, t.companyId));
+    }
+    // The clean-up did its work: what the new folder's own next save replaced is on its way out.
+    expect((await snapshots()).filter(row => later.some(({ id }) => id === row.id)).map(row => row.status)).not.toEqual(later.map(() => "committed"));
+  }, 280_000);
+
+  boxIt("hears the choice also when a Retry of the same start is still waiting", async () => {
+    await withRepositories("main.git", "second.git");
+    const before = await savedAndBoxGone();
+    store.answer = anotherPrefix(theConversation);
+    await t.say(WORDS); await t.drain();
+    const failed = (await t.runs()).at(-1)!, ask = { db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "session", observedRunId: failed.id };
+    const waiting = await requestTaskRetry({ ...ask, idempotencyKey: randomUUID() }), key = randomUUID();
+    const chosen = await requestTaskRetry({ ...ask, idempotencyKey: key, withoutSavedFiles: true });
+    expect(chosen).toMatchObject({ accepted: true, requestId: waiting.requestId });
+    await expect(requestTaskRetry({ ...ask, idempotencyKey: key })).rejects.toMatchObject({ status: 409 });
+    await t.heartbeat.resumeTaskRetry(t.companyId, waiting.requestId!); await t.drain();
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
   }, 280_000);
 
@@ -887,7 +967,7 @@ exec $own "$@"
       await removeBox();
       t = first;
       store.answer = anotherPrefix(theConversation);
-      await press();
+      await press("person", "goes on without");
       expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
       expect(await authority()).toMatchObject({ snapshotId: newer.snapshotId, dirty: false });
       expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toBeUndefined();
