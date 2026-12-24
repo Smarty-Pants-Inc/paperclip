@@ -14,6 +14,7 @@ import { afterEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, createDb, environmentLeases, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { fasterSandboxClock } from "../../__tests__/helpers/faster-sandbox-clock.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -53,7 +54,8 @@ type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 describeEmbeddedPostgres("a message after a person's Stop during a slow start", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  // In 3 parts: the files with ".part-2" and so on in their names play the other cases.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
   let t: Task, endWork = async () => {}, working: Promise<unknown> = Promise.resolve();
   let clockBack = () => {};
   /** A process that looks like a Runner at work on this folder. All stand-in sandboxes share this machine's process table. */
