@@ -151,6 +151,41 @@ describeAttentionEmbeddedPostgres("who receives a native Stop hold", () => {
     await f.check(f.creator, "instigator");
   });
 
+  it("returns the card to the creator when the active Stop requester loses task access", async () => {
+    const previous = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const f = await seed();
+      await releaseStoppedRun(f);
+      await settle(f);
+      const cards = async (userId: string, view: "mine" | "all") => {
+        const feed = await attentionService(h.db).list(f.companyId, {
+          userId, view,
+          actor: { type: "board", source: "session", userId, companyIds: [f.companyId], isInstanceAdmin: false },
+        });
+        return feed.items.filter(item => item.subject.id === f.issueId && item.sourceKind === "blocker_attention")
+          .map(item => item.audience);
+      };
+      const addressed = [{ kind: "user", userId: f.presser, reason: "addressee" }];
+      expect(await cards(f.presser, "mine")).toEqual(addressed);
+      expect(await cards(f.presser, "all")).toEqual(addressed);
+      expect(await cards(f.creator, "mine")).toEqual([]);
+
+      await h.db.update(issues).set({ visibility: "private", privacyRootIssueId: f.issueId }).where(f.taskFilter);
+      const members = await h.db.select({ status: companyMemberships.status }).from(companyMemberships).where(and(
+        eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, f.presser)));
+      expect(members).toEqual([{ status: "active" }]);
+      expect(await cards(f.presser, "mine")).toEqual([]);
+      expect(await cards(f.presser, "all")).toEqual([]);
+      // The viewer filter alone can hide the card from both people. Check its new recipient.
+      expect(await cards(f.creator, "mine")).toEqual([{ kind: "user", userId: f.creator, reason: "instigator" }]);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previous;
+    }
+  });
+
   it("does not carry the Stop audience to a later block", async () => {
     const f = await seed({ blocked: true });
     await saveHold(f, { runId: f.runId, statusVersion: f.statusVersion });
