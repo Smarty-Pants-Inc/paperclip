@@ -1062,6 +1062,14 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expectNewConversation(first, second, value);
       expect(second.turn!.message).toContain("And add the May figures.");
       expect(second.turn!.message).toContain("What did the report say?");
+      // The waiting message was answered there, once: no other run comes for it, and the first one's next message does not bring it again.
+      await settle(t);
+      expect(t.turns.filter(turn => turn.message.includes("And add the May figures.")).map(turn => turn.runId)).toEqual([second.row.id]);
+      const later = (await t.message("One more thing for me.", t.owner))!;
+      expect(later.row).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
+      expect(later.turn!.message).toContain("One more thing for me.");
+      expect(later.turn!.message).not.toContain("And add the May figures.");
+      expect((await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled")).toHaveLength(3);
     }, 180_000);
 
   it.each<[string, (t: Seeded) => Promise<string | null>]>([
