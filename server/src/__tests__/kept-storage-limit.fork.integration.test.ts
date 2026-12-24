@@ -1708,6 +1708,43 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
+  it("stops a backup that writes rows as INSERTs when it meets partitioned or inherited tables", async () => {
+    // INSERT rows of a parent are read with its children's rows, which the children's own sections hold too, so a
+    // restore would have them twice. The JavaScript engine must stop with the same error as a COPY backup, and so must
+    // a backup that writes only the parent as INSERTs, for a nullified column. With the tables excluded it must finish.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-insert-related-"));
+    const marker = `insert-related-${randomUUID()}`;
+    let verified = 0;
+    const backup = (options: Pick<Parameters<typeof runDatabaseBackup>[0], "backupEngine" | "excludeTables" | "nullifyColumns">) =>
+      runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        verifyBeforePrune: async () => { verified += 1; }, ...options,
+      });
+    const tables = ["kept_storage_insert_child", "kept_storage_insert_parent", "kept_storage_insert_partition", "kept_storage_insert_partitioned"];
+    try {
+      await db.execute(sql.raw("create table kept_storage_insert_parent (label text)"));
+      await db.execute(sql.raw("create table kept_storage_insert_child () inherits (kept_storage_insert_parent)"));
+      await db.execute(sql.raw("create table kept_storage_insert_partitioned (label text) partition by list (label)"));
+      await db.execute(sql.raw("create table kept_storage_insert_partition partition of kept_storage_insert_partitioned default"));
+      await db.execute(sql`insert into kept_storage_insert_child (label) values (${marker})`);
+      await db.execute(sql`insert into kept_storage_insert_partitioned (label) values (${marker})`);
+      await expect(backup({ backupEngine: "javascript" })).rejects.toThrow(
+        `cannot copy partitioned or inherited tables whole (${tables.map((table) => `public.${table}`).join(", ")})`);
+      await expect(backup({
+        backupEngine: "auto", excludeTables: tables.filter((table) => table !== "kept_storage_insert_parent"),
+        nullifyColumns: { kept_storage_insert_parent: ["label"] },
+      })).rejects.toThrow("cannot copy partitioned or inherited tables whole (public.kept_storage_insert_parent)");
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+      const { backupFile } = await backup({ backupEngine: "javascript", excludeTables: tables });
+      const archive = gunzipSync(await readFile(backupFile)).toString("utf8");
+      expect(archive.includes(marker), "an excluded table's row is in the archive").toBe(false);
+    } finally {
+      await db.execute(sql.raw("drop table if exists kept_storage_insert_parent, kept_storage_insert_partitioned cascade"));
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   it("returns from a manual backup whose connection outlived its lifetime and then dropped, and takes the next one", async () => {
     // A second server runs on a database of its own (a second embedded PostgreSQL, migrated), with a connection string that asks the driver for a one-second
     // connection lifetime (its max_lifetime option). Its manual backup (POST /api/instance/database-backups) is stopped
