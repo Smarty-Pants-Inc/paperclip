@@ -3,18 +3,23 @@
 // the files are asked for again. Real queue, PostgreSQL, executor, Runner, file save and hold; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, ne, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, companySecrets, companySecretVersions, environments, executionWorkspaces, plugins, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { lookForLeftSandboxes, nextLeftSandboxLookAt } from "../left-sandbox.fork.js";
 import { secretService } from "../secrets.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
-import { getExecutionBlocker } from "../execution-blocker.js";
-import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
 import { abandonedWorkspaceFilesHeldOnLease, expireAbandonedWorkspaceFileHolds } from "../remote-workspace-abandoned-files-hold.js";
@@ -182,11 +187,15 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     expect(receipt).toMatchObject({ accepted: true });
     await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
   }
-  /** What the page gets from the server. */
+  /** What the task's page gets from the server, over its own route. */
   const page = async () => {
-    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
-    const blocker = await getExecutionBlocker(t.db, t.companyId, t.issueId), shown = await taskInterruptionPresentation(t.db, issue as never);
-    return { says: blocker?.workspaceRecovery?.message, retry: Boolean(blocker?.canRetry && blocker.workspaceRecovery?.canRetry && shown?.canRetry !== false) };
+    const app = express();
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] }; next(); });
+    app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http"))), { pluginWorkerManager: t.pluginWorkerManager }));
+    app.use(errorHandler);
+    const { status, body: { executionBlocker: blocker, interruption } } = await request(app).get(`/api/issues/${t.issueId}`);
+    expect(status).toBe(200);
+    return { says: blocker?.workspaceRecovery?.message, retry: Boolean(blocker?.canRetry && blocker.workspaceRecovery?.canRetry && interruption?.canRetry !== false) };
   };
   const LOST = /^Paperclip can't fetch the unsaved files from the previous run: the provider says that their sandbox no longer exists\. Retry continues the task from the last saved version, of \w+ \d+, \d{4} at .+ UTC, without those files\.$/;
 
