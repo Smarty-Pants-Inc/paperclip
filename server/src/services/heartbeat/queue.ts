@@ -200,6 +200,7 @@ import {
   HttpError,
   notFound,
 } from "../../errors.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
@@ -1275,6 +1276,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       >();
     }
     return issuesSvc.listDependencyReadiness(companyId, issueIds);
+  }
+
+  /**
+   * Fork: of these runs, the ones whose task has open blockers. The agent's own line (queued-run-line.ts) asks the same question and puts
+   * them last, so none of them holds a place for an agent that has another run. Only the order of the agents uses it: the claim decides what begins.
+   */
+  async function runsBehindOpenBlockers(runs: Array<{ id: string; agentId: string; companyId: string; issueId: string | null }>): Promise<Set<string>> {
+    const waiting = new Set<string>();
+    if (new Set(runs.map(run => run.agentId)).size < 2) return waiting;
+    try {
+      for (const companyId of new Set(runs.map(run => run.companyId))) {
+        const own = runs.filter(run => run.companyId === companyId && run.issueId && isUuidLike(run.issueId));
+        if (!own.length) continue;
+        const readiness = await issuesSvc.listDependencyReadiness(companyId, own.map(run => run.issueId!));
+        for (const run of own) if (readiness.get(run.issueId!)?.isDependencyReady === false) waiting.add(run.id);
+      }
+      return waiting;
+    } catch (err) {
+      logger.warn({ errorCode: boundedErrorFields(err).errorCode }, "could not read which queued runs wait for other tasks; asking the agents in the order of their oldest runs");
+      return new Set();
+    }
   }
 
   async function countRunningRunsForAgent(agentId: string) {
@@ -4081,8 +4103,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: reserved places (reservedPlaceFreeSql) pass only the server's limit, so without one nobody reads them.
     const placeFree = () => limit === null ? sql<boolean>`false` : reservedPlaceFreeSql();
     const query = db
-      .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false`,
-        placeFree: placeFree() })
+      .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId,
+        issueId: limited ? sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'` : sql<null>`null`,
+        reserved: limited ? reservedRunSql() : sql<boolean>`false`, placeFree: placeFree() })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4104,11 +4127,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // The reserved runs first, and only those: an agent's other runs do not come ahead with its reserved run. Then the
     // other runs, each agent in the order of its oldest such run. An agent with only reserved runs needs no second pass.
     // Fork: a free reserved place takes one of the agent's runs, not each, so its runs are in the second pass as well.
+    // Fork: under a run limit a run behind open blockers does not count there, unless its agent has nothing else: then its oldest run
+    // counts, because the claim lets some of them begin, for example a person's message, and new runs of others would pass it for ever.
     const agentsOf = (runs: typeof queuedRuns) => new Set(runs.map(run => run.agentId));
     for (const agentId of agentsOf(queuedRuns.filter(run => run.reserved || run.placeFree))) {
       await startNextQueuedRunForAgent(agentId, true, true, undefined, { reservedOnly: true });
     }
-    for (const agentId of agentsOf(queuedRuns.filter(run => !run.reserved))) {
+    const others = queuedRuns.filter(run => !run.reserved), waiting = limited ? await runsBehindOpenBlockers(others) : new Set<string>();
+    const ready = agentsOf(others.filter(run => !waiting.has(run.id)));
+    for (const agentId of agentsOf(others.filter(run => !waiting.has(run.id) || !ready.has(run.agentId)))) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }
   }
