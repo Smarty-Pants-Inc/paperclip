@@ -60,7 +60,7 @@ import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus, runEndResultSql } from "./run-lifecycle.js";
 import { buildRunLogExcerptSettlement, runLogContentNotDeletedSql, runLogExcerptsInS3Enabled } from "./run-output.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
@@ -122,6 +122,7 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
+import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -1088,9 +1089,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
+            resultJson: runEndResultSql(status, preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            ),
+            )),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
@@ -1490,6 +1491,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "stderr",
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
+        // The run's log is closed by now: the run itself keeps why its answer is not in the thread. Only the server's own
+        // words: a failed query's message repeats its values.
+        await appendRunEvent(livenessRun, { eventType: "lifecycle", stream: "system", level: "warn",
+          message: "The run's answer was not posted",
+          payload: { reason: err instanceof ChatCompletionSupersededError || err instanceof HttpError ? err.message
+            : err instanceof Error ? err.name : "unknown" } }).catch(() => undefined);
       }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);

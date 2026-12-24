@@ -1,3 +1,4 @@
+import { assertModelAfterRefusalConnections } from "../services/native-runtime/model-after-refusal.fork.js";
 import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
@@ -5,6 +6,7 @@ import { Router, type Request, type RequestHandler } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import {
   type InstanceExperimentalSettingsWithManaged,
+  type InstanceGeneralSettings,
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
@@ -108,6 +110,13 @@ function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, 
   return visible;
 }
 
+// Fork: so does the list of models after a refusal, which names each company's own models and connections.
+function visibleGeneral(settings: InstanceGeneralSettings, req?: Request): InstanceGeneralSettings {
+  if (req && canManageInstanceSettings(req)) return settings;
+  const { modelAfterRefusal: _perCompany, ...visible } = settings;
+  return visible;
+}
+
 function assertCanManageExperimentalSettings(req: Request) {
   if (
     req.actor.type === "board"
@@ -159,7 +168,7 @@ export function instanceSettingsRoutes(
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
     const settings = await svc.get({ withLinkSwitches: true });
-    res.json({ ...settings, experimental: visibleExperimental(settings.experimental, req) });
+    res.json({ ...settings, general: visibleGeneral(settings.general, req), experimental: visibleExperimental(settings.experimental, req) });
   });
 
   router.patch(
@@ -211,7 +220,7 @@ export function instanceSettingsRoutes(
     // General settings (e.g. feedbackDataSharingPreference) are readable by any
     // authenticated org member or instance admin. Only PATCH requires instance-admin.
     assertBoardOrgAccess(req);
-    res.json(await svc.getGeneral({ withLinkSwitches: true }));
+    res.json(visibleGeneral(await svc.getGeneral({ withLinkSwitches: true }), req));
   });
 
   router.patch(
@@ -243,6 +252,7 @@ export function instanceSettingsRoutes(
         () => svc.getGeneral({ withLinkSwitches: true }),
         (field) => hidden.has(`instance.general.${field}`),
       );
+      await assertModelAfterRefusalConnections(db, req.body.modelAfterRefusal);
       const changesLinkKillSwitch = Object.prototype.hasOwnProperty.call(req.body, "primaryAgentLinksStopped");
       // The links' kill switch is an instance admin's own act: never through a delegated assistant connection.
       if (changesLinkKillSwitch && req.actor.source === "mcp_oauth") {
@@ -266,7 +276,8 @@ export function instanceSettingsRoutes(
             entityType: "instance_settings",
             entityId: updated.id,
             details: {
-              general: updated.general,
+              // Fork: without the list of models after a refusal. Members and agents of a company read its history.
+              general: visibleGeneral(updated.general),
               changedKeys: Object.keys(req.body).sort(),
             },
           }),

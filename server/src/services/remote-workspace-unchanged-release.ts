@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
-  readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
+  readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
@@ -106,7 +106,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
-  if (!runId || !authority.dirty || !authority.snapshotId || !readUnchangedBaseline(workspace.metadata)) return null;
+  if (!runId || !authority.dirty || !readUnchangedBaseline(workspace.metadata)) return null;
   // Never wait on a writer run another transaction holds; that owner settles it.
   const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId))).for("update", { skipLocked: true });
@@ -136,6 +136,17 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
     action: "workspace.snapshot_skipped_unchanged", entityType: "execution_workspace", entityId: workspace.id, runId,
     details: { snapshotId: authority.snapshotId, epoch: authority.epoch } });
   return { workspace: saved!, authority: released };
+}
+
+/** Fork: this run's workspace was handed on at its saved version, because the run was proven not to have changed a file. */
+export async function remoteWorkspaceReleasedUnchanged(tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson">): Promise<boolean> {
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
+  if (!reference.success) return false;
+  const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.data.workspaceId)));
+  const baseline = readUnchangedBaseline(workspace?.metadata);
+  return baseline?.runId === run.id && Boolean(baseline.releasedAt);
 }
 
 /** Locks the workspace and releases `runId` as its unchanged ended writer, if provable. */
