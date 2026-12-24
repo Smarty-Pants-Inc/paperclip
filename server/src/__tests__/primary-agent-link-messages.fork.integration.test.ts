@@ -1140,6 +1140,40 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  it("filters past runs in the database even beyond the bind limit and lists shared live runs once", async () => {
+    const p = await linkedPerson("jo");
+    const sent = await send(s1, p.run, p.link1, { body: "Any news?", idempotencyKey: "news" });
+    expect(sent.body.state).toBe("delivered");
+    const issueId = await threadOf(s2, p.link2);
+    const here = { companyId: w.b1, agentId: p.agentTwo, issueId };
+    const other = await company(s2, randomUUID());
+    const [queued, running, done, foreign] = await s2.db.insert(heartbeatRuns).values([
+      { ...here, status: "queued" }, { ...here, status: "running" }, { ...here, status: "succeeded" },
+      { companyId: other, agentId: await agent(s2, other, randomUUID()), status: "running" },
+    ]).returning();
+    // A long history can outlive the runs. Each old receipt still has a distinct run id.
+    await s2.db.execute(sql`
+      with receipts as (
+        insert into agent_wakeup_requests (company_id, agent_id, source, status, run_id)
+        select ${w.b1}, ${p.agentTwo}, 'automation', 'completed', run_id from (
+          select gen_random_uuid() as run_id from generate_series(1, 65536)
+          union all values (${queued!.id}::uuid), (${running!.id}::uuid), (${running!.id}::uuid),
+            (${done!.id}::uuid), (${foreign!.id}::uuid)
+        ) history returning id
+      )
+      insert into primary_agent_link_messages (company_id, link_id, direction, message_id, body_sha256, state, wake_state, wake_request_id)
+      select ${w.b1}, ${p.link2}, 'inbound', gen_random_uuid(), repeat('a', 64), 'delivered', 'requested', id from receipts
+    `);
+    const page = await request(s2.origin).get(`/api/companies/${w.b1}/primary-agent-links/me`).set(asPerson(p.two));
+    expect(page.status).toBe(200);
+    const link = page.body.links.find((item: { id: string }) => item.id === p.link2);
+    expect(link.runningWork).toHaveLength(2);
+    expect(link.runningWork).toEqual(expect.arrayContaining([
+      { runId: queued!.id, status: "queued", issueId, startedAt: null },
+      { runId: running!.id, status: "running", issueId, startedAt: null },
+    ]));
+  }, 120_000);
+
   it("carries the first message of a link while the operator has turned new private tasks off", async () => {
     const p = await linkedPerson("ingrid");
     const before = process.env.PAPERCLIP_HIDDEN_SETTINGS;

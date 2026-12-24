@@ -947,20 +947,26 @@ registerPrimaryAgentLinkRunningWorkReader(async (db, companyId, linkIds) => {
   const result = new Map<string, PrimaryAgentLinkRunningWork[]>();
   for (const linkId of linkIds) result.set(linkId, []);
   if (linkIds.length === 0) return result;
-  const rows = await db.select({ linkId: primaryAgentLinkMessages.linkId, runId: agentWakeupRequests.runId })
-    .from(primaryAgentLinkMessages)
-    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, primaryAgentLinkMessages.companyId), eq(agentWakeupRequests.id, primaryAgentLinkMessages.wakeRequestId)))
-    .where(and(eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds), eq(primaryAgentLinkMessages.direction, "inbound"), isNotNull(agentWakeupRequests.runId)));
-  const runIds = [...new Set(rows.map((row) => row.runId!).filter(Boolean))];
-  if (runIds.length === 0) return result;
-  const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, issueId: heartbeatRuns.issueId, startedAt: heartbeatRuns.startedAt })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds), inArray(heartbeatRuns.status, ["queued", "running"])));
-  const byId = new Map(runs.map((run) => [run.id, run]));
+  // Several messages can share one run. Return each live (link, run) once, without binding historical ids.
+  const rows = await db.selectDistinct({
+    linkId: primaryAgentLinkMessages.linkId, runId: heartbeatRuns.id, status: heartbeatRuns.status,
+    issueId: heartbeatRuns.issueId, startedAt: heartbeatRuns.startedAt,
+  }).from(primaryAgentLinkMessages)
+    .innerJoin(agentWakeupRequests, and(
+      eq(agentWakeupRequests.companyId, primaryAgentLinkMessages.companyId),
+      eq(agentWakeupRequests.id, primaryAgentLinkMessages.wakeRequestId),
+    ))
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.companyId, agentWakeupRequests.companyId), eq(heartbeatRuns.id, agentWakeupRequests.runId),
+    ))
+    .where(and(
+      eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds),
+      eq(primaryAgentLinkMessages.direction, "inbound"), inArray(heartbeatRuns.status, ["queued", "running"]),
+    ));
   for (const row of rows) {
-    const run = row.runId ? byId.get(row.runId) : undefined;
-    const list = result.get(row.linkId);
-    if (!run || !list || list.some((item) => item.runId === run.id)) continue;
-    list.push({ runId: run.id, issueId: run.issueId ?? null, status: run.status, startedAt: run.startedAt?.toISOString() ?? null });
+    result.get(row.linkId)?.push({
+      runId: row.runId, issueId: row.issueId ?? null, status: row.status, startedAt: row.startedAt?.toISOString() ?? null,
+    });
   }
   return result;
 });
