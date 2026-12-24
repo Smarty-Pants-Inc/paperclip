@@ -5,11 +5,13 @@ import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
+import { HINDSIGHT_PAGES_BASE } from "./hindsight-pages-base.js";
+import { hindsightPagesRemoval, PAGES_STILL_READ } from "./hindsight-pages-removal.js";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
 /** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
 export const HINDSIGHT_PAGES_LINE = "Read-only Hindsight Pages: ~/hindsight-pages (also /opt/hindsight-pages/current); they may still be publishing early in a run.";
-export const HINDSIGHT_PAGES_BASE = "/opt/hindsight-pages";
+export { HINDSIGHT_PAGES_BASE };
 export const HINDSIGHT_PAGES_VALIDITY_MS = 6 * 3600_000; // valid_until = derived_at + 6 h
 export const HINDSIGHT_PAGES_MAX_PAGES = 12; // the 12-fetch limit; the rest stay on the live tools
 const COMMAND_TIMEOUT_MS = 60_000;
@@ -47,6 +49,19 @@ export type PagesBoxRecord = {
   everHeld?: string[];
   /** The restores of the box's disk (restoredFromSnapshotAt, as its lease rows have it) that this record's proven wipe came after. */
   wipedRestores?: string[];
+  /** Sets this record names nowhere else any more: those a failed wipe may have left, and those of a run whose receipt could not be
+   * saved. Nothing deletes them before their id and digest are in a run's events. */
+  leftSets?: PagesSetNote[];
+  /** The sets of which that is done. */
+  notedSets?: string[];
+};
+
+type PagesSetNote = { generation_id: string; generation_digest: string; run_id?: string };
+/** Every set the box may hold by this record, by id and digest. */
+const setsOf = (record: PagesBoxRecord): PagesSetNote[] => {
+  const left = record.leftSets ?? [], named = [record.accepted, record.pending].filter(gen => gen !== null)
+    .map(gen => ({ generation_id: gen.gen, generation_digest: gen.genDigest }));
+  return [...left, ...named.filter(set => !left.some(one => one.generation_id === set.generation_id))];
 };
 
 type PagesOwner = { agentId: string; scope: string };
@@ -372,7 +387,8 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
     if (retired.obj.epoch > previous) { // someone published here without a record: remembered before the box is asked again
       mayHold = [...mayHold, HELD_FOR_ANYONE];
       await store.save({ schema: 1, box, epoch: previous, owner, lease8, rev: record?.rev ?? 0, accepted: null, previous: null, pending: null,
-        nextN: 1, isolated: "retire:epoch_unknown", unconfirmedRuns: [], mayHold, everHeld: everHeld() }).catch(() => undefined);
+        nextN: 1, isolated: "retire:epoch_unknown", unconfirmedRuns: [], mayHold, everHeld: everHeld(),
+        ...(record ? { leftSets: setsOf(record), notedSets: record.notedSets } : {}) }).catch(() => undefined);
     }
     previous = retired.obj.epoch; epoch = Math.max(epoch, previous + 1);
     retired = await guest.call("retire", [previous, epoch]);
@@ -381,7 +397,8 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
     accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [], everHeld: everHeld() };
   if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
   if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages
-    await isolateBox(store, { ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0), mayHold }, `retire:${retired.error ?? "unverified"}`);
+    const leftSets = record ? setsOf(record) : [];
+    await isolateBox(store, { ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0), mayHold, ...(leftSets.length > 0 ? { leftSets, notedSets: record?.notedSets } : {}) }, `retire:${retired.error ?? "unverified"}`);
     return `retire_unverified:${retired.error ?? "unverified"}`;
   }
   if (restores.length > 0) fresh.wipedRestores = restores; // those known before the wipe was asked for
@@ -389,17 +406,13 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
   return fresh;
 }
 
-/** The server's own way to take the pages off a box when the publisher did not: a short shell command that needs nothing
- * of the publisher but its folder. It deletes the pages instead of closing the folder, whose mode a late recover or retire of
- * the publisher would open again; without the pages such a command finds nothing to select. The publisher's epoch and lock
- * stay. The folder is root's, so another user goes through sudo. Exit 0 only when a second look finds nothing left. */
-const CLEAR_SCRIPT = `d=${HINDSIGHT_PAGES_BASE}; [ -e "$d" ] || exit 0; s="sudo -n"; [ -O "$d" ] && s=
-pages() { $s find "$d" -mindepth 1 -maxdepth 1 ! -name .epoch ! -name .lock "$@"; }
-pages -exec rm -rf -- {} + && left=$(pages) && [ -z "$left" ]`;
 const CLEAR_TIMEOUT_MS = 10_000, CLEAR_FIRST_PAUSE_MS = 1_000, CLEAR_LONGEST_PAUSE_MS = 5_000;
 /** How long one attempt to start waits for a box that must first lose pages. The server tries a start three times at most, so a
  * silent box holds a run's place for about ten minutes in all. An object, so that a test can shorten it. */
 export const HINDSIGHT_PAGES_LONGEST_WAIT = { ms: 3 * 60_000 };
+/** A page that is being read is read to its end before its set is deleted. A process that keeps one open longer than this is ended:
+ * it would hold back every later turn on the box. */
+export const HINDSIGHT_PAGES_LONGEST_READ = { ms: 30_000 };
 
 /** The box may still hold pages this run must not read: its turn must not begin. */
 export class HindsightPagesNotClearedError extends Error {
@@ -410,17 +423,23 @@ export class HindsightPagesNotClearedError extends Error {
 /** After a guard that could not vouch for the box: tries until no page is left on it. The turn waits for that, in its own run
  * and conversation. Past the longest wait it throws, and the start ends as one whose box answers no command.
  * `begun`: the turn did not have to wait and has begun, so nothing more is asked. `assertWaiting` throws as soon as the run is
- * stopped or lost. */
-async function clearHindsightPages(runner: PagesGuestRunner, begun: () => boolean, assertWaiting: () => Promise<void>, onWaiting: () => Promise<void>): Promise<void> {
+ * stopped or lost. `note` saves which sets go; until it is done they are closed to every new reader, but kept. */
+async function clearHindsightPages(input: { runner: PagesGuestRunner; note: () => Promise<{ epoch: number }>; begun: () => boolean;
+  assertWaiting: () => Promise<void>; onWaiting: () => Promise<void> }): Promise<void> {
   const started = Date.now();
-  for (let pause = CLEAR_FIRST_PAUSE_MS; !begun(); pause = Math.min(pause * 2, CLEAR_LONGEST_PAUSE_MS)) {
+  let noted: { epoch: number } | null = null, readSince: number | null = null;
+  for (let pause = CLEAR_FIRST_PAUSE_MS; !input.begun(); pause = Math.min(pause * 2, CLEAR_LONGEST_PAUSE_MS)) {
+    noted ??= await input.note().catch(() => null);
+    if (input.begun()) return;
     try {
-      const done = await runner.execute({ command: "/bin/sh", args: ["-c", CLEAR_SCRIPT], timeoutMs: CLEAR_TIMEOUT_MS, bypassSession: true });
+      const done = await input.runner.execute({ ...hindsightPagesRemoval({ epoch: noted?.epoch ?? 0, deleteSets: noted !== null,
+        endReaders: readSince !== null && Date.now() - readSince >= HINDSIGHT_PAGES_LONGEST_READ.ms }), timeoutMs: CLEAR_TIMEOUT_MS, bypassSession: true });
       if (done.exitCode === 0 && !done.timedOut) return;
+      if (done.exitCode === PAGES_STILL_READ) readSince ??= Date.now();
     } catch { /* no answer is no proof: asked again */ }
-    if (pause === CLEAR_FIRST_PAUSE_MS) await onWaiting();
-    if (begun()) return;
-    await assertWaiting();
+    if (pause === CLEAR_FIRST_PAUSE_MS) await input.onWaiting();
+    if (input.begun()) return;
+    await input.assertWaiting();
     if (Date.now() - started >= HINDSIGHT_PAGES_LONGEST_WAIT.ms) throw new HindsightPagesNotClearedError();
     await new Promise(resolve => setTimeout(resolve, pause));
   }
@@ -795,6 +814,16 @@ export async function prepareHindsightPagesTurnInput(input: {
     if (underWay && (!owner || underWay.owner !== ownerKey(owner))) return true;
     return store.mayHoldPagesOfAnother(owner).catch(() => true); // records that cannot be read say nothing
   };
+  /** Which sets the server is about to take away itself, saved in this run's events first. */
+  const noteSets = (refused: string) => async () => {
+    const { record } = await store.load(), sets = record ? setsOf(record).filter(set => !record.notedSets?.includes(set.generation_id)) : [];
+    if (record && sets.length > 0) {
+      await input.onEvent?.({ eventType: "hindsight_pages.sets_removed", level: "warn", message: "Memory pages are taken off this computer by the server itself",
+        payload: { box, refused, sets, unconfirmed_runs: record.unconfirmedRuns } });
+      await store.save({ ...record, notedSets: [...(record.notedSets ?? []), ...sets.map(set => set.generation_id)].slice(-40) }).catch(() => undefined); // else it is said twice
+    }
+    return { epoch: record?.epoch ?? 0 };
+  };
   const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).catch(() => undefined).then(() => remembered).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
     if (typeof program === "string") return program;
@@ -806,13 +835,13 @@ export async function prepareHindsightPagesTurnInput(input: {
     return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, timing });
   }).catch(error => `guard:${safeErrorCauseCode(error)}`).then(async refused => {
     // A refusal says the box may hold anything, whoever asked: no turn begins on it before the pages are gone.
-    if (refused) await clearHindsightPages(runner, () => begun, input.assertWaiting, async () => {
+    if (refused) await clearHindsightPages({ runner, note: noteSets(refused), begun: () => begun, assertWaiting: input.assertWaiting, onWaiting: async () => {
       if (!await mayHoldPagesOfAnother() || begun) return;
       const waiting = { runId: input.binding.runId, box, refused };
       input.log.warn({ hindsightPages: waiting }, "hindsight_pages.waiting_for_box");
       void Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.waiting_for_box", level: "warn", payload: waiting,
         message: "Waiting for the computer to answer: memory pages this agent may no longer read must be removed from it before the agent starts" })).catch(() => undefined);
-    });
+    } });
     return refused;
   });
   guarded.catch(() => void reading.then(entitlement => entitlement.close())); // stopped or given up while it waited: nothing will be published
@@ -861,8 +890,8 @@ export async function prepareHindsightPagesTurnInput(input: {
     // A generation an agent may have read is disposable only once its id and digest are in its run's record.
     for (let attempt = 0; attempt < 3; attempt += 1) { // a background save in between makes this one retry
       const loaded = await store.load().catch(() => null);
-      if (!loaded?.record || await store.save({ ...loaded.record, unconfirmedRuns: [...loaded.record.unconfirmedRuns,
-        input.binding.runId].slice(-20) }).then(() => true, () => false)) break;
+      if (!loaded?.record || await store.save({ ...loaded.record, unconfirmedRuns: [...loaded.record.unconfirmedRuns, input.binding.runId].slice(-20),
+        leftSets: [...(loaded.record.leftSets ?? []), { generation_id: receipt.generation_id, generation_digest: receipt.generation_digest ?? "", run_id: input.binding.runId }].slice(-20) }).then(() => true, () => false)) break;
     }
   };
   void published.then(async start => {

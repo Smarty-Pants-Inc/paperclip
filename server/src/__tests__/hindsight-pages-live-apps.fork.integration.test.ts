@@ -489,6 +489,98 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     });
   });
 
+  describe("a set the server itself takes off the box", () => {
+    /** The first run published a set; then its agent loses the page tools, and the publisher answers no more. */
+    const lost = async () => {
+      const f = await conversation();
+      await f.pages.give();
+      const first = await f.say();
+      await f.pages.take();
+      f.box.silence.of = "publisher";
+      return { f, first, set: { generation_id: first.receipt!.generation_id, generation_digest: first.receipt!.generation_digest } };
+    };
+    const noted = (runId: string) => db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
+      eq(heartbeatRunEvents.eventType, "hindsight_pages.sets_removed"))).then(events => events.map(event => event.payload));
+    const settled = (f: Awaited<ReturnType<typeof conversation>>, runId: string) => vi.waitFor(async () => {
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toMatchObject({ status: "succeeded" });
+      expect(f.heartbeat.getTaskDrainStatus().quiescent).toBe(true);
+    }, { timeout: 30_000 });
+    /** Closed to every new reader and still there, and no turn begins beside it. */
+    const closedAndKept = async (f: Awaited<ReturnType<typeof conversation>>, first: string) => {
+      const asked = looks(f.box);
+      await vi.waitFor(() => expect(looks(f.box)).toBeGreaterThan(asked + 1), { timeout: 15_000 });
+      expect(f.box.readable()).toBeNull();
+      expect(f.box.held()).toEqual(["We write short."]);
+      expect(f.begun()).toEqual([first]);
+    };
+
+    it("is named by id and digest in a run before it goes, once", async () => {
+      const { f, set } = await lost();
+      const after = await f.say(), later = await f.say();
+      expect([after.heldAtStart, later.heldAtStart]).toEqual([[], []]);
+      expect(await noted(after.runId)).toEqual([expect.objectContaining({ box: f.place.boxId, sets: [set], unconfirmed_runs: [] })]);
+      expect(await noted(later.runId)).toEqual([]);
+    });
+
+    it("is closed, not deleted, while a process still reads it, and the turn waits for that", async () => {
+      const { f, first, set } = await lost();
+      f.box.read(true);
+      const runId = await f.send();
+      await closedAndKept(f, first.runId);
+      f.box.read(false);
+      await settled(f, runId);
+      expect(f.lastTurn()).toMatchObject({ runId, heldAtStart: [] });
+      expect(await noted(runId)).toEqual([expect.objectContaining({ sets: [set] })]);
+    });
+
+    it("is closed, not deleted, until its id and digest are saved, also when the run that read it could not save its receipt", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      const refuse = (type: string) => db.execute(sql.raw(`alter table heartbeat_run_events add constraint fixture_reject_pages_event check (event_type <> '${type}') not valid`));
+      const allow = () => db.execute(sql`alter table heartbeat_run_events drop constraint if exists fixture_reject_pages_event`);
+      cleanups.push(allow);
+      await refuse("hindsight_pages.receipt");
+      const first = await f.say();
+      await vi.waitFor(async () => expect((await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.runId)))[0]!.metadata)
+        .toMatchObject({ hindsightPages: { unconfirmedRuns: [first.runId] } }), { timeout: 10_000 });
+      await allow();
+      await refuse("hindsight_pages.sets_removed");
+      await f.pages.take();
+      const runId = await f.send(); // the publisher answers, but it may not wipe a set without a receipt
+      await closedAndKept(f, first.runId);
+      expect(await noted(runId)).toEqual([]);
+      await allow();
+      await settled(f, runId);
+      expect(f.lastTurn()).toMatchObject({ runId, heldAtStart: [] });
+      expect(await noted(runId)).toEqual([expect.objectContaining({ unconfirmed_runs: [first.runId], sets: [
+        { generation_id: first.receipt!.generation_id, generation_digest: first.receipt!.generation_digest, run_id: first.runId }] })]);
+    });
+
+    it("is only this company's: another company's records and box of the same name stay as they are", async () => {
+      const theirs = await conversation();
+      await theirs.pages.give();
+      await theirs.say();
+      const theirRows = () => db.select().from(environmentLeases).where(eq(environmentLeases.companyId, theirs.companyId));
+      const before = await theirRows();
+      const f = await conversation();
+      f.place.boxId = theirs.place.boxId; // a provider's name for a box is not one company's
+      await f.pages.give();
+      const first = await f.say();
+      await f.pages.take();
+      f.box.silence.of = "publisher";
+      f.box.read(true);
+      const runId = await f.send();
+      await closedAndKept(f, first.runId);
+      f.box.read(false);
+      await settled(f, runId);
+      expect(f.box.held()).toEqual([]);
+      expect(await noted(runId)).toEqual([expect.objectContaining({ sets: [expect.objectContaining({ generation_id: first.receipt!.generation_id })] })]);
+      expect(await theirRows()).toEqual(before);
+      expect(Object.values(theirs.box.readable() ?? {})).toEqual(["We write short."]);
+      expect(looks(theirs.box)).toBe(0);
+    });
+  });
+
   it("replaces the pages a kept box holds from before live discovery, and follows the source from there", async () => {
     const f = await conversation();
     await f.pages.give();

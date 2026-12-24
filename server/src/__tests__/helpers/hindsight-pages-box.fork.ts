@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HINDSIGHT_PAGES_BASE, type PagesGuestRunner } from "../../services/native-runtime/hindsight-pages-controller.js";
@@ -12,7 +12,8 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 /**
  * One sandbox box that answers the Pages publisher program in memory: retire, stage, switch, recover, cleanup and readback
  * as the program documents them. Every command the controller sends is kept, so a test can look for what must not be there.
- * A shell command that names the pages folder is really run, on a copy of the folder, and the box then holds what it left.
+ * A shell command that names the pages folder is really run, on a copy of the folder, and the box then holds what it left. That
+ * command sees no process of this machine, only the reader a test puts on the box (hindsight-pages-removal has real ones).
  */
 export function hindsightPagesBox(program: string) {
   let base = false, epoch = 0, homeLink = false, selected: string | null = null;
@@ -57,17 +58,26 @@ export function hindsightPagesBox(program: string) {
     return { ok: true, readback: readback() };
   };
   const shell = (command: string, args: string[]) => {
-    const root = mkdtempSync(join(tmpdir(), "pages-box-")), folder = join(root, "pages");
+    const root = mkdtempSync(join(tmpdir(), "pages-box-")), folder = join(root, "pages"), processes = join(root, "processes");
     try {
-      if (base) mkdirSync(folder);
+      if (base) { mkdirSync(folder); writeFileSync(join(folder, ".epoch"), String(epoch)); }
+      if (reader.reads) { // a number no process of this machine can have
+        mkdirSync(join(processes, "99999999", "fd"), { recursive: true });
+        symlinkSync(join(folder, reader.reads, "page.md"), join(processes, "99999999", "fd", "5"));
+      }
       for (const gen of generations.keys()) { mkdirSync(join(folder, gen)); writeFileSync(join(folder, gen, "page.md"), "kept"); }
       if (selected) writeFileSync(join(folder, "current"), selected);
-      execFileSync(command, args.map(arg => arg.replaceAll(HINDSIGHT_PAGES_BASE, folder)), { stdio: "ignore" });
+      let exitCode = 0;
+      try { execFileSync(command, args.map(arg => arg.replaceAll(HINDSIGHT_PAGES_BASE, folder).replaceAll("p=/proc", `p=${processes}`)), { stdio: "ignore" }); }
+      catch (error) { exitCode = (error as { status: number | null }).status ?? 1; }
       for (const gen of [...generations.keys()]) if (!existsSync(join(folder, gen, "page.md"))) generations.delete(gen);
       if (!existsSync(join(folder, "current"))) selected = null;
+      if (base) epoch = Number(readFileSync(join(folder, ".epoch"), "utf8"));
+      return exitCode;
     } finally { rmSync(root, { recursive: true, force: true }); }
   };
   const silence: { of: "none" | "publisher" | "folder"; answers?: number; looks?: number; held?: Promise<void>; says?: string } = { of: "none" };
+  const reader: { reads: string | null } = { reads: null };
   const runner: PagesGuestRunner = {
     async execute(input) {
       commands.push(input);
@@ -78,7 +88,7 @@ export function hindsightPagesBox(program: string) {
       if (silent && at >= 0 && silence.says) return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: silence.says }), stderr: "", timedOut: false };
       if (silent && !silence.held) throw new Error(`no answer to ${SILENT_DETAIL}`);
       if (silent) await silence.held;
-      if (pages) shell(input.command, input.args);
+      if (pages) return { exitCode: shell(input.command, input.args), stdout: "", stderr: "", timedOut: false };
       const stdout = at < 0 ? "" : `${JSON.stringify(run(input.args[at + 1]!, input.args.slice(at + 2), input.stdin))}\n`;
       return { exitCode: 0, stdout, stderr: "", timedOut: false };
     },
@@ -91,6 +101,8 @@ export function hindsightPagesBox(program: string) {
      * publisher commands are answered before; `looks`: so many shell commands are not, and then they are again. A silent command
      * fails at once, or with `held` gets no reply at all until then, or the publisher `says` something else. */
     silence,
+    /** A process on the box has a page of the selected set open, or closes it. */
+    read(open: boolean) { reader.reads = open ? selected : null; },
     /** The box's disk as it is now, and a box put back to such a disk. */
     disk: () => ({ base, epoch, homeLink, selected, generations: new Map(generations) }),
     putBack(disk: { base: boolean; epoch: number; homeLink: boolean; selected: string | null; generations: Map<string, Record<string, string>> }) {
