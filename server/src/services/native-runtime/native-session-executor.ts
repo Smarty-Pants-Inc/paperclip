@@ -19522,7 +19522,8 @@ async function executePaperclipNativeSessionAttempt(
       const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
       // The Runner may refuse run.attach without a typed provider failure. This is the one
       // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
-      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
+      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened
+        && findNativeCheckpointResumeRefusal(error) && (
         startupFailure === "native_session_interrupted" || startupFailure === NATIVE_PROVIDER_STATE_INCOMPATIBLE
         || startupFailure === "provider_session_open_rejected" || startupFailure === "provider_session_open_timeout"
       ) ? NATIVE_CHECKPOINT_RESUME_REFUSED : startupFailure;
