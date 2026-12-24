@@ -240,9 +240,9 @@ import {
   hasAcknowledgedNativeRunStopReceipt,
 } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
-import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
+import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt, stopToCome, untilStopped } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
-import { besideNewPackLimitMs, isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, packCheckLimitMs, packReplacementLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
+import { deleteLastPacksCommand, isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, linkReadyPackCommand, packCheckLimitMs, packReplacementLimitMs, startCommandLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -11115,8 +11115,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal";
-    state = await readRemoteRunnerState({ runner: target.runner,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs: KEPT_SANDBOX_FIRST_READ_LIMIT_MS });
+    const stop = nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal; // Fork: a Stop doesn't wait for this read.
+    state = await untilStopped(readRemoteRunnerState({ runner: target.runner,
+      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs: KEPT_SANDBOX_FIRST_READ_LIMIT_MS }),
+    stop?.aborted ? undefined : stop);
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
@@ -21852,23 +21854,9 @@ export async function prepareRemoteProviderPackOnTarget(input: {
             );
             return;
           }
-          const escapedSource = preinstalledProviderPack.replaceAll(
-            "'",
-            "'\\''",
-          );
-          const escapedTarget = stagedRemoteProviderPackRoot.replaceAll(
-            "'",
-            "'\\''",
-          );
-          const escapedParent = posix
-            .dirname(stagedRemoteProviderPackRoot)
-            .replaceAll("'", "'\\''");
           const linked = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () => remoteCommandRunner.execute({
             command: "sh",
-            args: [
-              "-c",
-              `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
-            ],
+            args: ["-c", linkReadyPackCommand(preinstalledProviderPack, stagedRemoteProviderPackRoot)], // Fork
             cwd: remoteTarget.remoteCwd,
             bypassSession: true,
             timeoutMs: 10_000,
@@ -21910,7 +21898,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         reuseRoots: preinstalledProviderPackRoots,
         trace: input.trace,
         replacementLimitMs: packReplacementLimitMs(remoteTarget), // Fork
-        probeLimitMs: besideNewPackLimitMs(isKeptSandbox(remoteTarget)), // Fork
+        probeLimitMs: startCommandLimitMs(isKeptSandbox(remoteTarget)), // Fork
         verifyDirectory: async (sourceRoot) => { await verifyRemoteProviderPackManifest(sourceRoot); },
         stageDirectory: (sourceRoot) => stageRemoteRunnerDirectory({
           target: remoteTarget,
@@ -25733,8 +25721,12 @@ async function createRunnerdBackendWithinSessionClaim(
   // A lease created for this run holds no runtime bundle until its first
   // launch stages one, so that launch skips the on-box presence probe.
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
-  // Fork: this start put a new pack into a kept sandbox, so its disk is busy. It ends with the launch of the Runner.
+  // Fork: this start is in a kept sandbox, so its disk may still be coming back. It ends with the launch of the Runner, or with a live one.
+  let startsInKeptSandbox = remoteTarget !== null && isKeptSandbox(remoteTarget);
+  // Fork: this start also put a new pack into it. Only then may the move of the last Runner's state take longer: it changes files, so a Stop waits for it.
   let newPackInKeptSandbox = false;
+  // Fork: this start linked a pack that lay ready. The last one waits beside this place under another name.
+  let linkedPackRoot: string | null = null;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -25753,13 +25745,28 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const packProvider = toPackProvider(input.execution.provider);
   /** A Stop of this start, while its pack is found, checked or staged. */
-  const providerPackStop = () => {
+  const providerPackStopSignals = () => {
     // Once a warm owner was retired, the scope still names the run before this one: this run's own Stop counts as well.
     const startupSignals = [sessionToolAuthorityEpochs.get(sessionScopeId)?.runId, input.execution.binding.runId]
       .map(runId => runId && nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal);
     const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
-    const sourceSignals = [...startupSignals, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+    return [...startupSignals, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+  };
+  const providerPackStop = () => {
+    const sourceSignals = providerPackStopSignals();
     return sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined;
+  };
+  let readEndedByStop: unknown = null;
+  /** Fork: a Stop ends the wait for a read before the Runner's launch. The read changes nothing, so what is left of it may end by itself.
+   * A read that begins after the Stop belongs to the Stop and is waited for. */
+  const readBeforeLaunch = async <T>(read: Promise<T>): Promise<T> => {
+    const stop = startsInKeptSandbox ? stopToCome(providerPackStopSignals()) : undefined;
+    try {
+      return await untilStopped(read, stop);
+    } catch (error) {
+      if (stop?.aborted && error === stop.reason) readEndedByStop = error;
+      throw error;
+    }
   };
   const verifyRemoteProviderPack = async (packRoot: string) => {
     if (providerPackVerified && packRoot === activeRemoteProviderPackRoot) return;
@@ -25958,6 +25965,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       activeRemoteProviderPackRoot = prepared.root;
       newPackInKeptSandbox = prepared.source === "uploaded" && isKeptSandbox(remoteTarget); // Fork
+      if (prepared.source === "preinstalled" && isKeptSandbox(remoteTarget)) linkedPackRoot = prepared.root; // Fork
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -26104,11 +26112,11 @@ async function createRunnerdBackendWithinSessionClaim(
           : `base64 < '${escapedRunnerState}'`),
       ],
       bypassSession: true,
-      timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
+      timeoutMs: startCommandLimitMs(source === "host_preparation" && startsInKeptSandbox), // Fork
     });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {
-      inspected = await inspect();
+      inspected = await (source === "host_preparation" ? readBeforeLaunch(inspect()) : inspect());
     } catch (error) {
       // F140 run c240995d: a Boat command whose result the add-on could not
       // confirm says nothing about the saved conversation. While preparing a
@@ -27767,7 +27775,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
-            limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+            limitMs: startCommandLimitMs(newPackInKeptSandbox),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
@@ -27824,7 +27832,7 @@ async function createRunnerdBackendWithinSessionClaim(
           onSpawn: input.onSpawn,
           onLog: input.onLog,
           trace: input.trace,
-          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; newPackInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
+          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; startsInKeptSandbox = false; newPackInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
         })
       : undefined;
   const runnerExecution: NativeExecutionInput = remoteTarget
@@ -28150,6 +28158,7 @@ async function createRunnerdBackendWithinSessionClaim(
   if (adoptedProcess && remoteTarget) {
     const markSpawned = resolveRemoteRunnerProcessSpawned as (() => void) | null;
     markSpawned?.();
+    startsInKeptSandbox = newPackInKeptSandbox = false; // Fork: nothing is launched here, the Runner is at work and its reads watch it.
   }
   const executeCurrentToolAuthority = (
     call: Parameters<SessionAuthorityEpoch["execute"]>[0],
@@ -28527,11 +28536,11 @@ async function createRunnerdBackendWithinSessionClaim(
             readRunnerState:
               remoteStateDirectory && remoteCommandRunner
                 ? () =>
-                    readRemoteRunnerState({
+                    readBeforeLaunch(readRemoteRunnerState({
                       runner: remoteCommandRunner,
                       stateDirectory: remoteStateDirectory,
-                      limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
-                    })
+                      limitMs: startCommandLimitMs(startsInKeptSandbox),
+                    }))
                 : undefined,
             prepareExternalRunnerState,
             archiveExternalRunnerState,
@@ -28614,7 +28623,16 @@ async function createRunnerdBackendWithinSessionClaim(
     priorAuthorityEpoch.revoke();
   }
   sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
+  /** Fork: the conversation is open, so the pack that this start put aside may go. Nobody waits for it, and a failure only leaves the folder. */
+  const deletePackPutAside = () => {
+    const target = linkedPackRoot;
+    linkedPackRoot = null;
+    if (!target || !remoteTarget || !remoteCommandRunner) return;
+    void remoteCommandRunner.execute({ command: "sh", args: ["-c", deleteLastPacksCommand(target)], cwd: remoteTarget.remoteCwd,
+      bypassSession: true, timeoutMs: 10_000 }).catch(() => undefined);
+  };
   const recordAdmittedProviderPack = async (session: NativeSession, identity: Parameters<NativeSessionBackend["openSession"]>[0]["identity"], retained: boolean) => {
+    deletePackPutAside();
     if (retained && remoteTarget && requiresRemoteProviderPack) {
       const sourceRunId = input.remoteWarmRecovery?.identity.runId ?? durableIdentity?.runId;
       if (typeof sourceRunId === "string" && sourceRunId) {
@@ -28860,6 +28878,7 @@ async function createRunnerdBackendWithinSessionClaim(
               : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
           if (repeated) return { ...result, repeatedProviderCrash: true as const };
         }
+        if (!result.recovered && readEndedByStop) throw readEndedByStop; // Fork: a Stop, no failure of the saved conversation.
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
         }
