@@ -107,7 +107,9 @@ function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
  * decide about that run. The hold would keep the message waiting for good, and ask the person to send one.
  */
 function noReplayHoldOfRecoveredRun(runId: string) {
-  return and(eq(issueRecoveryActions.cause, NATIVE_NO_REPLAY_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+  // As the server writes it down. One that was cancelled or ended otherwise since keeps that.
+  return and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+    eq(issueRecoveryActions.cause, NATIVE_NO_REPLAY_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
     sql`${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'`,
     sql`${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'`,
     sql`${issueRecoveryActions.evidence}->'filesNotPutBack' = 'true'::jsonb`, completedWorkspaceRecoveryCondition(runId));

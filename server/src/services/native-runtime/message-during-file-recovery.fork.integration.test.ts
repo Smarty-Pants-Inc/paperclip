@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -16,6 +16,7 @@ import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
 
 const WORDS = "Check April too.";
 const BETWEEN = "between two tries", READING = "while the files are read";
@@ -169,5 +170,37 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
     for (let i = 0; i < 3; i++) await pass();
     expect(await t.heard(WORDS)).toBe(0);
     expect((await task()).status).toBe(how.startsWith("cancels") ? "cancelled" : "done");
+  }, 200_000);
+
+  /** What an admin sets on the agent's page. */
+  const wakeOnDemand = (on: boolean) => t.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: on } } }).where(eq(agents.id, t.agentId));
+  boxIt.each([BETWEEN, READING] as const)("stays saved while the agent may not be woken on demand, and is answered once it may again: message %s", async when => {
+    await messageDuringRecovery(when, "this server");
+    await wakeOnDemand(false);
+    for (let i = 0; i < 4; i++) await pass();
+    expect(await t.heard(WORDS)).toBe(0);
+    expect((await task()).status).toBe("done");
+    expect(await parked(), "it is still saved").toHaveLength(1);
+    await wakeOnDemand(true);
+    for (let i = 0; i < 6 && !(await t.heard(WORDS) && (await t.drain()).at(-1)!.status === "succeeded"); i++) await pass();
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await parked()).toEqual([]);
+  }, 200_000);
+
+  boxIt("takes the second hold back only as the server wrote it, not one that was ended otherwise since", async () => {
+    const second = await messageDuringRecovery(BETWEEN, "this server");
+    const hold = async () => (await t.holds()).find(row => row.cause === "native_continuation_requires_reconciliation")!;
+    for (let i = 0; i < 5 && (await hold()).outcome !== "restored"; i++) await finishRun();
+    const { id, evidence } = await hold();
+    const settled = async (ended: Partial<typeof issueRecoveryActions.$inferInsert>) => {
+      await t.db.update(issueRecoveryActions).set({ ...ended, evidence: { ...evidence, automaticRecovery: { policy: "preserve_without_replay_v1", runId: second.id, replay: "blocked" } } })
+        .where(eq(issueRecoveryActions.id, id));
+      await resolveCommittedNativeRecoveryNotices(t.db, { companyId: t.companyId, issueId: t.issueId, runId: second.id });
+      const { status, outcome } = await hold();
+      return { status, outcome };
+    };
+    expect(await settled({ status: "cancelled", outcome: "cancelled" })).toEqual({ status: "cancelled", outcome: "cancelled" });
+    expect(await settled({ status: "resolved", outcome: "handed_back" })).toEqual({ status: "resolved", outcome: "handed_back" });
+    expect(await settled({ status: "resolved", outcome: "blocked" })).toEqual({ status: "resolved", outcome: "restored" });
   }, 200_000);
 });
