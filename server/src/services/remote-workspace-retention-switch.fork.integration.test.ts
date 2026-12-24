@@ -2,6 +2,7 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,10 +101,12 @@ async function asked(saves: Record<string, Saved>, work: () => Promise<unknown>)
 }
 
 /** One cleanup process with the operator's settings, a full pass for each time. Gives back its log. */
-async function cleanUp(mode: "on" | "dry-run", times: Date[] = [LATER], excludedWorkspaces: string[] = [], databaseUrl = pg.connectionString) {
+async function cleanUp(mode: "on" | "dry-run", times: Date[] = [LATER], excludedWorkspaces: string[] = [], databaseUrl = pg.connectionString,
+  store: { endpoint?: string; port?: number; bucket?: string; prefix?: string } = {}) {
   const log = await new Promise<string>((resolve, reject) => {
-    cleanup = execFile(process.execPath, ["--import", tsxLoader, workerPath, JSON.stringify({ endpoint, bucket: "maintenance-test", times })],
+    cleanup = execFile(process.execPath, ["--import", tsxLoader, workerPath, JSON.stringify({ endpoint, bucket: "maintenance-test", times, ...store })],
       { maxBuffer: 16 * 1024 * 1024, env: { ...process.env, NODE_ENV: "production", PAPERCLIP_HOME: root, DATABASE_URL: databaseUrl,
+        AWS_ENDPOINT_URL_S3: endpoint, // Where the client goes when the server names no endpoint, instead of to Amazon.
         PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION: mode,
         ...(excludedWorkspaces.length ? { PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_WORKSPACES: excludedWorkspaces.join(",") } : {}) } },
       (error, stdout, stderr) => error && !cleanup?.killed ? reject(new Error(`${error.message}\n${stderr}`)) : resolve(stdout));
@@ -581,4 +584,38 @@ it("uses what a real run has read in a dry run, and writes nothing down itself",
   expect(requests.filter(request => request.startsWith("GET "))).toEqual(["GET fresh"]);
   expect(listedIn(preview).map(entry => entry.snapshotId).sort()).toEqual([old[1]!.id, fresh.older.id].sort());
   expect(await ledger()).toEqual(before);
+}, 120_000);
+
+it.each([
+  ["Amazon's store, without an endpoint", undefined, 30, "amazon"],
+  ["Amazon's store by its name", "http://s3.eu-central-1.amazonaws.com", 30, "amazon"],
+  ["any other store", "http://objects.example.test", 7, "s3 objects.example.test"],
+  ["a store whose name only begins like Amazon's", "http://amazonaws.com.example.test", 7, "s3 amazonaws.com.example.test"],
+] as const)("reads the newest save again to the millisecond when its time is over: %s", async (_, name, days, provider) => {
+  const workspaceId = randomUUID(), read = LATER.getTime(), over = read + days * 1440 * MINUTE;
+  const times = [read, over - 1, over].map(time => new Date(time)), old: Saved[] = [];
+  for (const [n, deleteAfter] of times.entries()) old.push(await save(workspaceId, n + 1, old.at(-1) ?? null, { ...replaced, deleteAfter }));
+  const newest = await save(workspaceId, 4, old.at(-1)!), saves = { newest, first: old[0]!, second: old[1]!, third: old[2]! };
+  const requests = await asked(saves, () => cleanUp("on", times, [], undefined, { endpoint: name, port: Number(new URL(endpoint).port) }));
+  expect(requests.filter((request, n) => /^(GET|DELETE) /.test(request) && request !== requests[n - 1]))
+    .toEqual(["GET newest", "DELETE first", "DELETE second", "GET newest", "DELETE third"]);
+  expect((await row(newest)).metadata?.fullRead).toMatchObject({ provider, bucket: "maintenance-test", key: newest.objectKey, at: times[2]!.toISOString() });
+}, 60_000);
+
+it("says nothing about the same object at another address, in another bucket or under another prefix, nor by a receipt without a place", async () => {
+  const { newest } = await tenOld();
+  // One and the same object, with the same version, can be reached at each of these places.
+  const front = createServer((req, res) => req.pipe(request({ host: "127.0.0.1", port: new URL(endpoint).port, method: req.method, headers: req.headers,
+    path: req.url!.replace(/^\/(other|maintenance-test\/live)\//, "/maintenance-test/") }, answer => { res.writeHead(answer.statusCode!, answer.headers); answer.pipe(res); })));
+  await withMaintenanceProvider(front, async origin => {
+    const readsAt = async (store: Parameters<typeof cleanUp>[4]) =>
+      (await asked({ newest }, () => cleanUp("dry-run", [daysLater(1)], [], undefined, { endpoint: origin, ...store }))).filter(request => request === "GET newest").length;
+    await cleanUp("on", [daysLater(0)], [], undefined, { endpoint: origin });
+    expect(await readsAt({})).toBe(0);
+    for (const place of [{ endpoint }, { bucket: "other" }, { prefix: "live" }]) expect([place, await readsAt(place)]).toEqual([place, 1]);
+    expect(await readsAt({})).toBe(0);
+    const { provider: _provider, bucket: _bucket, key: _key, ...before } = (await row(newest)).metadata!.fullRead as Record<string, unknown>;
+    await db.update(snapshots).set({ metadata: { fullRead: before } }).where(eq(snapshots.id, newest.id));
+    expect(await readsAt({})).toBe(1);
+  });
 }, 120_000);
