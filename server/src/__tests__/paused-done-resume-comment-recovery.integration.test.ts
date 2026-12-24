@@ -166,6 +166,68 @@ describe.skipIf(!support.supported)("a resumed done task of a paused agent", () 
     expect(comments.map((comment) => comment.body)).toEqual(["Resume this task."]);
   }, 60_000);
 
+  for (const spelling of ["lowercase", "uppercase"] as const) {
+    it(`keeps a paused agent's resumed task todo when the pass runs between the status write and the reopen row (${spelling} resume path id)`, async () => {
+      const { companyId, userId } = await seedCompany();
+      const agentId = await seedAgent(companyId, {
+        status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"],
+      });
+      const issueId = await seedDoneTask({ companyId, userId, agentId });
+      const pathId = spelling === "uppercase" ? issueId.toUpperCase() : issueId;
+
+      const gateKey = 923780 + Math.floor(Math.random() * 1000);
+      await db.execute(sql.raw(`create or replace function paused_resume_pass_gate() returns trigger language plpgsql as $$ begin
+        if new.entity_id = '${issueId}' and new.action = 'issue.updated' and new.details->>'reopened' = 'true' then
+          perform pg_advisory_xact_lock(${gateKey});
+        end if; return new; end $$`));
+      await db.execute(sql.raw(`create trigger paused_resume_pass_gate before insert on activity_log for each row execute function paused_resume_pass_gate()`));
+      const reserved = await db.$client.reserve();
+      let gateHeld = true;
+      let responsePromise: Promise<{ status: number; body: unknown }> | null = null;
+      await reserved`select pg_advisory_lock(${gateKey})`;
+      try {
+        responsePromise = postResumeComment(pathId);
+        await expect.poll(async () => {
+          const waiting = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = ${gateKey} and not granted`);
+          return waiting.length;
+        }, { timeout: 10_000 }).toBeGreaterThan(0);
+
+        // The status write has committed, and the reopen row is still waiting.
+        const [afterStatusWrite] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(afterStatusWrite?.status).toBe("todo");
+
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+        const [afterSweep] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(afterSweep?.status, "the pass does not re-block a resumed paused task before its reopen row commits").toBe("todo");
+        const holdsAfterSweep = await db.select().from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+        expect(holdsAfterSweep).toEqual([]);
+
+        await reserved`select pg_advisory_unlock(${gateKey})`;
+        gateHeld = false;
+        const response = await responsePromise;
+        expect(response.status, JSON.stringify(response.body)).toBe(201);
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+        await heartbeat.drainActiveRunExecutions();
+
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue?.status).toBe("todo");
+        const holds = await db.select().from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+        expect(holds).toEqual([]);
+      } finally {
+        if (gateHeld) {
+          await reserved`select pg_advisory_unlock(${gateKey})`.catch(() => {});
+          gateHeld = false;
+        }
+        if (responsePromise) await responsePromise.catch(() => {});
+        reserved.release();
+        await db.execute(sql.raw(`drop trigger if exists paused_resume_pass_gate on activity_log`)).catch(() => {});
+        await db.execute(sql.raw(`drop function if exists paused_resume_pass_gate()`)).catch(() => {});
+      }
+    }, 90_000);
+  }
+
   it("post-write comment revalidation never cancels a hold written after its snapshot", async () => {
     const { companyId, userId } = await seedCompany();
     const managerId = await seedAgent(companyId, {
@@ -274,6 +336,27 @@ describe.skipIf(!support.supported)("a resumed done task of a paused agent", () 
       eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({ status: "active", ownerType: "board" });
+  }, 60_000);
+
+  it("control: a paused agent's reopen without resume intent leaves the pass blocking as before", async () => {
+    const { companyId, userId } = await seedCompany();
+    const agentId = await seedAgent(companyId, {
+      status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"],
+    });
+    const issueId = await seedDoneTask({ companyId, userId, agentId });
+
+    const response = await request(app)
+      .post(`/api/issues/${issueId}/comments`)
+      .send({ body: "Reopen without resuming.", reopen: true });
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("blocked");
+    const actions = await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ ownerType: "board" });
   }, 60_000);
 
   it("control: a person-paused agent's resume still releases the wait", async () => {
