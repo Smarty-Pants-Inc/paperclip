@@ -4,20 +4,19 @@
 // keeps the Pi driver's attribution rule: the opening is heard as `<turn>:input:opening`; a steered message enters the turn
 // only at its next boundary, as `<turn>:input:<commentId>`; each final's `answers` names every steered message that
 // entered since the previous final.
-// The Codex facade does not forward a steer's correlation id to a provider, so the script finds the message's id the way a
-// reader would: the saved chat comment whose text the steered copy starts with, read from the test server's own API.
+// The Codex facade does not forward a steer's correlation id to a provider, so the script asks the test harness for it: a loopback
+// address (CHAT_ROWS_LOOKUP) that the spec serves. The harness looks the steered text up in the one chat it drives and answers with
+// that message's id, or null. The script reads no comment itself, holds no board access, and writes no file.
 // A turn opened by a message that carries CHAT-ROWS-ONE-FINAL works until it has taken in both KIWI and MANGO, then writes one
 // final naming them. A turn opened by CHAT-ROWS-TWO-FINALS writes a final as soon as KIWI has entered, then stays in the run
 // until MANGO has entered and writes a second final. Any other turn answers at once. CHAT_ROWS_HOLD_MS is only the longest
 // a turn waits for the steers it expects.
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const steerDelay = Number(process.env.CHAT_ROWS_STEER_DELAY_MS ?? 900);
 const holdMs = Number(process.env.CHAT_ROWS_HOLD_MS ?? 25_000);
-const api = process.env.CHAT_ROWS_API ?? "";
+const lookup = process.env.CHAT_ROWS_LOOKUP ?? "";
 if (process.argv.includes("--version")) { console.log("codex-cli 0.115.0 (chat-messages-in-a-row fixture)"); process.exit(0); }
 let threadId = `chat-rows-${randomUUID()}`;
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -31,7 +30,7 @@ const heard = (turnId, id) => {
   for (const method of ["item/started", "item/completed"]) send({ method, params: { threadId, turnId, item: { id, type: "userMessage", content: [] } } });
 };
 
-let turn = null; // { id, mode, issueIds, opening, working, steers: [{ commentId, text }], taken: Set<string>, part, timer }
+let turn = null; // { id, mode, opening, working, steers: [{ commentId, text }], taken: Set<string>, part, timer }
 const taken = (current) => new Set([...current.taken, ...current.steers.flatMap((steer) => words(steer.text))]);
 
 function finalize(current) {
@@ -65,25 +64,11 @@ function accepted(current) {
   else if (current.mode === "two-finals" && current.part === 2 && taken(current).has("MANGO")) finalize(current);
 }
 
-// The test server (local_trusted) refuses a process that carries an agent run's markers, as this one does (the runner's
-// child): read as the local board through a detached, clean-environment curl.
-async function boardGet(url) {
-  const out = `/tmp/chat-rows-${process.pid}-${randomUUID()}`;
-  spawn("setsid", ["env", "-i", "PATH=/usr/bin:/bin", "sh", "-c", `curl -s '${api}${url}' > '${out}'; echo $? > '${out}.rc'`],
-    { detached: true, stdio: "ignore" }).unref();
-  const deadline = Date.now() + 5000;
-  while (!existsSync(`${out}.rc`) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
-  try { return JSON.parse(readFileSync(out, "utf8")); } finally { rmSync(out, { force: true }); rmSync(`${out}.rc`, { force: true }); }
-}
-async function commentIdFor(candidates, text) {
-  for (const issue of candidates) {
-    const list = await boardGet(`/api/issues/${issue}/comments`).catch(() => null);
-    if (!list || list.error) continue;
-    const rows = Array.isArray(list) ? list : list.items ?? list.comments ?? [];
-    const match = rows.filter((comment) => comment.authorUserId && text.startsWith(comment.body)).sort((a, b) => b.body.length - a.body.length)[0];
-    if (match) return match.id;
-  }
-  return null;
+async function commentIdFor(text) {
+  const answer = await fetch(`${lookup}?${new URLSearchParams({ text })}`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+  if (!answer?.ok) return null;
+  const { id } = await answer.json().catch(() => ({}));
+  return typeof id === "string" ? id : null;
 }
 
 createInterface({ input: process.stdin }).on("line", async (line) => {
@@ -98,7 +83,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   else if (method === "turn/start") {
     const input = JSON.stringify(request.params?.input ?? "");
     const hello = input.includes("Respond only with hello");
-    const current = { id: randomUUID(), issueIds: [...new Set(input.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g) ?? [])],
+    const current = { id: randomUUID(),
       mode: input.includes("CHAT-ROWS-ONE-FINAL") ? "one-final" : input.includes("CHAT-ROWS-TWO-FINALS") ? "two-finals" : "short",
       opening: words(input), working: true, steers: [], taken: new Set(), part: 1, timer: null };
     turn = current;
@@ -119,7 +104,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       send({ id, error: { code: -32600, message: "no active turn to steer" } });
       return;
     }
-    const commentId = await commentIdFor(current.issueIds, text).catch(() => null);
+    const commentId = await commentIdFor(text).catch(() => null);
     setTimeout(() => {
       if (turn !== current || !current.working) { send({ id, error: { code: -32600, message: "turn ended" } }); return; }
       current.steers.push({ commentId, text });
