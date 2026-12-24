@@ -238,6 +238,23 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(after.task.status).toBe(status);
   });
 
+  // A person answers a blocked task without a move: they write down who unblocks it, or say once more that it is blocked. A hold without a
+  // receipt goes by the time of the block, which stays the same.
+  it.each([["failed", "a note"], ["user_stop", "a note"], ["failed", "Blocked again"]] as const)(
+    "a block that a person has confirmed stays theirs: a run that ended as %s, and %s", async (source, how) => {
+      const f = await seed("fenced", source);
+      const { task: before } = await readFacts(f);
+      const unblockDescriptor = { owner: "board" as const, action: "Wait for the contract." };
+      if (how === "Blocked again") await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+        cause: "native_session_interrupted", fingerprint: randomUUID(), status: "cancelled", outcome: "cancelled", ownerType: "system",
+        nextAction: "The workspace recovery holds this run.", evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) } } });
+      await issueService(db).updateForCompany(f.issueId, f.companyId, { actorUserId: "responsible-user", status: "blocked", ...(how === "a note" ? { unblockDescriptor } : {}) });
+      expect(await settle(f)).toBe(true);
+      const { task, hold } = await readFacts(f);
+      expect(hold).toMatchObject({ status: "resolved", outcome: "restored", evidence: { continuationDelivery: "not_requested" } });
+      expect(task).toMatchObject({ status: "blocked", unblockDescriptor: how === "a note" ? unblockDescriptor : null });
+    });
+
   it("control: a failed run's dead-owner hold still asks for an automatic continuation, and the ledger says so", async () => {
     const f = await seed("fenced");
     expect(await settle(f)).toBe(true);

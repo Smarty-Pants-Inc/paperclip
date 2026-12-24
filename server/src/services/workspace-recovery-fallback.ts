@@ -317,13 +317,15 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
 }
 
 /** Fork: whether the task's Blocked status still comes from this run. Its interruption may have blocked the task and left the
- * run to this hold; the receipt of the block is then on the interruption's own hold. */
+ * run to this hold; the receipt of the block is then on the interruption's own hold. Where the run has a receipt it decides alone. Holds
+ * from before the receipts go by the block's timing, which can't see a later note: a task that names who unblocks it is not the run's. */
 async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
   run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
-  if (holdOwnsBlockedStatus(action, issue, run)) return true;
   const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
-  return receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run));
+  if (action.evidence.workspaceFinalizationBlock !== undefined) receipts.push(action);
+  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run))
+    : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run);
 }
 
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
