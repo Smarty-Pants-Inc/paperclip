@@ -1,6 +1,5 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { currentControllerBootId } from "../controller-process-identity.js";
 import { readKeptPiCrash } from "./native-terminal-hold.js";
 
 type Session = { companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string };
@@ -44,20 +43,6 @@ export async function writerBeforeFallenOpening<R extends Run>(db: Db, session: 
     skipped.push(run.id);
   }
   return null;
-}
-
-/** Whether this start goes on after such a crash, and the crashed start, the last one in the sandbox (`lastRunId`), ran on another server. */
-export async function crashedOpeningOnAnotherServer(db: Db, start: { companyId: string; agentId?: string | null; issueId: string | null; heartbeatRunId: string | null },
-  lastRunId: string | null): Promise<boolean> {
-  const { companyId, agentId, issueId, heartbeatRunId: runId } = start;
-  if (!agentId || !issueId || !runId || !lastRunId) return false;
-  const kept = await readKeptPiCrash(db, { companyId, agentId, issueId, runId });
-  if (kept?.sourceRunId !== lastRunId || !await noTurnBegan(db, companyId, lastRunId)) return false;
-  const [fallen] = await db.select({ bootId: nativeRunFinalizations.controllerBootId }).from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
-    eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId)))
-    .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, lastRunId),
-      sql`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is null`)).limit(1);
-  return !!fallen?.bootId && fallen.bootId !== currentControllerBootId();
 }
 
 type Start = { companyId: string; runId: string; nativeSessionId: string; scopeDigest: string };

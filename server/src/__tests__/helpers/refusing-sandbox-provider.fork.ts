@@ -417,14 +417,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
 
   const others: ChildProcess[] = [];
-  /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
-  async function otherServer() {
+  /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart. */
+  async function otherServer(options: { sameDisk?: boolean } = {}) {
     const own = join(root, `server${others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
-      env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
-        PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
+      env: { ...process.env, ...(options.sameDisk ? {} : { PAPERCLIP_HOME: join(own, "home"), PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller") }), NODE_EXTRA_CA_CERTS: join(root, "c"),
         SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
     const asked = new Map<number, (error?: string) => void>();
