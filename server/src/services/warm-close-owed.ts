@@ -24,6 +24,13 @@ export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, 
     failedCloses: typeof record.failedCloses === "number" ? record.failedCloses : 0 };
 }
 
+/** Fork: when a deferred release is tried again: not later than the end of the hold, which ends the wait of the task's next run. */
+export function retryWithinWarmCloseHold(retryAt: string, lease: Parameters<typeof readWarmCloseOwed>[0], now = Date.now()): string {
+  const owed = readWarmCloseOwed(lease);
+  const holdEnds = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS : 0;
+  return holdEnds > now && holdEnds < Date.parse(retryAt) ? new Date(holdEnds).toISOString() : retryAt;
+}
+
 /**
  * A finished run of this agent on this task whose sandbox is still held for a warm
  * close it owes (running, busy or retried). The task's next run stays queued until that
