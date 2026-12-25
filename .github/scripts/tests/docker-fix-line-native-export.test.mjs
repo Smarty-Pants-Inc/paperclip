@@ -28,7 +28,7 @@ test("fix-line exports the native Runner cache without delaying the image push",
   assert.match(exportStep, /^        if: steps\.native\.outputs\.export == 'true'$/m);
   assert.match(exportStep, /^          target: runner-artifacts-runnerd$/m);
   assert.match(exportStep, /^          outputs: type=cacheonly$/m);
-  assert.match(exportStep, /^          cache-to: type=registry,ref=\$\{\{ vars\.FIX_LINE_ECR_REGISTRY \}\}\/paperclip-v2:buildcache-runnerd,/m);
+  assert.match(exportStep, /^          cache-to: type=registry,ref=\$\{\{ steps\.cache\.outputs\.to \}\}:buildcache-runnerd,/m);
   assert.match(exportStep, /^          builder: &build-instance \$\{\{ steps\.builder\.outputs\.name \}\}$/m);
   assert.match(exportStep, /^          cache-from: &cache-import \|\n.*:buildcache-runnerd\n.*:buildcache\n/m);
 
@@ -46,4 +46,25 @@ test("fix-line exports the native Runner cache without delaying the image push",
     assert.doesNotMatch(step, /^        (?:wait|wait-all|cancel):/m);
   }
   assert.equal(steps.filter((step) => /^        background: true$/m.test(step)).length, 1);
+});
+
+test("images are built for a landed cut or by hand, and only a fix-line tip build writes the shared cache", () => {
+  const triggers = workflow.split("\njobs:\n")[0];
+  assert.match(triggers, /^  push:\n    branches: \[fix-line, future-line\]\n    paths: \[release\/cut\.json\]\n/m, "an ordinary landing must not build and store another image");
+  assert.match(triggers, /^  workflow_dispatch:$/m);
+  const build = workflow.split("\n  build-and-push:\n")[1];
+  assert.match(build, /^    needs: cut$/m);
+  assert.match(build, /^      \(github\.event_name == 'workflow_dispatch' \|\| needs\.cut\.result == 'success' && needs\.cut\.outputs\.build == 'true'\)$/m);
+  assert.doesNotMatch(build, /github\.event_name == 'push'/);
+
+  const steps = jobSteps();
+  const step = (name) => {
+    const found = steps.find((item) => item.startsWith(`      - name: ${name}\n`));
+    assert.ok(found, `missing step: ${name}`);
+    return found;
+  };
+  assert.match(step("Check for the fix-line tip"), /^        id: tip$/m);
+  for (const name of ["Check native Runner inputs", "Export build cache"]) {
+    assert.match(step(name), /^        if: steps\.tip\.outputs\.fix_line_tip == 'true'$/m, name);
+  }
 });
