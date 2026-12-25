@@ -390,15 +390,17 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
  * replies the one before is still being closed, and a second message sent in that moment is older than the run. What is
  * older than the opening is the backlog of an earlier run and keeps its own, and so does the opening itself when a waiting
  * request still names it: the run has it already. A run that names no message of its own (a system start) keeps its
- * creation as the line. */
+ * creation as the line. So does one that the person asked for with "answer this message now": it answers that message, and the
+ * others wait for their turn after it. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const created = activeRun.createdAt.getTime(), opening = queuedCommentIdsFromRunContext(activeRun.contextSnapshot);
   if (!opening.length) return created;
-  const [newest] = await executor.select({ at: sql<string | null>`max(${issueComments.createdAt})` }).from(issueComments).where(and(
+  const [newest] = await executor.select({ at: sql<string | null>`max(${issueComments.createdAt})`,
+    alone: sql<boolean | null>`bool_or(${issueComments.chatDeliveryIntent}->>'mode' = 'interrupt')` }).from(issueComments).where(and(
     eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user"),
     inArray(issueComments.id, opening)));
-  return newest?.at ? Math.min(created, new Date(newest.at).getTime() + 1) : created;
+  return newest?.at && !newest.alone ? Math.min(created, new Date(newest.at).getTime() + 1) : created;
 }
 
 // Same binding as steerableCopy's last check. Read just the attachment registry once for
