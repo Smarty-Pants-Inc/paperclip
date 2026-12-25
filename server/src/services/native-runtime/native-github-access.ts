@@ -52,6 +52,9 @@ export async function createNativeGitHubAccess(input: {
   const launcherOwner = Symbol("GitHub launcher owner");
   let active: Binding | null = null;
   let stopped = false;
+  // The launchers stay for the controller that takes this session over. Until its
+  // broker is published, a command is told to retry (503); it gets no credential here.
+  let handingOver = false;
   let ready = true;
   // False only while a deferred transport check has not passed.
   let verified = true;
@@ -91,6 +94,10 @@ export async function createNativeGitHubAccess(input: {
       else reply(403, { error: "No active GitHub run" });
       return;
     }
+    if (handingOver) {
+      reply(503, { error: "GitHub session is moving to another controller" });
+      return;
+    }
     const binding = active;
     if (!binding || stopped) {
       reply(403, { error: "No active GitHub run" });
@@ -105,6 +112,10 @@ export async function createNativeGitHubAccess(input: {
         return;
       }
       const result = await input.resolveCredentials({ ...binding, ...(repository ? { repository } : {}) });
+      if (handingOver) {
+        reply(503, { error: "GitHub session is moving to another controller" });
+        return;
+      }
       if (active !== binding || stopped) {
         reply(403, { error: "GitHub run ended during credential acquisition" });
         return;
@@ -121,17 +132,29 @@ export async function createNativeGitHubAccess(input: {
   server.headersTimeout = 10_000;
   const stop = (options: { preserveLaunchers?: boolean } = {}) => stopping ??= (async () => {
     stopped = true;
+    handingOver = options.preserveLaunchers === true;
     active = null;
-    server.closeAllConnections();
+    if (!handingOver) server.closeAllConnections();
     // A deferred check may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
+    const bridgeStopped = stopBridge();
+    // The bridge's folder holds the process id that its stop reads. Removed
+    // first, it leaves the gateway running with no queue to write to.
+    const removeFolder = (place: typeof location) =>
+      (place === location ? bridgeStopped.catch(() => undefined) : Promise.resolve())
+        .then(() => cleanupGitHubOperationLaunchers(place));
     const results = await Promise.allSettled([
-      stopBridge(),
-      new Promise<void>(resolve => server.close(() => resolve())),
-      ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
-      ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
+      bridgeStopped,
+      // Until the bridge is stopped, commands still reach this listener. It must
+      // answer them when another controller takes over: a closed one means 502.
+      (handingOver ? bridgeStopped.catch(() => undefined) : Promise.resolve()).then(() => new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      })),
+      ...(launcherLocation !== location ? [removeFolder(location)] : []),
+      ...(removeLaunchers ? [removeFolder(launcherLocation)] : []),
     ]);
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);

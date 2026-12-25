@@ -2295,6 +2295,14 @@ class BridgeProcessCapacityError extends Error {
   }
 }
 
+// The queue folder is gone: this bridge was stopped and its replacement is not
+// up yet. The request was never queued, so it answers 503 and a retry is safe.
+class BridgeQueueGoneError extends Error {
+  constructor() {
+    super("The bridge was stopped. Retry.");
+  }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -2498,9 +2506,16 @@ async function runFileGateway() {
       };
       const requestPath = path.posix.join(requestsDir, \`\${requestId}.json\`);
       const tempPath = \`\${requestPath}.tmp\`;
-      await fs.writeFile(tempPath, \`\${JSON.stringify(payload)}\\n\`, "utf8");
-      dispatched = true;
-      await fs.rename(tempPath, requestPath);
+      try {
+        await fs.writeFile(tempPath, \`\${JSON.stringify(payload)}\\n\`, "utf8");
+        dispatched = true;
+        await fs.rename(tempPath, requestPath);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        // The rename did not happen either, so the host never saw this request.
+        dispatched = false;
+        throw new BridgeQueueGoneError();
+      }
 
       let response;
       try {
@@ -2541,7 +2556,8 @@ async function runFileGateway() {
       // Capacity rejection before dispatch is retryable. After a mutation was
       // dispatched, a missing or corrupt receipt cannot prove that it failed.
       const uncertainWrite = dispatched && !["GET", "HEAD", "OPTIONS", "TRACE"].includes(req.method || "GET");
-      const status = uncertainWrite ? 409 : error instanceof BridgeProcessCapacityError ? 503 : 502;
+      const retryable = error instanceof BridgeProcessCapacityError || error instanceof BridgeQueueGoneError;
+      const status = uncertainWrite ? 409 : retryable ? 503 : 502;
       if (uncertainWrite) res.setHeader("x-paperclip-bridge-outcome", "indeterminate");
       writeJsonResponse(res, status, {
         error: error instanceof Error ? error.message : String(error),
