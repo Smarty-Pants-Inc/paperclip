@@ -477,26 +477,32 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
  * opened in another sandbox: the conversation has gone on there.
  */
 export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
-  // The handoff comes after the wake. Claim the wake itself here, until the run gives it up or ends.
-  const free = sql`(${reusableSandboxTriedBySql()} is null or ${reusableSandboxTriedBySql()} = ${runId} or exists (
+  // The handoff comes after the wake. Claim the wake itself here. Another run's claim holds only while that run is there and has
+  // not ended: one whose record is gone could never give it up, and nobody would get the sandbox again.
+  const free = sql`(not exists (
     select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${lease.companyId}
-      and ${heartbeatRuns.id} = (${reusableSandboxTriedBySql()})::uuid
-      and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')))`;
-  const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-    status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
-    metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
-      - ${SANDBOX_STOP_AND_RETAIN_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
-      - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
-      - 'pendingCleanupRetryCapWarned')`,
-  }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
-    reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
-    free,
-    sql`(coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
-      or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
-        then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
-    sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
-    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${SUPERSEDED_REUSABLE_SANDBOX_KEY}::text])`,
-    sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+      and ${heartbeatRuns.id} = (${reusableSandboxTriedBySql()})::uuid and ${heartbeatRuns.id} <> ${runId}
+      and ${heartbeatRuns.status} not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')))`;
+  const [back] = await writeEnvironmentCleanup(db, async tx => {
+    // A second start waits here, and then asks with the first one's claim in sight. An update that waits for the row doesn't look
+    // for the first one's run again, so both would get the sandbox.
+    await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(eq(environmentLeases.id, lease.id)).for("no key update");
+    return tx.update(environmentLeases).set({
+      status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
+      metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
+        - ${SANDBOX_STOP_AND_RETAIN_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
+        - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
+        - 'pendingCleanupRetryCapWarned')`,
+    }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
+      reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
+      free,
+      sql`(coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
+        or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+          then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
+      sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
+      sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${SUPERSEDED_REUSABLE_SANDBOX_KEY}::text])`,
+      sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning();
+  }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
   if (back) return { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata };
   // Another start can already have completed its handoff. Wait through the normal resume retry, never create a second box.
   const [taken] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(predecessor(lease, lease.companyId),
