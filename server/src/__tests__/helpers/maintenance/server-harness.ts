@@ -279,6 +279,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
           const response = await fetch(`http://127.0.0.1:${port}/api${route}`, { method, signal: AbortSignal.timeout(30_000),
             headers: { "Content-Type": "application/json", ...(Object.keys(headers ?? {}).some(key => ["authorization", "x-paperclip-cloud-control"].includes(key.toLowerCase())) ? {} : tenantHeaders), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
           const value = await response.json();
+          if (response.status === 500) { await new Promise(done => setTimeout(done, 700)); console.log(output.split("\n").filter(line => line.includes("OBS-DETAIL")).join("\n") || "OBS-DETAIL none"); }
           if (!response.ok) throw new Error(`Maintenance API ${method} ${route}: ${response.status} ${JSON.stringify(value)}`);
           return value as T;
         } finally { if (options.clock) await request("freeze"); }

@@ -404,13 +404,15 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it.each(["two finals", "exact receipt", "batch", "no combined instruction", "later turn", "failed", "cancelled"] as const)(
-    "does not extend KIWI's credit to ALPHA for %s", async shape => {
+    "extends KIWI's credit to ALPHA only where the steered copy asked for one answer with the opening: %s", async shape => {
     const f = await ended({ status: shape === "failed" || shape === "cancelled" ? shape : "succeeded",
       reply: "after_ack", attribution: "steer_only", duringTool: true, noNote: shape === "no combined instruction",
       laterTurn: shape === "later turn", secondFinal: shape === "two finals", receipt: shape === "exact receipt", batch: shape === "batch" });
-    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual([f.alphaId]);
+    // A batch opening is named whole by its wake message (ALPHA), so the joint reply answers ALPHA too.
+    const owed = shape === "batch" ? [] : [f.alphaId];
+    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual(owed);
     await f.end();
-    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([1, 0]);
+    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([owed.length, 0]);
   }, 60_000);
 
   it("a final naming only KIWI without an opening entry leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {

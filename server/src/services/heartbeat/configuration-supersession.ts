@@ -1,7 +1,7 @@
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { agents, authUsers, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { insertIssueComment } from "../issue-comment-writes.js";
-import { beforeCapTurn, capStart } from "../native-runtime/cap-start.fork.js";
+import { beforeToolLimitTurn, capStart } from "../native-runtime/cap-start.fork.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -64,7 +64,7 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
       current.resultJson?.cancellation || current.resultJson?.startupCancellation || current.resultJson?.nativeCancellation) return refuse();
     // A second preparation is not the original quiet turn. Stand down
     // before parking rewrites its reason or retires the coordinator.
-    if (beforeCapTurn(current)) {
+    if (beforeToolLimitTurn(current)) {
       if (await refuse() === "claim_lost") return "claim_lost";
       await capStart(tx, current, "refusal");
       return "cap_withdrawn";
