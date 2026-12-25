@@ -26,6 +26,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { registerNativeCommandTopics } from "../services/native-runtime/native-command-delivery.js";
 import { closeIdleWarmNativeSessionsForRestart, getNativeSessionSteeringState } from "../services/native-runtime/native-session-executor.js";
+import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, waitForCondition } from "./helpers/native-restart.js";
@@ -454,6 +455,27 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     await f.settled();
     expect({ turns: turns.length, replies: (await f.replies()).at(-1), owed: await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second, third]) }).toEqual({ turns: 2,
       replies: "Beans north, peas south, water at seven, all in blue.", owed: [] });
+  }, 120_000);
+
+  it("the person answers the card and then stops the turn: the answer still starts the next one, and only what waited goes back to the person", async () => {
+    const f = await chat();
+    let returned: unknown;
+    script = async turn => {
+      if (turn.number > 1) { await turn.final("Blue it is."); return; }
+      await f.answer((await turn.card("questions", "Which colour?")).id);
+      // As the Stop route does: it writes the press down, gives the waiting messages back, and the turn ends.
+      const pressedAt = new Date(Date.now() + 1_000).toISOString();
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ personStop: { requestedAt: pressedAt, userId } })}::jsonb` })
+        .where(eq(heartbeatRuns.id, turn.runId));
+      await db.transaction(tx => returnQueuedStopInput(tx as never, { id: turn.runId, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId }, { userId, pressedAt }));
+      const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.runId));
+      returned = (run!.result?.personStop as { returned?: string[] }).returned ?? [];
+      await turn.final("Stopped.");
+    };
+    await f.send("Where do the beans go?");
+    await waitForCondition("the answer's reply", async () => (await f.replies()).includes("Blue it is."), 40_000);
+    await f.settled();
+    expect({ returned, turns: turns.length, waiting: await f.waiting() }).toEqual({ returned: [], turns: 2, waiting: 0 });
   }, 120_000);
 
   it("on a task a question still stops the turn at once", async () => {
