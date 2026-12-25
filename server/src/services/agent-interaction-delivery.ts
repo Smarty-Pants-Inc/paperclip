@@ -8,6 +8,7 @@ import { isReviewedChatRun, refusedInboundChatMessages } from "./durable-chat-wa
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
+import { lockedRun, lockRunRow, type LoadedRun } from "./heartbeat/loaded-run.js";
 
 export const INTERACTION_DELIVERY_DENIED = "agent_interaction_delivery_denied";
 const DENIALS_KEY = "interactionPermissionDenials";
@@ -449,7 +450,7 @@ const queuedRunCommentIds = (run: Run, wakes: Wake[]) => [...new Set([...comment
 /** Another writer can hold the task while the claim waits for it. After a longer wait the senders are asked about again. */
 const SENDER_ANSWER_LOCK_WAIT_MS = 1_000;
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = true): Promise<{
+export async function recheckQueuedRunInteractions(db: Db, run: Run, loaded?: LoadedRun | null, askAgain = true): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
@@ -463,12 +464,12 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
   const checked = await db.transaction(async tx => {
     const [issue] = issueId ? await tx.select({ status: issues.status }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update") : [];
+    const runScope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
     const [wakes, currentRows] = await Promise.all([
       queuedRunWakes(tx, run).for("update"),
-      tx.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update"),
+      lockRunRow(tx, runScope, loaded),
     ]);
-    const current = currentRows[0];
+    const current = await lockedRun(tx, runScope, currentRows, loaded);
     if (!current || current.status !== "queued") return { run: current ?? run, denied: false, denials: {} };
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };
@@ -527,7 +528,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
     return { run: updated ?? current, denied, denials };
   });
   // Once more only, so that a busy task cannot hold up its run's start.
-  return checked ?? recheckQueuedRunInteractions(db, latest, false);
+  return checked ?? recheckQueuedRunInteractions(db, latest, loaded, false);
 }
 
 export async function assertQueuedCommentInteractionDelivery(db: Executor, input: {
