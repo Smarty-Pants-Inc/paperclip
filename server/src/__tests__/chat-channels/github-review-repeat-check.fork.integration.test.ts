@@ -28,9 +28,10 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
    * The shared fixture's fake GitHub answers every check write with one run.
    * This one keeps each run, with its status, and lists them as GitHub does.
    */
-  async function repeatFixture() {
+  async function repeatFixture(unavailablePage?: number) {
     const f = await publicationRetryFixture();
     const checks: CheckRun[] = [];
+    const reads: [string | null, number][] = [];
     const writes: string[] = [];
     const appId = Number(f.endpoint.botExternalId);
     const provider = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -39,13 +40,17 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
       const method = init?.method ?? "GET";
       if (method === "GET") {
         const name = url.searchParams.get("check_name");
+        const page = Number(url.searchParams.get("page") ?? 1);
+        reads.push([name, page]);
+        if (page === unavailablePage)
+          return Response.json({ message: "outage" }, { status: 503, headers: { "retry-after": "3600" } });
         const named = checks.filter((check) => !name || check.name === name);
         // GitHub's default, filter=latest, returns only the newest run of each name.
         const listed = url.searchParams.get("filter") === "all" ? named
           : named.filter((check) => !named.some((other) => other.name === check.name && other.id > check.id));
         // GitHub answers one page at a time.
         const size = Number(url.searchParams.get("per_page") ?? 30);
-        const start = (Number(url.searchParams.get("page") ?? 1) - 1) * size;
+        const start = (page - 1) * size;
         return Response.json({ total_count: listed.length, check_runs: listed.slice(start, start + size) });
       }
       writes.push(method);
@@ -61,7 +66,12 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
       return Response.json(check);
     };
     f.setSupplementalProviderFetch(provider);
-    return { ...f, provider, checks, writes };
+    function addCompleted(count: number, name: (id: number) => string) {
+      for (let id = 1000; id < 1000 + count; id++)
+        checks.push({ id, name: name(id), status: "completed", conclusion: "success", external_id: "",
+          app: { id: 1 }, html_url: `https://github.com/checks/${id}` });
+    }
+    return { ...f, provider, checks, reads, writes, addCompleted };
   }
 
   /** The same head is assessed once more, by a later run that a new mention started. */
@@ -117,6 +127,7 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
   it("opens a new check run when the same head is assessed again with the same conclusion", async () => {
     const f = await repeatFixture();
     await f.service.execute(f.session, "submit_review", f.assessment, "first-assessment");
+    expect(f.reads).toEqual([["Paperclip Review", 1], [null, 1]]);
     const first = structuredClone(f.checks[0]!);
 
     const result = await f.service.execute(await assessAgain(f), "submit_review", f.assessment, "second-assessment");
@@ -189,24 +200,51 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
 
   it.each([["reruns of five checks", 5], ["a hundred different checks", 100]] as const)(
     "completes a renamed check in progress that is past the first page of %s", async (_runs, names) => {
+      const f = await repeatFixture();
+      await db.update(chatGitHubReviews).set({
+        policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Renamed Review"'::jsonb)`,
+      }).where(and(eq(chatGitHubReviews.companyId, f.companyId), eq(chatGitHubReviews.endpointId, f.endpoint.id)));
+      f.addCompleted(100, (id) => `CI ${id % names}`);
+      f.checks.push({ id: 2000, name: "Original Review", status: "in_progress",
+        external_id: `${f.endpoint.id}:418:${f.head}`, app: { id: Number(f.endpoint.botExternalId) },
+        html_url: "https://github.com/checks/2000" });
+
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "complete-renamed-check");
+
+      expect(result).toMatchObject({ receipt: { checkUrl: "https://github.com/checks/2000" } });
+      expect(f.writes).toEqual(["PATCH"]);
+      expect(f.reads).toEqual([["Renamed Review", 1], [null, 1], [null, 2]]);
+      expect(f.checks).toHaveLength(101);
+      expect(f.checks.at(-1)).toMatchObject({ id: 2000, status: "completed" });
+    }, 25_000);
+
+  it("stops on the full second page when the named check is there", async () => {
     const f = await repeatFixture();
-    await db.update(chatGitHubReviews).set({
-      policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Renamed Review"'::jsonb)`,
-    }).where(and(eq(chatGitHubReviews.companyId, f.companyId), eq(chatGitHubReviews.endpointId, f.endpoint.id)));
-    for (let id = 1000; id < 1100; id++)
-      f.checks.push({ id, name: `CI ${id % names}`, status: "completed", conclusion: "success", external_id: "",
-        app: { id: 1 }, html_url: `https://github.com/checks/${id}` });
-    f.checks.push({ id: 2000, name: "Original Review", status: "in_progress",
+    f.addCompleted(199, () => "Paperclip Review");
+    f.checks.push({ id: 2000, name: "Paperclip Review", status: "in_progress",
       external_id: `${f.endpoint.id}:418:${f.head}`, app: { id: Number(f.endpoint.botExternalId) },
       html_url: "https://github.com/checks/2000" });
 
-    const result = await f.service.execute(f.session, "submit_review", f.assessment, "complete-renamed-check");
+    const result = await f.service.execute(f.session, "submit_review", f.assessment, "complete-named-check");
 
-    expect(result).toMatchObject({ receipt: { checkUrl: "https://github.com/checks/2000" } });
+    expect(result).toMatchObject({ status: "processed", receipt: { checkUrl: "https://github.com/checks/2000" } });
+    expect(f.reads).toEqual([["Paperclip Review", 1], ["Paperclip Review", 2]]);
     expect(f.writes).toEqual(["PATCH"]);
-    expect(f.checks).toHaveLength(101);
-    expect(f.checks.at(-1)).toMatchObject({ id: 2000, status: "completed" });
   }, 25_000);
+
+  it.each([["page two fails", 2], ["ten pages are full", undefined]] as const)(
+    "does not write a check when the all-names lookup is incomplete: %s", async (_reason, unavailablePage) => {
+      const f = await repeatFixture(unavailablePage);
+      f.addCompleted(1000, (id) => `CI ${id % 100}`);
+
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "incomplete-lookup");
+
+      expect(result).toMatchObject({ status: "failed", receipt: { code: "publication_failed",
+        retryable: unavailablePage !== undefined } });
+      expect(f.reads).toEqual([["Paperclip Review", 1],
+        ...Array.from({ length: unavailablePage ?? 10 }, (_, i) => [null, i + 1])]);
+      expect(f.writes).toEqual([]);
+    }, 25_000);
 
   it("completes a check in progress by PATCH, beside an earlier completed one", async () => {
     const f = await repeatFixture();
@@ -219,6 +257,7 @@ describeEmbeddedPostgres("chat channels: a repeated review of the same head", ()
 
     expect(result).toMatchObject({ receipt: { checkUrl: "https://github.com/checks/420" } });
     expect(f.writes).toEqual(["PATCH"]);
+    expect(f.reads).toEqual([["Paperclip Review", 1]]);
     expect(f.checks).toEqual([earlier, expect.objectContaining({ id: 420, status: "completed" })]);
   });
 });

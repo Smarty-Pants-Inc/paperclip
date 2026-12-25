@@ -2114,10 +2114,11 @@ export function githubChatReviewService(
               appId: source.endpoint.botExternalId,
             };
             // filter=all: a newer run of the same name must not hide this assessment's own.
-            const listChecks = async (query: string) => (await api.request<{ check_runs: NamedCheckRun[] }>(
-              `/commits/${review.headSha}/check-runs?${query}&filter=all`,
+            const listChecks = async (query: string, page: number) => (await api.request<{ check_runs: NamedCheckRun[] }>(
+              `/commits/${review.headSha}/check-runs?${query}&filter=all&page=${page}`,
             )).check_runs;
-            const named = await listChecks(`check_name=${encodeURIComponent(checkName)}&per_page=100`);
+            const namedQuery = `check_name=${encodeURIComponent(checkName)}&per_page=100`;
+            const named = await listChecks(namedQuery, 1);
             const { allowBoardMetadata } = await currentHead(review.headSha);
             const { externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget(checkBinding, allowBoardMetadata, []);
             // Only two checks may be rewritten: the one carrying this assessment's
@@ -2125,26 +2126,29 @@ export function githubChatReviewService(
             // one. GitHub sends no event when a completed check is rewritten with
             // the same conclusion, so an earlier completed check is left as it
             // was and this assessment gets a new one.
-            const writableCheck = (runs: NamedCheckRun[]) =>
+            const writableCheck = (runs: NamedCheckRun[]): NamedCheckRun | undefined =>
               runs.find((item) => String(item.app?.id) === checkBinding.appId
                 && item.output?.summary?.includes(publicationMarker)) ??
               githubReviewCheckTarget(checkBinding, allowBoardMetadata,
                 runs.filter((item) => item.status !== "completed")).check;
-            let listed = named;
-            let check: NamedCheckRun | undefined = writableCheck(named);
-            // checkName may have changed after the check was posted, so look
-            // under every name too.
-            if (!check) {
-              const allChecks = await listChecks("per_page=100");
-              listed = [...named, ...allChecks];
-              check = writableCheck(allChecks);
-            }
-            // A saved ID that neither list shows can only be judged as before.
-            const savedCheckId = review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+            // Only fall back to a saved ID if neither lookup lists it.
+            let savedCheckId = review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
               ? Number(review.checkId)
               : null;
-            const existingCheckId =
-              check?.id ?? (listed.some((item) => item.id === savedCheckId) ? null : savedCheckId);
+            const findCheck = async (query: string, firstPage?: NamedCheckRun[]) => {
+              // Match the release reader's limit. A partial history is not a miss.
+              for (let page = 1; page <= 10; page++) {
+                const runs = page === 1 && firstPage ? firstPage : await listChecks(query, page);
+                const check = writableCheck(runs);
+                if (check) return check;
+                if (runs.some((item) => item.id === savedCheckId)) savedCheckId = null;
+                if (runs.length < 100) return undefined;
+              }
+              throw conflict("GitHub check history is too large to safely resolve a review publication");
+            };
+            // checkName may have changed after the check was posted.
+            const check = await findCheck(namedQuery, named) ?? await findCheck("per_page=100");
+            const existingCheckId = check?.id ?? savedCheckId;
             const effectiveCheckName = check?.name ?? checkName;
             // Persist a recovered check's ID before sending the completion
             // PATCH so a lost response on retry still targets this exact check
