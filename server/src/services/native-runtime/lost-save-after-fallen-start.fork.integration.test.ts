@@ -1,15 +1,16 @@
 // Fork: a start fell before its turn, and by the next start the conversation's save is gone from the file storage. The sandbox still holds the
 // conversation, but the fallen start's own state lies in front of it, and nobody can put that aside without the save to compare with.
 // Real queue, PostgreSQL, executor, Runner and S3 client. The sandbox provider and the model are stand-ins.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect } from "vitest";
-import { agents, environmentLeases, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -111,12 +112,22 @@ describeEmbeddedPostgres("a start that fell before its turn, and then the save i
     expect((await t.holds()).filter(hold => hold.status === "active"), "nothing is left to do").toEqual([]);
   }, 400_000);
 
+  const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+  /** Every file that this sandbox has of the conversation: its path, and the SHA-256 of its bytes. */
+  async function filesOf(sandbox: string, session: string) {
+    const disk = t.boxes.get(sandbox)!.outside("/box"), folder = `/sessions/${sha256(session)}/`;
+    const files = (await readdir(disk, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
+    return Object.fromEntries(files.filter(path => path.includes(folder)).sort().map(path => [path.slice(path.indexOf(folder) + folder.length), sha256(readFileSync(path))]));
+  }
+
   boxIt("the storage retry leaves the waiting message for its turn and keeps the old sandbox out of the new conversation", async () => {
     await asleep();
     await t.close();
     const first = await asleep(), [old] = t.boxes.keys();
     await fallenStart();
     await saveGone();
+    const left = await filesOf(old!, first.nativeSessionId!);
+    expect(Object.keys(left).filter(path => path.endsWith("session.jsonl"))).toHaveLength(1);
     await until(() => answered(WORDS));
     const runs = await t.runs(), last = runs.at(-1)!;
     const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
@@ -129,6 +140,13 @@ describeEmbeddedPostgres("a start that fell before its turn, and then the save i
       (lease.metadata?.reusableSandboxKeptAfterReplacement as { onlyCopy?: boolean } | undefined)?.onlyCopy)).toBe(true);
     expect(t.cleanup).not.toContainEqual({ method: "environmentDestroyLease", providerLeaseId: old });
     expect(runs.some(run => run.error?.includes("continuation_source_context_missing")), await story()).toBe(false);
+    // The person closes the task. Its sandboxes go with it, but not the last copy of the old conversation.
+    await t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, t.issueId));
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(old!); }, { timeout: 60_000 }).toBe(false);
+    for (let sweep = 0; sweep < 3; sweep++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect([...t.boxes.keys()], "the sandbox of the new conversation is removed, the old one stands").toEqual([old]);
+    expect(await filesOf(old!, first.nativeSessionId!)).toEqual(left);
   }, 400_000);
 
   boxIt("with a sound save the server still goes on in the same conversation", async () => {

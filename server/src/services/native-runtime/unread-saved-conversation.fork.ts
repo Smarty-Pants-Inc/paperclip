@@ -10,6 +10,7 @@ import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import type { StorageService } from "../../storage/types.js";
+import { keepSandboxOfLostSave } from "./lost-save-sandbox.fork.js";
 
 const WORDS = {
   away: "The agent's saved conversation can't be reached at the moment. Paperclip tries again by itself.",
@@ -119,8 +120,13 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
   if (kind === "gone" && await secondLook(db, run)) {
     if (await storageIsSound(db, storage, run)) {
       // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.
-      const [lost] = await db.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
-        .returning({ runId: nativeRunFinalizations.runId });
+      // Its sandbox then holds all that is left of the conversation: that is written down together with the verdict.
+      const lost = await db.transaction(async tx => {
+        const [marked] = await tx.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
+          .returning({ runId: nativeRunFinalizations.runId });
+        if (marked) await keepSandboxOfLostSave(tx as unknown as Db, run);
+        return marked;
+      });
       if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
       if (lost && typeof error === "object" && error !== null) lostSaves.add(error);
       return error;
