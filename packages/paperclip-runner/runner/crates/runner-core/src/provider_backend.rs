@@ -4306,10 +4306,14 @@ impl CodexCommandExecutor {
     }
 
     fn retain_completed_accounting_tail(&mut self) -> Result<(), DurableRunnerError> {
+        self.retain_accounting_tail(1)
+    }
+
+    fn retain_accounting_tail(&mut self, patience: u32) -> Result<(), DurableRunnerError> {
         let (tail, result) = self
             .provider
             .as_mut()
-            .map(CodexProvider::drain_completed_turn_tail_for_warm_attachment)
+            .map(|provider| provider.drain_completed_turn_tail(patience))
             .unwrap_or_else(|| (Vec::new(), Ok(())));
         // Fork: late reports about a finished turn that keep coming are no fault of the conversation. What was read is kept,
         // the rest arrives with the ordinary reads, and a diagnostic says so. Anything unsafe in the tail still fails closed.
@@ -4359,7 +4363,7 @@ impl CodexCommandExecutor {
         payload: &Value,
         persist_cold_prepared: bool,
     ) -> Result<Vec<ToolResult>, DurableRunnerError> {
-        self.retain_completed_accounting_tail()?;
+        self.retain_accounting_tail(crate::codex_provider::RUN_ATTACHMENT_PATIENCE)?;
         let mut next_state = self
             .state
             .clone()
@@ -7051,10 +7055,10 @@ impl CodexCommandExecutor {
                         .as_ref()
                         .map(|provider| provider.recent_rpc_frames())
                         .unwrap_or_default();
-                    let stderr_tail = self
+                    let last_words = self
                         .provider
                         .as_mut()
-                        .map(|provider| provider.recent_stderr_tail());
+                        .map(|provider| provider.last_words(exit_code));
                     let exit_path = self
                         .provider
                         .as_ref()
@@ -7077,7 +7081,7 @@ impl CodexCommandExecutor {
                                 "exitCode": exit_code,
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
-                                "stderrTail": stderr_tail,
+                                "lastWords": last_words,
                                 "lastRpcFrames": last_rpc_frames,
                                 "exitPath": exit_path,
                                 "processGeneration": process_generation,

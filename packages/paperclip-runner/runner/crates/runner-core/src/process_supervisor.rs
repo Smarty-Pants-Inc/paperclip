@@ -28,6 +28,7 @@ use uuid::Uuid;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::last_words::LastWords;
 use crate::local_runner::LocalRunnerError;
 
 const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
@@ -1009,8 +1010,8 @@ pub struct SupervisedProcess {
     output_disconnected: Cell<bool>,
     /// Diagnostic only: the process's ends in the order this supervisor saw them.
     close_order: RefCell<Vec<&'static str>>,
-    /// Diagnostic only: the provider's most recent stderr lines (bounded).
-    recent_stderr: RefCell<VecDeque<String>>,
+    /// Diagnostic only: which of our driver's endings the stderr lines held, and their number. Never a line itself.
+    last_words: Cell<LastWords>,
     process_group_id: u32,
     shutdown_grace: Duration,
     finished: bool,
@@ -1301,7 +1302,7 @@ impl SupervisedProcess {
             stdout_failed: Cell::new(false),
             output_disconnected: Cell::new(false),
             close_order: RefCell::new(Vec::new()),
-            recent_stderr: RefCell::new(VecDeque::new()),
+            last_words: Cell::default(),
             process_group_id,
             shutdown_grace,
             finished: false,
@@ -1397,7 +1398,13 @@ impl SupervisedProcess {
                 self.stdout_failed.set(true);
                 self.note_close("stdoutError");
             }
-            _ => {}
+            // Every reader's lines pass here once, during a turn and while an answer is awaited.
+            ProcessOutput::Stderr(line) => {
+                let mut words = self.last_words.get();
+                words.observe(line);
+                self.last_words.set(words);
+            }
+            ProcessOutput::Stdout(_) => {}
         }
     }
 
@@ -1438,22 +1445,23 @@ impl SupervisedProcess {
         self.shutdown_grace
     }
 
-    /// Diagnostic only: keep the last 40 stderr lines (each capped at 512 bytes).
-    fn keep_recent_stderr(&self, line: String) {
-        let mut recent = self.recent_stderr.borrow_mut();
-        if recent.len() >= 40 {
-            recent.pop_front();
+    /// Reads what an exited process still had on stderr, to its end. A tool that outlived it can hold stderr open: 200 ms of
+    /// silence or one second in all end the wait too.
+    pub(crate) fn read_last_stderr(&self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !self.stderr_closed.get() {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            if wait.is_zero() || self.recv_timeout(wait).is_err() {
+                break;
+            }
         }
-        let mut end = line.len().min(512);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        recent.push_back(line[..end].to_owned());
     }
 
-    /// Diagnostic only: the most recent stderr lines seen while reading stdout.
-    pub(crate) fn recent_stderr(&self) -> Vec<String> {
-        self.recent_stderr.borrow().iter().cloned().collect()
+    /// Diagnostic only: what the stderr lines read so far say about the process's end.
+    pub(crate) fn last_words(&self) -> LastWords {
+        self.last_words.get()
     }
 
     pub fn receive_stdout_line(
@@ -1468,8 +1476,7 @@ impl SupervisedProcess {
             }
             match self.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                Ok(ProcessOutput::Stderr(line)) => self.keep_recent_stderr(line),
-                Ok(ProcessOutput::StderrClosed) => {}
+                Ok(ProcessOutput::Stderr(_) | ProcessOutput::StderrClosed) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
                     return Err(LocalRunnerError::invalid(message));
                 }

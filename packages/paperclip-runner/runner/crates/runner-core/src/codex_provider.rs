@@ -149,6 +149,9 @@ const MAX_BUFFERED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const WARM_ATTACHMENT_TAIL_DRAIN_LIMIT: usize = 256;
 const WARM_ATTACHMENT_QUIET_WINDOW: Duration = Duration::from_millis(10);
 const WARM_ATTACHMENT_DRAIN_DEADLINE: Duration = Duration::from_millis(100);
+/// Fork: how many times the limit and the deadline above count when a run is being attached. A person who answers at once on a
+/// busy machine comes while the provider is still telling the end of the last turn. A quiet provider is not waited for.
+pub(crate) const RUN_ATTACHMENT_PATIENCE: u32 = 10;
 const OPENCODE_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_OBSERVABILITY_OPENCODE",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -1800,7 +1803,7 @@ impl CodexProvider {
         ) {
             return Ok(false);
         }
-        let (tail, result) = self.drain_completed_turn_tail_for_warm_attachment();
+        let (tail, result) = self.drain_completed_turn_tail(RUN_ATTACHMENT_PATIENCE);
         accounting.extend(tail);
         result?;
         if !accounting.is_empty() {
@@ -1836,8 +1839,16 @@ impl CodexProvider {
         self.completed_tail_not_quiet
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
         &mut self,
+    ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
+        self.drain_completed_turn_tail(1)
+    }
+
+    pub(crate) fn drain_completed_turn_tail(
+        &mut self,
+        patience: u32,
     ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
         let mut accounting = Vec::new();
         self.completed_tail_not_quiet = false; // Fork: set where the read ends only because reports kept coming.
@@ -1861,18 +1872,22 @@ impl CodexProvider {
             // notifications for the already-settled turn may be discarded: a new
             // turn, provider request, process exit, or mismatched turn remains a
             // fail-closed attachment error.
-            let deadline = std::time::Instant::now() + WARM_ATTACHMENT_DRAIN_DEADLINE;
+            let deadline = std::time::Instant::now() + WARM_ATTACHMENT_DRAIN_DEADLINE * patience;
+            let limit = WARM_ATTACHMENT_TAIL_DRAIN_LIMIT.saturating_mul(patience as usize);
             let mut quiet_since: Option<std::time::Instant> = None;
             let mut drained = 0usize;
             loop {
-                if std::time::Instant::now() >= deadline {
+                // Fork: for an attachment only while the provider talks. Time in which this program itself was stopped is no talk:
+                // whoever was silent at the last look is asked once more, and is quiet when nothing has come meanwhile.
+                let silent = patience > 1 && (drained == 0 || quiet_since.is_some());
+                if !silent && std::time::Instant::now() >= deadline {
                     self.completed_tail_not_quiet = true; // Fork: every frame read so far was history.
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
                     ));
                 }
                 // Fork: checked before the next read, not after it: the caller may go on, so no frame may be read and dropped.
-                if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                if drained > limit {
                     self.completed_tail_not_quiet = true;
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail exceeded its bounded frame limit",
@@ -3105,17 +3120,15 @@ impl CodexProvider {
         }))
     }
 
-    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
-    /// The provider's own stderr buffer is the one this provider fills; after an
-    /// exit, read the lines still queued (bounded wait, ends at stderr close).
-    pub(crate) fn recent_stderr_tail(&mut self) -> String {
-        self.drain_provider_diagnostics(Duration::from_millis(200));
-        let joined = self.stderr_tail.snapshot().lines.join("\n");
-        let mut start = joined.len().saturating_sub(4096);
-        while !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        joined[start..].to_owned()
+    /// Diagnostic only: the name of the ending that our Pi driver wrote on stderr, and the number of stderr lines. The
+    /// lines still queued after the exit are read first.
+    pub(crate) fn last_words(&mut self, exit_code: Option<i32>) -> Value {
+        self.process.read_last_stderr();
+        let (name, lines) = self
+            .process
+            .last_words()
+            .report(self.config.provider == "pi_rpc");
+        json!({"name": name, "lines": lines, "exitCode": exit_code})
     }
 
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
