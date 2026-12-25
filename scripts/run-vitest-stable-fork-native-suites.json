@@ -195,5 +195,8 @@
   "server/src/services/native-runtime/last-copy-of-lost-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/stopped-turn-never-ends.fork.integration.test.ts",
   "server/src/services/native-runtime/unread-save-comparison.fork.integration.test.ts",
-  "server/src/services/native-runtime/crash-with-lost-sandbox.fork.integration.test.ts"
+  "server/src/services/native-runtime/crash-with-lost-sandbox.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-runner-unread-stream.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-takeover-streamed-backlog.fork.integration.test.ts",
+  "server/src/services/native-runtime/unread-backlog-start.fork.integration.test.ts"
 ]

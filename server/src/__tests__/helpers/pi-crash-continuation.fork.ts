@@ -28,7 +28,8 @@ type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "openin
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
-export function piConversationFixture(externalRunner?: ExternalRunner) {
+/** `beforeFirstRun` is what the server of the test does at its start. */
+export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>) {
   const fixture = nativeRestartFixture();
   // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
   let leave: (() => Promise<void>) | null = null;
@@ -291,6 +292,7 @@ child.on('exit', code => process.exit(code ?? 0));
       return drain();
     }
     const closed: string[] = [];
+    await beforeFirstRun?.(db, temporary.connectionString);
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,

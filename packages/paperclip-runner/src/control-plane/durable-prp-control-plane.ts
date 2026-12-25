@@ -354,6 +354,7 @@ interface PendingChallenge {
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
+  producedSourceSeq?: number;
 }
 
 interface SecureChannel {
@@ -405,6 +406,15 @@ export interface DurablePrpControlPlaneOptions {
   }) => Promise<{ readonly result: unknown; readonly isError?: boolean }>;
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
+  /**
+   * Fork: asked before the new event `sourceSeq` is committed; `evictedSourceSeq` names the one that the full event window gives
+   * up for it, or is null while there is room. When the consumer cannot take the event yet, or the one given up is still needed, return a
+   * promise that settles when it is worth asking again: the new event is neither committed nor acknowledged until then, so the
+   * Runner keeps it. The results of commands pass a held event. Null commits the event.
+   */
+  holdEvent?: (sourceSeq: number, evictedSourceSeq: number | null) => Promise<void> | null;
+  /** Fork: called right before the journal of one run is replaced by the next run's: the last look at its events. */
+  beforeRunRotation?: () => void;
   /**
    * Resolve a saved input that has no durable result. Return null to keep it
    * pending. `admission` says whether this controller instance dispatched the
@@ -3419,10 +3429,19 @@ class AuthorityConnection {
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
+  /** Fork: it closed while an event was held (holdEvent). That event and every later one stay with the Runner. */
+  eventsLeftWithRunner = false;
+  /** Fork: an event is held, and every frame that arrived behind it waits as well. */
+  eventHeld = false;
+  /** Fork: events and command results that have arrived and wait for their turn, in order. */
+  readonly arrivedEvents = new Set<Record<string, unknown>>();
+  readonly arrivedResults = new Set<Record<string, unknown>>();
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
+  readonly whenClosed: Promise<void>;
   #resolveAuthenticated!: () => void;
+  #resolveClosed!: () => void;
   #closed = false;
   #onClose: () => void;
   #onJson: (value: unknown) => void;
@@ -3436,12 +3455,19 @@ class AuthorityConnection {
     this.whenAuthenticated = new Promise<void>(resolve => {
       this.#resolveAuthenticated = resolve;
     });
+    this.whenClosed = new Promise<void>(resolve => {
+      this.#resolveClosed = resolve;
+    });
     this.#onClose = input.onClose;
     this.#onJson = input.onJson;
   }
 
   markAuthenticated(): void {
     this.#resolveAuthenticated();
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
   }
 
   start(): void {
@@ -3463,6 +3489,7 @@ class AuthorityConnection {
   close(code?: number): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resolveClosed();
     this.wire.close(code);
     this.#onClose();
   }
@@ -3470,6 +3497,7 @@ class AuthorityConnection {
   #markClosed(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resolveClosed();
     this.#onClose();
   }
 }
@@ -3511,6 +3539,8 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
+  readonly #holdEvent?: DurablePrpControlPlaneOptions["holdEvent"];
+  readonly #beforeRunRotation?: DurablePrpControlPlaneOptions["beforeRunRotation"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
@@ -3542,6 +3572,7 @@ export class DurablePrpControlPlane {
   #waitingCheckpoint: { snapshot: IncrementalCheckpointSnapshot; published: StoredCoreState; revision: number } | null = null;
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
+  #replayedThrough: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
   /** Tool inputs already journaled by an earlier controller when this one started. */
   readonly #restoredToolInputEventIds: ReadonlySet<string>;
@@ -3591,6 +3622,8 @@ export class DurablePrpControlPlane {
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
+    this.#holdEvent = options.holdEvent;
+    this.#beforeRunRotation = options.beforeRunRotation;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
     this.#onCommandJournalFull = options.onCommandJournalFull;
@@ -4034,6 +4067,14 @@ export class DurablePrpControlPlane {
     return this.#recoveredCursor?.runId === this.#identity.runId ? this.#recoveredCursor.sourceSeq : 0;
   }
 
+  /**
+   * Fork: the last event the Runner had produced when it last authenticated. Everything after the cursor through it is a
+   * backlog the Runner sends in one pass; later events are its live output.
+   */
+  get replayedThroughSourceSeq(): number {
+    return this.#replayedThrough?.runId === this.#identity.runId ? this.#replayedThrough.sourceSeq : 0;
+  }
+
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
     options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
@@ -4404,9 +4445,11 @@ export class DurablePrpControlPlane {
     this.#server = null;
     this.#port = null;
     if (server !== null) {
-      await new Promise<void>((resolveClose) =>
-        server.close(() => resolveClose()),
-      );
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        // Fork: a socket that was accepted and has not signed in yet is in no list of connections; it would keep the listener open for ever.
+        server.closeAllConnections();
+      });
     }
   }
 
@@ -4600,6 +4643,7 @@ export class DurablePrpControlPlane {
       this.#semanticInputSourceRunId ??= this.#identity.runId;
     }
     this.disconnectActiveRunner();
+    this.#beforeRunRotation?.();
     const leases = Object.fromEntries(
       Object.entries(this.#store.state.leases).map(([key, lease]) => [
         key,
@@ -4630,6 +4674,32 @@ export class DurablePrpControlPlane {
   queuedCommandResultProgressAt(commandId: string): number | null {
     const queued = this.#queuedCommandResults.get(commandId);
     return queued === undefined ? null : Math.max(queued.queuedAt, this.#inboundFrameSettledAt);
+  }
+
+  /** Fork: whether an event of the connected Runner is held (holdEvent), and with it everything behind it. */
+  get holdsEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.eventHeld;
+  }
+
+  /** Fork: whether events of the connected Runner have arrived that are not committed yet, held or not. */
+  get hasUncommittedEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.arrivedEvents.size > 0;
+  }
+
+  /** Fork: the events of these types that have arrived and are not committed yet, in order: only the Runner keeps them so far. */
+  arrivedEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
+    const connection = this.#eventOwner;
+    if (connection === null || connection.isClosed) return [];
+    const arrived: ReturnType<DurablePrpControlPlane["arrivedEvents"]> = [];
+    for (const envelope of connection.arrivedEvents) {
+      const payload = envelope.payload;
+      if (!isRecord(payload) || !eventTypes.has(String(payload.eventType)) || envelope.runId !== this.#identity.runId) continue;
+      const validated = validatePrpEvent(payload);
+      if (!validated.ok || validated.event.sourceSeq <= this.#store.state.ackedSourceSeq) continue;
+      const { sourceSeq, sourceEventId, eventType, priority } = validated.event;
+      arrived.push({ sourceSeq, sourceEventId, eventType, priority, envelope });
+    }
+    return arrived;
   }
 
   committedEventProgressAt(): number | null {
@@ -5219,6 +5289,11 @@ export class DurablePrpControlPlane {
           }
           this.#noteCommandFrame(decrypted);
           if (decrypted.kind === "command_result" && this.#answerOnArrival(connection, decrypted)) return;
+          // Fork: what waits behind a held event stays in sight.
+          if (decrypted.kind === "command_result") {
+            if (this.#answerPastHeldEvent(connection, decrypted)) return;
+            connection.arrivedResults.add(decrypted);
+          } else if (decrypted.kind === "event") connection.arrivedEvents.add(decrypted);
           frame = { decrypted };
         } else {
           undecryptedFrames += 1;
@@ -5235,7 +5310,8 @@ export class DurablePrpControlPlane {
         processing = processing
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
-            : this.#handleDecryptedFrame(connection, frame.decrypted))
+            // Fork: unless it was answered past a held event.
+            : this.#handleArrivedFrame(connection, frame.decrypted))
           .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
           .catch(() => connection.close())
           .finally(() => {
@@ -5326,6 +5402,30 @@ export class DurablePrpControlPlane {
     if (envelope.kind === "lease_renew") this.#renewLease(connection, envelope);
   }
 
+  /** Fork: a frame that was decrypted on arrival has its turn, unless it was a result answered past a held event. */
+  async #handleArrivedFrame(connection: AuthorityConnection, envelope: Record<string, unknown>): Promise<void> {
+    if (envelope.kind === "command_result" && !connection.arrivedResults.delete(envelope)) return;
+    try {
+      await this.#handleDecryptedFrame(connection, envelope);
+    } finally {
+      connection.arrivedEvents.delete(envelope);
+    }
+  }
+
+  /**
+   * Fork: while an event is held, a command's result does not wait with it: the one who sent the command may be the one the
+   * event waits for. The events ahead of the result stay unacknowledged. Only the result that moves the Runner to its next run
+   * keeps its place: it says that the Runner's outbox is acknowledged.
+   */
+  #answerPastHeldEvent(connection: AuthorityConnection, envelope: Record<string, unknown>): boolean {
+    if (!connection.eventHeld || connection.replayOnly || this.#store.state.warmTransition !== undefined) return false;
+    const commandId = isRecord(envelope.payload) ? envelope.payload.commandId : undefined;
+    const command = this.#store.state.commands.find(candidate => candidate.commandId === commandId);
+    if (command === undefined || (command.type === "run.attach" && command.payload.paperclipNextAuthority !== undefined)) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
   #answerOnArrival(
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
@@ -5338,17 +5438,24 @@ export class DurablePrpControlPlane {
       this.#store.state.warmTransition !== undefined ||
       !answersAheadOfEvents(this.#store.state.commands.find(command => command.commandId === commandId), result)
     ) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
+  // Fork: the end of #answerOnArrival, shared with #answerPastHeldEvent.
+  #answerNow(connection: AuthorityConnection, envelope: Record<string, unknown>): void {
+    let deferredCheckpoint = false;
     try {
       this.#store.assertWritable();
       if (!this.#admitEnvelopeVersion(connection, envelope) || !this.#admitAuthenticatedFrame(connection)
-        || connection.lease === null) return true;
-      this.#commandResult(connection, envelope);
+        || connection.lease === null) return;
+      ({ deferredCheckpoint } = this.#commandResult(connection, envelope));
     } catch {
       connection.close();
-      return true;
+      return;
     }
-    void this.flushCheckpoint().catch(() => connection.close());
-    return true;
+    if (deferredCheckpoint) this.#readableStateChanged();
+    else void this.flushCheckpoint().catch(() => connection.close());
   }
 
   #admitEnvelopeVersion(
@@ -5882,6 +5989,7 @@ export class DurablePrpControlPlane {
         : {}),
       requestedIdentity: structuredClone(authorization.identity),
       acknowledgedSourceSeq,
+      ...(acknowledgedSourceSeq === undefined ? {} : { producedSourceSeq: ((resume as Record<string, unknown>).nextSourceEventSeq as number) - 1 }),
     };
     this.#sendJson(connection, {
       protocol,
@@ -6037,6 +6145,7 @@ export class DurablePrpControlPlane {
         return;
       }
       if (transition.phase === "prepared") {
+        this.#beforeRunRotation?.();
         const candidate = initialCoreState(transition.receipt.newIdentity);
         candidate.bootstrapHistory = this.#store.state.bootstrapHistory
           ? { ...structuredClone(this.#store.state.bootstrapHistory), adopted: true } : undefined;
@@ -6065,6 +6174,9 @@ export class DurablePrpControlPlane {
       this.#store.state.ackedSourceSeq = cursor;
       this.#recoveredCursor = { runId: this.#identity.runId, sourceSeq: cursor };
       this.#readableStateChanged();
+    }
+    if (pending.producedSourceSeq !== undefined) {
+      this.#replayedThrough = { runId: requestedIdentity.runId, sourceSeq: pending.producedSourceSeq };
     }
     connection.pendingChallenge = null;
     connection.lease = lease;
@@ -6610,7 +6722,7 @@ export class DurablePrpControlPlane {
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
   ): Promise<void> {
-    if (this.#eventOwner !== connection) return;
+    if (this.#eventOwner !== connection || connection.eventsLeftWithRunner) return;
     const identity = this.#identity;
     if (this.#protocolIntegrityError !== null) {
       connection.close();
@@ -6722,14 +6834,40 @@ export class DurablePrpControlPlane {
     // Keep every unpaired semantic input as a durable close/restart fence.
     // Decide capacity before the business callback: exhaustion cannot commit
     // a new external effect whose local evidence would then be discarded.
-    const eventToEvict =
-      existing === undefined &&
-      this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? this.#store.evictionCandidate()
-        : null;
-    if (eventToEvict === -1) {
-      connection.close();
-      return;
+    // Fork: a loop, because the event waits for as long as the consumer has no room or still needs the oldest one (holdEvent).
+    for (;;) {
+      const eventToEvict =
+        existing === undefined &&
+        this.#store.state.committedEvents.length >= maxCommittedEventWindow
+          ? this.#store.evictionCandidate()
+          : null;
+      if (eventToEvict === -1) {
+        connection.close();
+        return;
+      }
+      const held = existing !== undefined ? null
+        : this.#holdEvent?.(sourceSeq, eventToEvict === null ? null : this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
+      if (held === null) {
+        connection.eventHeld = false;
+        break;
+      }
+      // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them before their
+      // checkpoint is written. What is held begins where those end, so first them.
+      await this.#acknowledgeDeferredEvents(connection);
+      connection.eventHeld = true;
+      for (const result of connection.arrivedResults) {
+        if (this.#answerPastHeldEvent(connection, result)) connection.arrivedResults.delete(result);
+      }
+      await Promise.race([held, connection.whenClosed]);
+      if (connection.isClosed) {
+        connection.eventsLeftWithRunner = true;
+        return;
+      }
+      if (this.#eventOwner !== connection || this.#identity !== identity) return;
+      if (this.#protocolIntegrityError !== null) {
+        connection.close();
+        return;
+      }
     }
     // The caller's durable commit is the acknowledgement authority. A crash
     // after that idempotent commit but before the local cursor save is safe:
