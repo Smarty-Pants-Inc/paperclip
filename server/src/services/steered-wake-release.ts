@@ -210,11 +210,11 @@ export function cardReturnsHeldInput(card: { kind: string; status: string; sourc
   return card.status !== "pending" || Boolean(card.dismissedAt);
 }
 
-/** How a card closed with no answer, as the agent is told: null for an answer or a decision, which has its own wake. */
+/** How the agent is told a card closed: null for an answer or an accept, which have their own wake. A decline's own wake does not name it. */
 export function cardClosedUnansweredHow(card: { kind: string; status: string; dismissed?: boolean; outcome?: string | null }) {
   if (card.status === "pending") return card.dismissed ? "dismissed" : null;
   if (card.status === "cancelled") return card.outcome === "skipped" ? "skipped" : card.outcome === "withdrawn" ? "withdrawn" : "cancelled";
-  if (card.status === "rejected" && card.kind === "ask_user_questions") return "declined";
+  if (card.status === "rejected") return "declined";
   return null;
 }
 
