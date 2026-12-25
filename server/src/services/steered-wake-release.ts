@@ -18,8 +18,10 @@ const ANSWERED_CARD = sql`(card.kind = 'ask_user_questions' and card.status = 'a
 /**
  * `from ... where ...` for the run's own cards that took a person's input up. A card takes the input up only by the run's
  * own typed records:
- * - the card is this run's, made by this agent through `request_human_input`, and its receipt names the tool call
- *   (`callId`); the run has that call's `dynamicToolCall` `item.started` event;
+ * - the card is this run's, made by this agent, and the run has the `item.started` event of the tool call that made it. For a
+ *   card of `request_human_input` its receipt names that call (`callId`). A card that a script or a command of the run made
+ *   through the API has no receipt: its call is one that had begun and hadn't ended when the card was saved, and the earliest of
+ *   those counts. No message that came in after the card was saved had been read then;
  * - the card is in the run's own chat;
  * - the input is the run's wake message, or, while the card waits, any message that opened the run; or it is a steered message whose entry into the turn (its `userMessage`
  *   `item.started`, keyed to its acknowledgement) has a lower seq than that tool call: the model read it before it asked.
@@ -33,11 +35,18 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
   const receipt = sql`own.result_json->'semanticToolReceipts'->(card.idempotency_key)`;
   return sql`from issue_thread_interactions card
     join heartbeat_runs own on own.company_id = card.company_id and own.id = card.source_run_id and own.agent_id = card.created_by_agent_id
-    join heartbeat_run_events asked on asked.company_id = own.company_id and asked.run_id = own.id and asked.event_type = 'item.started'
-      and asked.payload#>>'{prpEvent,payload,kind}' = 'dynamicToolCall' and asked.payload#>>'{prpEvent,itemId}' = ${receipt}->>'callId'
+    join lateral (select min(call.seq) as seq from heartbeat_run_events call
+      where call.company_id = own.company_id and call.run_id = own.id and call.event_type = 'item.started'
+        and case when ${receipt} is not null then ${receipt}->>'operationId' = 'request_human_input' and ${receipt}#>>'{result,interaction,id}' = card.id::text
+            and call.payload#>>'{prpEvent,payload,kind}' = 'dynamicToolCall' and call.payload#>>'{prpEvent,itemId}' = ${receipt}->>'callId'
+          else call.payload#>>'{prpEvent,payload,kind}' in ('dynamicToolCall', 'builtinToolCall', 'commandExecution', 'mcpToolCall')
+            and not exists (select 1 from heartbeat_run_events ended where ended.company_id = own.company_id and ended.run_id = own.id
+              and ended.event_type = 'item.completed' and ended.payload#>>'{prpEvent,itemId}' = call.payload#>>'{prpEvent,itemId}'
+              and ended.created_at < card.created_at)
+            -- It had begun by then. Its row can be saved a moment after the card's.
+            and call.created_at <= card.created_at + interval '2 seconds' end) asked on asked.seq is not null
     where card.company_id = ${input.companyId} and own.id = ${input.runId} and card.dismissed_at is null
       and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation') and ${state}
-      and ${receipt}->>'operationId' = 'request_human_input' and ${receipt}#>>'{result,interaction,id}' = card.id::text
       -- Only a card in the run's own chat.
       and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId')
       and (${input.commentId} = own.context_snapshot->>'wakeCommentId'
@@ -48,7 +57,7 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
             and own.result_json->'queuedSteeringAcknowledgements'->(${input.commentId})->>'status' = 'acknowledged'
             and entered.payload#>>'{prpEvent,itemId}' = (own.result_json->'queuedSteeringAcknowledgements'->(${input.commentId})->>'turnId')
               || ':input:' || ${input.commentId}
-            and entered.seq < asked.seq)))`;
+            and entered.seq < asked.seq and (${receipt} is not null or entered.created_at <= card.created_at))))`;
 }
 
 /**
@@ -451,7 +460,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // message up, and its answer is the reply (as for a first-turn join, queued-comment-delivery.ts firstTurnJoinAnsweredSql):
       // sent again, it would be done twice. A card that still waits holds the message: no run starts for it before the
       // person answers, and it comes back once if the card closes unanswered. A card with no recorded tool call (made before
-      // calls were recorded, or by another path) takes up nothing: the message gets its wake back, as before.
+      // calls were recorded) takes up nothing: the message gets its wake back, as before.
       const card = ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
       if (card && !card.pending) continue;
       if (card) {
