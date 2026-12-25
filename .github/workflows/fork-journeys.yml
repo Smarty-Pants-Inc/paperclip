@@ -190,7 +190,7 @@ jobs:
     needs: [plan, journeys]
     if: ${{ always() && needs.plan.outputs.due == 'true' }}
     runs-on: ubuntu-slim
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
       - name: Every journey job passed
         env:
@@ -198,3 +198,29 @@ jobs:
         run: |
           echo "journeys: $RESULT"
           [[ "$RESULT" == "success" ]]
+
+      # Two rules for the integration tests a pull request adds (scripts/ci/fork-integration-tests.mjs). They stand here because this
+      # check is already required. A join with upstream brings upstream's own tests, so it is not judged.
+      - name: Checkout the merge commit and its base
+        id: merge
+        if: always() && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'upstream-merge')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Setup Node.js
+        if: always() && steps.merge.outcome == 'success'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Added integration tests run our real modules, and really run
+        if: always() && steps.merge.outcome == 'success'
+        run: |
+          set -euo pipefail
+          node --test scripts/ci/fork-integration-tests.integration.test.mjs
+          # The rule comes from the base branch, so a pull request can't change the rule it is judged by.
+          if ! git show HEAD^1:scripts/ci/fork-integration-tests.mjs > "$RUNNER_TEMP/rule.mjs" 2>/dev/null; then
+            echo "The base branch has no such rule yet."; exit 0
+          fi
+          node "$RUNNER_TEMP/rule.mjs" --base HEAD^1 --head HEAD | tee -a "$GITHUB_STEP_SUMMARY"
