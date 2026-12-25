@@ -104,7 +104,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   }
 
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
-    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; cardKind?: "request_confirmation"; cardPolicy?: string; cardUnbound?: boolean; progressNote?: boolean; drain?: boolean;
+    parked?: boolean; cardAfterFinal?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; cardKind?: "request_confirmation"; cardPolicy?: string; cardUnbound?: boolean; progressNote?: boolean; drain?: boolean;
     aroundRelease?: (chat: Chat & { cardId: string; userId: string; release: () => Promise<unknown> }) => Promise<void> }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -123,7 +123,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     if (input.ownCard) {
       cardId = randomUUID();
       await db.insert(issueThreadInteractions).values({ id: cardId, companyId, issueId, sourceRunId: runId, kind: input.cardKind ?? "ask_user_questions", status: "pending", createdByAgentId: agentId,
-        title: "Which project?", ...(input.cardPolicy ? { continuationPolicy: input.cardPolicy } : {}),
+        title: "Which project?", ...(input.cardPolicy ? { continuationPolicy: input.cardPolicy } : {}), ...(input.cardAfterFinal ? { createdAt: new Date(Date.now() + 5_000) } : {}),
         payload: input.cardKind === "request_confirmation" ? { version: 1, prompt: "Move it to billing?" } : { version: 1, questions: [{ id: "q1", prompt: "Move it to billing?", selectionMode: "single",
           options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] } });
     }
@@ -388,8 +388,13 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(settled.bodies).toEqual(["I started on the move.", FINAL]);
   }, 60_000);
 
-  it.each(["", "0", "false"])("leaves the response with the card with setting %j", async (setting) => {
+  it.each(["", "0", "false"])("posts the final written after the card also with setting %j", async (setting) => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, setting });
+    expect(settled.bodies).toEqual([FINAL]);
+  }, 60_000);
+
+  it.each(["", "0", "false"])("leaves the response with the card when the final is older than it, with setting %j", async (setting) => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, setting, cardAfterFinal: true });
     expect(settled.bodies).toEqual([]);
     expect(settled.reasons).toContain("interaction_owns_conversation_response");
   }, 60_000);
@@ -452,7 +457,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read" });
     expect(settled.bodies).toEqual([COMMENTARY]);
     // This turn admitted the steer. Neither it nor the unanswered opening is covered by commentary.
-    expect(settled.released).toEqual([settled.openingId, settled.steerId]);
+    expect(settled.released.toSorted()).toEqual([settled.openingId, settled.steerId].toSorted());
     expect(settled.wakeStatus).toBe("deferred_issue_execution");
     expect(settled.owed).toBe(true);
   }, 60_000);

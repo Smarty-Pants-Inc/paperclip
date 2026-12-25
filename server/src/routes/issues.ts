@@ -87,6 +87,7 @@ import {
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { ownCardInstruction } from "../services/answer-first-cards.fork.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
@@ -21012,7 +21013,9 @@ export function issueRoutes(
           );
       }
 
-      res.status(201).json(interaction);
+      // Ours: tell the agent what its card in its own chat means for the turn it is in.
+      const instruction = agentSourceRunId && issue.conversationAgentId === actor.agentId ? ownCardInstruction(interaction, issue) : null;
+      res.status(201).json(instruction ? { ...interaction, instruction } : interaction);
     },
   );
 
