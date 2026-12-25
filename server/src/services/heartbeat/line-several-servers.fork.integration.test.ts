@@ -28,11 +28,11 @@ describe.skipIf(!support.supported)("the line of waiting runs with two servers",
   }, 30_000);
   afterAll(async () => { await db?.$client.end(); await pg?.cleanup(); if (dir) rmSync(dir, { recursive: true, force: true }); });
 
-  async function server() {
+  async function server(places = PLACES) {
     const child = fork(fileURLToPath(new URL("../../__tests__/fixtures/line-server.fork.ts", import.meta.url)), [], {
       execArgv: ["--import", fileURLToPath(new URL("../../../node_modules/tsx/dist/loader.mjs", import.meta.url))], stdio: ["ignore", "ignore", "inherit", "ipc"],
       env: { ...process.env, LINE_SERVER_DATABASE_URL: pg!.connectionString, PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "controller", HEARTBEAT_SCHEDULER_ENABLED: "true",
-        PAPERCLIP_SERVER_MAX_RUNNING_RUNS: String(PLACES), PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: String(PLACES), PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE: "true",
+        PAPERCLIP_SERVER_MAX_RUNNING_RUNS: String(places), PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: String(places), PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE: "true",
         PAPERCLIP_CONTROLLER_LEASE_TTL_MS: "6000" } });
     servers.push(child);
     const [{ bootId }] = await Promise.race([once(child, "message"), once(child, "exit").then(() => { throw new Error("the server ended before it was ready"); })]) as [{ bootId: string }];
@@ -90,5 +90,40 @@ describe.skipIf(!support.supported)("the line of waiting runs with two servers",
     expect(half).toBeGreaterThanOrEqual(critical.length / 2);
     expect(half).toBeLessThan(critical.length + 1);
     expect(order.slice(0, 12).filter(id => kind(id) === "line").length).toBeGreaterThanOrEqual(4);
+  }, 360_000);
+
+  // Each server reads the line for itself. What the other one has started since then counts all the same.
+  it("an agent with a long line gets no second place from the other server while an agent with nothing at work waits", async () => {
+    const [company] = await db.insert(companies).values({ name: "Team", issuePrefix: "LL", defaultResponsibleUserId: "person" }).returning(), start = Date.now() - 3_600_000;
+    await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: "person", status: "active", membershipRole: "owner" });
+    const crew = await db.insert(agents).values(Array.from({ length: 22 }, (_, n) => ({ companyId: company!.id, name: n === 0 ? "Long" : `Agent ${n}`, role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setTimeout(()=>{},700)"], cwd: process.cwd() }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 20 } } }))).returning();
+    const put = async (agentId: string, at: number) => {
+      const [task] = await db.insert(issues).values({ companyId: company!.id, title: "Task", status: "todo", assigneeAgentId: agentId, responsibleUserId: "person" }).returning();
+      await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId, status: "queued", issueId: task!.id, responsibleUserId: "person", createdAt: new Date(start + at * 1_000),
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: task!.id, taskId: task!.id, wakeReason: "issue_assigned" } });
+    };
+    for (let n = 0; n < 24; n++) await put(crew[0]!.id, n);
+    for (let n = 0; n < 42; n++) await put(crew[1 + n % 21]!.id, 100 + n);
+    await Promise.all([server(6), server(6)]);
+    const rows = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company!.id)).orderBy(asc(heartbeatRuns.startedAt));
+    // The task of a run that is at work is done with it, so nothing carries it on.
+    const finish = async (active: Awaited<ReturnType<typeof rows>>) => {
+      const tasks = active.flatMap(run => run.status === "running" && run.issueId ? [run.issueId] : []);
+      if (tasks.length) await db.update(issues).set({ status: "done", completedAt: new Date() }).where(inArray(issues.id, tasks));
+      return active.length;
+    };
+    await expect.poll(async () => finish((await rows()).filter(run => ["queued", "running"].includes(run.status))), { timeout: 240_000, interval: 100 }).toBe(0);
+    const done = (await rows()).filter(run => run.startedAt), name = (id: string) => crew.find(agent => agent.id === id)!.name, at = (run: typeof done[number]) => run.startedAt!.getTime();
+    // A second between two moments is no order: a start is written down a little before it is certain.
+    const works = (agentId: string, moment: number, margin: number) => done.some(run => run.agentId === agentId && at(run) < moment + margin && run.finishedAt!.getTime() > moment - margin);
+    const second = done.filter(run => done.some(own => own.id !== run.id && own.agentId === run.agentId && at(own) <= at(run) && own.finishedAt!.getTime() > at(run) + 100)
+      && crew.some(agent => agent.id !== run.agentId && !works(agent.id, at(run), 1_000) && done.some(waits => waits.agentId === agent.id && at(waits) > at(run) + 1_000)));
+    process.stdout.write(`LONG LINE ${JSON.stringify({ servers: [...new Set(done.map(run => run.controllerBootId))].map(id => done.filter(run => run.controllerBootId === id).length), first: done.slice(0, 12).map(run => name(run.agentId)), second: second.map(run => `${name(run.agentId)} +${at(run) - at(done[0]!)}, its others ${done.filter(own => own.id !== run.id && own.agentId === run.agentId && at(own) <= at(run) && own.finishedAt!.getTime() > at(run)).map(own => `+${at(own) - at(done[0]!)} to +${own.finishedAt!.getTime() - at(done[0]!)}`)}`) })}\n`);
+    expect(new Set(done.map(run => run.controllerBootId)).size, "both servers have started some").toBe(2);
+    expect(new Set(done.slice(0, 6).map(run => run.agentId)).size, "the first places go to as many agents").toBe(6);
+    // The two can still meet: a run is written down as started a little before its place is certain. That is one now and then; without the
+    // count at the agent's turn it is nearly one for every other agent.
+    expect(second.length, second.map(run => name(run.agentId)).join()).toBeLessThanOrEqual(3);
   }, 360_000);
 });

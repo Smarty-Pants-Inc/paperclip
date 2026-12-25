@@ -329,6 +329,22 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     expect(await f.statuses(on, waits, beside)).toEqual(["running", "queued", "queued"]);
   }, 60_000);
 
+  it.each([["one server", false], ["several servers share the line", true]])("a run whose claim fails holds nobody up and keeps its turn: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 5, free: 4 }), one = await f.agent("One"), two = await f.agent("Two"), three = await f.agent("Three");
+    const bad = await f.run(one.id, { createdAt: minutesAgo(90) }), beside = await f.run(one.id, { createdAt: minutesAgo(80) }), others = [await f.run(two.id, { createdAt: minutesAgo(70) }), await f.run(three.id, { createdAt: minutesAgo(60) })];
+    const urgent = await f.run(two.id, { createdAt: minutesAgo(95) }, await f.task(two.id, { priority: "critical" }));
+    // The database refuses to write these two down as started.
+    await db.execute(sql.raw(`create function refused_start() returns trigger language plpgsql as $$ begin
+      if new.status = 'running' and new.id in ('${bad.id}', '${urgent.id}') then raise exception 'a made-up fault'; end if; return new; end $$`));
+    await db.execute(sql`create trigger refused_start before update on heartbeat_runs for each row execute function refused_start()`);
+    try { await f.drain(); } finally { await db.execute(sql`drop trigger refused_start on heartbeat_runs`); await db.execute(sql`drop function refused_start`); }
+    expect(await f.statuses(bad, urgent, beside, ...others)).toEqual(["queued", "queued", "running", "running", "running"]);
+    await f.drain();
+    expect((await f.statuses(bad, urgent)).toSorted()).toEqual(["queued", "running"]);
+    await f.end(beside.id); await f.drain();
+    expect(await f.statuses(bad, urgent)).toEqual(["running", "running"]);
+  }, 60_000);
+
   it("with places free for everybody a new run starts at once, also while an older one waits for its task", async () => {
     const f = await server({ limit: 10, free: 5 }), asks = await f.agent("Asks"), others = await f.agent("Others");
     const first = await f.run(others.id, { createdAt: minutesAgo(5) }); await f.drain();

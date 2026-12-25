@@ -207,6 +207,7 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
 export async function assertNoExternalOverlapAndRunSlotFree(
   tx: ExternalAdmissionTransaction,
   run: ClaimingRun,
+  atWork?: number,
 ): Promise<void> {
   const rows = await tx.execute<{
     hasHold: boolean;
@@ -247,6 +248,13 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
   await assertServerRunSlotFree(tx, run);
+  if (atWork !== undefined && serverRunLimit() !== null) await assertStillItsTurn(tx, run, atWork);
+}
+
+/** Fork: the line gave the place to an agent with this many runs at work. Under the lock of the server limit no other server starts one meanwhile. */
+async function assertStillItsTurn(tx: Pick<Db, "select">, run: ClaimingRun, atWork: number) {
+  const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(runningCountWhereSql(run));
+  if (Number(row?.count ?? 0) > atWork) throw new AgentRunSlotsFull(run.agentId, Number(row!.count), atWork + 1);
 }
 
 export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {

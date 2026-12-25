@@ -801,6 +801,8 @@ type DirectClaimHint = {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
 };
+/** Fork: an agent in the line: how many runs it has at work, and the places of its waiting runs in the line. */
+type AgentInLine = { agentId: string; running: number; places: number[]; /** It has more at work than the line knew: it gets its turn later. */ again?: boolean };
 type QueuedDispatchRequest = {
   attachSetupRequest: boolean;
   retryRefused: boolean;
@@ -814,6 +816,7 @@ type QueuedDispatchRequest = {
   onlyRunId?: string; // Fork: and for this run alone.
   exceptRunIds?: ReadonlySet<string>; // Fork: and for one run of the agent that is none of these.
   onePlace?: boolean; // Fork: and for one run, whichever comes first.
+  turn?: AgentInLine; // Fork: and only while the agent has no more at work than the line counted.
   cannotStart?: Set<string>; // Fork: gets the agent when it has no free place or may not work: none of its runs can start now.
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -1803,7 +1806,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-    slots?: { refused: "agent" | "server" | null },
+    slots?: { refused: "agent" | "server" | null; atWork?: number /* Fork: assertStillItsTurn. */ },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
     },
@@ -2850,7 +2853,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               });
               if (authoritativeIds.length === 0 && !closed) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                  await assertNoExternalOverlapAndRunSlotFree(tx, run);
+                  await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork);
                 });
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 const [claimedRun] = await tx
@@ -2938,7 +2941,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
 
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlapAndRunSlotFree(tx, run);
+                await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork);
               });
               // For a configuration supersession, leave the wake to the dispatch fence.
               const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
@@ -3126,7 +3129,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )[1][0] ?? null;
               if (!lockedRun || lockedRun.status !== "queued") return null;
               await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlapAndRunSlotFree(claimTx, run);
+                await assertNoExternalOverlapAndRunSlotFree(claimTx, run, slots?.atWork);
               });
               const claimWakeId = parseObject(lockedRun.resultJson?.configurationSupersession).state === "ready"
                 ? null : run.wakeupRequestId;
@@ -4137,8 +4140,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (inLine && await serverRunAtCapacity(db)) break;
       const run = lineIsNext && line.length > 0 ? undefined : before.shift(), turn = run ? undefined : line.shift()!, agentId = run?.agentId ?? turn!.agentId;
       // The place of the line is not for a run that goes before it, and while anybody else waits it is one place.
+      // A run or an agent that can't be read or claimed holds nobody behind it up. It is passed over now and keeps its place for the next pass.
+      const failed = (err: unknown): Array<typeof heartbeatRuns.$inferSelect> => {
+        if (!inLine) throw err;
+        logger.error({ err, agentId, runId: run?.id }, "an agent in the line of waiting runs was passed over: its start failed");
+        return [];
+      };
       const started = await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run?.id, cannotStart,
-        exceptRunIds: !run && before.length > 0 ? exceptRunIds : undefined, onePlace: inLine && before.length + line.length > 0 });
+        exceptRunIds: !run && before.length > 0 ? exceptRunIds : undefined, onePlace: inLine && before.length + line.length > 0,
+        turn: inLine && line.length > 0 ? turn : undefined }).catch(failed);
+      // Another server has started a run of it since the line was read. It waits behind those that have less.
+      if (turn?.again) { turn.again = false; line.push(turn); line.sort(inTheOrderOfPlaces); continue; }
       if (!inLine || !started.length) continue;
       lineIsNext = Boolean(run);
       // It has one more at work now, and waits behind those that have less.
@@ -4149,8 +4161,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
   }
 
-  /** Fork: an agent in the line: how many runs it has at work, and the places of its waiting runs in the line. */
-  type AgentInLine = { agentId: string; running: number; places: number[] };
   const inTheOrderOfPlaces = (a: AgentInLine, b: AgentInLine) => a.running === b.running ? (a.places[0] ?? Infinity) - (b.places[0] ?? Infinity) || 0 : a.running - b.running;
 
   /** Fork: the last place that this process gave went before the line. */
@@ -4393,7 +4403,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
-    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds, onePlace, cannotStart }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds" | "onePlace" | "cannotStart">> = {},
+    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds, onePlace, turn, cannotStart }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds" | "onePlace" | "turn" | "cannotStart">> = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -4406,6 +4416,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       onlyRunId,
       exceptRunIds,
       onePlace,
+      turn,
       cannotStart,
     });
   }
@@ -4422,11 +4433,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? new Set([...current.triedRunIds, ...next.triedRunIds]) : new Set<string>(),
         directHint: undefined,
         reservedOnly: current.reservedOnly && next.reservedOnly,
-        // The line's word for one run is no word for the agent's others.
-        inLine: (current.inLine && !current.onlyRunId) || (next.inLine && !next.onlyRunId),
+        // The line's word for one run is no word for the agent's others, and its word for one turn none for a pass that asks for more.
+        inLine: (current.inLine && !current.onlyRunId && !current.turn) || (next.inLine && !next.onlyRunId && !next.turn),
         onlyRunId: undefined,
         exceptRunIds: undefined,
         onePlace: current.onePlace || next.onePlace,
+        turn: undefined,
         cannotStart: undefined,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
@@ -4440,7 +4452,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds, onePlace, cannotStart }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds, onePlace, turn, cannotStart }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -4542,6 +4554,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCountResult.value);
       if (availableSlots <= 0) cannotStart?.add(agentId); // Fork
       if (availableSlots <= 0) return [];
+      if (turn && runningCountResult.value > turn.running) { turn.running = runningCountResult.value; turn.again = true; return []; } // Fork
 
       if (queuedRunsResult.status === "rejected") throw queuedRunsResult.reason;
       const candidates = queuedRunsResult.value;
@@ -4629,7 +4642,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       };
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      const slots: NonNullable<Parameters<typeof claimQueuedRun>[4]> = { refused: null };
+      const slots: NonNullable<Parameters<typeof claimQueuedRun>[4]> = { refused: null, atWork: turn && Number.isFinite(turn.running) ? turn.running : undefined };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
@@ -4700,7 +4713,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             rejectedClaims.push({ run: queuedRun, err });
             continue;
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
+          if (!isDeferrableClaimRejection(err)) {
+            if (!runsWaitInLine()) throw err;
+            // Fork: the agent's next run gets its turn. This one stays where it is, and is tried again in the next pass.
+            logger.error({ err, runId: queuedRun.id, agentId: queuedRun.agentId }, "a waiting run was passed over: its claim failed");
+            continue;
+          }
           logger.warn(
             { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
@@ -4711,6 +4729,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         if (!claimed) {
           await start.release();
+          if (slots.refused === "agent" && turn) { turn.running += 1; turn.again = true; } // Fork
           if (slots.refused === "agent") break;
           if (slots.refused === "server") {
             // A capacity miss is not a declined claim; keep looking for a reserved run.
