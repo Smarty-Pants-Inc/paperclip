@@ -41,7 +41,8 @@ import { sameModelRoute } from "./model-route.fork.js";
  *    rule in session-preparation.ts (a name Pi cannot switch to).
  * 4. Another working folder or another environment.
  *    WHY: the conversation speaks about files and processes that are not there.
- *    WHERE: the category `environment`; and the native check of the folder itself (sameWorkspaceScope and the remote root in
+ *    WHERE: the category `environment` (only a proved change of how the same sandbox is made can differ: sandbox-settings.fork.ts);
+ *    and the native check of the folder itself (sameWorkspaceScope and the remote root in
  *    native-session-resume.ts). The category `workspaceConfig` holds no folder, only settings: the mode, the project's policy
  *    and the task's own workspace settings. When one of them changes the folder is chosen as for a new conversation, and the
  *    saved one goes on only if it is the same folder, whatever project the task lies in now. The category `issueOverrides`,
@@ -57,7 +58,7 @@ import { sameModelRoute } from "./model-route.fork.js";
 const CATEGORIES_THAT_KEEP = ["instructions", "secrets", "envBindings", "runtimeSkills", "agentRuntimeConfig", "adapterConfig", "workspaceConfig"] as const;
 /** The rule before this one: an edit of the agent's instructions alone keeps the conversation. */
 const CATEGORIES_THAT_KEPT_BEFORE = ["instructions"] as const;
-export type KeptSettingsCategory = (typeof CATEGORIES_THAT_KEEP)[number];
+export type KeptSettingsCategory = (typeof CATEGORIES_THAT_KEEP)[number] | "environment";
 
 /** Read once, when the server starts. `off` gives back the rule before this one, with its exact-match replays. */
 export const CONVERSATION_KEEP_RULE_ENV = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE";
@@ -275,6 +276,8 @@ export async function decideConversationKeep(db: Db, input: {
   managed: boolean; env: unknown; manifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined; agentEnv: unknown;
   /** The server's own step to another connection after a refusal: the one exception of no. 3. */
   movedByServer?: boolean;
+  /** The last run's environment fingerprint was reproduced by changing only sandbox creation settings. */
+  sandboxChange?: boolean;
 }): Promise<ConversationKeepDecision> {
   if (!ruleIsOn) return { keptCategories: CATEGORIES_THAT_KEPT_BEFORE, lastRun: null, trustReset: false, providerReset: false, samePerson: true, lowTrust: false, sameAccount: true, sameProvider: true };
   const saved = readSavedIdentity(input.savedIdentity, input.lastRunId);
@@ -289,7 +292,7 @@ export async function decideConversationKeep(db: Db, input: {
   const samePerson = lastRun ? lastRun.persons.every(person => person === input.current.person) : saved?.person === input.current.person;
   const everyCategory = input.credentialCompatible && samePerson && savedTrust === "standard" && !lowTrust && sameAccount === true && sameProvider && input.sameModelRule;
   return {
-    keptCategories: everyCategory ? CATEGORIES_THAT_KEEP : CATEGORIES_THAT_KEPT_BEFORE,
+    keptCategories: !everyCategory ? CATEGORIES_THAT_KEPT_BEFORE : input.sandboxChange ? [...CATEGORIES_THAT_KEEP, "environment"] : CATEGORIES_THAT_KEEP,
     providerReset: !sameModelRoute(input.storedModel, input.configuredModel),
     trustReset: savedTrust !== null && savedTrust !== input.current.trust,
     lastRun, samePerson, lowTrust, sameAccount, sameProvider, savedReasoningLevel: saved?.reasoningLevel,

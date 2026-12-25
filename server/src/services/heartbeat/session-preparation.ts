@@ -31,6 +31,7 @@ import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
+import { savedSandboxChange } from "./sandbox-settings.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
@@ -340,7 +341,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // closed list and the reasons). The exact-match replays below are asked only when this rule does not keep the session.
   const account = { managed: managedAiRuntime !== undefined, routing: runtimeConfig.managedAiRouting, env: runtimeConfig.env, manifest: secretManifest };
   if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
+  const sandboxChange = piSession && conversationKeepRuleIsOn() && taskSession?.lastRunId && issueRef && environmentSaved
+    && environmentSaved !== comparedMetadata.categoryFingerprints.environment
+    ? await savedSandboxChange(db, { companyId: agent.companyId, issueId: issueRef.id, lastRunId: taskSession.lastRunId,
+      selection: sessionConfigMetadataInput.environment, saved: environmentSaved, secretManifest }) : null;
   const keepRule = piSession && taskSession ? await decideConversationKeep(db, {
+    sandboxChange: sandboxChange !== null,
     companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer,
     storedModel: storedModel ?? null, configuredModel: configuredModel ?? null,
     sameModelRule: piModelMaySwitch || (storedModel ?? null) === (configuredModel ?? null),
@@ -658,7 +664,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const settingsKept = keepRule !== null && conversationKeepRuleIsOn() && !resetTaskSession && taskSessionCredentialCompatible
     && keepRule.samePerson && (keptByRule || !settingsDiffer)
     && sessionConfigMetadata.conversationIdentity?.trust === "standard";
-  const settingsLines = settingsKept && taskSession ? boundedLines([...readSettingsNoticeOwed(taskSession.sessionParamsJson),
+  const settingsLines = settingsKept && taskSession ? boundedLines([
+    ...(sandboxChange === "settings" ? ["Your sandbox was recreated with new settings. Files outside your work and home folders are gone",
+      "nothing you started is still running. Check what you installed before relying on it"] : []),
+    ...readSettingsNoticeOwed(taskSession.sessionParamsJson),
     ...(settingsDiffer ? settingsChangeLines({ changed: changedSettings ?? [], lastRun: keepRule.lastRun, skills: runtimeSkillEntries,
       connectionInstructions: runtimeConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined,
       manifest: secretManifest, agentEnv: parseObjectValue(agent.adapterConfig).env }) : []),
