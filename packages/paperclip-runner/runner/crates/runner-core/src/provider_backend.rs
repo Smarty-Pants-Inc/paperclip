@@ -7051,10 +7051,10 @@ impl CodexCommandExecutor {
                         .as_ref()
                         .map(|provider| provider.recent_rpc_frames())
                         .unwrap_or_default();
-                    let stderr_tail = self
+                    let last_words = self
                         .provider
                         .as_mut()
-                        .map(|provider| provider.recent_stderr_tail());
+                        .map(|provider| provider.last_words(exit_code));
                     let exit_path = self
                         .provider
                         .as_ref()
@@ -7077,7 +7077,7 @@ impl CodexCommandExecutor {
                                 "exitCode": exit_code,
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
-                                "stderrTail": stderr_tail,
+                                "lastWords": last_words,
                                 "lastRpcFrames": last_rpc_frames,
                                 "exitPath": exit_path,
                                 "processGeneration": process_generation,

@@ -31,6 +31,7 @@ pub mod generated_acpx_sidecar_contract;
 mod governance_events;
 #[cfg(unix)]
 pub mod host_control;
+mod last_words;
 pub mod local_runner;
 pub mod managed_provider;
 pub mod managed_provider_backend;

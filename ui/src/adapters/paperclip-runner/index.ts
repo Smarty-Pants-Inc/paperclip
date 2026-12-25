@@ -752,9 +752,17 @@ function parsePrpEvent(
   }
   if (eventType === "run.terminal") return [runTerminalEntry(payload, ts)];
   if (eventType === "harness.diagnostic" || eventType === "runner.diagnostic" || eventType === "session.failed" || eventType === "mcp_app.failed") {
-    return [{ kind: "system", ts, text: `Runner: ${text(payload.message, text(payload.code, eventType))}` }];
+    return [{ kind: "system", ts, text: `Runner: ${text(payload.message, text(payload.code, eventType))}${lastWords(payload)}` }];
   }
   return [];
+}
+
+/** Fork: how a provider that ended itself named its reason. The Runner sends a name from a closed list, never the provider's text. */
+function lastWords(payload: Record<string, unknown>): string {
+  const { name, lines, exitCode } = record(payload.lastWords);
+  if (payload.code !== "provider_process_exited" || typeof name !== "string" || !/^[a-z_]{1,32}$/.test(name)) return "";
+  return name !== "other" ? ` (${name})`
+    : ` (${typeof lines === "number" ? lines : "?"} lines on stderr, exit code ${typeof exitCode === "number" ? exitCode : "none"})`;
 }
 
 function createParserState(): PaperclipRunnerParserState {
