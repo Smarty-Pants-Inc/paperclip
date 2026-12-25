@@ -116,16 +116,17 @@ async function storageIsSound(db: Db, storage: StorageService, run: { companyId:
 /** Whether this very error is the one that ended its conversation. */
 export const isLostSave = (error: unknown): boolean => error instanceof SavedConversationLostError;
 
-/** Who holds the start: its own lease, or the claim of a server that took it over from one that died. */
-export type UnreadStart = { leaseOwner?: string | null; restartRecovery?: { kind: string; leaseOwner: string } };
+/** Who holds the start: its own lease, or the claim of a server that took it over from one that died. `claimed`: this very start has claimed the run already,
+ * and then asks what the owner before it left. Its first claim is no turn yet. */
+export type UnreadStart = { leaseOwner?: string | null; claimed?: { leaseOwner: string; attempt: number }; restartRecovery?: { kind: string; leaseOwner: string } };
 
 /** The error to throw when the saved conversation of a start can't be read. Its coordinator ends here with the proof that this start never used
  * the conversation (preTurnFailure), so the next one opens that same one. A run that already had a turn is left to its own recovery. */
 export async function unreadSaveError(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }, start: UnreadStart,
   error: unknown): Promise<unknown> {
-  const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.leaseOwner;
+  const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.claimed?.leaseOwner ?? start.leaseOwner;
   const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
-    isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : eq(nativeRunFinalizations.attempt, 0),
+    isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : inArray(nativeRunFinalizations.attempt, start.claimed?.attempt === 1 ? [0, 1] : [0]),
     or(isNull(nativeRunFinalizations.leaseOwner), owner ? eq(nativeRunFinalizations.leaseOwner, owner) : undefined));
   let words = WORDS[kind];
   if (kind === "gone" && await secondLook(db, run)) {
