@@ -12,6 +12,7 @@ import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
@@ -9586,12 +9587,23 @@ export function issueService(db: Db) {
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
       );
       const actorRun = await tx
-        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
+        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId, issueId: boundRunIssueIdSql() })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.actorRunId))
         .then((rows) => rows[0] ?? null);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
+
+      // Fork: a run takes a free task's lock only for its own task. A run that works on another task may write here, as
+      // before, but holding this task would keep the task's own runs waiting for it, and the task's idle session could
+      // not be saved when it closes. Both rows are locked, so the task is still free and still this agent's.
+      if (actorRun.issueId && actorRun.issueId !== input.issueId) {
+        const [free] = await tx.select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId }).from(issues)
+          .where(and(eq(issues.id, input.issueId), eq(issues.status, "in_progress"),
+            eq(issues.assigneeAgentId, input.actorAgentId), isNull(issues.checkoutRunId), isNull(issues.executionRunId)));
+        if (free) return free;
+      }
 
       await notifyStatusCardIssueChange(tx, actorRun.companyId);
       const now = new Date();
