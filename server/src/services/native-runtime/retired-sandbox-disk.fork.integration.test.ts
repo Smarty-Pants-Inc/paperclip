@@ -1,7 +1,7 @@
 // Fork: a replacement leaves the only copy of an answered turn on the old disk.
 // test-budget:allow-standalone-db: Real board, warm Runner, provider calls and cleanup claims on one task.
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, expect } from "vitest";
+import { afterAll, expect, vi } from "vitest";
 import { environmentLeases, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -22,19 +22,20 @@ describeEmbeddedPostgres("a disk kept for an unsaved turn", () => {
   warmRetirementSaveWait.delaysMs = [100];
   afterAll(() => { onlyCopyWait.ms = wait; warmRetirementSaveWait.delaysMs = delays; });
 
-  async function replaced(cannotStop: boolean) {
+  async function replaced(cannotStop: boolean, saved = true) {
     const t = await refusingSandboxTask(fixture);
     try {
       t.provider.cannotStop = cannotStop;
       t.provider.reopenRecordedFolder = true;
+      let refused = false;
+      t.provider.refuse = ({ direction, to }) => !saved && direction === "out" && to.includes("/failover-backups/") && (refused = true);
       await t.say("Check March.");
       const [first] = await t.drain();
       expect(first!.status, first!.error ?? "first").toBe("succeeded");
-      await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(and(
+      if (saved) await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(and(
         eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current"))))[0]?.runId,
       { timeout: 30_000 }).toBe(first!.id);
       const box = [...t.boxes.keys()][0]!;
-      let refused = false;
       t.provider.refuse = ({ providerLeaseId, direction, to }) => providerLeaseId === box && direction === "out"
         && to.includes("/failover-backups/") && (refused = true);
       await t.say("Check April too.");
@@ -128,5 +129,35 @@ describeEmbeddedPostgres("a disk kept for an unsaved turn", () => {
       expect(asks).toBe(3);
       expect(t.boxes.has(box)).toBe(true);
     } finally { await t.close(); }
+  }, 240_000);
+
+  // E2B, Daytona and boxd have a fallback of their own: when a sandbox can't be paused at its release, they delete it, unless the
+  // lease says that it holds a conversation.
+  boxIt.each([["no save yet", false], ["an older save", true]] as const)("a sandbox that can't be paused stands with the only copy of a turn: %s", async (_name, saved) => {
+    const { t, box, lease, sweep } = await replaced(true, saved);
+    const { call } = t.pluginWorkerManager;
+    let pauses = false, asks = 0;
+    const provider = vi.spyOn(t.pluginWorkerManager, "call").mockImplementation((async (...args: Parameters<typeof call>) => {
+      const [plugin, method, params] = args as unknown as [string, string, { providerLeaseId?: string; leaseMetadata?: Record<string, unknown> }];
+      if (method !== "environmentReleaseLease" || params.providerLeaseId !== box) return call(...args);
+      asks++;
+      if (pauses) return call(...args);
+      if (params.leaseMetadata?.nativeHarnessBackup) throw new Error("the sandbox can't be paused");
+      return call(plugin, "environmentDestroyLease", params as never);
+    }) as typeof call);
+    try {
+      expect(Boolean((await lease()).metadata?.nativeHarnessBackup), "what the lease itself says of a save").toBe(saved);
+      await sweep();
+      expect(asks).toBeGreaterThan(0);
+      expect(t.boxes.has(box), "the only copy").toBe(true);
+      expect(Boolean((await lease()).metadata?.nativeHarnessBackup), "the lease names no save that isn't there").toBe(saved);
+      // It is asked again, and then the pause works.
+      pauses = true;
+      await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` })
+        .where(eq(environmentLeases.id, (await lease()).id));
+      await sweep();
+      expect(t.running.has(box), "put away").toBe(false);
+      expect(t.boxes.has(box)).toBe(true);
+    } finally { provider.mockRestore(); await t.close(); }
   }, 240_000);
 });

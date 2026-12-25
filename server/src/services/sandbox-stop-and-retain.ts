@@ -312,7 +312,7 @@ async function settlePutAwaySandbox(db: Db, lease: Lease, attemptId: string) {
   return updated ?? null;
 }
 
-async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId: string },
+async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId: string; receipt?: unknown },
   intent: NonNullable<ReturnType<typeof readStopOnlyCleanup>>, receipt: ReturnType<typeof remoteTerminationReceipt>) {
   const stopped = receipt?.state === "stopped";
   const byRelease = (options.receipt as { [SANDBOX_PUT_AWAY]?: boolean } | undefined)?.[SANDBOX_PUT_AWAY] === true;
