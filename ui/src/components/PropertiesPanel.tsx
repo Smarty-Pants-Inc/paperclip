@@ -392,8 +392,24 @@ function ResizablePropertiesPanel({
   // handleMaximize measures live geometry, which needs a committed DOM.
   useEffect(() => {
     if (!maximizeRequested || !panelVisible) return;
-    clearMaximizeRequest();
-    if (!maximized) handleMaximize();
+    const consume = () => {
+      clearMaximizeRequest();
+      if (!maximized) handleMaximize();
+    };
+    // Fork: a task page is prepared while the shell still hides it. There every measure is zero, and the pane would
+    // stay zero wide. Keep the request until the row is on screen.
+    const row = asideRef.current?.parentElement;
+    if (row?.checkVisibility?.() !== false) {
+      consume();
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (!row.checkVisibility()) return;
+      observer.disconnect();
+      consume();
+    });
+    observer.observe(row);
+    return () => observer.disconnect();
   }, [maximizeRequested, panelVisible, maximized, handleMaximize, clearMaximizeRequest]);
 
   const handleTransitionEnd = useCallback(
