@@ -10,7 +10,13 @@ export type CancelledCrashStart = { id: string; evidence: Record<string, unknown
 export async function cancelledCrashStart(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<CancelledCrashStart | null> {
   const evidence = issueRecoveryActions.evidence;
   const [row] = await tx.select({ id: issueRecoveryActions.id, evidence, runId: heartbeatRuns.id,
-    byPerson: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user', false)` })
+    // A Pause can cancel the waiting Retry without a user on that cancellation. It does not undo the person's Stop of this same start.
+    byPerson: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user', false) or exists (
+      select 1 from heartbeat_runs prior where prior.company_id = ${input.companyId} and prior.issue_id = ${input.issueId}
+        and prior.agent_id = ${input.agentId} and prior.created_at < ${heartbeatRuns.createdAt}
+        and prior.retry_of_run_id = ${heartbeatRuns.retryOfRunId} and prior.context_snapshot->>'recoveryActionId' = ${issueRecoveryActions.id}::text
+        and prior.status = 'cancelled' and prior.started_at is null and prior.native_session_id is null
+        and prior.runner_instance_id is null and prior.session_id_after is null and prior.result_json->>'cancelledByActorType' = 'user')` })
     .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
       eq(heartbeatRuns.agentId, issueRecoveryActions.returnOwnerAgentId), sql`${heartbeatRuns.id}::text = ${evidence}->>'continuationRunId'`))
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),

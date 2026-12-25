@@ -6,11 +6,13 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { agents, issueComments, issues, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { capWakeRoutes } from "../../__tests__/helpers/cap-wake-routes.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { heartbeatService } from "../heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { returnStoppedWaitingTaskToTodo } from "../heartbeat/stopped-waiting-task.js";
 import { stopQueuedRun } from "../person-stop-before-turn.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -198,6 +200,27 @@ describeEmbeddedPostgres("a crash's further start that was cancelled while it wa
     await goesOn(t);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+  }, 180_000);
+
+  realProcessIt.each([false, true])("a Pause cancels the waiting Retry after Stop, then a message arrives (task changed: %s)", async changed => {
+    const { t, run } = await waiting();
+    await cancel(t, run, "a person");
+    closeProcessRunAdmission();
+    try {
+      const requestId = await capWakeRoutes(t.db, t.companyId, t.agentId, t.owner).boardRetry(t.issueId, run.id, randomUUID());
+      const retry = (await t.runs())[3]!;
+      expect(retry).toMatchObject({ status: "queued", startedAt: null, contextSnapshot: { requireSameSession: true, taskRetryRequestId: requestId } });
+    } finally { resetProcessRunAdmissionForTests(); }
+    await pauseAndResume(t);
+    expect((await t.runs()).slice(2).map(run => [run.status, run.startedAt])).toEqual([["cancelled", null], ["cancelled", null]]);
+    if (changed) {
+      for (const status of ["backlog", "todo"]) await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    }
+    await say(t, WORDS);
+    await goesOn(t);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, changed ? "thread/start:-" : t.resume]);
+    expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+    expect((await t.inputs()).filter(input => input.includes(WORDS))).toHaveLength(1);
   }, 180_000);
 
   realProcessIt("a start that began is not given a second time", async () => {
