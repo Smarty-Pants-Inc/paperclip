@@ -1472,6 +1472,30 @@ html[data-task-viewport][data-viewport-keyboard] #root {
   margin-bottom: var(--spacing);
 }
 
+/* On a sideways phone the two control rows can take all the height.
+   After See more, put them beside the scrolling question instead. */
+@media (orientation: landscape) and (min-width: 560px) {
+  [data-mobile-chat-question] [data-tight-question]:has([aria-controls][aria-expanded="true"]) {
+    flex-direction: row;
+    gap: calc(var(--spacing) * 2);
+    height: var(--tc-takeover-room);
+
+    & > [data-testid="task-chat-composer-takeover-header"] {
+      width: min-content;
+      margin-bottom: 0;
+    }
+
+    & > [data-testid="task-chat-composer-takeover-body"] {
+      min-width: 0;
+      flex: 1;
+    }
+
+    & > div:has(> [data-decision-footer]) {
+      align-self: center;
+    }
+  }
+}
+
 /* Fade the last line, with a little shade even if the cut falls in a gap. */
 [data-mobile-chat-question] [data-testid="task-chat-composer-takeover-body"][data-overflow-bottom] {
   background-image: linear-gradient(to top, color-mix(in oklab, var(--foreground) 10%, transparent), transparent calc(var(--spacing) * 6));
