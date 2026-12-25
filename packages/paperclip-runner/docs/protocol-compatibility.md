@@ -74,6 +74,19 @@ Codex `turn/diff/updated` is normalized separately as the latest same-turn
 families can drive a turn-status UI without changing the public PRP family or
 adding a control-plane endpoint.
 
+## Equal tool messages that a Runner leaves out
+
+A Runner may leave out a `tool.execution.progressed` message that equals the one
+before it of the same execution. It then says so on the next message of that
+execution, beside the payload: `debug.repeated` is `{ count, firstAt, lastAt }`,
+the number of equal messages left out before this one and the times of the first
+and the last. No Runner does this yet. The server keeps the number in the event row,
+as `repeated` beside `prpEvent`, never in the event: the event and its checksum are
+the same with and without it, so a message that comes again is a repeat, whichever
+server gets it, and the first row stays. A malformed number is ignored. A server that
+does not know the number accepts the message and loses only the number.
+The payload itself stays closed: an unknown field there is refused.
+
 ## Governance activity: hooks and automatic approval reviews
 
 `hook.started` / `hook.completed` (`paperclip.hook.v1`) and
@@ -268,8 +281,9 @@ These envelopes are local Local runner implementation contracts.
   for retry and warm-handoff rules. Peers lacking this capability retain their
   original lease expiry.
 - `hello.startStopVersion: 1` says that the Runner takes a `start_stop` control
-  frame while it starts a provider. Its payload names the open `run.attach` or
-  `session.open` by `commandId`. The Runner ends that start and answers the
+  frame while it starts a provider. Its payload names the open `run.attach`,
+  `session.open`, or `runner.drain` with `providerStartWaitMs` (a relaunched
+  Runner opens its conversation behind that one) by `commandId`. The Runner ends that start and answers the
   command as failed with the class `provider_start_stopped`, unless the start
   was faster. The frame is not a command, has no answer of its own and is not
   repeated. A controller never sends it to a Runner without this field, and a
