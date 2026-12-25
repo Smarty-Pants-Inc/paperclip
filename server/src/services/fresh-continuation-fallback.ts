@@ -1022,6 +1022,17 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  // Fork: a failed run writes down which Blocked it set on whatever record of the task is open then (`existing` in the wake queue's release),
+  // and that can still be the record of the run before it, when a person's message began this one. Its own records then say nothing of
+  // the Blocked, it looked like somebody else's decision, and nobody went on. The proof names the run and the version of the status.
+  const ownRecord = holds.at(-1);
+  if (issue.status === "blocked" && ownRecord && !holds.some(hold => object(hold.evidence.nativeFailureBlock).runId === run.id)) {
+    const [other] = await tx.select({ block: sql<unknown>`${issueRecoveryActions.evidence}->'nativeFailureBlock'` }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+        sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`,
+        sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,statusVersion}' = ${String(issue.statusVersion)}`)).limit(1);
+    if (other) ownRecord.evidence = { ...ownRecord.evidence, nativeFailureBlock: other.block };
+  }
   // Fork: workspace recovery may hand back its own files hold only when
   // the terminal failure left a cancelled result, not an applicable answer.
   const returnedHold = holds.find(h => h.id === input.recoveredCancellationActionId);
