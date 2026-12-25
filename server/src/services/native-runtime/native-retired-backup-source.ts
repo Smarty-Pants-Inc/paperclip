@@ -123,7 +123,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const idleSource = !destroyed && !obsoleteStopped && !await settledRestoreHoldRetiresSource(db, lease);
     if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, { ...input, claimedByAnother })) return false;
     // Fork: this run has decided to go on without these turns, and says so (last-saved-turn.fork.ts). Work of any other turn still counts.
-    const givenUp = (await readLastSavedTurnPin(db, input.currentRunId))?.missingRunIds ?? [];
+    const givenUp = (await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }))?.missingRunIds ?? [];
     // Provider work recorded after the checkpoint means the destroyed sandbox
     // held newer state than this backup. Restoring would silently rewind it.
     const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)

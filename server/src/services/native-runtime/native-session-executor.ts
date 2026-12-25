@@ -11396,7 +11396,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
   })) return;
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
-  if (await leavesSandboxStateBehind(input.db, input.execution.binding.runId)) return;
+  if (await leavesSandboxStateBehind(input.db, input.execution.binding)) return;
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
@@ -18863,7 +18863,7 @@ async function executePaperclipNativeSessionAttempt(
             // no wake attachments, queued messages or handoff text join it (upstream).
             // Fork: asked for right before the first turn, so it is known by then which conversation was opened.
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : async () =>
-              [await input.prepareAttachmentPrompt?.(), newConversation ? null : await missingTurnsHandoff(input.db, input.execution.binding.runId)].filter(Boolean).join("\n\n"),
+              [await input.prepareAttachmentPrompt?.(), newConversation ? null : await missingTurnsHandoff(input.db, input.execution.binding)].filter(Boolean).join("\n\n"),
             getFirstTurnQueuedInput: async () => {
               // Stop and dispatch share issue -> run ownership. This reservation
               // commit, NOT turn.submitted, is the delivery boundary: after it,
@@ -26826,7 +26826,7 @@ async function createRunnerdBackendWithinSessionClaim(
    */
   const putCrashedSessionAside = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteSessionRoot
-      || !await leavesSandboxStateBehind(input.db, input.execution.binding.runId)) return false;
+      || !await leavesSandboxStateBehind(input.db, input.execution.binding)) return false;
     const aside = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
       'set -eu; if test -e "$2" || test -L "$2"; then exit 0; fi; if test ! -e "$1" && test ! -L "$1"; then mkdir -p -- "$2"; echo moved; exit 0; fi; if test ! -d "$1" || test -L "$1"; then exit 1; fi; mv -- "$1" "$2"; echo moved',
       "paperclip-runner-crashed-session", remoteSessionRoot, `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`],
@@ -28350,7 +28350,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
           // the settled state away with it, and this run's Runner found none.
           const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
-            && await leavesSandboxStateBehind(input.db, input.execution.binding.runId);
+            && await leavesSandboxStateBehind(input.db, input.execution.binding);
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,

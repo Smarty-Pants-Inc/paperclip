@@ -128,7 +128,7 @@ export async function earlierSaveIsDecided(db: Db, session: Session): Promise<bo
 /** Called by a start before it chooses the run it follows. It takes up what the starts right before it decided, if that is still so. */
 export async function goOnFromEarlierSave(db: Db, input: Omit<Session, "currentRunId"> & { runId: string }): Promise<boolean> {
   const { companyId, agentId, issueId, sessionId, runId } = input;
-  const pin = await readLastSavedTurnPin(db, runId);
+  const pin = await readLastSavedTurnPin(db, input);
   if (pin) { // Another server had begun this very start.
     if (pin.sandbox === "save_lost") await keepSandboxOfMissingTurn(db, { companyId, runId, sessionId });
     return pin.sandbox === "save_lost";
@@ -167,7 +167,7 @@ export async function keepSandboxOfMissingTurn(db: Db, run: { companyId: string;
 
 /** Which save this run opens, when it isn't the current one. After its own turn the run has a save of its own, and that is the current one. */
 export async function earlierSaveOfRun(db: Db, run: { companyId: string; runId: string }): Promise<string | undefined> {
-  const pin = await readLastSavedTurnPin(db, run.runId);
+  const pin = await readLastSavedTurnPin(db, run);
   if (pin?.sandbox !== "save_lost") return undefined;
   const [own] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, run.companyId),
     eq(nativeHarnessBackups.runId, run.runId), eq(nativeHarnessBackups.status, "current")));
