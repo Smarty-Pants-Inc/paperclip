@@ -105,6 +105,22 @@ describe.skipIf(!support.supported)("waiting runs that nobody has started", () =
     expect(await named({ pageSize })).toEqual(order);
   });
 
+  async function startServer(file: string, env: NodeJS.ProcessEnv, started: (runId: string) => void) {
+    const child = fork(file, [], { execArgv: ["--import", tsxLoader], env, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.on("message", (told: { ready?: true; started?: string }) => { if (told.ready) resolve(); else started(told.started!); });
+      child.once("exit", (code, signal) => reject(new Error(`WorkerExit: ${code ?? signal}`)));
+      child.send(database.connectionString);
+    });
+    return child;
+  }
+
+  it("reports only the worker exit class and code when startup fails", async () => {
+    // Node writes the missing file's name and a stack to stderr. Neither belongs in the test error.
+    await expect(startServer(`${workerPath}.missing`, process.env, () => {})).rejects.toThrow(/^WorkerExit: 1$/);
+  }, 30_000);
+
   it("starts every run once when two servers take up the same line at the same moment", async () => {
     const { companyId, userId, agent, run } = await company();
     // Servers with a limit of their own work side by side. Neither can take the whole line, so both have to.
@@ -115,16 +131,7 @@ describe.skipIf(!support.supported)("waiting runs that nobody has started", () =
       const env: NodeJS.ProcessEnv = { ...process.env, PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "controller", HEARTBEAT_SCHEDULER_ENABLED: "true",
         PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: String(OWN) };
       for (const name of ["PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "PAPERCLIP_SERVER_START_RAMP"]) delete env[name];
-      const child = fork(workerPath, [], { execArgv: ["--import", tsxLoader], env, stdio: ["ignore", "ignore", "pipe", "ipc"] });
-      children.push(child);
-      let errors = "";
-      child.stderr!.setEncoding("utf8").on("data", text => { errors += text; });
-      await new Promise<void>((resolve, reject) => {
-        child.on("message", (told: { ready?: true; started?: string }) => { if (told.ready) resolve(); else started.push({ server, runId: told.started! }); });
-        child.once("exit", code => reject(new Error(`a server ended with ${code}: ${errors}`)));
-        child.send(database.connectionString);
-      });
-      return child;
+      return startServer(workerPath, env, runId => started.push({ server, runId }));
     }));
     // Both servers stand ready when the line appears, and both take it up at once.
     const tasks = await db.insert(issues).values(Array.from({ length: LINE }, (_, index) => ({ companyId, title: `Task ${index}`, status: "todo", assigneeAgentId: lineAgents[index % 20]!, responsibleUserId: userId })))
