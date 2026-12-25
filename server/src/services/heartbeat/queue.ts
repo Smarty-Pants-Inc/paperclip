@@ -1037,6 +1037,8 @@ export async function claimDueTimerHeartbeatForAgent(
 class RunAdmissionClosedDuringClaim extends Error {}
 
 const unsavedWakeAdmissions = new Set<object>();
+type MessageTurn = { again: boolean; kept: boolean; ended: Promise<void> };
+const messageTurns = new Map<string, MessageTurn[]>();
 export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size; }
 
 interface PluginWorkerWait {
@@ -4659,7 +4661,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(opts.payload?.issueId);
     const listed = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [context.wakeCommentId ?? opts.payload?.commentId];
     const commentIds = listed.filter((id): id is string => typeof id === "string" && isUuidLike(id));
-    // A wake that comes from a receipt still has it, and a chat keeps its own list of messages.
+    // A wake that comes from a receipt still has it, and a chat keeps its own list of messages, as a conversation does.
+    if (opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) return false;
     if (opts.executionWaitRequestId || opts.queuedCommentRequestId || opts.queuedCommentInterruptId || opts.durableChatRequest) return false;
     if (opts.requestedByActorType !== "user" || !issueId || !commentIds.length) return false;
     const agent = await getAgent(agentId);
@@ -4669,6 +4672,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       requestedAt, executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."), reopenAgentClosedDone: true }));
     if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: agent.companyId, trigger: "reconciler_backstop", issueId }));
     return saved !== null;
+  }
+
+  /** Fork: the messages of one task that are on their way to their agent here, in the order in which they came. While one of them is tried
+   * again, a later one waits for it: it would be heard first otherwise, and perhaps alone. A conversation is delivered one by one already. */
+  function takeMessageTurn(agentId: string, opts: WakeupOptions) {
+    const issueId = readNonEmptyString(opts.contextSnapshot?.issueId) ?? readNonEmptyString(opts.payload?.issueId);
+    if (!issueId || opts.requestedByActorType !== "user" || opts.executionWaitRequestId || opts.durableChatRequest ||
+        !(readNonEmptyString(opts.contextSnapshot?.wakeCommentId) ?? readNonEmptyString(opts.payload?.commentId)) ||
+        opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) return null;
+    const key = `${agentId}:${issueId}`, all = messageTurns.get(key) ?? [];
+    messageTurns.set(key, all);
+    let end!: () => void;
+    const own: MessageTurn = { again: false, kept: false, ended: new Promise<void>(resolve => { end = resolve; }) };
+    const before = [...all];
+    all.push(own);
+    return {
+      /** Whether one of the earlier messages was kept as a receipt instead. */
+      async earlier() {
+        for (const one of before) if (one.again || own.again) await one.ended;
+        return before.some(one => one.kept);
+      },
+      triesAgain() { own.again = true; },
+      kept() { own.kept = true; },
+      end() {
+        end();
+        all.splice(all.indexOf(own), 1);
+        if (!all.length) messageTurns.delete(key);
+      },
+    };
   }
 
   // Public wakeup entry point. Callers dispatch it fire-and-forget, so register
@@ -4688,18 +4720,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // memory is gone with it, but the wake keeps its time. A later step's error is never repeated: its wake is saved already.
     // The same when a row it needed stayed busy, for example the ended run's while its session is put away.
     const requestedAt = new Date();
-    const queued = retryTransientLockContention(() => enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined,
-      { requestedAt, tellWhenLost: true, saved: () => { unsavedWakeAdmissions.delete(unsaved); } }), WAKE_ADMISSION_ATTEMPTS, { shouldRetry: isRolledBackVictim })
+    const turn = takeMessageTurn(agentId, opts);
+    const save = () => saveUnheardMessage(agentId, opts, requestedAt).catch((error) => {
+      // What the caller has to hear is that the wake was rolled back, not that keeping it failed as well.
+      logger.warn({ err: error, agentId }, "a message whose wake was rolled back could not be saved");
+      return false;
+    });
+    const queued = retryTransientLockContention(async () => {
+      // An earlier message that waits as a receipt is heard from there, and this one behind it.
+      if (await turn?.earlier() && await save()) return null;
+      return enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined,
+        { requestedAt, tellWhenLost: true, saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
+    }, WAKE_ADMISSION_ATTEMPTS, { shouldRetry: (error) => isRolledBackVictim(error) && (turn?.triesAgain(), true) })
       .catch(async (error) => {
         if (!isRolledBackVictim(error)) throw error;
-        if (!await saveUnheardMessage(agentId, opts, requestedAt)) {
+        if (await save()) turn?.kept(); else {
           logger.error({ err: error, agentId, reason: opts.reason, issueId: opts.payload?.issueId ?? opts.contextSnapshot?.issueId },
             "a wake lost every try and is not kept here");
           throw error;
         }
         logger.warn({ err: error, agentId }, "a person's message lost every try to wake its agent; it is saved and sent later");
         return null;
-      });
+      }).finally(() => turn?.end());
     // Fork: another company's receipt is invisible to the link lookup but still occupies its id, even for a skipped wake.
     const promise = opts.durablePrimaryAgentLinkRequest ? queued.catch((error) => {
       if (isUniqueViolation(error, "agent_wakeup_requests_pkey")) {

@@ -289,6 +289,28 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
       }, 180_000);
     });
 
+    it("is answered as kept, not as an error, when the task's own row gets busy as well", async () => {
+      const f = await stoppedRun(), commentId = randomUUID();
+      await db.update(issues).set({ status: "in_progress", conversationAgentId: f.agentId, conversationUserId: person, conversationState: "active" }).where(eq(issues.id, f.issueId));
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: person,
+        body: "Please go on with the other part.", clientRequestId: randomUUID() });
+      const deliver = (on = db) => deliverConversationComments(on, { id: f.issueId, companyId: f.companyId, conversationAgentId: f.agentId },
+        (agentId, options) => heartbeatService(on).wakeup(agentId, options));
+      let answer!: Promise<string>, second!: Promise<unknown>, taken!: () => void;
+      const isTaken = new Promise<void>(resolve => { taken = resolve; });
+      await whileHeld(f, async () => {
+        answer = deliver(hurried).then(String, free);
+        await anotherTry();
+        // Queued behind the message's own try, it has the row as soon as that one gives up, and keeps it until the answer is there.
+        second = outside.transaction(async tx => { await tx.execute(sql`select 1 from issues where id = ${f.issueId} for update`); taken(); await answer; });
+        await isTaken;
+      });
+      expect(await answer).toBe("deferred");
+      await second;
+      expect(await deliver()).toBe("delivered");
+      expect(await heard(f, commentId)).toBe(1);
+    }, 60_000);
+
     it("ends in an error when nothing keeps it: the start of a task that was just assigned", async () => {
       const f = await stoppedRun(), issueId = randomUUID();
       await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another task", status: "todo", assigneeAgentId: f.agentId, responsibleUserId: person });
@@ -343,7 +365,11 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     } finally { unconfirmed.wakeId = ""; }
   }, 60_000);
 
-  it("goes into one start with a message that comes while it still tries", async () => {
+  /** Which messages the waiting starts carry, in the order in which the agent reads them, and which one each start answers last. */
+  const read = async (f: Fixture) => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued"))))
+    .map(run => ({ messages: run.contextSnapshot?.wakeCommentIds, last: run.contextSnapshot?.wakeCommentId }));
+
+  it("goes into one start with a message that comes while it still tries, and stands before it", async () => {
     const f = await stoppedRun(), first = await comment(f);
     await refuse(3, first);
     const answer = wake(f, first).then(() => "woken", error => String(error));
@@ -352,8 +378,43 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     await wake(f, second);
     expect(await answer).toBe("woken");
     await sweep(f);
-    const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
-    expect(runs.map(run => [...run.contextSnapshot?.wakeCommentIds as string[]].sort())).toEqual([[first, second].sort()]);
+    expect(await read(f)).toEqual([{ messages: [first, second], last: second }]);
+    expect(await saved(f)).toEqual([]);
+  }, 60_000);
+
+  it("is never overtaken: a later message is not let in before the one that still tries", async () => {
+    const f = await stoppedRun(), first = await comment(f);
+    await refuse(3, first);
+    const answer = wake(f, first);
+    await expect.poll(async () => (await outside.execute<{ is_called: boolean }>(sql`select is_called from made_up_tries`))[0]!.is_called, { interval: 5 }).toBe(true);
+    // Its start would begin at once if the agent were free, without the message before it.
+    const later = await wake(f, await comment(f));
+    expect(later?.contextSnapshot?.wakeCommentIds).toContain(first);
+    await answer;
+  }, 60_000);
+
+  it("stands before a later message that another server let in meanwhile, unless the person has put those in an order", async () => {
+    const f = await stoppedRun(), [first, second, third, fourth] = [await comment(f), await comment(f), await comment(f), await comment(f)];
+    await wake(f, second!);
+    await wake(f, first!);
+    expect(await read(f)).toEqual([{ messages: [first, second], last: second }]);
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentIds: [fourth, first, second], wakeCommentId: second, commentId: second })}::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
+    await wake(f, third!);
+    expect(await read(f)).toEqual([{ messages: [fourth, first, second, third], last: third }]);
+  }, 60_000);
+
+  it("is heard before a later one when both had to be saved", async () => {
+    const f = await stoppedRun(), first = await comment(f);
+    await refuse(1_000, first);
+    const answer = wake(f, first).then(run => run ? "woken" : "kept for later");
+    await expect.poll(async () => (await outside.execute<{ is_called: boolean }>(sql`select is_called from made_up_tries`))[0]!.is_called, { interval: 5 }).toBe(true);
+    const second = await comment(f), later = wake(f, second).then(run => run ? "woken" : "kept for later");
+    expect([await answer, await later]).toEqual(["kept for later", "kept for later"]);
+    await refuse(0);
+    await sweep(f);
+    await sweep(f);
+    expect(await read(f)).toEqual([{ messages: [first, second], last: second }]);
     expect(await saved(f)).toEqual([]);
   }, 60_000);
 

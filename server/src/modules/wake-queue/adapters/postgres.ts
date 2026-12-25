@@ -111,6 +111,7 @@ import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
@@ -159,6 +160,16 @@ export type IssueAdmissionTarget = {
   /** Fork: this wake has no receipt yet, and its caller tries again when the admission was rolled back whole. Any other caller hears null. */
   tellWhenLost?: boolean;
 };
+
+/**
+ * Fork: a message can come after one that was written later: its own wake found a busy row and was tried again meanwhile. It then takes
+ * its place in the order of writing. Waiting messages that stand in another order were put there on purpose: those stay, and it comes last.
+ */
+async function stillInWrittenOrder(tx: IssueAdmissionDbTransaction, companyId: string, issueId: unknown, waiting: string[], merged: string[]): Promise<string[]> {
+  if (!waiting.length || merged.length < 2 || typeof issueId !== "string" || !isUuidLike(issueId) || merged.every(id => waiting.includes(id))) return merged;
+  const written = await inSavedOrder(tx, companyId, issueId, merged);
+  return written.filter(id => waiting.includes(id)).every((id, at) => id === waiting[at]) ? written : merged;
+}
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
@@ -1729,7 +1740,11 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if ((current.status === "scheduled_retry" || current.status === "queued") &&
           (savedDecision(current) ||
             (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
-      const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      const mergedIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      const commentIds = current.status === "queued" ? await stillInWrittenOrder(tx, input.companyId, current.nativeIssueId ?? current.issueId ?? input.mergedContextSnapshot.issueId,
+        queuedCommentIdsFromRunContext(current.contextSnapshot), mergedIds) : mergedIds;
+      const mergedContextSnapshot = commentIds === mergedIds ? input.mergedContextSnapshot
+        : withQueuedCommentIdsInRunContext(input.mergedContextSnapshot, commentIds);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
       // wake is saved behind the run instead.
@@ -1765,7 +1780,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: withRunRedactionHistory(mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),
@@ -1810,7 +1825,9 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       )).for("update");
       if (!prior) throw new Error("wake-queue: the deferred wake to merge into was not found for this company");
       const priorPayload = parseObject(prior.payload), issueId = readNonEmptyString(priorPayload.issueId);
-      const previousComments = new Set(queuedCommentIdsFromWakePayload(priorPayload));
+      const previousComments = new Set(queuedCommentIdsFromWakePayload(priorPayload)), mergedIds = queuedCommentIdsFromWakePayload(input.mergedPayload);
+      const orderedIds = await stillInWrittenOrder(tx, input.companyId, issueId, [...previousComments], mergedIds);
+      const mergedPayload = orderedIds === mergedIds ? input.mergedPayload : withQueuedCommentIdsInWakePayload(input.mergedPayload, orderedIds);
       const newComments = queuedCommentIdsFromWakePayload(input.mergedPayload).some(id => !previousComments.has(id));
       const newInteraction = readNonEmptyString(input.mergedPayload.interactionId);
       if (newComments || newInteraction && newInteraction !== readNonEmptyString(priorPayload.interactionId))
@@ -1846,7 +1863,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       const rows = await tx
         .update(agentWakeupRequests)
         .set({
-          payload: input.mergedPayload,
+          payload: mergedPayload,
           coalescedCount: input.nextCoalescedCount,
           ...(input.manualUserWakeActorId ? {
             requestedByActorType: "user",
