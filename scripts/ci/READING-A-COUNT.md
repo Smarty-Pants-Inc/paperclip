@@ -4,6 +4,21 @@ A count is one whole run of `fix-line-ci.yml` on GitHub's merge of a pull reques
 the line's last fifteen whole runs. What it can't clear stands under "To read": that is the change's own until somebody has shown that
 it isn't. The rules of the script stand at its top; this page is about the reading.
 
+## What the count can clear
+
+- **Same failure.** The package path, title, source expression and printed frame line must agree. The error includes both sides
+  of an assertion, including counts, status codes, long numbers and browser diagnostics. Two identical expressions on different
+  lines are different evidence. The count ignores recognizable clocks, durations, local ports and UUIDs, not numbers in general.
+- **Same attempt.** A saved result belongs to one repository, run, attempt, update time and reader format. A rerun can replace a
+  failure with a pass without changing the run number. Never carry a red over from the superseded attempt.
+- **Whole result.** A watchdog stop rules out the entire line run, not just that job. Fewer than three whole runs, a missing log,
+  a missing command exit or fewer failures than the reporter counted means **no verdict**. An unexplained annotation, killed
+  process, failed suite or step without a test is for a reader. A suite that didn't load doesn't prove that a changed test ran.
+- **A repeat.** A later pass has to name the same case. A green job or a Vitest file total alone doesn't tell us that. A red
+  under `byDesign` still needs its twin, even alongside a different error. For Vitest the unchanged twin file must still contain
+  the listed words and pass in full with exactly `twinTests` cases. Review that count against a full run if the file changes.
+  A short collection, skip or red in that file isn't proof. The report names both sides.
+
 ## Is it the change's own?
 
 Look at the error and the failing line, never at the title alone. Then, in this order:
@@ -42,7 +57,9 @@ it: say what the error means for the person, and why the change can't have cause
 - The browser journeys of `tests/e2e/native-configs.json`. They run after the landing, in `e2e-native.yml`.
 - The paths under `elsewhere` in `known-reds.json`, each with where it runs.
 - What landed after the commit that the status names. No conflict is no proof: two changes in different files can break together.
-- A check that was only made weaker. That's for the review of the change.
+- A check that was only made weaker. That's for the review of the change. File totals don't prove which cases were collected.
+- A green Rust library sibling doesn't prove that a new module was linked. For Node, only direct, unfiltered file arguments
+  count as file evidence. If a command builds its list dynamically, check the job yourself.
 
 ## Faults that new changes often bring
 
