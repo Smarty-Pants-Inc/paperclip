@@ -102,7 +102,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     .catch(error => { if (error !== rollback) throw error; });
 
   /** An assignment never waits here: it starts a conversation of its own. A start by hand carries the old one on. */
-  type Wake = "comment" | "by hand" | "agent comment";
+  type Wake = "comment" | "plugin" | "by hand" | "agent comment";
   /** One turn on the other server, which keeps the session warm. Then a wake starts a run here, and it waits. */
   async function runWaits(status: "in_progress" | "blocked" | "todo" | "in_review", dependency: boolean, wake: Wake = "comment", agentFiles = false, scenario?: "diagnostic") {
     await setup(agentFiles);
@@ -125,8 +125,9 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: WORDS,
       ...(wake === "agent comment" ? { authorType: "agent", authorAgentId: await colleague() } : { authorType: "user", authorUserId: t.owner }) }).returning();
     await t.heartbeat.wakeup(t.agentId, wake !== "by hand" ? { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: wake === "comment" ? "user" : "agent", requestedByActorId: comment!.authorAgentId ?? t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
-      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } }
+      requestedByActorType: wake === "agent comment" ? "agent" : "user", requestedByActorId: comment!.authorAgentId ?? t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, wakeReason: "issue_commented",
+        ...(wake === "plugin" ? { source: "plugin:example", sourceCommentId: comment!.id } : { source: "issue.comment" }) } }
       : { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: t.owner,
         payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } });
     await t.drain();
@@ -155,8 +156,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   /** Someone sets the task to blocked while the run waits, as the board and the agent's tool do. */
   const block = (who: "person" | "agent") => issueService(t.db).update(t.issueId, { status: "blocked",
     ...(who === "person" ? { actorUserId: t.owner } : { actorAgentId: t.agentId }) });
-  const take = (db: Db, runId: string, minutes = 1) => claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: "here",
-    now: new Date(Date.now() + minutes * 60_000), deferIneligible: false, onError: error => { throw error; } });
+  const take = (db: Db, runId: string, seconds = 60) => claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: "here",
+    now: new Date(Date.now() + seconds * 1_000), deferIneligible: false, onError: error => { throw error; } });
   /** Keeps the server's own timer off this run while the test looks at its claim by itself. Its looks are 60 seconds ahead. */
   const holdTimer = (runId: string) => t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() + 50_000) })
     .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure")));
@@ -174,6 +175,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   boxIt.each<Case>([
     ["the task is in progress", {}],
     ["the task is blocked by another task", { status: "blocked", dependency: true }],
+    ["a plugin relays the comment on a blocked task", { status: "blocked", dependency: true, wake: "plugin" }],
     ["the task is in progress and waits for another one", { dependency: true }],
     ["a todo task gains a dependency while waiting", { status: "todo", then: openDependency }],
     ["a todo task already waits on a dependency", { status: "todo", dependency: true }],
@@ -187,18 +189,20 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const waiting = await runWaits(status, dependency, wake), { second } = waiting;
     if (back) await comesBack(waiting, back);
     await then?.();
-    // The server's own re-check, as often as the wait is due. The bound of the wait is ten minutes away.
-    for (const end = Date.now() + 45_000; Date.now() < end && (await t.runs())[1]!.status === "running";) {
+    // Re-check the waiting run as it comes due, until the turn ends.
+    await expect.poll(async () => {
+      const status = (await t.runs())[1]!.status;
+      if (status !== "running") return status;
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
         .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await t.heartbeat.drainActiveRunExecutions();
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
+      return (await t.runs())[1]!.status;
+    }, { timeout: 45_000, interval: 250 }).not.toBe("running");
     const opens = await t.opens();
     expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
     expect(opens.slice(1)).toEqual([{ event: "resume", thread: opens[0]!.thread }]);
-    if (wake === "comment") expect(await t.heard(WORDS), "the comment reaches the model once").toBe(1);
+    if (wake !== "by hand") expect(await t.heard(WORDS), "the comment reaches the model once").toBe(1);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     // An answer on a blocked task checks nothing out: the task still waits for the other one.
     if (status === "todo" || dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
@@ -259,7 +263,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     ["failed preparation", "open"], ["busy files", "open"],
     ["failed preparation", "open dependency"], ["busy files", "open dependency"],
     ["failed preparation", "person blocked"], ["busy files", "person blocked"],
-  ] as const)("ends at the original ten minutes under a pause after %s (%s), then answers once without Retry", async (how, why) => {
+  ] as const)("ends at the original deadline under a pause after %s (%s), then answers once without Retry", async (how, why) => {
     const waiting = await runWaits("in_progress", why === "open dependency"), { second, claim } = waiting;
     const original = (await claim()).failureDetail!.waitingForOwner as { since: string };
     const bound = Date.parse(original.since) + 600_000;
@@ -295,7 +299,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       handedBackInput: { sourceRunId: (await t.runs())[0]!.id, status: "in_progress", statusVersion: 0, lastStatusDecisionId: null },
     })}::jsonb` }).where(eq(agentWakeupRequests.id, second.wakeupRequestId!));
     await pause("pause");
-    await take(t.db, second.id, 11);
+    await take(t.db, second.id, 660);
     await expectParked(second.id, comment.id);
   }, 200_000);
 
@@ -358,7 +362,10 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   /** What a run leaves behind: a whole log from the moment it is seen as failed, its real failure, and a closed trace. */
   async function expectRecord(runId: string, failure: RegExp, inAttempt: boolean, ended: () => Promise<void>) {
     let first = await row(runId);
-    for (const end = Date.now() + 100_000; first.status === "running" && Date.now() < end; first = await row(runId)) await new Promise(r => setTimeout(r, 10));
+    await expect.poll(async () => {
+      if (first.status === "running") first = await row(runId);
+      return first.status;
+    }, { timeout: 100_000, interval: 10 }).not.toBe("running");
     await ended();
     const read = async () => { let text = "", offset: number | undefined = 0;
       while (offset !== undefined) { const page = await t.heartbeat.readLog(runId, { offset }); text += page.content; offset = page.nextOffset; }
@@ -470,7 +477,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const saved = async (id: string) => (await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${id}`)))[0];
     await pause("pause");
-    await take(db, runId, 11);
+    await take(db, runId, 660);
     expect(await row(runId)).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
     expect.soft((await saved(runId))?.payload).toMatchObject({ _paperclipWakeContext: generation });
     await startWorkers();
@@ -482,7 +489,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const third = (await t.runs())[2]!;
     await pause("pause");
     await expect.poll(async () => (await finalization(first!.id))!.failureDetail, { timeout: 30_000 }).toMatchObject({ warmSessionClosed: {} });
-    await take(db, third.id, 11);
+    await take(db, third.id, 660);
     expect(await row(third.id)).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
     expect.soft((await saved(third.id))?.payload).toMatchObject({ preDispatchInputOnly: true,
       _paperclipWakeContext: { ...generation, wakeCommentIds: [comment!.id] } });
@@ -612,7 +619,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   boxIt.each<["agent comment" | "by hand", "in_progress" | "blocked" | "in_review", boolean]>([
     ["agent comment", "in_progress", true], ["agent comment", "blocked", true], ["agent comment", "in_review", false], ["by hand", "in_review", false],
   ])("leaves a Retry or an answer when its tries are used up and no person's message goes back: %s, task %s, open dependency %s", async (wake, status, dependency) => {
-    const { second, comment } = await runWaits(status, dependency, wake, true);
+    const { second } = await runWaits(status, dependency, wake, true);
     const open = await shutFolder();
     try {
       await startWorkers();
@@ -626,7 +633,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await expect.poll(async () => {
       const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
       return (await taskInterruptionPresentation(t.db, task!))?.canRetry === true
-        || (await t.runs()).slice(2).some(run => run.status === "succeeded" && (wake === "by hand" || JSON.stringify(run.contextSnapshot).includes(comment.id)));
+        || ((await t.runs()).slice(2).some(run => run.status === "succeeded") && (wake === "by hand" || await t.heard(WORDS) === 1));
     }, { timeout: 150_000, interval: 500 }).toBe(true);
   }, 300_000);
 
@@ -654,7 +661,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: second.id, seq: 9_999, eventType: "native.process_start_requested" });
     await pause("pause");
     const report = await heldReport();
-    await take(t.db, second.id, 11);
+    await take(t.db, second.id, 660);
     expect(await row(second.id)).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
     expect(await report()).toEqual({ held: false, due: true });
   }, 200_000);
@@ -727,16 +734,34 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id)))[0]).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
       expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ status: "blocked", executionRunId: null });
     });
-    await branch(async db => {
-      const [later] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "And May." }).returning();
-      await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeCommentIds: [later!.id, comment.id] } }).where(eq(heartbeatRuns.id, second.id));
+    for (const age of [60, 660]) for (const matches of [true, false]) for (const plugin of [false, true]) await branch(async db => {
+      const other = randomUUID();
+      const [live] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: other, body: "And May." }).returning();
+      await db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, runId: second.id, source: "automation",
+        reason: "issue_execution_same_name", status: "coalesced", requestedByActorType: "user", requestedByActorId: matches ? other : t.owner,
+        payload: { issueId: t.issueId, commentId: live!.id } });
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeCommentIds: [live!.id, comment.id],
+        ...(plugin ? { source: "plugin:example", sourceCommentId: comment.id } : {}) } }).where(eq(heartbeatRuns.id, second.id));
       await deleteComment(db);
-      expect(await due(db), "another comment of the same run still stands").toMatchObject([{ runId: second.id }]);
+      const taken = await take(db, second.id, age);
+      if (matches) expect(taken, "the remaining comment has its own requester").toMatchObject([{ runId: second.id }]);
+      else expect.soft(taken, "the requester of a deleted comment cannot vouch for another author").toEqual([]);
     });
     const wake = eq(agentWakeupRequests.id, second.wakeupRequestId!);
-    for (const minutes of [1, 11]) await branch(async db => {
+    for (const age of [60, 660]) await branch(async db => {
       await db.update(agentWakeupRequests).set({ requestedByActorId: randomUUID() }).where(wake);
-      expect(await take(db, second.id, minutes), `somebody else than the comment's author asked for the run, ${minutes}`).toEqual([]);
+      expect(await take(db, second.id, age), `somebody else than the comment's author asked for the run, ${age}`).toEqual([]);
+    });
+    for (const age of [60, 660]) for (const [source, sourceCommentId, actor, allowed] of [
+      ["plugin:example", comment.id, t.owner, true],
+      ["plugin:example", comment.id, randomUUID(), false],
+      ["plugin:example", randomUUID(), t.owner, false],
+      ["other", comment.id, t.owner, false],
+      ["issue.comment", comment.id, "system", false],
+    ] as const) await branch(async db => {
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, source, sourceCommentId } }).where(eq(heartbeatRuns.id, second.id));
+      await db.update(agentWakeupRequests).set({ requestedByActorType: actor === "system" ? "system" : "user", requestedByActorId: actor }).where(wake);
+      expect(await take(db, second.id, age), `${source}, age ${age}, matches: ${allowed}`).toHaveLength(allowed ? 1 : 0);
     });
     const asked: Record<string, (db: Db) => Promise<unknown>> = {
       "a comment that reopened the task": db => db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot,
@@ -772,18 +797,22 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const paused: Record<string, (db: Db) => Promise<unknown>> = {
       agent: db => db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId)),
       task: db => db.insert(issueTreeHolds).values({ companyId: t.companyId, rootIssueId: t.issueId, mode: "pause", status: "active", reason: "a person paused it" }),
+      "task with a plugin comment": async db => {
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, source: "plugin:example", sourceCommentId: comment.id } })
+          .where(eq(heartbeatRuns.id, second.id));
+        await paused.task!(db);
+      },
     };
     for (const [what, pause] of Object.entries(paused)) await branch(async db => {
       await pause(db);
-      const look = async (minutes: number) => {
-        expect(await claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here", now: new Date(Date.now() + minutes * 60_000),
-          deferIneligible: false, onError: error => { throw error; } })).toEqual([]);
+      const look = async (seconds: number) => {
+        expect(await take(db, second.id, seconds)).toEqual([]);
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
         const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
         return { status: run!.status, errorCode: run!.errorCode, heldByRun: issue!.executionRunId, task: issue!.status };
       };
-      expect(await look(5), what).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
-      expect(await look(11), what).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
+      expect(await look(300), what).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
+      expect(await look(660), what).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
     });
     await holdTimer(second.id);
     const [taken] = await due(t.db);
@@ -815,14 +844,14 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     });
     await branch(async db => {
       await blocked(db);
-      expect(await take(db, second.id, 11), "at the bound of its wait it ends, as before").toEqual([]);
+      expect(await take(db, second.id, 660), "at the bound of its wait it ends, as before").toEqual([]);
       expect((await db.select().from(heartbeatRuns).where(id))[0]).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
       expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.executionRunId).toBeNull();
     });
     await branch(async db => {
       await blocked(db);
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, dependencyBlockedInteraction: true } }).where(id);
-      expect(await take(db, second.id, 11), "the flag alone is not a comment").toEqual([]);
+      expect(await take(db, second.id, 660), "the flag alone is not a comment").toEqual([]);
     });
     const refused: Record<string, (db: Db) => Promise<unknown>> = {
       "no named owner, so no bounded start exception": db => db.update(nativeRunFinalizations)
@@ -856,6 +885,6 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await take(t.db, second.id)).toEqual([]);
     expect((await claim()).nextAttemptAt!.getTime(), "the next look").toBeGreaterThan(Date.now() + 60_000);
     await t.db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker));
-    expect(await take(t.db, second.id, 2)).toMatchObject([{ runId: second.id }]);
+    expect(await take(t.db, second.id, 120)).toMatchObject([{ runId: second.id }]);
   }, 200_000);
 });

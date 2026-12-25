@@ -1,11 +1,11 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, issueComments, type Db, type heartbeatRuns, type issues, type nativeRunFinalizations } from "@paperclipai/db";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
+import { CHAT_PROVIDERS, ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { allowsIssueInteractionWake, readRunStartDecision } from "../../modules/run-dispatch/index.js";
 import { startsPastOpenDependency } from "../heartbeat/queued-dependency-start.fork.js";
-import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, isVerifiedIssueTreeControlInteractionWake } from "../issue-tree-control.js";
+import { hasVerifiedInteractionSource, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { issueService } from "../issues.js";
 import { isVerifiedDependencyInteractionResponse } from "../queued-interaction-response.js";
 import { carriedOwnerWait } from "./native-blocker-stall-resume.fork.js";
@@ -42,21 +42,58 @@ export async function startsAfterItsWait(tx: Db, task: Task, run: Run, owner: Ow
   // An answer can bring a saved comment along. Recheck both as alternatives, even after a hand-back.
   const hasComment = allowsIssueInteractionWake(context, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS);
   if (expired || hasComment) {
-    // Before and after the ten minutes: the comment must come from the person or agent who asked for this run.
-    const commentStands = hasComment && await commentStillStands(tx, task, run)
-      && await isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId,
-        contextSnapshot: context, runId: run.id, wakeupRequestId: run.wakeupRequestId });
+    const commentStands = hasComment && await requestedLiveComment(tx, task, run);
     if (!commentStands && !await isVerifiedDependencyInteractionResponse(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId, context })) return false;
   }
   if (!(await issueService(tx).getDependencyReadiness(task.id, tx)).isDependencyReady && !await startsPastOpenDependency(tx, run, task.id)) return false;
   return (await readRunStartDecision(tx, { companyId: run.companyId, runId: run.id, now }))?.stale === false;
 }
 
-/** A deleted comment keeps its row. The run may carry several comments: one that nobody deleted is enough. */
-async function commentStillStands(tx: Db, task: Task, run: Run): Promise<boolean> {
-  const { wakeCommentId, commentId } = run.contextSnapshot ?? {};
-  const ids = [...queuedCommentIdsFromRunContext(run.contextSnapshot), wakeCommentId, commentId].filter((id): id is string => typeof id === "string" && id !== "");
-  const [standing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
-    eq(issueComments.issueId, task.id), inArray(issueComments.id, ids), isNull(issueComments.deletedAt))).limit(1);
-  return Boolean(standing);
+/** A pause has its own, stricter source rule. Here a source identifies a route, never an author.
+ * Bind the same live comment to its own request, including when the last comment in a batch is gone. */
+async function requestedLiveComment(tx: Db, task: Task, run: Run): Promise<boolean> {
+  const context = run.contextSnapshot ?? {};
+  const { wakeReason, source, wakeCommentId, commentId } = context;
+  const ids = [...queuedCommentIdsFromRunContext(context), wakeCommentId, commentId]
+    .filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  if (!ids.length || typeof wakeReason !== "string") return false;
+
+  const usual = hasVerifiedInteractionSource(wakeReason, context);
+  if (!usual && wakeReason !== "issue_commented") return false;
+  const requests = await tx.select({
+    source: agentWakeupRequests.source, trigger: agentWakeupRequests.triggerDetail, payload: agentWakeupRequests.payload,
+    actor: agentWakeupRequests.requestedByActorType, requester: agentWakeupRequests.requestedByActorId,
+  }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.runId, run.id),
+    eq(agentWakeupRequests.agentId, run.agentId), inArray(agentWakeupRequests.status, ["claimed", "coalesced"]),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`));
+  const live = await tx.select({ id: issueComments.id, user: issueComments.authorUserId, agent: issueComments.authorAgentId,
+    type: issueComments.authorType, key: issueComments.clientRequestId }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, task.id), inArray(issueComments.id, ids), isNull(issueComments.deletedAt)));
+  const byId = new Map(live.map(comment => [comment.id, comment]));
+  // The plugin tag can belong to a deleted tail. Bind that route to its request, not to whichever comment survived.
+  const plugin = typeof source === "string" && /^plugin:\S+$/.test(source)
+    && typeof context.sourceCommentId === "string" && ids.includes(context.sourceCommentId)
+    && requests.some(({ payload }) => payload?.mutation === "comment" && payload.commentId === context.sourceCommentId);
+  return requests.some(({ source: channel, trigger, payload, actor, requester }) => {
+    if (!requester || !payload) return false;
+    const requested = [payload.commentId, payload.wakeCommentId, ...queuedCommentIdsFromWakePayload(payload)];
+    return requested.some(id => {
+      const comment = typeof id === "string" ? byId.get(id) : undefined;
+      if (!comment) return false;
+      // Only the two system relays write a parent's comment with this key. System isn't a wildcard for another author.
+      if (actor === "system") return comment.type === "system" && typeof context.childIssueId === "string"
+        && comment.key?.startsWith(`issue-stop-relay:${context.childIssueId}:`)
+        && ((source === "issue.stop_relay" && requester === "issue_stop_relay")
+          || (source === "native_status_decision" && typeof context.nativeStatusWakeIntentId === "string"
+            && requester === `native-status-wake-dispatch:${context.nativeStatusWakeIntentId}`));
+      if (!((actor === "user" && requester === comment.user) || (actor === "agent" && requester === comment.agent))) return false;
+      if (usual || plugin) return true;
+      // The board can interrupt with a queued comment. Stop and Pause also return comments without a source tag.
+      if (source == null) return (channel === "issue" && trigger === "comment")
+        || (context.triggeredBy === "board" && context.actorId === requester);
+      return source === "interaction.permission_recheck" || source === "issue.document_annotation_reaction"
+        || source === "issue.interaction.respond" || source === "external_chat.interaction.resolve"
+        || (payload.mutation === "interaction" && CHAT_PROVIDERS.some(provider => source === `chat:${provider}`));
+    });
+  });
 }
