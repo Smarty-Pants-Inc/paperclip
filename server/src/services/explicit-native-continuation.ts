@@ -56,6 +56,7 @@ import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
+import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
@@ -173,6 +174,15 @@ async function isSavedGitHubReviewReplacement(
       !(await runGitHubSourceInConversation(db, run, savedGitHubConversationId))) return false;
   const undelivered = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId, [commentId]);
   return undelivered.length > 0;
+}
+
+/** Fork: the system replaced this review, and no person stopped it after the message was written. The record of the cancellation names
+ * the system only. A person's press on the page stands beside it, also one that was held for a turn that never began. */
+async function replacedReviewLetsMessageGo(db: Db, task: typeof issues.$inferSelect, run: Run, writtenAt: Date): Promise<boolean> {
+  if (!isSupersededReviewStop(run)) return false;
+  const pressed = readObject(run.resultJson?.personStopHeld)?.pressedAt;
+  if (typeof pressed === "string" && !(writtenAt.getTime() > Date.parse(pressed))) return false;
+  return savedInputFollowsStops(db, task, run.agentId, writtenAt, run.id);
 }
 
 // A run started another way (a person moving the task back to todo) can carry
@@ -506,6 +516,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (direction && run.id !== direction.runId && !(run.errorCode === "execution_reconciliation_required" && !run.startedAt))
       return blocked("message_predates_stop", "Another run of this task has to settle first.");
     const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
+    const replacedReview = await replacedReviewLetsMessageGo(db, task, run, authorizedAt);
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
@@ -655,15 +666,16 @@ export async function admitExplicitNativeContinuation(input: {
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
         !(queuedRequest && run.runtimeMode === "native" &&
-          (run.status !== "cancelled" || authorizedAt > stoppedAt)) &&
+          (run.status !== "cancelled" || authorizedAt > stoppedAt || replacedReview)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
+    // Fork: except behind a review that the system replaced, when no person had stopped it as well.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
+        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (authorizedAt > stoppedAt || replacedReview)) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
@@ -684,8 +696,8 @@ export async function admitExplicitNativeContinuation(input: {
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
     // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
     // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
-    const supersededReviewTurn = committedCancelledNativeRun
-      && await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId);
+    const supersededReviewTurn = committedCancelledNativeRun && (replacedReview && Boolean(queuedRequest) && !queuedInterrupt
+      || await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId));
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
@@ -1009,10 +1021,12 @@ export async function admitExplicitNativeContinuation(input: {
 }
 
 type ContinuationRetryAuthority = {
-  continuation: { commentId: string } | { commentId: null; taskRetryRequestId: string };
+  continuation: { commentId: string } | { commentId: null; taskRetryRequestId: string } | { commentId: string | null; failedRunId?: string };
   actorId: string; sourceAuthorizationId: string; evidence: Record<string, unknown>;
   /** The workspace a fresh-workspace Retry selected, carried to the successor. */
   readiness?: CarriedRetryReadiness;
+  /** Fork: taken over from a start that could not read the saved conversation. */
+  unreadStart?: true;
 };
 
 type CarriedRetryReadiness = z.infer<typeof freshReadinessSchema>;
@@ -1043,6 +1057,31 @@ async function readCommentRetryAuthority(db: Db, input: {
   });
   return receipt ? { continuation: { commentId }, actorId: comment.authorUserId, sourceAuthorizationId: receipt.id,
     evidence: { commentUpdatedAt: comment.updatedAt.toISOString(), commentBodyHash } } : null;
+}
+
+/** Fork: every other request of a person, for the next try of a start that could not read the saved conversation (admitExplicitContinuationRetry): the
+ * Retry of a run, a message sent into a running turn, the answer to a card. That start did nothing with it. The request is the one that dispatch proves
+ * for that start; the next try takes its record over, and dispatch holds it to the same message (execution-continuation.ts). */
+async function readUnreadStartAuthority(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; parentRunId: string; explicit: Record<string, unknown>;
+}): Promise<ContinuationRetryAuthority | null> {
+  const { companyId, issueId, explicit, parentRunId } = input;
+  const receipts = await db.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "resolved"),
+    sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'runId' = ${parentRunId}`));
+  // A message sent into a running turn has its record in its own request.
+  const queued = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, parentRunId),
+    eq(agentWakeupRequests.status, "coalesced"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{queuedCommentInterrupt,continuation,runId}' = ${parentRunId}`));
+  const found = [...receipts.map(({ id, evidence }) => ({ id, auth: readObject(evidence.explicitUserContinuation) ?? {} })),
+    ...queued.map(({ id, payload }) => ({ id, auth: readObject(readObject(payload?.queuedCommentInterrupt)?.continuation) ?? {} }))]
+    .find(({ auth }) => typeof auth.actorId === "string" && ["previousRunId", "commentId", "failedRunId", "queuedCommentInterruptId", "taskRetryRequestId"]
+      .every(key => (auth[key] ?? null) === (explicit[key] ?? null)));
+  if (!found || found.auth.taskRetryRequestId) return null;
+  const { actorId, actorType, commentId, commentUpdatedAt, commentBodyHash, failedRunId, interactionId } = found.auth;
+  return { continuation: { commentId: typeof commentId === "string" ? commentId : null, ...(typeof failedRunId === "string" ? { failedRunId } : {}) },
+    actorId: actorId as string, sourceAuthorizationId: found.id, unreadStart: true, evidence: { actorType, interactionId, commentUpdatedAt, commentBodyHash } };
 }
 
 async function readCoalescedTaskRetryWake(db: Db, input: {
@@ -1257,7 +1296,7 @@ export async function admitExplicitContinuationRetry(input: {
   db: Db; companyId: string; issueId: string; agentId: string;
   parentRunId: string; successorRunId: string; now: Date;
   allowNativeRetirementRenewal?: true;
-}): Promise<{ previousRunId: string; commentId: string | null; taskRetryRequestId?: string } | null> {
+}): Promise<{ previousRunId: string; commentId: string | null; taskRetryRequestId?: string; failedRunId?: string } | null> {
   const { db, companyId, issueId, agentId } = input;
   const [task] = await db.select().from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, issueId),
@@ -1268,26 +1307,30 @@ export async function admitExplicitContinuationRetry(input: {
   )).for("update");
   const shutdownInterrupted = Boolean(parent && isShutdownInterruptedPreparation(parent));
   const nativeRetirementRenewal = parent?.runtimeMode === "native" && input.allowNativeRetirementRenewal;
+  // Fork: a start that could not read the saved conversation ended before any provider work (unread-saved-conversation.fork.ts). What the person
+  // asked for still stands, whether they wrote or pressed Retry. Without its next try nobody would ever answer them.
+  const unreadStart = parent?.runtimeMode === "native" && await (await import("./native-runtime/unread-saved-conversation.fork.js")).unreadSaveOf(db, parent) !== null;
   const releasedClaim = Boolean(task && task.executionRunId === null && shutdownInterrupted);
   if (!task || task.assigneeAgentId !== agentId || (task.executionRunId !== input.parentRunId && !releasedClaim) ||
       ["done", "cancelled"].includes(task.status) || !parent ||
       (!["failed", "timed_out"].includes(parent.status) && !isAgentDirectoryPreparationWait(parent) && !shutdownInterrupted) ||
       !parent.finishedAt ||
-      (parent.runtimeMode !== "legacy" && !nativeRetirementRenewal) || parent.contextSnapshot?.issueId !== issueId ||
+      (parent.runtimeMode !== "legacy" && !nativeRetirementRenewal && !unreadStart) || parent.contextSnapshot?.issueId !== issueId ||
       (parent.nativeIssueId !== null && parent.nativeIssueId !== issueId) ||
       adapterExecutionControls.has(parent.id) ||
       await getExecutionBlocker(db, companyId, issueId)) return null;
   const context = parent.contextSnapshot;
   const explicit = context.explicitUserContinuation as Record<string, unknown> | undefined;
-  if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
+  if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId && !unreadStart) return null;
   if (nativeRetirementRenewal && (task.assigneeUserId || explicit.commentId !== null ||
       !await canRenewNativeRetirementFallback(db, parent, issueId, explicit.previousRunId) ||
       !await nativeRetirementDependenciesReady(db, companyId, issueId))) return null;
-  const authority = explicit.commentId === null
+  const authority = (explicit.failedRunId ? null : explicit.commentId === null
     ? await readTaskRetryRetryAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit,
-      workspaceSelectionRenewable: shutdownInterrupted || nativeRetirementRenewal === true,
+      workspaceSelectionRenewable: shutdownInterrupted || nativeRetirementRenewal === true || unreadStart,
       ...(nativeRetirementRenewal ? { nativeRetirementTask: task } : {}) })
-    : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit });
+    : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit }))
+    ?? (unreadStart ? await readUnreadStartAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit }) : null);
   if (!authority) return null;
   const [superseding] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
@@ -1334,7 +1377,7 @@ export async function admitExplicitContinuationRetry(input: {
       ...continuation, actorId: authority.actorId, runId: input.successorRunId, ...authority.evidence,
       recordedAt: input.now.toISOString(), automaticRetry: {
         sourceRunId: parent.id, sourceAuthorizationId: authority.sourceAuthorizationId,
-        ...(authority.readiness ? { readiness: authority.readiness } : {}),
+        ...(authority.readiness ? { readiness: authority.readiness } : {}), ...(authority.unreadStart ? { unreadStart: true } : {}),
       },
     } },
   });

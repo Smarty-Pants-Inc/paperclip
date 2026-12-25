@@ -1,4 +1,5 @@
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -10,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
-import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
@@ -42,9 +43,11 @@ import { listIssueDependencyReadinessMap } from "./issues.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { SAVED_CONVERSATION_UNREAD_ACTION } from "./native-runtime/unread-saved-conversation.fork.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
+import { executionRetryAccounting, executionRetryAttemptCount } from "./execution-recovery-attempt.js";
 import { isLegacyPreparationWait } from "./legacy-execution-recovery.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
@@ -845,12 +848,15 @@ export async function deliverReconciledExecutions(
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
             // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
-            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : freshAfterUnfinishedRun({})), // Fork: nobody asked for it.
             ...(fresh?.refusedBackup ? { refusedBackupSourceRunId: decision.runId } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
+            // Fork: hand on the count of starts after the tool-call limit, so a crash between them grants no further ones.
+            ...(retried && executionRetryAttemptCount(retried, NATIVE_TOOL_CALL_LIMIT_CODE) > 0
+              ? { executionRetryAccounting: executionRetryAccounting(retried) } : {}),
           }, inputIds),
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
@@ -1358,7 +1364,8 @@ export async function settleUnrecoverableExecutions(
             freshLimitReached = true;
           }
         }
-        const note = executionRecoverySettlementNote({ current, cause: action.cause,
+        const note = current && coordinator?.failureDetail?.savedConversationUnread ? SAVED_CONVERSATION_UNREAD_ACTION
+          : executionRecoverySettlementNote({ current, cause: action.cause,
           workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
