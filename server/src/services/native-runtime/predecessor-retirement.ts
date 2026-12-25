@@ -77,6 +77,8 @@ export type ReplaceBeforeReuseMarker = {
   runId: string;
   predecessorRunId: string | null;
   recordedAt: string;
+  /** Fork: the files of this very run could not be saved (refused-save-box.fork.ts). */
+  refusedSave?: true;
 };
 
 export function readReplaceBeforeReuseMarker(metadata: Record<string, unknown> | null | undefined): ReplaceBeforeReuseMarker | null {
