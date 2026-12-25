@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   assets, companies, issueAttachments, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
@@ -23,8 +23,15 @@ function gate() {
   return { open, opened };
 }
 
+/** How a scripted turn fails: with a provider error, or because the model is at capacity (Paperclip tries again later). */
+const turnErrors = {
+  error: { code: "provider_error", message: "Provider stopped" },
+  capacity: { codexErrorInfo: "serverOverloaded", message: "Selected model is at capacity." },
+};
+type TurnError = keyof typeof turnErrors;
+
 /** The scripted provider: one turn with this final message (none: only a progress message) and an accepted report. */
-function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, failing: () => boolean, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, failing: (runId: string) => TurnError | undefined, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
     let sourceInstanceId = "";
@@ -55,9 +62,10 @@ function completingBackend(db: ReturnType<typeof createDb>, final: () => string 
           schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload,
         });
         yield event(1, "turn.started", {});
-        if (failing()) {
+        const failure = failing(identity.runId);
+        if (failure) {
           turn = Promise.withResolvers<string>();
-          yield event(2, "turn.failed", { status: "failed", error: { code: "provider_error", message: "Provider stopped" } });
+          yield event(2, "turn.failed", { status: "failed", error: turnErrors[failure] });
           return;
         }
         let seq = 2;
@@ -115,25 +123,30 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let final: string | null;
   let summary: string;
   let evidence: Array<{ ref: string }>;
-  let failTurn: boolean;
+  // The next turns fail in this way, in this order. Then a turn answers.
+  let failures: TurnError[];
+  const failed = new Map<string, TurnError>();
   let steer: Parameters<typeof completingBackend>[3];
   // The provider no longer has the session of a run that was cut off.
   let sessionGone: boolean;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
-    const scripted = completingBackend(db, () => final, () => failTurn, steer)(execution, context);
+    const scripted = completingBackend(db, () => final, runId => failed.get(runId), steer)(execution, context);
     // A warm session serves the next run too, so the run is the one attached now.
     const script = (session: Awaited<ReturnType<typeof scripted.openSession>>) => ({
       ...session,
       startTurn: async (...args: Parameters<typeof session.startTurn>) => {
-        await onTurn(session.identity().runId);
+        const { runId } = session.identity();
+        await onTurn(runId);
+        const failure = failed.has(runId) ? undefined : failures.shift();
+        if (failure) failed.set(runId, failure);
         return session.startTurn(...args);
       },
       result: async () => {
         const { runId } = session.identity();
         await beforeReport(runId);
         const turn = (await session.result())!;
-        if (failTurn) return { ...turn,
+        if (failed.has(runId)) return { ...turn,
           terminal: { ...turn.terminal, runTerminalState: "failed" as const, turnTerminalState: "failed" as const,
             reportedWorkDisposition: "needs_review" as const },
           result: { ...turn.result, reportedWorkDisposition: "needs_review" as const, summary: "Provider stopped",
@@ -165,7 +178,8 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     final = summary = "Done.";
     evidence = [];
     steer = undefined;
-    failTurn = false;
+    failures = [];
+    failed.clear();
     sessionGone = false;
     userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
@@ -323,16 +337,16 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   }
 
   /** The person presses Retry, as POST /issues/:id/retry does. */
-  async function pressRetry(issueId: string, failedRunId: string) {
+  async function pressRetry(issueId: string, failedRunId: string, actorId = userId) {
     const receipt = await requestTaskRetry({ db, companyId, issueId, idempotencyKey: randomUUID(), observedRunId: failedRunId,
-      actorId: userId, actorSource: "session" });
+      actorId, actorSource: "session" });
     await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
     const [request] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
     return request!.runId!;
   }
 
-  async function retry(issueId: string, failedRunId: string) {
-    const runId = await pressRetry(issueId, failedRunId);
+  async function retry(issueId: string, failedRunId: string, actorId = userId) {
+    const runId = await pressRetry(issueId, failedRunId, actorId);
     await quiet();
     return runId;
   }
@@ -383,12 +397,17 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   const answered = { status: "succeeded", phase: "committed", decision: "response_wake_waiting_for_input", replies: ["Done."] };
   const quietly = { ...answered, replies: [] };
 
+  /** The latest attempt on the task, also one that could not start. */
+  const latestRun = async (issueId: string) => (await db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1))[0]!;
+
   it.each(["unanswered", "progress", "answered", "history only", "edited", "newer", "posted on Retry"] as const)(
-    "shows the Retry answer after a provider failure only for an unanswered message (%s)", async scenario => {
+    "shows the Retry answer after a provider failure only for a message that the failed turn got (%s)", async scenario => {
       const issueId = await task();
       await configure("openai-codex/gpt-5.6");
       const commentId = await write(issueId);
-      failTurn = true;
+      failures = ["error", "error"];
       beforeReport = async runId => {
         if (!(await openingOf(runId)).includes(commentId)) return;
         if (scenario === "answered") await issueService(db).addComment(issueId, "Already sent.", { agentId, runId });
@@ -399,6 +418,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
           payload: { issueId }, contextSnapshot: { issueId, taskKey: issueId } })
         : await wake(issueId, commentId);
       await quiet();
+      expect(failures).toEqual([]);
       const starts = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.runId, failed!.id), eq(heartbeatRunEvents.eventType, "turn.started")));
       expect(starts.length).toBeGreaterThan(0);
@@ -407,11 +427,9 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       if (scenario === "answered") expect(await agentReplies(issueId)).toContain("Already sent.");
       if (scenario === "progress") expect(await agentReplies(issueId)).toContain("Checking.");
       // Press Retry on the latest failed attempt after automatic recovery has settled.
-      const [last] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, issueId))
-        .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-      expect(last!.status).toBe("failed");
-      if (scenario === "unanswered") expect(last!.id).not.toBe(failed!.id);
-      failTurn = false;
+      const last = await latestRun(issueId);
+      expect(last.status).toBe("failed");
+      if (scenario === "unanswered") expect(last.id).not.toBe(failed!.id);
       if (scenario === "edited") await db.update(issueComments).set({ body: "Different request", updatedAt: new Date() })
         .where(eq(issueComments.id, commentId));
       beforeReport = async runId => {
@@ -419,13 +437,14 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         if (scenario === "posted on Retry") await issueService(db).addComment(issueId, "Report:\nDone.", { agentId, runId });
       };
       if (scenario === "posted on Retry") summary = "Which format?";
-      const runId = await retry(issueId, last!.id);
+      const runId = await retry(issueId, last.id);
       expect(runId).toBeTruthy();
       // Restore presentation only. The message must not start another delivery.
       expect(await carriedBy(runId)).toEqual([]);
       expect(await openingOf(runId)).toEqual([]);
       const replies = scenario === "posted on Retry" ? ["Report:\nDone.", "Which format?"]
-        : scenario === "unanswered" || scenario === "progress" ? ["Done."] : [];
+        // The failed turn's own post can be a part of the answer. In doubt the Retry repeats.
+        : ["unanswered", "progress", "answered"].includes(scenario) ? ["Done."] : [];
       expect(await outcome(runId)).toEqual({ ...answered, replies });
       if (scenario === "unanswered") {
         // Even another delivery of the same original message must find the Retry’s visible answer.
@@ -618,6 +637,136 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   const providers = { codex: { provider: "codex" }, pi: { provider: "pi_rpc", model: "openai-codex/gpt-5.6" } };
   const runOn = (provider: keyof typeof providers) =>
     db.update(agents).set({ status: "idle", adapterConfig: providers[provider] }).where(eq(agents.id, agentId));
+
+  /** The time of an attempt that Paperclip planned after "model at capacity" has come. */
+  async function plannedAttempt() {
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 10 * 60_000));
+    await heartbeat.resumeQueuedRuns();
+    await quiet();
+  }
+
+  // The turn that got the message fails, and so do later attempts. `then`: the person presses Retry, a planned attempt
+  // comes due, or the person presses Retry while the agent has no model, so that attempt cannot start.
+  type Next = "Retry" | "planned" | "Retry that cannot start";
+  const laterAttempts: Array<{ name: string; on: "codex" | "pi"; fails: TurnError[]; then: Next[] }> = [
+    ...(["codex", "pi"] as const).flatMap(on => [
+      { name: "the automatic attempt", on, fails: ["error" as const], then: [] },
+      { name: "a second Retry", on, fails: Array<TurnError>(4).fill("error"), then: ["Retry" as const, "Retry" as const] },
+    ]),
+    { name: "the automatic attempt after a failed Retry", on: "codex", fails: ["error", "error", "error"], then: ["Retry"] },
+    { name: "a Retry after one that could not start", on: "pi", fails: ["error", "error"], then: ["Retry that cannot start", "Retry"] },
+    { name: "the planned attempt after 'at capacity'", on: "codex", fails: ["capacity"], then: ["planned"] },
+    { name: "a Retry after 'at capacity'", on: "codex", fails: ["capacity", "capacity", "capacity"], then: ["planned", "planned", "Retry"] },
+    // A planned attempt copies the context of the Retry before it, with that Retry's id.
+    { name: "the planned attempt after a Retry 'at capacity'", on: "codex", fails: ["error", "error", "capacity"], then: ["Retry", "planned"] },
+    { name: "a second Retry after one 'at capacity'", on: "codex", fails: ["error", "error", "capacity", "capacity", "capacity"],
+      then: ["Retry", "planned", "planned", "Retry"] },
+  ];
+  it.each(laterAttempts)("shows the answer of $name once ($on)", async ({ on, fails, then }) => {
+    await runOn(on);
+    const issueId = await task();
+    const commentId = await write(issueId);
+    failures = [...fails];
+    await wake(issueId, commentId);
+    await quiet();
+    for (const next of then) {
+      const last = await latestRun(issueId);
+      if (next === "planned") {
+        expect(last.status).toBe("scheduled_retry");
+        await plannedAttempt();
+        continue;
+      }
+      expect(last.status).toBe("failed");
+      if (next === "Retry that cannot start") await configure();
+      const runId = await retry(issueId, last.id);
+      if (next === "Retry that cannot start") {
+        expect((await outcome(runId)).status).toBe("failed");
+        await runOn(on);
+      }
+    }
+    expect(failures).toEqual([]);
+    const { id } = await latestRun(issueId);
+    expect(await openingOf(id)).toEqual([]);
+    expect(await outcome(id)).toEqual(answered);
+    // The same message comes again: the answer is there already.
+    const again = await wake(issueId, commentId);
+    await quiet();
+    expect((await outcome(again!.id)).replies).toEqual([]);
+    expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+  }, 60_000);
+
+  it.each(["the failed turn", "the automatic attempt"].flatMap(poster => ["Part one.", "Part one.\nDone."].map(posted => ({ poster, posted }))))(
+    "adds to what $poster posted only a text that is not there yet ('$posted')", async ({ poster, posted }) => {
+      const issueId = await task();
+      failures = ["error", "error"];
+      let turns = 0;
+      beforeReport = async runId => {
+        if (turns++ === (poster === "the failed turn" ? 0 : 1)) await issueService(db).addComment(issueId, posted, { agentId, runId });
+      };
+      await wake(issueId, await write(issueId));
+      await quiet();
+      expect(await agentReplies(issueId)).toContain(posted);
+      const runId = await retry(issueId, (await latestRun(issueId)).id);
+      expect(await outcome(runId)).toEqual(posted === "Part one." ? answered : quietly);
+    }, 60_000);
+
+  it.each(["no message", "a message answered before", "a message deleted since", "another person's Retry", "a Stop"] as const)(
+    "stays quiet after a failed turn (%s)", async reason => {
+      const issueId = await task();
+      const assign = async () => {
+        await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          payload: { issueId }, contextSnapshot: { issueId, taskKey: issueId } });
+        await quiet();
+      };
+      if (reason === "no message") {
+        failures = ["error"];
+        await assign();
+      } else if (reason === "a message answered before") {
+        await wake(issueId, await write(issueId));
+        await quiet();
+        failures = ["error"];
+        final = summary = "Nothing new.";
+        await assign();
+      } else if (reason === "a message deleted since") {
+        // An older question must not take its place.
+        await write(issueId, "Is the appendix ready?");
+        const commentId = await write(issueId);
+        failures = ["error", "error"];
+        await wake(issueId, commentId);
+        await quiet();
+        await issueService(db).tombstoneComment(commentId, { actorType: "user", userId });
+        await retry(issueId, (await latestRun(issueId)).id);
+      } else if (reason === "another person's Retry") {
+        const colleague = randomUUID();
+        await db.insert(authUsers).values({ id: colleague, name: "Colleague", email: `${colleague}@example.invalid`,
+          createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: colleague, status: "active",
+          membershipRole: "owner" });
+        failures = ["error", "error"];
+        await wake(issueId, await write(issueId));
+        await quiet();
+        await retry(issueId, (await latestRun(issueId)).id, colleague);
+      } else {
+        // The person stops the automatic attempt and then presses Retry.
+        const started = gate(), release = gate();
+        failures = ["error"];
+        beforeReport = async runId => {
+          if (failed.has(runId)) return;
+          started.open();
+          await release.opened;
+        };
+        await wake(issueId, await write(issueId));
+        await started.opened;
+        const { id } = await latestRun(issueId);
+        await heartbeat.cancelRun(id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+        release.open();
+        await quiet();
+        expect((await outcome(id)).status).toBe("cancelled");
+        await retry(issueId, id);
+      }
+      expect(failures).toEqual([]);
+      expect(await outcome((await latestRun(issueId)).id)).toEqual(quietly);
+    }, 60_000);
 
   /** Another task holds the agent's only slot until `arrive` has sent its wakes. */
   async function whileBusy<T>(arrive: () => Promise<T>) {
