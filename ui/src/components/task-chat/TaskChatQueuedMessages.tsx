@@ -243,7 +243,7 @@ export interface TaskChatQueuedMessagesProps {
   /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
   joinsLiveReply?: boolean;
   conversationMode?: boolean;
-  /** The chat agent writing the reply that this queue waits behind. */
+  /** The saved answer owns this receipt until taken, even between turns with no live run or queue target. */
   chatAnswerReader?: string;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;

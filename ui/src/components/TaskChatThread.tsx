@@ -2883,7 +2883,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const visibleQueuedMessageQueue = useMemo(() => {
     if (!queuedMessageQueue || waitingAnswerIds.size === 0) return queuedMessageQueue ?? emptyQueuedCommentQueue;
-    // Outside a working chat reply, keep the receipt's actions. A Stop-held answer keeps the queue's own
+    // Outside chat or on a real hold, keep the receipt's actions. A Stop-held answer keeps the queue's own
     // instruction, which says what the person must do, so its row does not promise the next turn.
     const stopHeld = queuedMessageQueue.executionWait?.reason === "person_stop_answer";
     const relabel = (entry: IssueQueuedCommentQueue["entries"][number]): IssueQueuedCommentQueue["entries"][number] => {
@@ -7261,8 +7261,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           executionRecoveryPending={executionRecoveryPending}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
-                          chatAnswerReader={conversationMode && liveRun?.status === "running" && liveRun.id === visibleQueuedMessageQueue.targetRunId
-                            && !stopPending && !stoppingReply && !queueAgentStarting && !executionRecoveryPending
+                          chatAnswerReader={conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending
                             ? (answerReaderName === "the agent" ? "The agent" : answerReaderName) : undefined}
                           hiddenCommentIds={hiddenQueuedCommentIds}
                           currentUserId={currentUserId}
