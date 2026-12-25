@@ -4,8 +4,9 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { documentService } from "../documents.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { issueService } from "../issues.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -272,6 +273,65 @@ describe("what an earlier run's call without an answer holds back", () => {
     const retry = await retryFrom(fixture, "another"), goesOn = what === "goes on";
     expect(await comment(retry, fixture.issueId, "All done.")).toEqual(goesOn ? done(201) : refused(fixture.runId));
     expect(await commentsOn(retry, fixture.issueId)).toEqual([...(goesOn ? ["All done."] : []), "I have begun.", "My answer.", "This is urgent."]);
+  });
+
+  it.each(["with an explanation", "without an explanation"])("does not count a DELETE %s as an answer to the lost comment", async how => {
+    const fixture = await server.fixture();
+    const { authority, issueId: id, runId } = fixture;
+    await withoutAnswer(runId, () => comment(authority, id, "The gate is open."));
+    const [row] = await server.db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.createdByRunId, runId));
+    const removed = await call(authority, "DELETE /api/issues/{id}/comments/{commentId}", { id, commentId: row!.id },
+      how === "with an explanation" ? { comment: "This belongs on the other task." } : undefined);
+    expect(removed).toMatchObject({ ok: true, data: { id: row!.id } });
+    await endOldRun(runId, 2 * DAY, "all");
+    const retry = await retryFrom(fixture, "own");
+    expect(await comment(retry, id, "The gate is open.")).toEqual(refused(runId));
+  });
+
+  /** The write and its activity committed. Leave the one call as it stood when the server stopped before recording the answer. */
+  async function loseAnswer({ companyId, runId, issueId }: Fixture, action: string) {
+    const scope = and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId));
+    const [entry] = await server.db.select({ id: activityLog.id }).from(activityLog).where(and(scope,
+      eq(activityLog.entityId, issueId), eq(activityLog.action, action)));
+    expect(entry).toBeDefined();
+    const where = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
+    const [run] = await server.db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(where);
+    const receipts = Object.entries(run!.result!.apiToolReceipts as Record<string, Result>);
+    expect(receipts).toHaveLength(1);
+    const [key, { result: _answer, encryptedResult: _encrypted, ...receipt }] = receipts[0]!;
+    await server.db.update(heartbeatRuns).set({ resultJson: { ...run!.result, apiToolReceipts: { [key]: { ...receipt, state: "pending" } } } }).where(where);
+    await server.db.delete(activityLog).where(and(scope, sql`${activityLog.action} in ('runner.api_called', 'runner.api_completed')`));
+  }
+
+  it.each(["report", "notes"])("keeps the hold when the save of %s is in the task history but the document and the deletion entry are absent", async key => {
+    const fixture = await server.fixture({ connectionScenario: "fresh" });
+    const { authority, issueId: id, runId } = fixture;
+    const revision = key === "notes" ? (await documentAt(authority, id, key)).latestRevisionId : undefined;
+    expect(await save(authority, id, key, "The report.", revision)).toEqual(done(revision ? 200 : 201));
+    await loseAnswer(fixture, revision ? "issue.document_updated" : "issue.document_created");
+    // The delete route commits through the service first. Stop there, before it records the deletion in the task history.
+    expect(await documentService(server.db).deleteIssueDocument(id, key)).toMatchObject({ key });
+    expect(await server.db.select().from(issueDocuments).where(and(eq(issueDocuments.issueId, id), eq(issueDocuments.key, key)))).toHaveLength(0);
+    expect(await server.db.select().from(activityLog).where(and(eq(activityLog.entityId, id), eq(activityLog.action, "issue.document_deleted")))).toHaveLength(0);
+    await endOldRun(runId, 2 * DAY, "all");
+    const retry = await retryFrom(fixture, "own");
+    expect(await save(retry, id, key, "The report.")).toEqual(refused(runId));
+  });
+
+  it("keeps the hold when the comment is in the task history but was removed from the queue", async () => {
+    const fixture = await server.fixture();
+    const { companyId, agentId, authority, issueId: id, runId } = fixture;
+    const posted = await comment(authority, id, "The gate is open.");
+    expect(posted).toEqual(done(201));
+    const commentId = posted.data.id as string;
+    await loseAnswer(fixture, "issue.comment_added");
+    await server.db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_execution_deferred",
+      status: "deferred_issue_execution", payload: { issueId: id, commentId, _paperclipWakeContext: { wakeCommentIds: [commentId] } } });
+    expect(await call(authority, "DELETE /api/issues/{id}/comments/{commentId}", { id, commentId })).toMatchObject({ ok: true });
+    expect(await server.db.select().from(issueComments).where(eq(issueComments.id, commentId))).toHaveLength(0);
+    await endOldRun(runId, 2 * DAY, "all");
+    const retry = await retryFrom(fixture, "own");
+    expect(await comment(retry, id, "The gate is open.")).toEqual(refused(runId));
   });
 
   it("counts a lost comment that the run's final answer repeats word for word", async () => {
