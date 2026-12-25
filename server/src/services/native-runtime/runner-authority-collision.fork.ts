@@ -374,45 +374,52 @@ if (fs.lstatSync(live, { throwIfNoEntry: false })) move();
 else { check(read(note).toString() === start); verify(archived, archiveHash); verify(destination, liveHash); done(); }
 `;
 
-/** The conversation in the box is not, or not yet, all that was saved, or the save can't be fetched. Nothing was moved: a
- * later start asks again. */
+/** The sandbox showed less than the save and never showed the whole conversation afterwards. */
 export class SavedHistoryOutOfSightError extends Error {
-  constructor(cause?: unknown) { super("runner_saved_history_out_of_sight", { cause }); }
+  constructor() { super("runner_saved_history_out_of_sight"); }
 }
 
 // A box that was just woken can show an older version of a file. The conversation in it must begin with all that the
 // current save holds, or the next save would put the older one in the place of the newer.
 const beginsWithSave = `
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+function less() { fs.writeSync(1, 'less'); process.exit(1); }
 for (const saved of JSON.parse(process.argv[2])) {
-  const file = fs.openSync(path.join(process.argv[1], saved.path), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  let file;
+  try { file = fs.openSync(path.join(process.argv[1], saved.path), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') less(); throw error; }
   const stat = fs.fstatSync(file), hash = crypto.createHash('sha256'), part = Buffer.alloc(1048576);
-  if (!stat.isFile() || stat.size < saved.bytes) process.exit(1);
+  if (!stat.isFile() || stat.size < saved.bytes) less();
   for (let at = 0; at < saved.bytes;) {
     const read = fs.readSync(file, part, 0, Math.min(part.length, saved.bytes - at), at);
-    if (!read) process.exit(1);
+    if (!read) less();
     hash.update(part.subarray(0, read)); at += read;
   }
-  if (hash.digest('hex') !== saved.sha256) process.exit(1);
+  if (hash.digest('hex') !== saved.sha256) less();
 }
 process.stdout.write('whole');
 `;
 
-/** Fork: before a start takes the place of a fallen one, the conversation in the sandbox must begin with the current save.
- * Asked for ten seconds. No answer, from the storage or from the sandbox, says as little as an older version. */
+/** Fork: give a waking sandbox ten seconds to show the whole conversation. Silence cannot undo an answer,
+ * and an unreadable save tells us nothing about what the sandbox holds. */
 export async function conversationHoldsSave({ runner, runnerDirectory, savedHistories }: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; runnerDirectory: string; savedHistories?: () => Promise<SavedFile[]>;
 }): Promise<void> {
-  const histories = await savedHistories?.().catch(cause => { throw new SavedHistoryOutOfSightError(cause); }) ?? [];
-  const whole = async () => {
+  const histories = await savedHistories?.().catch(() => null);
+  if (!histories?.length) return;
+  const deadline = Date.now() + 10_000;
+  let sawLess = false;
+  for (let remaining = 10_000; remaining > 0; remaining = deadline - Date.now()) {
     const seen = await runner.execute({ command: "node", args: ["-e", beginsWithSave, runnerDirectory, JSON.stringify(histories)],
-      bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
-    return seen?.exitCode === 0 && !seen.timedOut && seen.stdout === "whole";
-  };
-  for (const deadline = Date.now() + 10_000; histories.length && !await whole();) {
-    if (Date.now() >= deadline) throw new SavedHistoryOutOfSightError();
-    await new Promise(done => setTimeout(done, 500));
+      bypassSession: true, timeoutMs: remaining }).catch(() => null);
+    if (seen && !seen.timedOut) {
+      if (seen.exitCode === 0 && seen.stdout === "whole") return;
+      if (seen.exitCode === 1 && seen.stdout === "less") sawLess = true;
+    }
+    const wait = Math.min(500, deadline - Date.now());
+    if (wait > 0) await new Promise(done => setTimeout(done, wait));
   }
+  if (sawLess) throw new SavedHistoryOutOfSightError();
 }
 
 export async function resolveRunnerAuthorityCollision(input: {

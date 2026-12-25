@@ -224,5 +224,6 @@
   "server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts",
   "server/src/services/native-runtime/wake-during-file-recovery.fork.integration.test.ts",
   "server/src/__tests__/previous-session.fork.integration.test.ts",
-  "server/src/services/native-runtime/run-ended-without-owner.fork.integration.test.ts"
+  "server/src/services/native-runtime/run-ended-without-owner.fork.integration.test.ts",
+  "server/src/services/native-runtime/only-an-answer-refuses.fork.integration.test.ts"
 ]

@@ -13301,13 +13301,6 @@ function runnerExitBeforeSessionOpenMessage(error: unknown, depth = 0): boolean 
     || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => runnerExitBeforeSessionOpenMessage(item, depth + 1)));
 }
 
-/** Fork: the archive step saw a later start's state in the place and not the older one that must lie beside it. */
-function archiveOutOfSight(error: unknown, depth = 0): boolean {
-  if (!error || typeof error !== "object" || depth > 5) return false;
-  const value = error as { archiveOutOfSight?: unknown; cause?: unknown };
-  return value.archiveOutOfSight === true || archiveOutOfSight(value.cause, depth + 1);
-}
-
 export function nativeRunnerExitedBeforeSessionOpen(error: unknown): boolean {
   return nativeRunnerExitConfirmed(error) && runnerExitBeforeSessionOpenMessage(error);
 }
@@ -28404,7 +28397,6 @@ async function createRunnerdBackendWithinSessionClaim(
             limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
-            // Fork: the old state is only out of sight. That is no refusal of the conversation: a later start asks again.
             if ((error as { archiveOutOfSight?: unknown } | null)?.archiveOutOfSight === true) transientResumeProviderStateReadFailure = error as Error;
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
