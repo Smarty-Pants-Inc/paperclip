@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
-import { unprocessable } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import { resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { logger } from "../middleware/logger.js";
@@ -18,31 +18,77 @@ export function isGitHubAppConnection(connection: Pick<Connection, "config">) {
   return connection.config.sourceTemplateKey === "github" && connection.config.connectionMethodKey === "app-installation";
 }
 
+/** Fork: the repositories saved on a connection, in their saved order. */
+export function savedGitHubRepositories(connection: Pick<Connection, "config">) {
+  const config = connection.config.methodConfig as Record<string, unknown> | undefined;
+  return new Set(typeof config?.repositories === "string"
+    ? config.repositories.split(/[,\n]/).map(repo => repo.trim().toLowerCase()).filter(Boolean) : []);
+}
+
 type Installation = { account?: { login?: string }; app_slug?: string; repository_selection?: "all" | "selected"; suspended_at?: string | null };
 const installations = new Map<string, { value: Installation; expiresAt: number }>();
 
 /** Reuse the installation account across selection and minting, not a saved repository snapshot. */
 export async function resolveGitHubAppInstallation(db: Db, connection: Connection, grant: Grant, jwt?: string) {
   const config = connection.config.methodConfig as Record<string, unknown> | undefined;
-  if (!config || !/^[1-9]\d*$/.test(String(config.installationId ?? "")))
-    throw unprocessable("The GitHub App installation configuration is invalid");
   const key = JSON.stringify([connection.companyId, connection.id, config, grant.id, grant.credentialSecretRefs]);
   const cached = installations.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
-  if (!jwt) {
-    const ref = grant.credentialSecretRefs.find(ref => ref.configPath === "credentials.privateKey");
-    if (!ref) throw unprocessable("The GitHub App private key is unavailable");
-    const secret = await resolveConnectionGrantSecret(db, connection, grant, ref, { actorType: "system", consumerType: "tool_connection", consumerId: connection.id });
-    jwt = githubAppJwt(String(config.appId), secret.value);
-  }
-  const installation = await githubBotRequest<Installation>(fetch, jwt, `/app/installations/${config.installationId}`);
-  if (installation.suspended_at || !installation.account?.login
-    || !["all", "selected"].includes(installation.repository_selection ?? ""))
-    throw unprocessable("The GitHub App installation is unavailable");
+  const installation = await readInstallation(db, connection, grant, jwt);
   for (const [entry, value] of installations) if (value.expiresAt <= Date.now()) installations.delete(entry);
   if (installations.size >= 128) installations.delete(installations.keys().next().value!);
   installations.set(key, { value: installation, expiresAt: Date.now() + margin });
   return installation;
+}
+
+async function readInstallation(db: Db, connection: Connection, grant: Grant, jwt?: string, waitMs?: number) {
+  const config = connection.config.methodConfig as Record<string, unknown> | undefined;
+  if (!config || !/^[1-9]\d*$/.test(String(config.installationId ?? "")))
+    throw unprocessable("The GitHub App installation configuration is invalid");
+  if (!jwt) {
+    const ref = grant.credentialSecretRefs.find(ref => ref.configPath === "credentials.privateKey");
+    if (!ref) throw unprocessable("The GitHub App private key is unavailable");
+    const secret = await resolveConnectionGrantSecret(db, connection, grant, ref, { actorType: "system", consumerType: "tool_connection", consumerId: connection.id });
+    try { jwt = githubAppJwt(String(config.appId), secret.value); }
+    catch (error) {
+      if (waitMs === undefined) throw error;
+      throw unprocessable("The GitHub App private key is invalid");
+    }
+  }
+  const installation = await githubBotRequest<Installation>(fetch, jwt, `/app/installations/${config.installationId}`, { waitMs });
+  if (installation.suspended_at || !installation.account?.login
+    || !["all", "selected"].includes(installation.repository_selection ?? ""))
+    throw unprocessable("The GitHub App installation is unavailable");
+  return installation;
+}
+
+// Fork: never warm the call cache from discovery. Keep one last answer per connection, not one
+// per version of its repository list. Only a positive answer defers the next check.
+const listingAnswers = new Map<string, { version: string; value: Installation | null; freshUntil: number }>();
+
+/** Null means unavailable. Undefined means GitHub did not answer and we have no prior answer. */
+export async function listedGitHubAppInstallation(db: Db, connection: Connection, grant: Grant): Promise<Installation | null | undefined> {
+  const id = connection.id;
+  const version = createHash("sha256").update(JSON.stringify([
+    connection.companyId, connection.config.methodConfig, grant.id, grant.credentialSecretRefs,
+  ])).digest("hex");
+  const previous = listingAnswers.get(id);
+  if (previous?.version === version && previous.value && previous.freshUntil > Date.now()) return previous.value;
+  let value: Installation | null;
+  try {
+    const answer = await readInstallation(db, connection, grant, undefined, 3_000);
+    // Do not retain a full installation response for the process lifetime.
+    value = { account: { login: answer.account?.login }, repository_selection: answer.repository_selection };
+  } catch (error) {
+    if (!(error instanceof HttpError) || error.status >= 500 || (error.details as { retryable?: boolean } | undefined)?.retryable) {
+      // Another listing may have received a definite answer while this one was in flight.
+      const last = listingAnswers.get(id);
+      return last?.version === version ? last.value : undefined;
+    }
+    value = null;
+  }
+  listingAnswers.set(id, { version, value, freshUntil: Date.now() + margin });
+  return value;
 }
 
 type BotIdentity = { userId: string; login: string };

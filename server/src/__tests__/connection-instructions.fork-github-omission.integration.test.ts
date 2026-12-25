@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { activityLog, companyMemberships, connectionGrants, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -29,7 +29,7 @@ type Omission = { id: string; name: string; reason: string };
 describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (fork)", () => {
   const harness = createToolGatewayDbHarness();
 
-  /** Two GitHub connections with guidance, both the agent's; the run's managed identity can use only one of them. */
+  /** An agent's own GitHub account takes precedence over the shared App. Only its guidance belongs in the run. */
   async function twoGitHubConnections() {
     const db = harness.db;
     const run = await createRunFixture(db);
@@ -42,12 +42,19 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
       await db.update(toolApplications).set({ name: names[index]! }).where(eq(toolApplications.id, application.id));
       await db.update(toolConnections).set({
         name: names[index]!, authKind: "api_key", credentialSource: "paperclip_vault",
-        config: { url: "https://8.8.8.8/mcp", sourceTemplateKey: "github", connectionMethodKey: "app-installation", methodConfig: { appId: "1234", installationId: "5678", repositories: `test/${index}` } },
+        config: { url: "https://8.8.8.8/mcp", sourceTemplateKey: "github", connectionMethodKey: index === 0 ? "mcp-key" : "app-installation",
+          ...(index === 0 ? {} : { methodConfig: { appId: "1234", installationId: "5678", repositories: "test/core" } }) },
       }).where(eq(toolConnections.id, connection.id));
       await service.updateConnection(connection.id, { agentInstructions: { enabled: true, text } });
       await service.finishGalleryAppConnection(run.company.id, connection.id, {
         enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [run.agent.id] },
       });
+      if (index === 0) {
+        await db.update(toolConnections).set({ credentialPolicy: "per_agent" })
+          .where(and(eq(toolConnections.companyId, run.company.id), eq(toolConnections.id, connection.id)));
+        await db.update(connectionGrants).set({ kind: "agent", subjectAgentId: run.agent.id, isDefault: false })
+          .where(and(eq(connectionGrants.companyId, run.company.id), eq(connectionGrants.connectionId, connection.id)));
+      }
       connections.push(connection);
       catalogEntries.push(catalogEntry);
     }

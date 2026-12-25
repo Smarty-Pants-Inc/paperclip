@@ -1228,9 +1228,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
   };
   // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
   const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
+  // Fork: GitHub may restore an installation or recover from an outage before the next turn.
+  const recheckInstallation = preparedInstructions.value.unavailable.some(omission => omission.recheckInstallation);
   const canStoreWarmCache = Boolean(
     effectiveWarmEligible &&
     !prewarmSignal?.aborted &&
+    !recheckInstallation &&
     !hasStoredVersions &&
     !holdsOnePasswordValue &&
     warmCacheKey &&
@@ -1387,6 +1390,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
       ? `ineligible:${warmIneligibilityReason ?? "unknown"}`
       : holdsOnePasswordValue
         ? "onepassword_value"
+        : recheckInstallation
+        ? "github_installation_unavailable"
         : hasStoredVersions
           ? "stored_skill_versions"
           : "missing_pre_ai_snapshot";

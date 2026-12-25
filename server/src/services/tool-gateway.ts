@@ -96,6 +96,7 @@ import { captureRunIdentityWithRetry } from "./run-identity.js";
 import { emitAggregatorAppRequestsFromToolCall, emitConnectionInvoked } from "./connector-telemetry.js";
 import { filterResolvedGitHubConnectionsForRun, gitHubRepositoryHint, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { isGitHubAppConnection as isGitHubAppInstallation, resolveGitHubAppCredential } from "./github-app-credentials.js";
+import { gitHubRunListing, type GitHubRunListing } from "./github-run-listing.fork.js";
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
 import {
   backgroundPollDelayMs,
@@ -2363,7 +2364,7 @@ export function createToolGatewayService(
     exact?: ReturnType<typeof exactConnectedToolScope>,
     runScope?: ToolDiscoveryScope | null,
     runCandidates?: readonly RunCatalogCandidate[],
-    policyOnly = false,
+    policyOnly: boolean | "githubGuidance" = false,
   ): Promise<{
     tools: ToolGatewayDescriptor[];
     connectionsById: ReadonlyMap<string, typeof toolConnections.$inferSelect>;
@@ -2437,7 +2438,11 @@ export function createToolGatewayService(
             const query = tx
               .select({ catalogEntry: policyOnly ? {
                 ...getTableColumns(toolCatalogEntries),
-                inputSchema: sql<Record<string, unknown>>`'{}'::jsonb`,
+                // Fork: a GitHub App's guidance depends on which of its tools can name a repository.
+                inputSchema: policyOnly === "githubGuidance"
+                  ? sql<Record<string, unknown>>`case when ${toolConnections.config}->>'sourceTemplateKey' = 'github'
+                      then ${toolCatalogEntries.inputSchema} else '{}'::jsonb end`
+                  : sql<Record<string, unknown>>`'{}'::jsonb`,
                 outputSchema: sql<Record<string, unknown> | null>`null::jsonb`,
               } : getTableColumns(toolCatalogEntries) })
               .from(toolCatalogEntries)
@@ -2606,7 +2611,7 @@ export function createToolGatewayService(
     catalogEntry: typeof toolCatalogEntries.$inferSelect;
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
-  }>, includeHashes = false, policyOnly = false): ToolGatewayDescriptor[] {
+  }>, includeHashes = false, policyOnly: boolean | "githubGuidance" = false): ToolGatewayDescriptor[] {
     const connectionMetaById = new Map<string, {
       namespace: string;
       holdsOtherPartyData: boolean;
@@ -2669,8 +2674,9 @@ export function createToolGatewayService(
           ...(hasDuplicateBaseName ? [catalogEntry.id] : []),
         ]);
         const applicationKey = application.applicationKey ?? null;
-        const currentDefinition = policyOnly ? undefined : meta.resolveDefinition(catalogEntry.toolName);
-        const inputSchema = policyOnly ? {} : projectedConnectionToolInputSchema(
+        const omitSchema = policyOnly === true || (policyOnly === "githubGuidance" && !isGitHubAppInstallation(connection));
+        const currentDefinition = omitSchema ? undefined : meta.resolveDefinition(catalogEntry.toolName);
+        const inputSchema = omitSchema ? {} : projectedConnectionToolInputSchema(
           connection,
           currentDefinition?.inputSchema ?? catalogEntry.inputSchema ?? {},
           catalogEntry.toolName,
@@ -4607,7 +4613,6 @@ export function createToolGatewayService(
     grantsByConnectionId: Map<string, Array<typeof connectionGrants.$inferSelect>>;
     orgGrantMembersByGrantId: Map<string, string[]>;
     delegatedGrantsByConnectionId?: Map<string, Array<typeof connectionGrants.$inferSelect>>;
-    managedGitHubSelection?: Promise<Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>>;
     activeMemberRolesByUserId: Map<string, string | null>;
   };
 
@@ -4671,7 +4676,8 @@ export function createToolGatewayService(
     if (candidateConnectionIds?.size === 0) return [];
     const runCandidates = options?.runCandidates;
     // Guidance and skill checks must not cache schema-free metadata as callable tools.
-    const policyOnly = candidateConnections !== undefined;
+    const policyOnly = candidateConnections === undefined ? false
+      : options?.includeUnhealthy && candidateConnections.some(isGitHubAppInstallation) ? "githubGuidance" : true;
     const scope = runCandidates || policyOnly ? null : matchingToolDiscoveryScope(db, session);
     const sessionKey = scope ? sessionDiscoveryKey(session) : "";
     if (scope && candidateConnectionIds && !options?.includeUnhealthy) {
@@ -5003,9 +5009,10 @@ export function createToolGatewayService(
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
             }));
             const authorized = new Map<string, string | null>();
+            const listing = gitHubRunListing(db, session);
             await Promise.all(eligible.map(async (connection) => {
               try {
-                const grant = await resolveConnectionGrant(session, connection, false, undefined, batchContext);
+                const grant = await resolveConnectionGrant(session, connection, false, undefined, batchContext, listing);
                 resolvedGrants.set(connection.id, grant);
                 authorized.set(connection.id, connectionInstructionBlock({ connection, grantId: grant.id }));
               } catch (error) {
@@ -5013,7 +5020,7 @@ export function createToolGatewayService(
               }
             }));
             connectedTools = connectedTools.flatMap(tool => {
-              if (!tool.connectionId || !authorized.has(tool.connectionId)) return [];
+              if (!tool.connectionId || !authorized.has(tool.connectionId) || !listing.canCall(tool)) return [];
               const requiredInstructions = authorized.get(tool.connectionId);
               return [requiredInstructions ? { ...tool, requiredInstructions } : tool];
             });
@@ -7148,8 +7155,9 @@ export function createToolGatewayService(
     allowInteraction = true,
     repository?: string,
     batchContext?: BatchGrantResolutionContext,
+    listing?: GitHubRunListing,
   ): Promise<typeof connectionGrants.$inferSelect> {
-    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, repository, batchContext);
+    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, repository, batchContext, listing);
     if (session.createdByUserId && grant.subjectUserId && grant.subjectUserId !== session.createdByUserId) {
       throw new ToolGatewayHttpError(
         403,
@@ -7166,6 +7174,7 @@ export function createToolGatewayService(
     allowInteraction: boolean,
     repository?: string,
     batchContext?: BatchGrantResolutionContext,
+    listing?: GitHubRunListing,
   ): Promise<typeof connectionGrants.$inferSelect> {
     const pluginCatalog = batchContext?.pluginCatalog ?? await pluginAppCatalogFor(db, [connection]);
     if (!pluginCatalog.isAvailable(connectionSourceSlug(connection))) {
@@ -7213,12 +7222,8 @@ export function createToolGatewayService(
       const captured = githubOperationCredentials.get(session);
       const selected = captured && !repository
         ? { grant: captured.grant, error: undefined }
-        : await (batchContext && !repository
-            ? (batchContext.managedGitHubSelection ??= resolveManagedGitHubIdentitySelection(db, session.companyId, {
-                agentId: session.agentId,
-                responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-                allowStandingDelegation: false,
-              }))
+        : await (listing
+            ? listing.select(connection)
             : resolveManagedGitHubIdentitySelection(db, session.companyId, {
                 agentId: session.agentId,
                 responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
@@ -14987,32 +14992,38 @@ export function createToolGatewayService(
           decisionCache,
         ),
       );
-      const visible = new Set(decisions.flatMap(({ tool, decision }) =>
-        (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
-      ));
+      const visible = new Map<string, ToolGatewayDescriptor[]>();
+      for (const { tool, decision } of decisions) {
+        if (!tool.connectionId || !(decision.allowed || decision.decision === "require_approval")) continue;
+        const group = visible.get(tool.connectionId) ?? [];
+        group.push(tool);
+        visible.set(tool.connectionId, group);
+      }
+      const listing = gitHubRunListing(db, session);
       const grantResults = await Promise.all(
         candidates
           .filter((connection) => visible.has(connection.id))
           .map(async (connection) => {
             try {
-              const grant = await resolveConnectionGrant(session, connection, false);
-              return { source: { connection, grantId: grant.id } };
+              const grant = await resolveConnectionGrant(session, connection, false, undefined, undefined, listing);
+              if (visible.get(connection.id)!.some(tool => listing.canCall(tool))) {
+                return { source: { connection, grantId: grant.id } };
+              }
             } catch (error) {
               // A missing/revoked identity makes this connection unavailable, without
               // opening an interaction or blocking unrelated work at prompt assembly.
               if (!(error instanceof ToolGatewayHttpError) && !(error instanceof HttpError)) throw error;
               if (error.status >= 500) throw error;
-              if (error instanceof ToolGatewayHttpError && error.reasonCode === "github_identity_unavailable") {
-                logger.warn({ ...binding, connectionId: connection.id, reasonCode: error.reasonCode },
-                  "Connection instructions omitted for unavailable GitHub identity");
-                return { omission: {
-                  id: connection.id,
-                  name: connection.name,
-                  reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity.",
-                } };
-              }
-              return null;
+              if (!(error instanceof ToolGatewayHttpError && error.reasonCode === "github_identity_unavailable")) return null;
             }
+            logger.warn({ ...binding, connectionId: connection.id, reasonCode: "github_identity_unavailable" },
+              "Connection instructions omitted for unavailable GitHub identity");
+            return { omission: {
+              id: connection.id,
+              name: connection.name,
+              reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity.",
+              ...(listing.needsRefresh(connection.id) ? { recheckInstallation: true as const } : {}),
+            } };
           }),
       );
       const sources: Parameters<typeof composeConnectionInstructions>[0] = grantResults.flatMap(
