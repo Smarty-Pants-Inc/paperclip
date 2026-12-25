@@ -4005,6 +4005,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       eq(heartbeatRuns.companyId, hinted.companyId),
       sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+    // Fork: once the stopped run's files are given up, the task goes on with the first message written after the Stop. What came before the Stop, or
+    // was only saved after it, does not keep that one back.
+    const stopAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
+    const written = stopAt && action.evidence.retainedSourceFallback && undelivered.size ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, hinted.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, [...undelivered].filter(isUuidLike)),
+      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), sql`${issueComments.createdAt} > ${stopAt.toISOString()}::timestamptz`)) : [];
+    const later = written.length ? saved.find(receipt => !receipt.idempotencyKey?.startsWith("chat-inbound:")
+      && queuedCommentIdsFromWakePayload(receipt.payload).some(id => written.some(comment => comment.id === id))) : undefined;
+    if (later) return { wake: later, predatesStop: false, followsStop: true, runnerRun: source?.runtimeMode === "native" };
     // Fork: a message whose wait names no hold has no admission that compares it with a Stop during the end of the run. One from before that
     // Stop is not sent by itself, and doesn't keep back what the person wrote after it.
     const pressedAt = source ? personStopPressedAt(source) : null; // Anybody's. What holds a message back is its own author's, below.
@@ -4031,7 +4040,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const stop = source && recordedUserStop(source), own = source ? personStopPressedAt(source, wake.requestedByActorId) : null;
     const stoppedAt = stop && (own !== null && Number.isFinite(own) ? new Date(own)
       : stop.initiator.id && stop.initiator.id !== wake.requestedByActorId ? null : userStopBoundaryAt(source));
-    if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false, followsStop: Boolean(stop), runnerRun: source?.runtimeMode === "native" };
+    const saidBefore = Boolean(stopAt && action.evidence.retainedSourceFallback && queuedCommentIdsFromWakePayload(wake.payload).length);
+    if (!stoppedAt || (wake.requestedAt > stoppedAt && !saidBefore)) return { wake, predatesStop: false, followsStop: Boolean(stop), runnerRun: source?.runtimeMode === "native" };
     // A Retry can be newer than the source Stop. This is only a hint;
     // admission verifies the same evidence again under the task lock.
     const retry = await returnedPersonRetry(db, issueId, wake);

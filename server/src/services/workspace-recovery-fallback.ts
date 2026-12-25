@@ -4,14 +4,15 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
-  issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
+  agents, issueAttachments, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
+import { isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { boundedErrorFields } from "../lib/bounded-log.js";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
@@ -40,6 +41,9 @@ import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
+import { userStopBoundaryAt } from "./run-cancellation.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { STOPPED_RUN_INPUT_WAITS_KEY } from "./stopped-run-input-waits.fork.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -411,14 +415,14 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
  * run to this hold; the receipt of the block is then on the interruption's own hold. Where the run has a receipt it decides alone. Holds
  * from before the receipts go by the block's timing, which can't see a later note: a task that names who unblocks it is not the run's. */
 async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
-  run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  run: typeof heartbeatRuns.$inferSelect): Promise<false | "receipt" | "timing"> {
   const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
   if (action.evidence.workspaceFinalizationBlock !== undefined) receipts.push(action);
   // While another hold of the run is open, the block is still that one's: its own next start knows why a saved conversation can't go on.
   if (receipts.some(hold => hold.id !== action.id && ["active", "escalated"].includes(hold.status))) return false;
-  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run))
-    : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run);
+  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run)) && "receipt"
+    : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run) && "timing";
 }
 
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
@@ -428,6 +432,26 @@ const STOPPED_RUN_MESSAGE_ROUTE =
 /** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
 const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
+
+/** Fork: whether a person's written message waits for the task's agent that they wrote after the last Stop: it is the word to go on. The time of the
+ * words counts, as for the start of such a message (`resumeRemoteStopComments`): what was written before the Stop came before it, also when its
+ * request was saved a moment later. A card's answer, a Retry and a request from another channel have their own ways to start. */
+async function messageFollowsStop(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const stoppedAt = userStopBoundaryAt(run);
+  if (!stoppedAt || issue.assigneeAgentId !== run.agentId) return false;
+  const waiting = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).innerJoin(agents, eq(agents.id, agentWakeupRequests.agentId)).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`, sql`${agents.status} not in ('paused', 'terminated', 'pending_approval')`,
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`));
+  const ids = waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike);
+  const said = ids.length ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, issue.companyId),
+    eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt),
+    isNull(issueComments.createdByRunId))) : [];
+  const newest = said.reduce<Date | null>((latest, { at }) => !latest || at > latest ? at : latest, null);
+  return newest !== null && newest > stoppedAt && await savedInputFollowsStops(tx, issue, run.agentId, newest, run.id);
+}
 
 /**
  * Settles a retained-file hold whose source can never be verified. In one
@@ -489,14 +513,20 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
     // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
     const stopped = isStoppedOnRequest(run);
-    const heldForPerson = supersededReview || stopped;
+    // Fork: unless their message from after the Stop already waits. Then the block goes, if the run's own receipt proves that it is the run's: one that
+    // somebody set at about the same time stays. The Stop stands, and the server starts that message as it does on a task that was never blocked.
+    const answered = isStoppedOnRequest(run) && await messageFollowsStop(tx as unknown as Db, issue, run);
+    const unblocked = answered && ownsBlock === "receipt";
+    const heldForPerson = supersededReview || (stopped && !unblocked);
     // Settling the files cannot turn a withdrawn cap attempt into a new
     // instruction, even when the legacy timing rule attributes the block to it.
-    const withdrawn = !heldForPerson && await refuseCapRetry(tx as unknown as Db, run);
+    const withdrawn = !stopped && !supersededReview && await refuseCapRetry(tx as unknown as Db, run);
     const dispatchable = !heldForPerson && !withdrawn && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
-    const continues = stopped
+    const continues = unblocked || (answered && ["todo", "in_progress", "in_review"].includes(issue.status))
+      ? `Paperclip ${could} the stopped run's unsaved files, so your message continues the task from the last saved version.`
+      : stopped
       ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
       : supersededReview
       ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
@@ -515,7 +545,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       ...(withdrawn ? { continuationInvalidatedReason: CAP_START_REFUSED } : {}),
       // A person's Stop with no message waiting: the hold itself says the person's message is the route, so the run
       // ledger needs nothing from the run row (its loader drops the actor and the native receipt).
-      stopRoute: stopped && !waitingInput ? "message" : undefined };
+      stopRoute: stopped && !waitingInput ? "message" : undefined,
+      // Fork: this server looks for the message right after this. If it ends before it can, the next one still knows that it has to.
+      [STOPPED_RUN_INPUT_WAITS_KEY]: stopped && waitingInput ? true : undefined };
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
       ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: action.returnOwnerAgentId ?? run.agentId,
       resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, nextAction: userText, wakePolicy: null, monitorPolicy: null, evidence,
