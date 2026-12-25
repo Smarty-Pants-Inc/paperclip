@@ -5351,6 +5351,17 @@ export function heartbeatService(
           logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed");
         });
         if (!detachedWaiter) latestRun = await getRun(run.id).catch(() => null);
+        else if (providerTraceCapture && !providerTraceFinalized && runOptions.nativeResumeClaim) {
+          // A Stop can beat the last try's status write while its log closes. No next try will seal its trace.
+          // Leave a live or transferred run alone; sealOnly also requires the object writer's closed journals.
+          const [stopped] = await db.select({ reason: heartbeatRuns.errorCode }).from(heartbeatRuns)
+            .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)))
+            .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "cancelled"),
+              isNull(nativeRunFinalizations.resultId), or(isNull(nativeRunFinalizations.leaseOwner),
+                eq(nativeRunFinalizations.leaseOwner, runOptions.nativeResumeClaim.leaseOwner)))).catch(() => []);
+          if (stopped) await traceStore.finalize(run.id, run.companyId, stopped.reason, { sealOnly: true })
+            .catch(() => logger.warn({ runId }, "could not seal the stopped wait's trace"));
+        }
         if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx

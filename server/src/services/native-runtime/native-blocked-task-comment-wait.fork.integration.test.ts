@@ -632,6 +632,38 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     }
   }, 200_000);
 
+  boxIt.each(["tries used up", "deadline reached"])("seals the trace after Stop while the last try closes its log (%s)", async how => {
+    const { second, claim } = await runWaits("in_progress", false, "comment", true);
+    await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, debug: { providerTrace: "raw" },
+      resumePreparationHandBacks: how === "tries used up" ? 3 : 0 } }).where(eq(heartbeatRuns.id, second.id));
+    if (how === "deadline reached") {
+      const { since } = (await claim()).failureDetail!.waitingForOwner as { since: string };
+      const past = new Date(Date.now() - 601_000).toISOString();
+      await t.db.update(nativeRunFinalizations).set({ failureDetail: sql`replace(${nativeRunFinalizations.failureDetail}::text, ${since}, ${past})::jsonb`,
+        recoveryHistory: sql`replace(${nativeRunFinalizations.recoveryHistory}::text, ${since}, ${past})::jsonb` }).where(eq(nativeRunFinalizations.runId, second.id));
+    }
+    const trace = async () => (await t.db.select().from(providerTraceRecords).where(eq(providerTraceRecords.runId, second.id)))[0];
+    let stop: Promise<unknown> | undefined, during: string | undefined;
+    beforePut = async (path, bytes) => {
+      if (stop || !path.endsWith(`/${second.id}/head.json`) || path.includes("trace") || !JSON.parse(bytes.toString()).closed) return;
+      during = (await trace())?.status;
+      stop = t.heartbeat.cancelRun(second.id, "Cancelled by a user").then(r => r?.status, () => "stop failed");
+      await expect.poll(async () => (await row(second.id)).status, { timeout: 10_000 }).toBe("cancelled")
+        .catch(error => { stop = Promise.resolve(String(error)); });
+    };
+    const worker = registerProviderTraceRetentionWork(t.db, coordinator, () => true);
+    workers.push(worker);
+    await worker.ready;
+    const open = await shutFolder();
+    try { await startsAgain(second.id); await t.heartbeat.drainActiveRunExecutions(); } finally { await open(); }
+    expect(during).toBe("capturing");
+    expect(await stop).toBe("cancelled");
+    expect(await row(second.id)).toMatchObject({ status: "cancelled", errorCode: "cancelled" });
+    expect(await t.heard(WORDS)).toBe(0);
+    expect(await trace(), second.id).toMatchObject({ status: "incomplete", reason: "cancelled",
+      digest: `sha256:${createHash("sha256").update("").digest("hex")}`, byteCount: 0 });
+  }, 200_000);
+
   /** The test agent's folder cannot be opened, so every start fails. */
   async function shutFolder() {
     const directory = dirname(t.agentFiles), mode = (await stat(directory)).mode & 0o777;
