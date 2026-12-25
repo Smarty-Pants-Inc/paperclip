@@ -231,9 +231,13 @@ export function retainedSourceFallbackPendingCondition() {
       or jsonb_typeof(${check}->'nextCheckAt') = 'number'))`;
 }
 
+/** Fork: another owner was stopping the source's sandbox when its files were to be read. The end of that stop is written on the lease, and the files
+ * are due with it. Until then, and no longer than any other check, the task's continuation waits for them. */
+export const SOURCE_STOP_UNDER_WAY = "source_stop_under_way";
+
 /** When the pending fallback is next due, in epoch milliseconds (0 = now). */
 export function retainedSourceFallbackDueAt() {
-  return sql`case when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
+  return sql`case when ${check}->>'reason' = ${SOURCE_STOP_UNDER_WAY} and ${leaseChangedSinceCheck} then 0 when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
     and jsonb_typeof(${check}->'nextCheckAt') = 'number' then (${check}->>'nextCheckAt')::bigint else 0 end`;
 }
 
