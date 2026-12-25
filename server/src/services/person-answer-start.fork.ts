@@ -55,6 +55,8 @@ export async function startsLikeMessage(db: Reader, input: AnswerRun, onMissing?
 
   const setter = await whoSetThisState(db, task);
   if (setter.kind === "person" && setter.at > words.at) return null;
+  // Nothing will come that says more, so an answer alone waits at once.
+  if (setter.kind === "unrecorded" && !words.hasMessage) return null;
   if (setter.kind === "unknown") {
     if (onMissing === "release") throw new MissingEntry(task);
     // Without a record a message can still run, but an answer alone waits for the next turn.
@@ -92,7 +94,7 @@ async function lastWords(db: Reader, { companyId, issueId, context }: AnswerRun)
   return at ? { at, hasMessage: Boolean(message) } : null;
 }
 
-type Setter = { kind: "person"; at: Date } | { kind: "other" } | { kind: "unknown" };
+type Setter = { kind: "person"; at: Date } | { kind: "other" } | { kind: "unknown" } | { kind: "unrecorded" };
 
 async function whoSetThisState(db: Reader, task: State): Promise<Setter> {
   // Saved under the task lock, including when the person repeats a block. The ordinary edit can be logged later.
@@ -100,12 +102,22 @@ async function whoSetThisState(db: Reader, task: State): Promise<Setter> {
   if (blockedAt) return { kind: "person", at: blockedAt };
 
   const [row] = await latestChange(db, task);
-  // Stop records To do in the same transaction. Reopening and workspace rescue can leave no status row at all.
-  if (row?.status !== task.status) return { kind: task.status === "todo" ? "other" : "unknown" };
+  if (row?.status !== task.status) {
+    if (task.status !== "todo") return { kind: "unknown" };
+    // Stop records To do in the same transaction. Reopening and workspace rescue can leave no status row at all, but such a
+    // task has a past in the log. Of a task without any entry nobody can say how it came to To do.
+    return { kind: row || await hasActivity(db, task) ? "other" : "unrecorded" };
+  }
   if (row.by === "user" && (task.status !== "todo" || row.reason === "stopped_while_waiting")) {
     return { kind: "person", at: row.at };
   }
   return { kind: "other" };
+}
+
+async function hasActivity(db: Reader, task: State) {
+  const [entry] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id))).limit(1);
+  return entry !== undefined;
 }
 
 /** Read the last state change, not the last mention of the task or of its files. */

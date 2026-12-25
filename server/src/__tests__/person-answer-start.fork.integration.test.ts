@@ -82,12 +82,23 @@ describe("the run that brings a person's answer", () => {
     expect(await f.gate()).toBe("not_stale");
   });
 
-  it.each(["no row", "a workspace rescue", "a server edit"])("starts an answer alone on a started task back on To do: %s", async cause => {
+  it.each(["only its creation is recorded", "a workspace rescue", "a server edit"])("starts an answer alone on a started task back on To do: %s", async cause => {
     const f = await task("todo");
+    // As the routes write it: without a status.
+    if (cause === "only its creation is recorded") await f.log("user", { title: "Plant a tree" }, earlier, "issue.created");
     if (cause === "a workspace rescue") await f.log("system", {}, change, "issue.workspace_recovered");
     if (cause === "a server edit") await f.log("system");
     expect(await f.gate()).toBe("not_stale");
     expect(await startsLikeMessage(db, f)).toEqual(f.state);
+  });
+
+  it("on To do without any entry an answer alone waits at once, and a message starts", async () => {
+    for (const message of [undefined, earlier]) {
+      const f = await task("todo", { message });
+      // "release" would ask for another look later.
+      expect(await startsLikeMessage(db, f, "release")).toEqual(message ? f.state : null);
+      expect(await f.gate()).toBe(message ? "not_stale" : "cancelled");
+    }
   });
 
   it("holds the answer behind a later Stop of a waiting run, then brings it once", async () => {
