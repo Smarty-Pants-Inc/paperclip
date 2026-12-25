@@ -873,6 +873,12 @@ type PendingComposerInput =
       label: string;
     };
 
+// A later message can steer the conversation without answering the agent's question.
+function openRunQuestion(card: IssueThreadInteraction) {
+  return card.kind === "ask_user_questions" && card.status === "pending" && Boolean(card.sourceRunId) &&
+    !card.dismissedAt && !card.addresseeAgentId;
+}
+
 function durableInputLabel(
   interaction: TaskChatInteractionItem["interaction"],
 ): string {
@@ -3874,6 +3880,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
         (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
       ) : null);
+      const waitingOnQuestion = conversationMode && sourceYielded && sourceHasAttentionCard &&
+        interactions?.some(card => card.sourceRunId === source.id && openRunQuestion(card));
       const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
       const sourceAllowSummaryFallback = !sourceIsPaperclipRunner ||
         (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||
@@ -4652,6 +4660,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // A failed run, or one that yielded to a card without an answer, has no answer to carry its
         // work: its last segment offers the work on its own.
         const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
+        // Steering splits the work, not the question. Only the last part owns its wait.
+        const segmentWaitLabel = waitingOnQuestion && !lastProjectedSegment ? null : sourceWaitLabel;
         const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
         const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
         const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
@@ -4710,7 +4720,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           endingOwnedElsewhere: endingOwnedElsewhereIds.has(source.id) || undefined,
           allowSummaryFallback: sourceAllowSummaryFallback,
           awaitingContinuation: sourceYielded,
-          continuationLabel: sourceWaitLabel,
+          continuationLabel: segmentWaitLabel,
           waitSummary: acceptedSummary,
         });
         const anchorCommentId = segmented ? null : (lastCommentIdByRun.get(source.id) ?? null);
@@ -4741,7 +4751,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
             finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
-            waitingLabel: sourceWaitLabel,
+            waitingLabel: segmentWaitLabel,
             continuedAfterSteering,
             hasSavedReply: savedReplySegment,
             workHistory: segmentWorkHistory,
@@ -5764,10 +5774,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? Boolean(input.interaction.dismissedAt) || dismissedInputIds.has(input.interaction.id) || dismissedInputIds.has(input.key)
       : dismissedInputIds.has(input.key), [dismissedInputIds]);
   const [dismissError, setDismissError] = useState<string | null>(null);
+  const keepQuestionOpen = useCallback((input: PendingComposerInput) =>
+    conversationMode && input.kind === "durable" && openRunQuestion(input.interaction), [conversationMode]);
   const currentPendingInputs = useMemo(() => pendingComposerInputs.filter(input =>
-    !isInputDismissed(input) && !(input.kind === "durable"
+    !isInputDismissed(input) && !(input.kind === "durable" && !keepQuestionOpen(input)
       && latestUserComment && toMs(input.interaction.createdAt) < toMs(latestUserComment.createdAt))),
-  [pendingComposerInputs, isInputDismissed, latestUserComment]);
+  [pendingComposerInputs, isInputDismissed, latestUserComment, keepQuestionOpen]);
   const pendingReminderInputs = useMemo(() => currentPendingInputs.filter(input =>
     !(input.kind === "durable" && input.interaction.kind === "ask_user_questions")),
   [currentPendingInputs]);
@@ -5866,11 +5878,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         agent: agentMap?.get(args[2].assigneeAgentId ?? ""),
       } : undefined, args[1]);
       const selectionVersion = ++inputSelectionVersionRef.current;
-      explicitlyOpenedInputRef.current = null;
-      setTakeoverMode("normal");
+      if (!selectedPendingInput || !keepQuestionOpen(selectedPendingInput)) {
+        explicitlyOpenedInputRef.current = null;
+        setTakeoverMode("normal");
+      }
       try {
         const comment = await onAdd(...args);
-        dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
+        const movedOn = pendingComposerInputs.filter(input => !keepQuestionOpen(input));
+        if (movedOn.length) dismissInput(movedOn.map(input => input.kind === "durable" ? input.interaction.id : input.key));
         return comment;
       } catch (error) {
         if (inputSelectionVersionRef.current === selectionVersion) {
@@ -5882,7 +5897,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, historyKey, issueAssigneeAgentId, runs],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, keepQuestionOpen, agentMap, takeoverMode, historyKey, issueAssigneeAgentId, runs],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
