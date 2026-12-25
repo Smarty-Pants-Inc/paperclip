@@ -1,13 +1,16 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY } from "./remote-workspace-abandoned-files-hold.js";
 import { lockLeaseAllocation } from "./environment-lease-handoff.js";
-import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
+import { nativeRunNeverLaunchedRunner, runLeftNoTurnInSandbox } from "./environment-lease-release-deferral.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
-import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
+import { readNativeHarnessBackupStamp, runOfSaveOnThisServer, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
-import { reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
+import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
+import { logger } from "../middleware/logger.js";
 
 /** Failure reason of a replaced sandbox whose last hold or owner ended after the replacement. */
 export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
@@ -16,7 +19,12 @@ export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
  * Fork: a running sandbox that was replaced while its own run or its held files still needed it. The replacement only
  * marked it, and no run ever resumes a marked sandbox. The warm expiry leaves it out, so this is its only way down.
  * A sandbox marked to be kept is never listed, nor one with an operation in progress, held files or another live lease.
+ * An unconfirmed release has its own, earlier deadline. Old records without one are checked on the next pass.
  */
+const putAwayUntilSql = () => sql`(${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},until}`})::timestamptz`;
+const releaseCheckSql = () => sql`coalesce((${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},checkAt}`})::timestamptz, 'epoch'::timestamptz)`;
+const unconfirmedReleaseSql = () => sql`${environmentLeases.metadata} ? ${SANDBOX_PUT_AWAY_KEY}`;
+
 function replacedSandboxCondition() {
   return and(
     sql`${environmentLeases.status} = 'retained'`,
@@ -36,8 +44,10 @@ const heldByAnotherLeaseSql = () => sql`exists (select 1 from environment_leases
   and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
   and other.status in ('active', 'retained', 'pending_cleanup'))`;
 
-const ownRunLiveSql = () => sql`exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
-  and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`;
+/** Its own run, or the one that tries it once more. */
+const ownRunLiveSql = () => sql`exists (select 1 from heartbeat_runs run where (run.id = ${environmentLeases.heartbeatRunId}
+  and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
+  or (run.id::text = ${reusableSandboxTriedBySql()} and run.status = 'running'))`;
 
 /** Whether a replaced sandbox is in use: its own run is live, again or still, or another lease holds the same sandbox. */
 export const replacedSandboxInUseSql = () => sql`(${ownRunLiveSql()} or ${heldByAnotherLeaseSql()})`;
@@ -106,7 +116,7 @@ async function runsThatHeldSandbox(db: Db, lease: Pick<typeof environmentLeases.
 /** The start of the last native run that started a runner in this sandbox. A run that never did has no work in it, but the runs before it can. */
 export async function lastRunnerStartInSandbox(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<Date | null> {
   for (const run of await runsThatHeldSandbox(db, lease)) {
-    if (run.runtimeMode === "native" && run.startedAt && !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return run.startedAt;
+    if (run.runtimeMode === "native" && run.startedAt && !(await runLeftNoTurnInSandbox(db, run.id, lease.companyId))) return run.startedAt;
   }
   return null;
 }
@@ -123,12 +133,16 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if (!reusableSandboxRetired({ metadata: lease.metadata ?? {} }) || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local") return false;
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
+  // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
+  if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
   const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;
-    if (run.runtimeMode !== "native" || !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return true;
+    if (run.runtimeMode !== "native" || !(await runLeftNoTurnInSandbox(db, run.id, lease.companyId))) return true;
   }
+  // The start that gave the sandbox up asked more than this: what it kept is never destroyed later.
+  if (await turnsInSandbox(db, lease) === "only here") return true;
   if (!runs.length || !Number.isFinite(savedAt)) return false;
   // The last turn that each of them recorded, whatever its saved end says.
   const [later] = await db.execute(sql`select 1 from unnest(${sql.param(runs.map(run => run.id))}::uuid[]) held(run_id)
@@ -139,17 +153,103 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   return Boolean(later);
 }
 
+/** The time of a turn is the database's, that of a save the clock of the server that made it. */
+const CLOCKS_DIFFER_MS = 5 * 60_000;
+
+/**
+ * Whether a save has this turn. The runs are in their own order, and both their times are the database's: a save of an earlier run
+ * never has it, whatever its own time says. When nobody knows whose save it is, it has to be clearly later than the turn.
+ */
+async function saveHasTurn(db: Db, companyId: string, stamp: NativeHarnessBackupStamp | undefined, turn: { at: number; runId: string; runCreatedAt: Date }): Promise<boolean> {
+  if (!stamp) return false;
+  const later = Date.parse(stamp.completedAt) - turn.at;
+  const [stored] = await db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
+    eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256))).limit(1);
+  const savedRunId = stored?.runId ?? runOfSaveOnThisServer(stamp);
+  const [saved] = savedRunId ? await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, savedRunId))) : [];
+  if (!saved) return later >= CLOCKS_DIFFER_MS;
+  const ofThisRunOrLater = savedRunId === turn.runId || saved.createdAt > turn.runCreatedAt;
+  // It can be a save from the middle of that run. But when this is said of every sandbox, this server's clock is behind the database's.
+  if (ofThisRunOrLater && later < 0) logger.warn({ companyId, turnRunId: turn.runId, savedRunId, saveBeforeTurnMs: -later },
+    "a sandbox is kept: its last save is of the right run, but by the clocks it is older than the last turn");
+  return ofThisRunOrLater && later >= 0;
+}
+
+/**
+ * What this sandbox has of its conversations, for a start that would otherwise destroy it at once: "none" when no turn was ever sent
+ * there, "only here" when the last turn of one of them is in no save out of this sandbox, else the last save of each. Every run that
+ * takes a sandbox over has its own row, and the last save can stand on the row of the run before: all of them count, each for its own
+ * conversation. A runner that never got a turn left nothing of a conversation.
+ *
+ * A run that went on from a save after a crash put the files of the turn that was cut aside in the same sandbox (putCrashedSessionAside).
+ * They are in no save, and no later save of the conversation has them either.
+ */
+export async function turnsInSandbox(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">): Promise<"none" | "only here" | { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]> {
+  if (!lease.provider || !lease.providerLeaseId) return "none";
+  const rows = await db.select({ runId: heartbeatRuns.id, runCreatedAt: heartbeatRuns.createdAt, mode: heartbeatRuns.runtimeMode, session: heartbeatRuns.nativeSessionId, metadata: environmentLeases.metadata,
+    cutTurnAside: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}->>'sandbox', '') = 'restarted'`,
+    lastTurn: sql<string | null>`(select date_trunc('milliseconds', max(turn.created_at)) from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId} and turn.run_id = ${heartbeatRuns.id}
+      and (turn.event_type like 'turn.%' or turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])))` })
+    .from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
+  const turns = new Map<string, { at: number; runId: string; runCreatedAt: Date }>(), saves = new Map<string, NativeHarnessBackupStamp>();
+  for (const { runId, runCreatedAt, mode, session, metadata, lastTurn, cutTurnAside } of rows) {
+    if (cutTurnAside) return "only here";
+    if (mode !== "native" && !await nativeRunNeverLaunchedRunner(db, runId, lease.companyId)) return "only here";
+    const known = turns.get(session ?? runId), at = lastTurn ? new Date(lastTurn).getTime() : 0;
+    // Each run of a conversation has its own turns, and the last of them is that of the last run.
+    if (lastTurn) turns.set(session ?? runId, known && known.runCreatedAt > runCreatedAt ? { ...known, at: Math.max(known.at, at) } : { at: Math.max(known?.at ?? 0, at), runId, runCreatedAt });
+    const stamp = readNativeHarnessBackupStamp(metadata?.nativeHarnessBackup, lease.providerLeaseId);
+    const before = stamp && saves.get(stamp.normalizedSessionId);
+    if (stamp && !(before && Date.parse(before.completedAt) >= Date.parse(stamp.completedAt))) saves.set(stamp.normalizedSessionId, stamp);
+  }
+  if (!turns.size) return "none";
+  const last: { stamp: NativeHarnessBackupStamp; lastTurn: Date }[] = [];
+  for (const [session, turn] of turns) {
+    const stamp = saves.get(session);
+    if (!await saveHasTurn(db, lease.companyId, stamp, turn)) return "only here";
+    last.push({ stamp: stamp!, lastTurn: new Date(turn.at) });
+  }
+  return last;
+}
+
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */
 export async function nextReplacedSandboxCleanupAt(db: Db, waitMs: number, now = Date.now()): Promise<number | null> {
-  const [row] = await db.select({ waiting: sql<boolean | null>`bool_and(${ownRunLiveSql()})` })
+  const later = sql`coalesce(${putAwayUntilSql()} > ${new Date(now).toISOString()}::timestamptz, false)`;
+  const [row] = await db.select({ waiting: sql<boolean | null>`bool_and(${ownRunLiveSql()}) filter (where not ${later})`,
+    putAwayUntil: sql<string | Date | null>`min(${putAwayUntilSql()}) filter (where ${later})` })
     .from(environmentLeases).where(replacedSandboxCondition());
-  return row?.waiting == null ? null : row.waiting ? now + waitMs : now;
+  if (row?.waiting != null) return row.waiting ? now + waitMs : now;
+  return row?.putAwayUntil ? new Date(row.putAwayUntil).getTime() : null;
+}
+
+/** The disk can stay for weeks. A sandbox that might still be running cannot wait that long. */
+export async function nextUnconfirmedReleaseAt(db: Db): Promise<number | null> {
+  const [row] = await db.select({ at: sql<string | Date | null>`min(${releaseCheckSql()})` }).from(environmentLeases)
+    .where(and(replacedSandboxCondition(), unconfirmedReleaseSql(), sql`not ${ownRunLiveSql()}`));
+  return row?.at ? new Date(row.at).getTime() : null;
+}
+
+/** Once per lease, also when release throws and the ordinary stop retry owns the next attempt. */
+export async function warnAboutUnconfirmedStop(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "metadata">, attempt: string) {
+  const stop = lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: boolean } | undefined;
+  if (!stop?.warmSessionBackupOwed || lease.metadata?.sandboxStopOverdue || !reusableSandboxRetired(lease)) return;
+  const mark = lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { recordedAt?: string };
+  if (!(Date.parse(mark.recordedAt ?? "") + 24 * 3_600_000 <= Date.now())) return;
+  const [warn] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"sandboxStopOverdue":true}'::jsonb` })
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`, sql`not (${environmentLeases.metadata} ? 'sandboxStopOverdue')`))
+    .returning({ leaseId: environmentLeases.id, companyId: environmentLeases.companyId });
+  if (warn) logger.error(warn, "the provider has not confirmed this replaced sandbox stopped in 24 hours; cleanup continues");
 }
 
 /** Hand every replaced sandbox that nothing needs any more to the pending cleanup. Its usual checks still decide between
  * a destroy and a stop that keeps an unsaved session. */
 export async function cleanUpReplacedSandboxes(db: Db, now = new Date()): Promise<void> {
-  const due = and(replacedSandboxCondition(), sql`not ${ownRunLiveSql()}`);
+  const due = and(replacedSandboxCondition(), sql`not ${ownRunLiveSql()}`,
+    sql`(coalesce(${putAwayUntilSql()} <= ${now.toISOString()}::timestamptz, true)
+      or (${unconfirmedReleaseSql()} and ${releaseCheckSql()} <= ${now.toISOString()}::timestamptz))`);
   const leases = await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(due).limit(100);
   for (const lease of leases) await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
