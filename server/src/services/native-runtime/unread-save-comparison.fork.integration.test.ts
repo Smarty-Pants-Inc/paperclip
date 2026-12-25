@@ -1,5 +1,6 @@
 // Fork: a person writes, the task's sandbox is gone, and so is its saved conversation. Watch what the server asks the store for before it gives the
-// conversation up, what it leaves on disk, and what reaches its log and the person. Real Runner, queue, worker, PostgreSQL and S3 client. The provider of the sandbox and the model are stand-ins.
+// conversation up, what it leaves on disk, what reaches its log and the person, and that a company with nothing to compare with is answered at the
+// last try. Real Runner, queue, worker, PostgreSQL and S3 client. The provider of the sandbox and the model are stand-ins.
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,6 +12,7 @@ import { companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, 
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { sandboxBoard } from "../../__tests__/helpers/sandbox-board.fork.js";
+import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { logger } from "../../middleware/logger.js";
 import { getStorageService } from "../../storage/index.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -18,7 +20,7 @@ import { deploymentNotifications } from "../deployment-notifications.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
-import { LOST_SAVE } from "./unread-saved-conversation.fork.js";
+import { LOST_SAVE, MOST_TRIES } from "./unread-saved-conversation.fork.js";
 
 describeEmbeddedPostgres("checking the store before giving up a saved conversation", () => {
   const fixture = nativeRestartFixture(), store = objectStorage(fixture);
@@ -45,10 +47,10 @@ describeEmbeddedPostgres("checking the store before giving up a saved conversati
     } finally { await removeNativeHarnessBackup(root); }
   });
 
-  const looks = async (kind: "immutable directory" | "missing object" | "damaged object") => {
-    const same = kind === "immutable directory", damaged = kind === "damaged object";
-    const companyId = same ? fixture.current.companyId : randomUUID();
-    if (!same) await createDb(fixture.current.temporary.connectionString).insert(companies).values({ id: companyId,
+  const looks = async (kind: "immutable directory" | "missing object" | "damaged object" | "unreadable neighbour" | "younger neighbour", last?: "its own last try" | "a message after the last try") => {
+    const same = kind === "immutable directory", neighbour = kind === "unreadable neighbour", damaged = kind === "damaged object", younger = kind === "younger neighbour";
+    const companyId = same || neighbour || younger ? fixture.current.companyId : randomUUID();
+    if (!same && !neighbour && !younger) await createDb(fixture.current.temporary.connectionString).insert(companies).values({ id: companyId,
       name: "One conversation", issuePrefix: `ONE${companyId.slice(0, 6).toUpperCase()}` });
     const t = await refusingSandboxTask({ ...fixture, current: { ...fixture.current, companyId } });
     t.provider.reopenRecordedFolder = true;
@@ -73,8 +75,11 @@ describeEmbeddedPostgres("checking the store before giving up a saved conversati
       const save = (await current())!, storage = getStorageService();
       if (damaged) await t.db.update(nativeHarnessBackups).set({ reference: { ...save.reference, sha256: "0".repeat(64) } }).where(eq(nativeHarnessBackups.id, save.id));
       else await storage.deleteObject(companyId, String(save.reference.objectKey));
+      const age = (createdAt: Date) => t.db.update(nativeHarnessBackups).set({ createdAt }).where(sql`${nativeHarnessBackups.reference}->>'objectKey' = ${control}`);
+      if (younger) await age(new Date(Date.now() + 1_000));
       store.refuse = (method, path) => {
         if (path.includes(control)) methods.push(method);
+        if (neighbour) return method === "GET" && path.includes("native-harness-backups") && !path.includes(String(save.reference.objectKey)) ? 403 : false;
         return !same && method === "GET" && path.includes("native-harness-backups") && !path.includes(companyId) ? 403 : false;
       };
       LOST_SAVE.secondLookMs = 0;
@@ -86,7 +91,8 @@ describeEmbeddedPostgres("checking the store before giving up a saved conversati
       await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
       await expect.poll(async () => (await t.drain()).find(row => row.id === retry.id)?.status, { timeout: 30_000 }).toBe("failed");
       const [decision] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, retry.id));
-      expect.soft(methods).toEqual(same ? ["GET"] : []);
+      if (neighbour) expect.soft(methods.length, "the other save was asked for").toBeGreaterThan(0);
+      else expect.soft(methods).toEqual(same ? ["GET"] : []);
       expect.soft(await copies()).toEqual([]);
       expect.soft(decision?.failureDetail).toMatchObject({ savedConversationUnread: same ? "lost" : "gone" });
       if (!same) expect((await t.runs()).at(-1)).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "storage_unavailable_wait" });
@@ -105,6 +111,45 @@ describeEmbeddedPostgres("checking the store before giving up a saved conversati
         }
       };
       await expectOwnWords();
+      if (younger) await age(new Date(save.createdAt.getTime() - 3_600_000));
+      if (!last) return;
+      const waiting = (await t.runs()).at(-1)!;
+      if (last === "its own last try") {
+        // The day of waiting is put forward: the next start is the last one that comes by itself.
+        await t.db.update(heartbeatRuns).set({ scheduledRetryAttempt: MOST_TRIES }).where(eq(heartbeatRuns.id, waiting.id));
+        await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
+      } else {
+        // The starts of that day, written as the server leaves them. Then the person writes once more, which begins a count of its own.
+        const failed = (await t.runs()).find(run => run.id === retry.id)!, [ended] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed.id));
+        for (let n = 1; n < MOST_TRIES; n++) {
+          const id = randomUUID(), own = <T>(row: T): T => JSON.parse(JSON.stringify(row).replaceAll(failed.id, id)) as T, at = new Date(failed.createdAt.getTime() + n);
+          await t.db.insert(heartbeatRuns).values({ ...failed, id, wakeupRequestId: null, createdAt: at, runnerProfileJson: own(failed.runnerProfileJson), resultJson: own(failed.resultJson) });
+          await t.db.insert(nativeRunFinalizations).values({ ...ended!, runId: id, createdAt: at });
+        }
+        await sandboxBoard(t.db, t.pluginWorkerManager, t).comment("Are you there?", true);
+      }
+      const over = async () => neighbour ? (await t.holds()).some(hold => hold.status === "active") : (await t.runs()).at(-1)!.status === "succeeded" && await t.heard("Check April too.") > 0;
+      await t.drain();
+      if (!await over()) await serverWorksUntil(t, over, 120_000);
+      const seen = JSON.stringify((await t.runs()).map(run => [run.status, run.errorCode, run.error, run.scheduledRetryReason]));
+      const marks = (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, t.issueId))).map(row => row.failureDetail?.savedConversationUnread);
+      const notices = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(row => row.body).filter(body => body.startsWith("New session"));
+      const answer = { lost: marks.filter(mark => mark === "lost").length, heard: await t.heard("Check April too."), opens: (await t.opens()).map(open => open.event), notices: notices.length };
+      if (neighbour) {
+        // There is a save to compare with, and it doesn't open. That is a storage to look after, and a person is asked.
+        expect(answer, seen).toEqual({ lost: 0, heard: 0, opens: ["start"], notices: 0 });
+        expect((await t.holds()).find(hold => hold.status === "active")?.nextAction).toContain("could not be read in 36 tries");
+      } else {
+        // Nothing in the company can be compared with, not now and not later. The person is answered, and told that the conversation is new.
+        expect(answer, seen).toEqual({ lost: 1, heard: 1, opens: ["start", "start"], notices: 1 });
+        await t.drain();
+        expect(await t.heard("Check April too."), "once").toBe(1);
+      }
+      await expectOwnWords();
+      // Nothing is deleted: the save is still written down, and so are the bytes that were there.
+      const [kept] = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, save.id));
+      expect(kept?.reference).toMatchObject({ objectKey: save.reference.objectKey });
+      if (damaged) expect((await storage.headObject(companyId, String(save.reference.objectKey))).exists, "the damaged copy").toBe(true);
     } finally {
       output[stream] = destination;
       LOST_SAVE.secondLookMs = delay;
@@ -122,4 +167,9 @@ describeEmbeddedPostgres("checking the store before giving up a saved conversati
   };
 
   boxIt.each(["immutable directory", "missing object", "damaged object"] as const)("second look: %s", kind => looks(kind), 180_000);
+  // A wrong storage that can be written gives out whatever was saved since. That says nothing about a save from before.
+  boxIt("second look: the only other save is younger than the lost one", () => looks("younger neighbour"), 180_000);
+  boxIt.each(["missing object", "damaged object"] as const)("last try in a company without another save: %s", kind => looks(kind, "its own last try"), 300_000);
+  boxIt.each(["missing object", "damaged object"] as const)("a message after the last try in a company without another save: %s", kind => looks(kind, "a message after the last try"), 300_000);
+  boxIt("last try beside another save that doesn't open either", () => looks("unreadable neighbour", "its own last try"), 300_000);
 });
