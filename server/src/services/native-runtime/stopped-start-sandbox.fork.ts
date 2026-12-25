@@ -1,6 +1,7 @@
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { and, desc, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -82,7 +83,7 @@ export async function sandboxKeptConversation(db: Db, input: Input): Promise<boo
   try { return await keptBehind(db, input, before, patient.ask); } catch (err) {
     if (input.signal.aborted) throw err;
     if (before.driverKind !== "pi_rpc" || before.sessionId !== sessionId || !personStoppedStart(before)) throw err;
-    logger.warn({ err, runId, stoppedRunId: before.id }, "could not tell whether the sandbox kept the conversation behind a stopped start; a new one begins");
+    logger.warn({ ...boundedErrorFields(err), runId, stoppedRunId: before.id }, "could not tell whether the sandbox kept the conversation behind a stopped start; a new one begins");
     return false;
   } finally { patient.report(); }
 }
