@@ -39,7 +39,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       .orderBy(asc(environmentLeases.createdAt))).flatMap(lease => lease.id ?? []);
     const box = async () => t.boxes.get((await sandboxes()).at(-1) ?? "");
     const closes = async (runId: string) => (await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
-      eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed")))).map(row => row.payload?.failureCode);
+      eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed")))).map(row => row.payload?.failureKind);
     const saves = async () => (await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")))).map(row => row.runId);
     const seen = async () => JSON.stringify({ runs: (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} ${run.nativeSessionId?.slice(0, 6)} ${run.error?.slice(0, 200) ?? ""}`),
       opens: await t.opens(), before: (await t.turns()).map(turn => turn.before), runners: (await box())?.runners(), holds: (await t.holds()).map(hold => `${hold.cause} ${hold.status} ${hold.outcome}`),
@@ -140,7 +140,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       const failed = await failedTurn(true);
       await t.say(WORDS);
       await answered(60);
-      expect.soft(await closes(failed.id)).toContain("native_session_close_unrecoverable:suspend_not_completed");
+      expect.soft(await closes(failed.id)).toContain("runner_did_not_stop");
       expect.soft(await fell(), "no start fell").toBe(1);
       expect.soft((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
       const last = (await t.turns()).at(-1)!;

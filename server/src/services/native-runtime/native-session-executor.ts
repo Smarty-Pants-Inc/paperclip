@@ -1735,7 +1735,7 @@ async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, 
     companyId, runId, agentId, eventType: "native.warm_session_close_failed", stream: "system", level: "error",
     message: "The warm session's close failed, so its last turn is not saved yet.",
     // Fork: nobody gives the turn up while the next close can still save it (ended-turn-unsaved.fork.ts).
-    payload: { reason, ...warmCloseFailureFields(error), closeAttempt, ...(error instanceof NativeSessionCloseUnrecoverableError && laterCloseMaySave(error.settlement) ? { laterCloseMaySave: true } : {}),
+    payload: { reason, ...warmCloseFailureFields(error), closeAttempt, ...(runnerDidNotStop(error) ? { failureKind: "runner_did_not_stop" } : {}), ...(error instanceof NativeSessionCloseUnrecoverableError && laterCloseMaySave(error.settlement) ? { laterCloseMaySave: true } : {}),
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
   };
   const pending = { queued: false };
@@ -2963,6 +2963,15 @@ function warmCloseFailureEvidence(entry: WarmNativeSession, error: unknown, insp
       processes: inspection.processes.slice(0, 20),
     } : "unavailable",
   };
+}
+
+/** Fork: whether the Runner never confirmed that it suspended. Then nobody can save this turn any more, and whoever starts next asks the record for
+ * exactly this (ended-turn-unsaved.fork.ts). Read from our own error only; whatever can't be read leaves the record as it was. */
+function runnerDidNotStop(error: unknown): boolean {
+  try {
+    return error instanceof NativeSessionCloseUnrecoverableError
+      && (error.settlement?.proofWindowEnd === "suspend_not_completed" || error.settlement?.proofWindowEnd === "not_suspended_after_settle");
+  } catch { return false; }
 }
 
 /** Fork: the Runner answered that it had suspended, and only the reading of its saved state failed. The next close reads that again
