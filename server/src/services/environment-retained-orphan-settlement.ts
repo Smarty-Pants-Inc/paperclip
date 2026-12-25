@@ -3,7 +3,7 @@ import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } 
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
-import { abandonedWorkspaceFilesHeldOnLeaseRowSql } from "./remote-workspace-abandoned-files-hold.js";
+import { abandonedWorkspaceFilesHeldOnLeaseRowSql, refusedFilesStaySql } from "./remote-workspace-abandoned-files-hold.js";
 import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -158,6 +158,7 @@ function brokenOffTurnInSandboxSql() {
 function alwaysHeldSql() {
   return sql`(${localAlwaysHeldSql()}
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
+    or ${refusedFilesStaySql()}
     or ${homeLeftOutHeldSql()}
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     -- A prepared native workspace bound to this exact sandbox, for a run with
@@ -328,6 +329,8 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
   if (await homeLeftOutHeld(tx, lease, now)) return "home_left_out_of_save";
+  const [refused] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), refusedFilesStaySql(now)));
+  if (refused) return "refused_files_kept";
   const [broken] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), brokenOffTurnInSandboxSql()));
   if (broken) return "broken_off_turn_not_recorded";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
