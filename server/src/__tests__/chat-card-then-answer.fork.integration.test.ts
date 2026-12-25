@@ -33,6 +33,13 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, waitForCondition } from "./helpers/native-restart.js";
 
+// What another server does between the look at a task and the start that rests on it.
+const between = vi.hoisted(() => ({ look: null as null | ((db: unknown) => Promise<void>) }));
+vi.mock("../services/person-answer-start.fork.js", async load => {
+  const real = await load<typeof import("../services/person-answer-start.fork.js")>();
+  return { ...real, startsLikeMessage: async (...input: Parameters<typeof real.startsLikeMessage>) => { const seen = await real.startsLikeMessage(...input); await between.look?.(input[0]); return seen; } };
+});
+
 type Turn = {
   number: number; runId: string; opening: string;
   /** Words before a tool call (commentary) or the answer at the end (final, naming the messages put in since the last one). */
@@ -211,7 +218,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       await db.$client.end();
     };
   }, 60_000);
-  afterEach(async () => { resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
+  afterEach(async () => { between.look = null; resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
 
   /** The person at the page, through the real routes. */
   const person = () => {
@@ -635,6 +642,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   // The later word counts: an answer goes on from wherever the task stands, unless the person has parked the task after it.
   it.each([
     ["a Stop, then the answer", true], ["Blocked, then the answer", true], ["Backlog, then the answer", true],
+    ["Backlog, then a message", true], ["Backlog, then the answer, and the task's state moves twice as it starts", true],
     ["the answer, then Blocked", false], ["the answer, then Backlog", false],
   ] as const)("on a task: %s", async (order, starts) => {
     const f = await chat(false);
@@ -655,11 +663,17 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
     }
     if (order === "Blocked, then the answer") await set("blocked");
-    if (order === "Backlog, then the answer") await set("backlog");
-    await f.answer(card!.id);
+    if (order.startsWith("Backlog, then")) await set("backlog");
+    if (order === "Backlog, then a message") {
+      expect((await person().post(`/api/issues/${f.issueId}/comments`).send({ body: "Blue, please." })).status).toBe(201);
+      await waitForCondition("the message's run", async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")))).length > 0, 30_000);
+    } else await f.answer(card!.id);
     if (order === "the answer, then Blocked") await set("blocked");
     if (order === "the answer, then Backlog") await set("backlog");
     const parked = await f.status();
+    let moves = order.includes("moves twice") ? 2 : 0;
+    // Not inside the gate's transaction, which holds the task.
+    between.look = async seenBy => { if (seenBy === db && moves-- > 0) await db.update(issues).set({ statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId)); };
     resetProcessRunAdmissionForTests();
     await heartbeat.resumeQueuedRuns();
     if (starts) {

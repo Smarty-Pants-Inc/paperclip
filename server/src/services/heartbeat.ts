@@ -2893,7 +2893,7 @@ export function heartbeatService(
           agentId: agent.id })));
       const removal = issueId ? await removalForRun(db, run) : null;
       // Fork: the run of a person's words takes the task from where it stands, as their message's run does. A closed task stays closed.
-      const taken = issueId && !saved && !automaticCrash && !removal && isResolvedInteractionContinuationWakeContext(context)
+      let taken = issueId && !saved && !automaticCrash && !removal && isResolvedInteractionContinuationWakeContext(context)
         ? await startsLikeMessage(db, { companyId: agent.companyId, issueId, context }) : null;
       const besideClosedTask = taken !== null && ["done", "cancelled"].includes(taken.status);
       if (
@@ -2929,7 +2929,7 @@ export function heartbeatService(
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;
-            return issuesSvc.checkout(
+            const start = () => issuesSvc.checkout(
               issueId,
               agent.id,
               [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
@@ -2939,6 +2939,12 @@ export function heartbeatService(
                 ? { blockedState, companyId: agent.companyId, includeLabels: false }
                 : { companyId: agent.companyId, includeLabels: false, ...(taken ? { statusVersion: taken.statusVersion } : {}) },
             );
+            // The state can move between the look and the start without anybody parking the task. Then it looks again: a person's words must not fall with it.
+            for (let look = 1; taken && look < 4; look++) {
+              try { return await start(); } catch (error) { if (!isCheckoutConflictError(error)) throw error; }
+              taken = await startsLikeMessage(db, { companyId: agent.companyId, issueId, context });
+            }
+            return start();
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } catch (error) {
