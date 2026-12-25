@@ -19,9 +19,11 @@ export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
  * Fork: a running sandbox that was replaced while its own run or its held files still needed it. The replacement only
  * marked it, and no run ever resumes a marked sandbox. The warm expiry leaves it out, so this is its only way down.
  * A sandbox marked to be kept is never listed, nor one with an operation in progress, held files or another live lease.
- * One that its provider put away without a word about a stop is listed as well: the cleanup comes back to it at `until`.
+ * An unconfirmed release has its own, earlier deadline. Old records without one are checked on the next pass.
  */
 const putAwayUntilSql = () => sql`(${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},until}`})::timestamptz`;
+const releaseCheckSql = () => sql`coalesce((${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},checkAt}`})::timestamptz, 'epoch'::timestamptz)`;
+const unconfirmedReleaseSql = () => sql`${environmentLeases.metadata} ? ${SANDBOX_PUT_AWAY_KEY}`;
 
 function replacedSandboxCondition() {
   return and(
@@ -222,16 +224,37 @@ export async function nextReplacedSandboxCleanupAt(db: Db, waitMs: number, now =
   return row?.putAwayUntil ? new Date(row.putAwayUntil).getTime() : null;
 }
 
+/** The disk can stay for weeks. A sandbox that might still be running cannot wait that long. */
+export async function nextUnconfirmedReleaseAt(db: Db): Promise<number | null> {
+  const [row] = await db.select({ at: sql<string | Date | null>`min(${releaseCheckSql()})` }).from(environmentLeases)
+    .where(and(replacedSandboxCondition(), unconfirmedReleaseSql(), sql`not ${ownRunLiveSql()}`));
+  return row?.at ? new Date(row.at).getTime() : null;
+}
+
+/** Once per lease, also when release throws and the ordinary stop retry owns the next attempt. */
+export async function warnAboutUnconfirmedStop(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "metadata">, attempt: string) {
+  const stop = lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: boolean } | undefined;
+  if (!stop?.warmSessionBackupOwed || lease.metadata?.sandboxStopOverdue || !reusableSandboxRetired(lease)) return;
+  const mark = lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { recordedAt?: string };
+  if (!(Date.parse(mark.recordedAt ?? "") + 24 * 3_600_000 <= Date.now())) return;
+  const [warn] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"sandboxStopOverdue":true}'::jsonb` })
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`, sql`not (${environmentLeases.metadata} ? 'sandboxStopOverdue')`))
+    .returning({ leaseId: environmentLeases.id, companyId: environmentLeases.companyId });
+  if (warn) logger.error(warn, "the provider has not confirmed this replaced sandbox stopped in 24 hours; cleanup continues");
+}
+
 /** Hand every replaced sandbox that nothing needs any more to the pending cleanup. Its usual checks still decide between
  * a destroy and a stop that keeps an unsaved session. */
 export async function cleanUpReplacedSandboxes(db: Db, now = new Date()): Promise<void> {
   const due = and(replacedSandboxCondition(), sql`not ${ownRunLiveSql()}`,
-    sql`coalesce(${putAwayUntilSql()} <= ${now.toISOString()}::timestamptz, true)`);
+    sql`(coalesce(${putAwayUntilSql()} <= ${now.toISOString()}::timestamptz, true)
+      or (${unconfirmedReleaseSql()} and ${releaseCheckSql()} <= ${now.toISOString()}::timestamptz))`);
   const leases = await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(due).limit(100);
   for (const lease of leases) await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "pending_cleanup", cleanupStatus: "failed", failureReason: REPLACED_SANDBOX_CLEANUP_REASON, releasedAt: now, updatedAt: now,
-    metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text) || ${JSON.stringify({
+    metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text) || ${JSON.stringify({
       pendingCleanupInFlight: false, pendingCleanupRetryAfterMs: 0, pendingCleanupRetryAttempts: 0, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
   }).where(and(eq(environmentLeases.id, lease.id), due)), { companyId: lease.companyId, runId: lease.runId ?? undefined, leaseId: lease.id });
 }
