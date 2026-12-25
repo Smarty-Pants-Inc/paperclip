@@ -1,4 +1,6 @@
+import { settleAnsweredCrashStarts } from "./native-runtime/crash-start-returned.fork.js";
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -42,6 +44,7 @@ import { listIssueDependencyReadinessMap } from "./issues.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { unreadSaveAction } from "./native-runtime/unread-saved-conversation.fork.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
@@ -845,7 +848,7 @@ export async function deliverReconciledExecutions(
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
             // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
-            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : freshAfterUnfinishedRun({})), // Fork: nobody asked for it.
             ...(fresh?.refusedBackup ? { refusedBackupSourceRunId: decision.runId } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
@@ -1214,6 +1217,7 @@ export async function settleUnrecoverableExecutions(
   });
   await settleCommittedResultNativeTerminalHolds(db, now);
   await handOffAgedNativeTerminalHolds(db, now);
+  await settleAnsweredCrashStarts(db, now); // Fork
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await unresolvedExecutionDispositions(db, 25, now);
@@ -1358,7 +1362,8 @@ export async function settleUnrecoverableExecutions(
             freshLimitReached = true;
           }
         }
-        const note = executionRecoverySettlementNote({ current, cause: action.cause,
+        const note = (current && unreadSaveAction(coordinator?.failureDetail))
+          || executionRecoverySettlementNote({ current, cause: action.cause,
           workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
