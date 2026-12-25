@@ -17,6 +17,11 @@ const BODY_FADE_FRACTION = 0.7;
 // A question needs its header, one line of choices and its controls. Give the conversation at least as much room.
 const MIN_QUESTION_HEIGHT_PX = 144;
 const MIN_QUESTION_ROOM_PX = 2 * MIN_QUESTION_HEIGHT_PX;
+// In rem, because they grow with the reader's text. The card's least height and the room it leaves the chat stand in index.css too.
+const TWO_CHOICES_REM = 5.5;
+const CHOICE_WIDTH_REM = 12;
+const LEAST_CARD_REM = 9;
+const CHAT_ROOM_REM = 5.5;
 
 function lastRowEnters(scroller: HTMLElement, dockTop: number): boolean {
   let row = scroller.querySelector(":scope > .paperclip-mobile-thread")?.lastElementChild;
@@ -379,6 +384,32 @@ export function useTakeoverScrollScrub({
     let expandedCardHeight = 0;
     let availableRoom: number | undefined;
     let cramped = false;
+    // The header and the actions stay in sight only while two choices fit between them, or on a sideways phone
+    // beside them. Otherwise the card scrolls as a whole, so that large text, a long button or a keyboard never
+    // hides the choices or Submit.
+    const scrollWholeIfTight = (room: number) => {
+      const body = bodyRef.current;
+      if (!body) return;
+      // Measured without it: scrolling as a whole keeps the sideways layout from coming back.
+      const whole = "data-question-scrolls-whole";
+      const was = takeoverEl.hasAttribute(whole);
+      const scrollTop = takeoverEl.scrollTop;
+      takeoverEl.removeAttribute(whole);
+      const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const header = headerRef.current?.offsetHeight ?? 0;
+      const actions = (body.nextElementSibling as HTMLElement | null)?.offsetHeight ?? 0;
+      const limit = cramped ? room : Math.max(LEAST_CARD_REM * rem, room - CHAT_ROOM_REM * rem);
+      const tight = getComputedStyle(takeoverEl).flexDirection === "row"
+        ? Math.max(header, actions) > room || body.offsetWidth < CHOICE_WIDTH_REM * rem
+        : header + TWO_CHOICES_REM * rem + actions > Math.min(room, limit);
+      takeoverEl.toggleAttribute(whole, tight);
+      if (tight === was) {
+        takeoverEl.scrollTop = scrollTop;
+        return;
+      }
+      // The reader may be writing an answer of their own while the keyboard comes up.
+      if (body.contains(document.activeElement)) document.activeElement?.scrollIntoView?.({ block: "nearest" });
+    };
     const measureResting = () => {
       const expanded = !optsRef.current.manualCollapsed && progressRef.current <= 0.01;
       if (measureRoom) {
@@ -395,10 +426,12 @@ export function useTakeoverScrollScrub({
           const short = fitQuestion && room < MIN_QUESTION_ROOM_PX;
           if (short !== cramped) {
             cramped = short;
+            takeoverEl.toggleAttribute("data-short-question", short);
             setShortQuestion(short && !bodyRef.current?.contains(document.activeElement));
           }
         }
-        const liveHeight = roomChanged ? takeoverEl.getBoundingClientRect().height : cardHeight;
+        if (fitQuestion) scrollWholeIfTight(room);
+        const liveHeight = roomChanged || fitQuestion ? takeoverEl.getBoundingClientRect().height : cardHeight;
         const resting = (expanded || (fitQuestion && optsRef.current.manualCollapsed)) && foldAnimationRef.current?.playState !== "running";
         if (resting) expandedCardHeight = Math.round(liveHeight);
         const spacer = expandedCardHeight + otherHeight;
@@ -589,7 +622,8 @@ export function useTakeoverScrollScrub({
     // image can change how many choices fit without resizing the dock.
     const choices = fitQuestion ? bodyRef.current : null;
     const markMoreChoices = () => {
-      if (choices) choices.toggleAttribute("data-overflow-bottom", choices.scrollHeight - choices.scrollTop - choices.clientHeight > 1);
+      for (const area of choices ? [choices, takeoverEl] : [])
+        area.toggleAttribute("data-overflow-bottom", area.scrollHeight - area.scrollTop - area.clientHeight > 1);
     };
 
     // The first resize notification runs after layout and before paint.
@@ -613,6 +647,7 @@ export function useTakeoverScrollScrub({
     if (measureRoom) resizeObserver?.observe(scroller);
     if (choices) {
       choices.addEventListener("scroll", markMoreChoices, { passive: true });
+      takeoverEl.addEventListener("scroll", markMoreChoices, { passive: true });
       resizeObserver?.observe(choices);
       if (choices.firstElementChild) resizeObserver?.observe(choices.firstElementChild);
     }
@@ -631,8 +666,9 @@ export function useTakeoverScrollScrub({
       if (rafId !== null) cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       choices?.removeEventListener("scroll", markMoreChoices);
-      choices?.removeAttribute("data-overflow-bottom");
-      takeoverEl.removeAttribute("data-tight-question");
+      takeoverEl.removeEventListener("scroll", markMoreChoices);
+      for (const area of [choices, takeoverEl]) area?.removeAttribute("data-overflow-bottom");
+      for (const name of ["data-tight-question", "data-short-question", "data-question-scrolls-whole"]) takeoverEl.removeAttribute(name);
       scroller.removeEventListener("scroll", onScroll);
       takeoverEl.removeEventListener("wheel", onWheel);
       takeoverEl.removeEventListener("touchstart", onTouchStart);

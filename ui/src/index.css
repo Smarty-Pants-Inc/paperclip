@@ -1456,16 +1456,31 @@ html[data-task-viewport][data-viewport-keyboard] #root {
   );
 }
 
-/* Only the phone chat question kept open across a send. Share the space
-   left after the composer and status, not half the entire screen. Below
-   two usable halves we show See more; a deliberate expansion can use more. */
+/* Only the phone chat question kept open across a send. It leaves the latest
+   message and its time in sight and takes what it needs of the rest. In a
+   short window we show See more; a deliberate expansion uses all of it. */
 [data-mobile-chat-question] {
   --tc-takeover-thread-gap: 0px;
 }
 
 [data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] {
-  max-height: min(var(--tc-takeover-room, 100dvh), max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) / 2)));
+  max-height: min(var(--tc-takeover-room, 100dvh), max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22)));
   padding: var(--spacing) calc(var(--spacing) * 3);
+}
+
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover"][data-short-question] {
+  /* Beside a keyboard large text can leave next to nothing; then keep a strip to press and to scroll. */
+  max-height: max(var(--tc-takeover-room), calc(var(--spacing) * 12));
+}
+
+/* No room for two choices between the header and the actions, or beside them: one scroll area for all of it. */
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover"][data-question-scrolls-whole] {
+  overflow-y: auto;
+
+  & > [data-testid="task-chat-composer-takeover-body"] {
+    flex: none;
+    overflow: visible;
+  }
 }
 
 [data-mobile-chat-question] [data-testid="task-chat-composer-takeover-header"] {
@@ -1474,8 +1489,8 @@ html[data-task-viewport][data-viewport-keyboard] #root {
 
 /* On a sideways phone the two control rows can take all the height.
    After See more, put them beside the scrolling question instead. */
-@media (orientation: landscape) and (min-width: 560px) {
-  [data-mobile-chat-question] [data-tight-question]:has([aria-controls][aria-expanded="true"]) {
+@media (orientation: landscape) and (min-width: 35em) {
+  [data-mobile-chat-question] [data-tight-question]:not([data-question-scrolls-whole]):has([aria-controls][aria-expanded="true"]) {
     flex-direction: row;
     gap: calc(var(--spacing) * 2);
     height: var(--tc-takeover-room);
@@ -1498,7 +1513,7 @@ html[data-task-viewport][data-viewport-keyboard] #root {
 }
 
 /* Fade the last line, with a little shade even if the cut falls in a gap. */
-[data-mobile-chat-question] [data-testid="task-chat-composer-takeover-body"][data-overflow-bottom] {
+[data-mobile-chat-question] :is([data-testid="task-chat-composer-takeover-body"], [data-question-scrolls-whole])[data-overflow-bottom] {
   background-image: linear-gradient(to top, color-mix(in oklab, var(--foreground) 10%, transparent), transparent calc(var(--spacing) * 6));
   mask-image: linear-gradient(to top, transparent, var(--cell-marquee-mask-solid) calc(var(--spacing) * 3));
 }
@@ -1506,6 +1521,11 @@ html[data-task-viewport][data-viewport-keyboard] #root {
 [data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] [data-decision-footer],
 [data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] [data-decision-actions] > div {
   margin-top: 0;
+}
+
+/* Cancel, Skip and Submit in one row on a phone 320 points wide: the second row would cost a choice. */
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] [data-decision-actions] button {
+  padding-inline: calc(var(--spacing) * 2);
 }
 
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] .paperclip-mobile-thread > [data-conversation-typography]:last-child:empty {

@@ -6,7 +6,7 @@ import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
 vi.mock("@/lib/ui-refresh", () => ({ uiRefresh: false }));
 
-function PhoneQuestion() {
+function PhoneQuestion({ actions = false }: { actions?: boolean }) {
   const takeoverRef = useRef<HTMLElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -17,9 +17,10 @@ function PhoneQuestion() {
   return <div data-testid="task-chat-thread">
     <div data-testid="task-chat-scroller" />
     <div data-testid="task-chat-composer-dock">
-      <section ref={takeoverRef}>
+      <section ref={takeoverRef} style={{ flexDirection: "column" }}>
         <div ref={headerRef}><button onClick={expandFromScrub}>{shortQuestion ? "See more" : "See less"}</button></div>
         <div ref={bodyRef} hidden={shortQuestion}><input /></div>
+        {actions && <div data-testid="actions" />}
       </section>
     </div>
   </div>;
@@ -84,6 +85,55 @@ it("gives the space a send borrowed back to chat and tucks the question only whi
     resize(247, 286, 186);
     expect(button.textContent).toBe("See less");
   } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});
+
+it("scrolls the whole question when its header and actions leave no room for two choices", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let measure!: () => void;
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { measure = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    act(() => root.render(<PhoneQuestion actions />));
+    const card = host.querySelector("section")!;
+    const show = (rem: number, windowHeight: number, header: number, actions: number) => {
+      document.documentElement.style.fontSize = `${rem}px`;
+      const height = (element: Element, value: number) => Object.defineProperty(element, "offsetHeight", { configurable: true, value });
+      Object.defineProperty(host.querySelector('[data-testid="task-chat-scroller"]')!, "clientHeight", { configurable: true, value: windowHeight });
+      height(card.firstElementChild!, header);
+      height(card.querySelector('[data-testid="actions"]')!, actions);
+      act(measure);
+    };
+    show(16, 430, 44, 44);
+    expect(card.hasAttribute("data-question-scrolls-whole")).toBe(false);
+    // The browser's text at 200%: the same card, twice as high.
+    show(32, 430, 88, 156);
+    expect(card.hasAttribute("data-question-scrolls-whole")).toBe(true);
+    show(16, 430, 44, 44);
+    expect(card.hasAttribute("data-question-scrolls-whole")).toBe(false);
+    // Beside a keyboard the card may use the whole window, and still has no room for both.
+    show(16, 150, 44, 44);
+    expect(card.hasAttribute("data-short-question")).toBe(true);
+    expect(card.hasAttribute("data-question-scrolls-whole")).toBe(true);
+    // A phone held sideways puts the header and the actions beside the choices, unless a long button takes their width.
+    card.style.flexDirection = "row";
+    const choices = card.children[1]!;
+    Object.defineProperty(choices, "offsetWidth", { configurable: true, value: 309 });
+    act(measure);
+    expect(card.hasAttribute("data-question-scrolls-whole")).toBe(false);
+    Object.defineProperty(choices, "offsetWidth", { configurable: true, value: 20 });
+    act(measure);
+    expect(card.hasAttribute("data-question-scrolls-whole")).toBe(true);
+  } finally {
+    document.documentElement.style.fontSize = "";
     act(() => root.unmount());
     host.remove();
   }
