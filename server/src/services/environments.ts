@@ -1009,6 +1009,13 @@ export function environmentService(db: Db) {
       return Array.from(new Set(rows.map((row) => row.companyId)));
     },
 
+    /** One company's lease. Another company's lease id finds nothing. */
+    getCompanyLeaseById: async (companyId: string, id: string): Promise<EnvironmentLease | null> => {
+      const [row] = await db.select().from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, id)));
+      return row ? toEnvironmentLease(row) : null;
+    },
+
     getLeaseById: async (id: string): Promise<EnvironmentLease | null> => {
       if (!id.trim()) return null;
       const row = await db

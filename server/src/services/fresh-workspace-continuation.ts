@@ -26,7 +26,7 @@ import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { conflict } from "../errors.js";
 import { pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
-import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -313,13 +313,12 @@ export async function savedRemoteWorkspaceForRetry(db: Pick<Db, "select">, input
   // Every workspace the stopped run did record is this one. Having recorded none is fine: a run writes the link
   // together with the "not clean" mark, before its agent's first turn.
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(source.reference);
-  const leases = await db.select({ provider: environmentLeases.provider, workspaceId: environmentLeases.executionWorkspaceId })
-    .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
-      eq(environmentLeases.heartbeatRunId, input.sourceRunId)));
+  const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.heartbeatRunId, input.sourceRunId)));
   if ((source.nativeSync ?? null) !== null || ((source.reference ?? null) !== null
       && (!reference.success || reference.data.workspaceId !== workspace.id))
     || (source.contextWorkspaceId !== null && source.contextWorkspaceId !== workspace.id)
-    || leases.some(lease => lease.provider === "local" || (lease.workspaceId !== null && lease.workspaceId !== workspace.id)))
+    || leases.some(lease => lease.provider === "local" || (lease.executionWorkspaceId !== null && lease.executionWorkspaceId !== workspace.id)))
     return leave("stopped_run_used_another_workspace");
   const writerRunId = authority.writerRunId;
   if (writerRunId === input.runId) {
@@ -336,6 +335,13 @@ export async function savedRemoteWorkspaceForRetry(db: Pick<Db, "select">, input
     if (!writer || !terminalRunStatuses.includes(writer.status)) return leave("writer_not_ended");
   }
   if (!source.finishedAt) return leave("stopped_run_not_ended");
+  // A sandbox of the workspace's writer whose clean-up failed holds the workspace until it is proven stopped. Where nothing
+  // cleans it up any more, that wait would never end.
+  const writerLeases = !writerRunId ? [] : writerRunId === input.sourceRunId ? leases : await db.select().from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, writerRunId)));
+  for (const lease of writerLeases) if (lease.cleanupStatus === "failed" && !["active", "pending_cleanup"].includes(lease.status)
+    && !hasRemoteTerminationReceipt(await resolveRemoteTerminationLease(db as Db, lease)) && !hasRecoveredCleanupStopReceipt(lease))
+    return leave("cleanup_failed");
   // A clean save does not say that the stopped run's server, or a recovery of this workspace, is done with it.
   const recovery = await openWorkspaceRecovery(db, { companyId: input.companyId, issueId: input.issueId, workspaceId: workspace.id,
     epoch: authority.epoch });

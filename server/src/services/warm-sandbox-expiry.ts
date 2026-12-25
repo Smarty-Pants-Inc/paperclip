@@ -1,7 +1,7 @@
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { controllerInstances, environmentLeases, type Db } from "@paperclipai/db";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, keptSandboxToStopSql } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
@@ -77,9 +77,13 @@ export function warmWindowEndsAtSql() {
   return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
 }
 
-/** Epoch ms when the expiry next looks at the lease: its window end, or later while it waits for a held warm session's close. */
+/** Epoch ms when the expiry next looks at the lease: its window end, or later while it waits for a held warm session's close.
+ * A kept sandbox gets the margin from its keep on too: a start that was tried just before can still be settling. */
 function warmExpiryDueAtSql() {
   return sql`greatest(${warmWindowEndsAtSql()},
+    case when ${keptSandboxToStopSql()} then extract(epoch from
+      (${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'recordedAt')::timestamptz) * 1000
+      + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS} else 0 end,
     coalesce(${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_EXPIRY_RECHECK_AT_KEY}`)}, 0))`;
 }
 
@@ -88,14 +92,23 @@ function warmExpiryDueAtSql() {
  * still using the sandbox holds it: a live run's lease on the same sandbox, a
  * run on the task that is starting now (it may be resuming this sandbox before
  * its lease is written), or an operation already in progress on the lease.
- * Superseded and replaced leases belong to the retained-orphan settle.
+ * Superseded leases and replaced ones that are to be removed belong to the
+ * retained-orphan settle. A replaced sandbox that is kept has no other end: it
+ * is stopped here once, with its disk, whatever took it out of reuse. No run
+ * resumes it, so it does not wait for the task's other runs. A lease that reads
+ * released is no proof there: a refused resume can have started its sandbox. It
+ * is due until a stop is confirmed after the keep, or the sandbox is gone.
  * Plugin Runner task leases (`driver: "plugin"`) are excluded: their cleanup
  * releases through the plugin rather than the verified stop-only contract, so
  * it cannot promise to keep the task's files.
  */
 export function warmSandboxExpiryCandidateCondition() {
+  const kept = keptSandboxToStopSql();
+  const termination = sql`${environmentLeases.metadata}->'remoteExecutionTermination'`;
   return and(
-    sql`${environmentLeases.status} = 'retained'`,
+    sql`(${environmentLeases.status} = 'retained' or (${environmentLeases.status} = 'released' and ${kept}
+      and ${termination}->>'state' is distinct from 'destroyed' and coalesce(${termination}->>'confirmedAt', '')
+        < ${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'recordedAt'))`,
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
     sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,
@@ -103,11 +116,11 @@ export function warmSandboxExpiryCandidateCondition() {
     sql`${environmentLeases.providerLeaseId} is not null`,
     sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['nativeWorkspaceExportResume',
       'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup',
-      'portableTaskSuccessor', 'reusableLeaseSuccessor',
-      ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`,
+      'portableTaskSuccessor', 'reusableLeaseSuccessor'])`,
+    sql`(${kept} or not coalesce(${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, false))`,
     // Fork: a box whose saved session went on in another box still runs, and no later settle stops it while its task stays.
-    sql`coalesce(${environmentLeases.metadata}#>>'{reusableSandboxLeaseSuperseded,reason}', 'harness_backup_restored_elsewhere')
-      = 'harness_backup_restored_elsewhere'`,
+    sql`(${kept} or coalesce(${environmentLeases.metadata}#>>'{reusableSandboxLeaseSuperseded,reason}', 'harness_backup_restored_elsewhere')
+      = 'harness_backup_restored_elsewhere')`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
     sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
@@ -115,10 +128,10 @@ export function warmSandboxExpiryCandidateCondition() {
     sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup'))`,
-    sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
+    sql`(${kept} or not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
       and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
       and ${environmentLeases.issueId} is not null
-      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
+      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId})))`,
   );
 }
 
@@ -209,13 +222,13 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
 }
 
 /**
- * The lease row as it is now, if it is still the retained lease of the same run (and,
+ * The lease row as it is now, if it is still the lease of the same run in the same state (and,
  * unless allowMetadataChange, with the same metadata) that the expiry listed.
  */
 async function currentGeneration(db: Db, listed: typeof environmentLeases.$inferSelect,
   options: { allowMetadataChange?: boolean } = {}): Promise<typeof environmentLeases.$inferSelect | null> {
   const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, listed.id)).limit(1);
-  if (!row || row.status !== "retained" || row.heartbeatRunId !== listed.heartbeatRunId
+  if (!row || row.status !== listed.status || row.heartbeatRunId !== listed.heartbeatRunId
     || row.providerLeaseId !== listed.providerLeaseId) return null;
   if (!options.allowMetadataChange && JSON.stringify(row.metadata) !== JSON.stringify(listed.metadata)) return null;
   return row;
@@ -236,7 +249,7 @@ async function stillExpiryCandidate(db: Db, lease: typeof environmentLeases.$inf
 async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$inferSelect, recheckAt: number) {
   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
     || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: recheckAt })}::jsonb` })
-    .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained"),
+    .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, lease.status),
       lease.heartbeatRunId ? eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId) : sql`${environmentLeases.heartbeatRunId} is null`,
       sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`));
 }

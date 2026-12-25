@@ -134,7 +134,6 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   const profile = (values: Record<string, unknown>) => (run: Run) => t.db.update(heartbeatRuns).set({
     runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify(values)}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
   boxIt.each<[string, (run: Run, first: Run) => unknown]>([
-    ["its files need a repair", note({ workspaceRestoreFailure: "restore_failed" })],
     ["it worked under the older way to save files", profile({ nativeWorkspaceSync: { state: "prepared" } })],
     ["it worked in another folder", (run, first) => profile({ remoteWorkspace: { ...folder(first), workspaceId: randomUUID() } })(run)],
     ["another task made the last save", async () => {
@@ -159,6 +158,23 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect(last.id, runs).not.toBe(fallen.id);
     const [task] = await t.db.select({ workspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, t.issueId));
     expect(task!.workspaceId, runs).not.toBe(folder(first).workspaceId);
+  }, 240_000);
+
+  // That save is whole and clean, so the task goes on with it. Only a save with unsafe content is left behind.
+  boxIt("stays in its folder after a start without a box when its files need a repair", async () => {
+    const first = await firstTurn(), working = refuse(method => method === "environmentAcquireLease" || method === "environmentResumeLease");
+    await t.say(WORDS);
+    await t.drain();
+    working();
+    const fallen = (await t.runs())[1]!;
+    expect(fallen).toMatchObject({ status: "failed" });
+    await note({ workspaceRestoreFailure: "restore_failed" })(fallen);
+    await press();
+    const last = await answered(WORDS), runs = await seen();
+    expect(last.id, runs).not.toBe(fallen.id);
+    expect(last.status, runs).toBe("succeeded");
+    const [task] = await t.db.select({ workspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, t.issueId));
+    expect(task!.workspaceId, runs).toBe(folder(first).workspaceId);
   }, 240_000);
 
   /** A real provider stops the box when it is released, and says so. The stand-in says nothing, and then nobody can prove that stop. */

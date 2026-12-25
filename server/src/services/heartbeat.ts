@@ -623,6 +623,7 @@ import { isBorrowedReusableSandboxLease } from "./sandbox-creation-operations.js
 import {
   environmentRuntimeService,
   replacedUnsavedWriter,
+  replacementLeftUnsavedTurn,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
@@ -3865,6 +3866,10 @@ export function heartbeatService(
           if (left === "given_up") context.refusedBackupSourceRunId = context.previousRunId;
           preparedSession = await prepareSession();
         }
+      } else if (acquired && context.forceFreshSession === true && !run.nativeSessionId
+        && (context.taskRetryRequestId || context.refusedBackupSourceRunId) && await replacementLeftUnsavedTurn(db, acquired, agent.id)) {
+        // This Retry starts a new conversation anyway. Only its notice names the last turn that was never saved.
+        context.unsavedOwnerHandoffRunId = run.id;
       }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
       const {

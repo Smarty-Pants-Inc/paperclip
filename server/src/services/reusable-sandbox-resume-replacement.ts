@@ -54,25 +54,30 @@ export interface RetrySandboxPolicy {
   saved: { sessionId: string; writerRunId: string } | null;
 }
 
-/** `readable`: its backup is whole, holds the last turn of the sandbox's writer, and its key record opens.
- * `given_up`: this Retry goes on without it. `key_closed`: the backup is whole, but its key record does not open. */
-export type OldConversation = "readable" | "given_up" | "key_closed";
+/** `readable`: its backup is whole, holds the last turn of the sandbox's writer, and its key record opens. `given_up`: this
+ * Retry goes on without it. `key_closed`: the backup is whole, but its key record does not open. `unread`: there is no answer
+ * about the backup, because the store or the database did not give one. */
+export type OldConversation = "readable" | "given_up" | "key_closed" | "unread";
 
 /**
- * What a Retry does about the conversation on a sandbox that has to be replaced. A Retry that starts a new one anyway
- * needs a proof only to destroy the sandbox. A Retry that is tied to the old one gives it up only when the check was
- * answered with no: without an answer this throws, the run is refused, and the next Retry asks again.
+ * What a person's Retry does about the conversation on a sandbox that has to be replaced. It is given up only when the check
+ * was answered with no. `unread` is no answer: nothing is given up, the sandbox stays, and the Retry waits for the store like
+ * any other start. That holds for a Retry that starts a new conversation anyway too. `onUnread` gets the failure to wait on.
  */
-export async function oldConversationForRetry(input: { db: Db; lease: EnvironmentLease; companyId: string; tied: boolean }): Promise<OldConversation> {
+export async function oldConversationForRetry(input: { db: Db; lease: EnvironmentLease; companyId: string; tied: boolean;
+  onUnread?: (error: unknown) => void }): Promise<OldConversation> {
   const { db, lease, companyId, tied } = input;
   try {
-    if (await reusableSandboxBackupState(db, lease, readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId) !== "current") return "given_up";
+    const state = await reusableSandboxBackupState(db, lease, readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId);
+    if (state !== "current") return "given_up";
     const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!)!;
     return await nativeHarnessBackupKeyOpens({ db, companyId, scopeDigest: stamp.sessionScopeSha256, manifestSha256: stamp.manifestSha256 })
       ? "readable" : tied ? "key_closed" : "given_up";
   } catch (error) {
-    if ((error instanceof Error && error.name === "AbortError") || (tied && !nativeHarnessBackupProvenUnusable(error))) throw error;
-    return "given_up";
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    if (nativeHarnessBackupProvenUnusable(error)) return "given_up";
+    input.onUnread?.(error);
+    return "unread";
   }
 }
 
@@ -221,6 +226,8 @@ export async function reusableSandboxReplacementPlan(input: {
   unretiredOwnerRunId?: string | null;
   /** Set for a Retry that may give up the conversation: `oldConversationForRetry`, read once for the whole acquisition. */
   oldConversation?: () => Promise<OldConversation>;
+  /** Any Retry. For it, a resume that timed out is no proof that an older writer's turn there has ended. */
+  retry?: boolean;
 }): Promise<ReusableSandboxReplacementPlan | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
@@ -259,6 +266,8 @@ export async function reusableSandboxReplacementPlan(input: {
   if (!input.unretiredOwnerRunId && await goesOnWithoutConversation(db, input)) return "keep";
   const conversation = await input.oldConversation?.();
   if (conversation === "readable") return "retire";
+  // No answer about the old conversation: nothing is decided here, and the sandbox stays as it is.
+  if (conversation === "unread") return null;
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId).catch(error => {
     // Already answered above. Only a save that is still due can make this Retry wait.
     if (conversation !== "given_up" || (error instanceof Error && error.name === "AbortError")) throw error;
@@ -282,10 +291,11 @@ export async function reusableSandboxReplacementPlan(input: {
   }
   // The files are safe and the run starts a new conversation. A sandbox that may hold the only copy of the old one is
   // kept, never destroyed. A writer that could not be retired there must have ended its turn first.
-  if (conversation === "given_up") return !input.unretiredOwnerRunId || (backup === "unavailable" && input.providerCannotStart === true)
+  if (conversation === "given_up") return !input.unretiredOwnerRunId
     || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   if (backup === "unavailable") {
-    if (input.providerCannotStart === true) return "keep";
+    if (input.providerCannotStart === true) return !input.retry || !input.unretiredOwnerRunId
+      || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
     // result is committed and no Pi checkpoint needs this box, the sandbox is KEPT (never destroyed, so its Runner state stays for
@@ -328,23 +338,27 @@ export function warmSaveDeadline(lease: EnvironmentLease) {
 export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease, ownerId?: string | null) {
   const verified = lease.providerLeaseId && await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
     stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId });
-  if (ownerId) {
-    const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
-      issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, ownerId),
-      eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'providerSessionId' is not null`));
-    if (owner) {
-      const stamp = lease.providerLeaseId && readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
-      if (!verified || !stamp || stamp.normalizedSessionId !== owner.session || stamp.runnerInstanceId !== owner.runner ||
-          !owner.issueId || owner.issueId !== lease.issueId) return "unsaved_owner";
-      const [publication] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
-        eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, owner.issueId),
-        eq(nativeHarnessBackups.runId, ownerId), eq(nativeHarnessBackups.status, "current"),
-        eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256)));
-      if (!publication) return "unsaved_owner";
-    }
-  }
+  const saved = ownerId ? await writerTurnSaved(db, lease, ownerId) : null;
+  if (saved !== null && !(verified && saved)) return "unsaved_owner";
   return verified ? "current" : "unavailable";
+}
+
+/** Whether the conversation of this writer's last turn on that sandbox was ever saved, by the records alone. The stored
+ * object is not asked. Null: this writer owes none. */
+export async function writerTurnSaved(db: Db, lease: EnvironmentLease, ownerId: string): Promise<boolean | null> {
+  const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
+    issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, ownerId),
+    eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'providerSessionId' is not null`));
+  if (!owner) return null;
+  const stamp = lease.providerLeaseId && readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
+  if (!stamp || stamp.normalizedSessionId !== owner.session || stamp.runnerInstanceId !== owner.runner ||
+      !owner.issueId || owner.issueId !== lease.issueId) return false;
+  const [publication] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+    eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, owner.issueId),
+    eq(nativeHarnessBackups.runId, ownerId), eq(nativeHarnessBackups.status, "current"),
+    eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256)));
+  return Boolean(publication);
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
@@ -427,12 +441,17 @@ export async function keepReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId: string;
+  /** Its own provider can stop it with its disk, so the warm expiry does that once. */
+  canStop?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
   const now = new Date();
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(),
+    ...(input.canStop ? { stopAfterWindow: true } : {}),
   } };
-  return markOnly(db, lease, input.companyId, marker);
+  // Its stop can be the next cleanup deadline.
+  return writeEnvironmentCleanup(db, tx => markOnly(tx, lease, input.companyId, marker),
+    { companyId: input.companyId, runId: lease.heartbeatRunId ?? undefined });
 }
