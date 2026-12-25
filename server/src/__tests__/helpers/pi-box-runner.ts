@@ -5,7 +5,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { runBoxCommand } from "./box-commands.fork.js";
 
 /** Every command runs inside the box; files cross by copy. */
-export function boxRunner(box: { pid: number; commands?: string }): CommandManagedRuntimeRunner {
+export function boxRunner(box: { pid: number; commands?: string }, observe?: (request: object) => void): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({
     operations: await Promise.all(operations.map(async ({ operationId, files }) => {
       let bytesTransferred = 0;
@@ -28,7 +28,9 @@ export function boxRunner(box: { pid: number; commands?: string }): CommandManag
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
     const startedAt = new Date().toISOString();
     if (box.commands) {
-      const result = await runBoxCommand(box.commands, { command, args, cwd: cwd ?? "/", env: { ...process.env, ...env }, stdin, timeoutMs: timeoutMs ?? 30_000 });
+      const request = { command, args, cwd: cwd ?? "/", env: { ...process.env, ...env }, stdin, timeoutMs: timeoutMs ?? 30_000 };
+      observe?.(request);
+      const result = await runBoxCommand(box.commands, request);
       return { ...result, startedAt, pid: null };
     }
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),

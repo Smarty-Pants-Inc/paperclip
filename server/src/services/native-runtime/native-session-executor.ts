@@ -670,6 +670,7 @@ const nativeRunRecoveryFlushers = new Map<string, () => void>();
 // runner state and authenticating its replacement. Keep the startup owner
 // alive until onSession can detach it, or until startup itself has settled.
 type NativeSessionStartup = {
+  pagesAbort?: AbortController;
   promise: Promise<ActiveNativeSession | null>;
   resolve: (session: ActiveNativeSession | null) => void;
   stopRequested?: boolean;
@@ -14406,6 +14407,7 @@ async function performNativeCancellation(
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
   const execution = retiredRunnerExit ? undefined : nativeSessionStartups.get(runId);
+  execution?.pagesAbort?.abort();
   quietRunGitHub(execution, "stopped");
   try {
     const active = activeNativeSessions.get(runId) ??
@@ -14997,7 +14999,14 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
       const newTurn = new Promise<boolean>(resolve => { freshTurn = resolve; });
       const afterFirstTurnAdmitted = (reserved: boolean) => { freshTurn(reserved); firstTurnAdmitted(); };
+      const livePages = target?.kind === "remote" && target.transport === "sandbox" && !target.sandboxLeaseAcquisition?.restoredFromSnapshotAt
+        && input.execution.provider.kind === "pi_rpc" && "runtimeContext" in input.execution && usesLiveApps(input.execution)
+        && input.execution.task.workMode !== "skill_test" && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
+        ? { deliveredInstructions: input.execution.runtimeContext.connectionInstructions?.text,
+          stop: (startup.pagesAbort = new AbortController()).signal } : undefined;
+      if (startup.stopRequested) startup.pagesAbort?.abort();
       const pagesLine = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+        live: livePages,
         db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
@@ -15025,6 +15034,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       cleanupStagedAttachments = async () => {
         closed = true;
+        if (executionFailure) startup.pagesAbort?.abort();
         afterFirstTurnAdmitted(false); // a run whose fresh first turn was never admitted publishes nothing, and still reports
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
