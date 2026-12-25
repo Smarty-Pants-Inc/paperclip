@@ -1026,8 +1026,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
-      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (shouldDeferFollowupWake &&
-        isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
+      // Fork: a run that this server doesn't work on itself can still be another one's. A person's message waits behind it, and so does their answer.
+      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (isSameExecutionAgent && input.activeExecutionRun.status === "running" &&
+        (interactionReceipt || (shouldDeferFollowupWake && Boolean(input.wakeCommentId)))),
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };
