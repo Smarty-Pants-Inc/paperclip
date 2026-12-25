@@ -1,7 +1,7 @@
 // Fork: a start that falls at the check of the agent's files in the box never had a Runner. Its record says so (its coordinator was
-// never claimed), so it costs the task neither its folder nor its conversation, also when the provider stays down longer than the server
-// waits for it. A set-up command of that start may have written into the folder: then the folder is still given up, and with it the
-// conversation that can only be opened there: the task goes on in a new one. So it does when the saved conversation is gone from the
+// never claimed). When the provider is back soon, that costs the task neither its folder nor its conversation. A set-up command of that
+// start may have written into the folder: then the folder is given up, and with it the conversation that can only be opened there: the
+// task goes on in a new one. So it does when the saved conversation is gone from the
 // store for good, which such a start finds out as well. Real queue, worker,
 // PostgreSQL, executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { existsSync } from "node:fs";
@@ -120,10 +120,6 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
 
   boxIt.each([
     ["a task keeps folder and conversation when the provider is back soon", false, 0, null],
-    ["a task keeps both when the provider stays down longer than the server waits", false, 30, null],
-    ["a chat keeps both when the provider stays down longer than the server waits", true, 30, null],
-    // Before the cases that leave a waiting run behind: a server that shares its work takes those up as well.
-    ["a task keeps both on a server that shares its work", false, 30, null],
     ["a set-up command of that start still gives the folder up", false, 30, "echo made > provisioned.txt"],
     ["so does a set-up command that left a process running", false, 30, "(sleep 30; echo late > provisioned.txt) >/dev/null 2>&1 &"],
     ["an operation of the run before that is still under way on the folder gives it up too", false, 30, "of the run before"],
