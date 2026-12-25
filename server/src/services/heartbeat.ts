@@ -451,6 +451,7 @@ import {
 } from "@paperclipai/db";
 import { conflict, HttpError, notFound } from "../errors.js";
 
+import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -3932,7 +3933,7 @@ export function heartbeatService(
         const back = await crashedTurn(db, { ...session, context, lease: acquired, environment: selectedEnvironmentForConfig, target: preparedWorkspace.executionTarget, signal,
           inspect: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) }).catch(err => {
           signal.throwIfAborted();
-          logger.warn({ err, runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
+          logger.warn({ ...boundedErrorFields(err), runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
           return null;
         });
         if (back) {
@@ -3954,7 +3955,7 @@ export function heartbeatService(
         if (await sandboxKeptConversation(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, sessionId: openedSessionId,
           createdAt: run.createdAt, target: preparedWorkspace.executionTarget, signal: executionControl.controller.signal }).catch(err => {
           executionControl.controller.signal.throwIfAborted();
-          logger.warn({ err, runId: run.id }, "could not tell whether the sandbox kept the conversation behind a stopped start");
+          logger.warn({ ...boundedErrorFields(err), runId: run.id }, "could not tell whether the sandbox kept the conversation behind a stopped start");
           return null;
         }) === false) {
           delete context.preTurnRetrySession;
