@@ -5053,17 +5053,24 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
   allowVerifiedBackup: boolean;
+  retainedWarmOwnerRunId?: string;
+  /** Fork: its Runner may still have the conversation, and is asked next. */
+  beforeOwnerIsAsked?: boolean;
 }): Promise<"suspended" | "not_suspended" | "indeterminate"> {
   const direct = runnerdAuthorityLifecycle(input.root, input.identity);
   // Fork: a receipt that an older run left here says nothing about this one, whose own Runner state is in the save.
   if (direct !== "absent" && !(direct === "indeterminate" && await pluginRunnerReceiptNamesOlderRun(input, input.root, input.identity))) return direct;
   if (!input.allowVerifiedBackup) return "indeterminate";
-  const backup = await savedHarnessBackup({
+  const copy = {
     db: input.db,
     root: input.root,
     execution: input.execution,
     runnerInstanceId: input.identity.runnerInstanceId,
-  });
+  };
+  // Fork: as long as that Runner has the conversation, or may have it, this only looks at the server's own disk. The stored copy is fetched for a start
+  // that needs it: the storage can be away just then, and nothing would be asked of a Runner that is there.
+  const backup = input.beforeOwnerIsAsked || input.retainedWarmOwnerRunId === input.identity.runId
+    ? await verifyNativeHarnessBackupStreamed(copy) : await savedHarnessBackup(copy);
   if (!backup) return "indeterminate";
   const backupLifecycle = runnerdAuthorityLifecycle(
     backup.root,
@@ -16331,7 +16338,8 @@ async function executePaperclipNativeSessionAttempt(
       }
       await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
         checkpointedAt: async () => {
-          const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
+          // Fork: only a look at this server's own disk. Without a whole copy there the owner is asked, which may still run.
+          const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
           return backup && runnerdAuthorityLifecycle(backup.root, identity) === "suspended" ? new Date(backup.manifest.completedAt) : null;
         } });
       await logPostTerminalEvents(root, input.onLog);
@@ -16349,7 +16357,7 @@ async function executePaperclipNativeSessionAttempt(
       });
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId &&
         !resumedOtherSandbox &&
-        (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended"
+        (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true, beforeOwnerIsAsked: true }) !== "suspended"
           || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, input.onLog))) {
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
