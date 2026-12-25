@@ -1,6 +1,7 @@
 import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
@@ -34,6 +35,14 @@ export function memberOwnAgentSql(companyId: SQL | typeof heartbeatRuns.companyI
   return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
       and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
     where ${p.primaryAgentId} = ${agentId} and ${p.companyId} = ${companyId})`;
+}
+
+/** Fork: true when this user is an active member who has an agent of their own, as in memberOwnAgentSql. */
+export function memberWithOwnAgentSql(companyId: SQL | AnyPgColumn, userId: SQL | AnyPgColumn) {
+  const p = userCompanyPreferences, m = companyMemberships;
+  return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
+      and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
+    where ${p.userId} = ${userId} and ${p.companyId} = ${companyId} and ${p.primaryAgentId} is not null)`;
 }
 
 // Fork: `besides` is room beside the limit. Then every running run is counted, not only as many as the limit.

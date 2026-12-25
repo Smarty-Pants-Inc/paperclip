@@ -270,7 +270,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedPlaceFreeSql, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedPlaceFreeSql, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit, memberWithOwnAgentSql } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   evaluateAgentInvokabilityFromDb,
@@ -813,6 +813,7 @@ type QueuedDispatchRequest = {
   inLine: boolean; // Fork: the line of waiting runs asked for this pass.
   onlyRunId?: string; // Fork: and for this run alone.
   exceptRunIds?: ReadonlySet<string>; // Fork: and for one run of the agent that is none of these.
+  onePlace?: boolean; // Fork: and for one run, whichever comes first.
   cannotStart?: Set<string>; // Fork: gets the agent when it has no free place or may not work: none of its runs can start now.
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -4126,22 +4127,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .sort((a, b) => Number(b.asked) - Number(a.asked));
     const exceptRunIds = new Set(before.map(run => run.id)), isEarly = new Set(early);
     // One whose task still waits goes last in the line: the claim closes it, or starts it when that has changed.
-    const line = inLine ? [...new Set([...await agentsInLine(others.filter(run => !isEarly.has(run))), ...agentsOf(early.filter(run => !exceptRunIds.has(run.id)))])]
-      : [...agentsOf(others)];
+    const line: AgentInLine[] = inLine ? await agentsInLine(others.filter(run => !isEarly.has(run))) : [...agentsOf(others)].map(agentId => ({ agentId, running: 0, places: [] }));
+    const inTheLine = new Set(line.map(({ agentId }) => agentId));
+    if (inLine) for (const agentId of agentsOf(early.filter(run => !exceptRunIds.has(run.id)))) if (!inTheLine.has(agentId)) line.push({ agentId, running: Infinity, places: [] });
     const cannotStart = new Set<string>();
     while (before.length + line.length > 0) {
       // One answer is enough for all the runs of an agent that has no free place: each question reads its whole queue.
       if (before.length > 0 && cannotStart.has(before[0]!.agentId)) { before.shift(); continue; }
       if (inLine && await serverRunAtCapacity(db)) break;
-      const run = lineIsNext && line.length > 0 ? undefined : before.shift(), agentId = run?.agentId ?? line.shift()!;
-      // The place of the line is not for a run that goes before it, and while such runs wait it is one place.
+      const run = lineIsNext && line.length > 0 ? undefined : before.shift(), turn = run ? undefined : line.shift()!, agentId = run?.agentId ?? turn!.agentId;
+      // The place of the line is not for a run that goes before it, and while anybody else waits it is one place.
       const started = await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run?.id, cannotStart,
-        exceptRunIds: !run && before.length > 0 ? exceptRunIds : undefined });
+        exceptRunIds: !run && before.length > 0 ? exceptRunIds : undefined, onePlace: inLine && before.length + line.length > 0 });
       if (!inLine || !started.length) continue;
       lineIsNext = Boolean(run);
-      if (!run && before.length > 0) line.push(agentId);
+      // It has one more at work now, and waits behind those that have less.
+      const its = turn ?? line.find(waits => waits.agentId === agentId);
+      if (its) its.running += started.length;
+      if (turn) { turn.places.splice(0, started.length); if (turn.places.length > 0) line.push(turn); }
+      line.sort(inTheOrderOfPlaces);
     }
   }
+
+  /** Fork: an agent in the line: how many runs it has at work, and the places of its waiting runs in the line. */
+  type AgentInLine = { agentId: string; running: number; places: number[] };
+  const inTheOrderOfPlaces = (a: AgentInLine, b: AgentInLine) => a.running === b.running ? (a.places[0] ?? Infinity) - (b.places[0] ?? Infinity) || 0 : a.running - b.running;
 
   /** Fork: the last place that this process gave went before the line. */
   let lineIsNext = false;
@@ -4150,13 +4160,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
 
   /**
-   * Fork: a person asked for this run by writing in the task or by pressing Retry, and waits for it. A message from outside (a chat
-   * channel, a review request) is not one of them.
+   * Fork: a person asked for this run and waits for it: by writing in the task, by pressing Retry, or by making the task, until one of
+   * its runs is at work or has succeeded. A person is an active member who has an agent of their own (memberWithOwnAgentSql); an
+   * account that only sets things up has none. A message from outside (a chat channel, a review request) is not one of them, nor is a
+   * task that a person's agent made.
    */
   function askedInTask() {
     const reasons = sql.join([...ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, "task_retry"].map(reason => sql`${reason}`), sql`, `);
-    const byPerson = sql`from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${heartbeatRuns.companyId} and ${agentWakeupRequests.requestedByActorType} = 'user'`;
-    return sql<boolean>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' in (${reasons})
+    const byPerson = sql`from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${heartbeatRuns.companyId} and ${agentWakeupRequests.requestedByActorType} = 'user'
+      and ${memberWithOwnAgentSql(agentWakeupRequests.companyId, agentWakeupRequests.requestedByActorId)}`;
+    // The same task, as the index of its runs reads it (heartbeat_runs_attention_resumed_idx).
+    const madeByPerson = sql`exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
+        and ${issues.originKind} = 'manual' and ${issues.createdByAgentId} is null and ${memberWithOwnAgentSql(issues.companyId, issues.createdByUserId)})
+      and not exists (select 1 from ${heartbeatRuns} as begun where begun.company_id = ${heartbeatRuns.companyId} and begun.status in ('running', 'succeeded')
+        and coalesce(begun.issue_id::text, begun.native_issue_id::text, begun.context_snapshot->>'issueId', begun.context_snapshot->>'taskId') = ${heartbeatRuns.issueId}::text)`;
+    return sql<boolean>`${madeByPerson} or case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' in (${reasons})
       then exists (select 1 ${byPerson} and ${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId})
         or exists (select 1 ${byPerson} and ${agentWakeupRequests.runId} = ${heartbeatRuns.id}) else false end`;
   }
@@ -4177,20 +4195,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const ready = await thatCanStart(own);
     // Its youngest one: the agent's own order can put that first, and so keep the place for ever from the runs that wait between.
     const place = new Date(Math.max(...(ready.length ? ready : own).map(run => run.createdAt.getTime())));
+    // With work already, or with more than one run to start, it could take a second place: then whoever waits comes first.
+    const takesMore = own.length > 1 || await countRunningRunsForAgent(agent.id) > 0;
     const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(and(sql`${heartbeatRuns.status} = 'queued'`, eq(companies.status, "active"), ne(heartbeatRuns.agentId, agent.id),
-        lt(heartbeatRuns.createdAt, place))).limit(1);
+        takesMore ? undefined : lt(heartbeatRuns.createdAt, place))).limit(1);
     return Boolean(other);
   }
 
   /**
-   * Fork: the agents of these runs (oldest first) in the order of their places under a run limit. An agent's place is its oldest
-   * run whose task waits for no other task. A run whose task does wait goes last within its agent, so while the agent has newer
+   * Fork: the agents of these runs (oldest first) in the order of their places under a run limit. The one with the fewest running
+   * runs comes first, so an agent with a long queue has no second place while one with nothing running waits. Among equals an
+   * agent's place is its oldest run whose task waits for no other task. A run whose task does wait goes last within its agent, so while the agent has newer
    * runs that can start, it must not hold a place for them ahead of other agents. It holds the place only when the agent has
    * nothing else: a comment may have woken it, and then it can start. The question is the one that orders an agent's own runs. It
    * is asked for each agent's oldest run, and for the others only where that one waits.
    */
-  async function agentsInLine(runs: Array<Pick<HeartbeatRun, "agentId" | "companyId" | "contextSnapshot">>) {
+  async function agentsInLine(runs: Array<Pick<HeartbeatRun, "agentId" | "companyId" | "contextSnapshot">>): Promise<AgentInLine[]> {
     const byAgent = new Map<string, Array<{ run: (typeof runs)[number]; at: number }>>();
     runs.forEach((run, at) => { const own = byAgent.get(run.agentId); if (own) own.push({ run, at }); else byAgent.set(run.agentId, [{ run, at }]); });
     const several = byAgent.size > 1 ? [...byAgent.values()].filter(own => own.length > 1) : [];
@@ -4201,8 +4222,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     await ask(several.map(own => own[0]!));
     await ask(several.filter(own => waiting.has(own[0]!.at)).flatMap(own => own.slice(1)));
-    const place = (own: Array<{ at: number }>) => (own.find(entry => !waiting.has(entry.at)) ?? own[0]!).at;
-    return [...byAgent].map(([agentId, own]) => ({ agentId, at: place(own) })).sort((a, b) => a.at - b.at).map(entry => entry.agentId);
+    const running = new Map(byAgent.size > 1 ? (await db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` }).from(heartbeatRuns)
+      .where(and(inArray(heartbeatRuns.agentId, [...byAgent.keys()]), sql`${heartbeatRuns.status} = 'running'`)).groupBy(heartbeatRuns.agentId)).map(row => [row.agentId, row.count]) : []);
+    const byPlace = (own: Array<{ at: number }>) => [...own.filter(entry => !waiting.has(entry.at)), ...own.filter(entry => waiting.has(entry.at))].map(entry => entry.at);
+    return [...byAgent].map(([agentId, own]) => ({ agentId, running: running.get(agentId) ?? 0, places: byPlace(own) })).sort(inTheOrderOfPlaces);
   }
 
   // Startup fast path: start queued turns that never executed, on agents with
@@ -4370,7 +4393,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
-    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds, cannotStart }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds" | "cannotStart">> = {},
+    { reservedOnly = false, inLine = false, onlyRunId, exceptRunIds, onePlace, cannotStart }: Partial<Pick<QueuedDispatchRequest, "reservedOnly" | "inLine" | "onlyRunId" | "exceptRunIds" | "onePlace" | "cannotStart">> = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -4382,6 +4405,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       inLine,
       onlyRunId,
       exceptRunIds,
+      onePlace,
       cannotStart,
     });
   }
@@ -4402,6 +4426,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         inLine: (current.inLine && !current.onlyRunId) || (next.inLine && !next.onlyRunId),
         onlyRunId: undefined,
         exceptRunIds: undefined,
+        onePlace: current.onePlace || next.onePlace,
         cannotStart: undefined,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
@@ -4415,7 +4440,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds, cannotStart }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId, exceptRunIds, onePlace, cannotStart }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -4613,7 +4638,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
-          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly, inLine, exceptRunIds,
+          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly, inLine, exceptRunIds, onePlace,
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
@@ -4708,7 +4733,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // controller lease that only the run's own execution renews; waiting
         // for the rest of a slow batch to be claimed let that lease lapse.
         startClaimedRun(claimed, agent);
-        if (exceptRunIds) break; // Fork
+        if (exceptRunIds || onePlace) break; // Fork
       }
       return claimedRuns;
     }
