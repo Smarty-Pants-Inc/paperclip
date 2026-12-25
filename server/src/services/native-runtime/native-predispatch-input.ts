@@ -11,6 +11,7 @@ import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, RUN_END_CLOCK_DIFFERENCE, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { savedInputFollowsStops } from "../saved-receipt-authority.js";
+import { standingPersonBlock } from "./person-block.fork.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
@@ -147,8 +148,11 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
  */
 async function sendParkedInputOfOthers(tx: Db, issue: typeof issues.$inferSelect,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "createdAt">) {
-  if (issue.conversationAgentId || issue.originKind === "chat_channel" || issue.assigneeAgentId !== run.agentId || issue.status === "cancelled") return;
+  if (issue.conversationAgentId || issue.originKind === "chat_channel" || issue.assigneeAgentId !== run.agentId ||
+      issue.status === "cancelled" || issue.status === "backlog") return;
+  const blocked = await standingPersonBlock(tx, issue);
   for (const wake of await pendingParkedReceipts(tx, issue, run).for("update")) {
+    if (blocked && blocked > wake.requestedAt) continue;
     const sourceRunId = String(wake.payload?.preDispatchSourceRunId);
     if (wake.requestedByActorType !== "user" || wake.requestedByActorId === run.responsibleUserId) continue;
     const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
