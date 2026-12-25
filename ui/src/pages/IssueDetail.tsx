@@ -4657,10 +4657,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Fork: who pressed a late Stop is on the run that the cancelled continuation follows, not on the continuation.
   const stoppedSourceRunId = isStoppedContinuationWait(issue?.interruption) ? interruptionRun?.retryOfRunId : null;
   const { data: stoppedByUserId } = useQuery({
-    queryKey: [...queryKeys.issues.runs(issueId ?? ""), "stopped-by", stoppedSourceRunId],
+    queryKey: [...queryKeys.issues.runs(issueId ?? ""), "stopped-by", resolvedCompanyId, stoppedSourceRunId],
     queryFn: () => activityApi.runsByIdsForIssue(issueId!, [stoppedSourceRunId!]).then(runs =>
       (runs.find(run => run.runId === stoppedSourceRunId)?.resultJson?.personStop as { userId?: string } | undefined)?.userId ?? null),
-    enabled: !!issueId && !!stoppedSourceRunId,
+    enabled: !!resolvedCompanyId && !!issueId && !!stoppedSourceRunId,
   });
   const resolvedAfterSuccess =
     issue?.interruption?.state === "resolved" && issue.interruption.observedRunStatus === "succeeded";
