@@ -16,7 +16,7 @@ import { logger } from "../../middleware/logger.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { settleRetainedOrphanSandbox } from "../environment-retained-orphan-settlement.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
-import { homeLeftOutTurnNotice, keepSandboxForHomeLeftOut } from "../home-left-out.fork.js";
+import { homeLeftOutHeld, homeLeftOutTurnNotice, keepSandboxForHomeLeftOut } from "../home-left-out.fork.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "../sandbox-stop-and-retain.js";
 import { nativeHomeLimit } from "./native-home-limit.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -305,6 +305,43 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{nativeHomeLeftOut,until}', '"2026-01-01T00:00:00.000Z"')` }).where(sql`${environmentLeases.metadata} ? 'nativeHomeLeftOut'`);
     await settleOrphans();
     expect(t.boxes.has(old)).toBe(false);
+  }, 280_000);
+
+  // The last look of a removal can fall between the moment when the save is there and the one when its lease names it.
+  boxIt("is kept from the moment on when a save begins that leaves a part of it out", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 5_000_000 });
+    await turn("Check March.");
+    const old = newest(), home = await put({ "reports/may.pdf": 6_000_000 }), held: boolean[] = [];
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, old))).at(-1)!;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction === "out" && to.includes("/failover-backups/")) held.push(await homeLeftOutHeld(t.db, await lease()));
+      return false;
+    };
+    await turn("Check April too.");
+    expect(held.length).toBeGreaterThan(0);
+    expect(held).toEqual(held.map(() => true));
+    // Another save fits again, and is whole.
+    await rm(join(home, "reports/may.pdf"));
+    await turn("Check May.");
+    expect(await homeLeftOutHeld(t.db, await lease())).toBe(false);
+  }, 280_000);
+
+  // Then nothing else names those folders. The next save is whole and takes them along.
+  boxIt("lets its sandbox go again after a save that failed, once it is saved whole", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 5_000_000 });
+    await turn("Check March.");
+    const old = newest(), home = await put({ "reports/may.pdf": 6_000_000 });
+    const held = async () => homeLeftOutHeld(t.db, (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, old))).at(-1)!);
+    const saves = async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).length;
+    t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/");
+    await t.say("Check April too.");
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    await expect.poll(held, { timeout: 60_000 }).toBe(true);
+    expect(await saves()).toBe(1);
+    await rm(join(home, "reports/may.pdf"));
+    t.provider.refuse = () => false;
+    await turn("Check May.");
+    expect(await held()).toBe(false);
   }, 280_000);
 
   boxIt("promises nothing for a sandbox that is gone, and tells the person later what could not be written at once", async () => {

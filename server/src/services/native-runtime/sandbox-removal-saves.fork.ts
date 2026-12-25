@@ -3,11 +3,14 @@
 // A saved conversation can stand on the store's word alone: the store named the right SHA-256, and nobody has fetched the save.
 // While the sandbox is there, that is enough. Before the sandbox goes, every such save of a conversation that ran in it is
 // fetched once and opened. If that fails, the sandbox stays. A save that was fetched when it was made has nothing to answer here.
+// Reading takes seconds or minutes, and a save that comes in meanwhile can leave a part of the agent's home out. So whether the
+// sandbox alone has such a part (home-left-out.fork.ts) is asked last.
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { prepareOwedWarmSandboxStop } from "../sandbox-stop-and-retain.js";
+import { homeLeftOutHeld } from "../home-left-out.fork.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { errorWord } from "./native-harness-backup-store-check.fork.js";
 import { fail } from "./native-harness-object.js";
@@ -77,8 +80,9 @@ async function unchanged(db: Db, lease: Sandbox): Promise<boolean> {
  * `go`: nothing in the sandbox is the only copy that was ever opened. `keep`: it has the last copy of a lost conversation, or a save
  * could not be fetched or opened; the log names it.
  * `changed`: while a save was read, which takes seconds or minutes, the lease changed hands. The caller's decision is no longer true.
+ * `home`: every save opens, and one of them left folders out that only this sandbox has: it is to be stopped (keepSandboxForHomeLeftOut).
  */
-export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: string, /** Somebody gave the sandbox up, or it is gone. */ givenUp = false): Promise<"go" | "keep" | "changed"> {
+export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: string, /** Somebody gave the sandbox up, or it is gone. */ givenUp = false): Promise<"go" | "keep" | "changed" | "home"> {
   let saves: Awaited<ReturnType<typeof unopenedSavesOfSandbox>> = [];
   try {
     if (!givenUp && await hasLostConversation(db, lease)) {
@@ -88,7 +92,7 @@ export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: 
     for (let round = 0; ; round += 1) {
       // First also those that were opened before: one short question shows that the store still holds that version.
       saves = await unopenedSavesOfSandbox(db, lease, round === 0);
-      if (!saves.length) return round === 0 || await unchanged(db, lease) ? "go" : "changed";
+      if (!saves.length) return round > 0 && !await unchanged(db, lease) ? "changed" : await homeLeftOutHeld(db, lease) ? "home" : "go";
       if (round === ROUNDS) fail("saves_keep_changing");
       const storage = durableNativeHarnessStorage();
       if (!storage) fail("durable_storage_required");
@@ -109,6 +113,8 @@ export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: 
 /** For a caller that has no other answer than an error. */
 export async function requireSavesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: string): Promise<void> {
   const answer = await savesOpenedBeforeRemoval(db, lease, removal);
+  // The cleanup comes back to this lease, and stops the sandbox.
+  if (answer === "home") throw new Error("Folders of the agent's home are only in this sandbox; it is stopped, not destroyed.");
   if (answer !== "go") throw new Error(answer === "keep" ? "A saved conversation of this sandbox could not be opened. The sandbox is kept."
     : "The sandbox changed hands while its saved conversation was read. It is not removed now.");
 }

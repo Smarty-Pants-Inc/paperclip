@@ -32,6 +32,15 @@ export async function homeLeftOutHeld(db: Pick<Db, "select">, lease: { id: strin
   return (await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), homeLeftOutHeldSql(now)))).length > 0;
 }
 
+/** A save that will leave folders out has begun: from here on they are only in the sandbox, and a removal that is under way sees that when it
+ * asks for the last time. It names no folders yet: the stamp of the finished save does. When the save fails, the sandbox is kept all the same. */
+export async function holdSandboxForHome(db: Pick<Db, "update">, lease: { id: string; companyId: string }, session: string): Promise<void> {
+  const until = new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString();
+  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object(${HOME_LEFT_OUT_KEY}::text,
+    ${JSON.stringify({ saving: session })}::jsonb || coalesce(${environmentLeases.metadata}->${HOME_LEFT_OUT_KEY}, '{}'::jsonb) || ${JSON.stringify({ until })}::jsonb)` })
+    .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+}
+
 /** What the stamp of a save adds to its lease. A save that was brought from another sandbox says nothing about this one. */
 export async function homeLeftOutMark(db: Pick<Db, "select">, box: Box, save: Save): Promise<{ [HOME_LEFT_OUT_KEY]?: Mark }> {
   const { normalizedSessionId: session, completedAt: savedAt, homeLeftOut: paths } = save;
@@ -47,7 +56,8 @@ export async function homeLeftOutMark(db: Pick<Db, "select">, box: Box, save: Sa
 export async function homeSavedWhole(db: Pick<Db, "update">, box: Box, save: Save): Promise<void> {
   if (save.homeLeftOut || save.sourceProviderLeaseId !== box.providerLeaseId) return;
   try {
-    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - ${HOME_LEFT_OUT_KEY}::text` }).where(onBox(box, save.normalizedSessionId));
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - ${HOME_LEFT_OUT_KEY}::text` }).where(and(onBox(box),
+      sql`coalesce(${field("session")}, ${environmentLeases.metadata}->${HOME_LEFT_OUT_KEY}->>'saving') = ${save.normalizedSessionId}`));
   } catch (error) { logger.warn({ ...boundedErrorFields(error), companyId: box.companyId }, "a sandbox stays kept for folders that a later save holds; the next whole save tries again"); }
 }
 

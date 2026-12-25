@@ -13,12 +13,15 @@ import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import { retireLowSpaceReusableSandbox } from "../full-reusable-sandbox.js";
+import { homeLeftOutHeld, homeLeftOutMark } from "../home-left-out.fork.js";
 import { heartbeatService } from "../heartbeat.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
+import { ORPHANED_SANDBOX_RECOVERY_KEY } from "../sandbox-stop-and-retain.js";
 import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { errorWord } from "./native-harness-backup-store-check.fork.js";
 import { savesOpenedBeforeRemoval, unopenedSavesOfSandbox, unopenedSavesOfSandboxQuery } from "./sandbox-removal-saves.fork.js";
+import type { HomeLeftOut } from "./native-home-limit.fork.js";
 
 describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved conversation", () => {
   const fixture = nativeRestartFixture(), stores: CheckedObjectStore[] = [];
@@ -74,12 +77,19 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     const states = join(runtimeRoot, randomUUID()), root = join(states, scopeDigest, "failover-backups", "current");
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", states);
     await mkdir(join(root, "runner"), { recursive: true });
-    const save = async () => {
-      const identity = { normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(), completedAt: new Date(Date.now() + 60_000).toISOString() };
+    /** `leavesOut`: a home over the limit. The save lacks these folders, and the lease says so in the write that names the save. */
+    const save = async (leavesOut?: HomeLeftOut) => {
+      const identity = { normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(), completedAt: new Date(Date.now() + 60_000).toISOString(),
+        ...(leavesOut ? { homeLeftOut: leavesOut } : {}) };
       await writeFile(join(root, "runner", "session.jsonl"), randomBytes(50_000));
       await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", ...identity, sourceProviderLeaseId: sandbox, revision: randomUUID() }));
       await persistNativeHarnessBackup({ db, owner, storage, root, scopeDigest });
-      return createNativeHarnessBackupStamp({ manifestPath: join(root, "manifest.json"), sessionScopeId, authorizedProviderLeaseId: sandbox, ...identity });
+      const stamp = createNativeHarnessBackupStamp({ manifestPath: join(root, "manifest.json"), sessionScopeId, authorizedProviderLeaseId: sandbox, ...identity });
+      if (leavesOut) {
+        const stamps = { nativeHarnessBackup: stamp, ...await homeLeftOutMark(db, { companyId, providerLeaseId: sandbox }, { sourceProviderLeaseId: sandbox, ...identity }) };
+        await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(stamps)}::jsonb` }).where(eq(environmentLeases.providerLeaseId, sandbox));
+      }
+      return stamp;
     };
     if (!storeAnswers) store.head = () => null;
     const nativeHarnessBackup = await save();
@@ -240,6 +250,44 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     const busy = new Proxy(t.db, { get: (db, key) => key === "execute" ? async () => { throw new Error("canceling statement due to lock timeout"); } : Reflect.get(db, key) });
     expect(await savesOpenedBeforeRemoval(busy, lease, "test")).toBe("keep");
     expect(await savesOpenedBeforeRemoval(t.db, lease, "test")).toBe("go");
+  });
+
+  const REPORTS: HomeLeftOut = [{ path: "reports/2026", again: false }];
+  /** The time for which a sandbox is kept for such folders is over. */
+  const timeIsOver = (t: Conversation) => t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{nativeHomeLeftOut,until}', '"2026-01-01T00:00:00.000Z"')` })
+    .where(eq(environmentLeases.id, t.leaseId));
+
+  // The reading takes seconds or minutes, and a home over the limit is saved without some of its folders. They are only in the sandbox then.
+  it.each(roads)("keeps the sandbox when a save that comes in meanwhile leaves out a folder of the home, when %s", async (_road, remove, options) => {
+    const t = await conversation(options);
+    let saved = false;
+    t.store.beforeGet = async () => { if (!saved) { saved = true; await t.save(REPORTS); } };
+    await remove(t);
+    expect(saved).toBe(true);
+    expect(await homeLeftOutHeld(t.db, { id: t.leaseId })).toBe(true);
+    await t.clean();
+    expect(t.store.sent()).not.toContain(REMOVED);
+    expect(t.calls).not.toContain("environmentDestroyLease");
+    expect((await t.lease()).metadata).toMatchObject({ nativeHomeLeftOut: { paths: REPORTS }, [ORPHANED_SANDBOX_RECOVERY_KEY]: { homeLeftOut: true } });
+  }, 60_000);
+
+  it("discards such a sandbox when its environment is deleted once more", async () => {
+    const t = await conversation(), discard = () => t.runtime.destroyReusableSandboxLeasesForEnvironment({ environmentId: t.environmentId, consentedBy: "somebody" });
+    t.store.beforeGet = async () => { t.store.beforeGet = null; await t.save(REPORTS); };
+    await discard();
+    await t.clean();
+    expect(t.store.sent()).not.toContain(REMOVED);
+    await discard();
+    expect(t.store.sent()).toContain(REMOVED);
+  });
+
+  it("removes a sandbox when the save that left a folder of its home out is old enough", async () => {
+    const t = await conversation();
+    await t.save(REPORTS);
+    await timeIsOver(t);
+    t.store.sent();
+    await t.runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    expect(t.store.sent()).toEqual(["GET", REMOVED]);
   });
 
   it("removes a sandbox after the read when this login may not ask for a version of an object", async () => {

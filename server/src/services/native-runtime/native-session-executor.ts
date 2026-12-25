@@ -533,7 +533,7 @@ import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
 import { homeExcludeEntries, isExactExcludeName, measureHome, piHomeDirectory, type HomeLeftOut } from "./native-home-limit.fork.js";
-import { homeLeftOutMark, homeSavedWhole } from "../home-left-out.fork.js";
+import { holdSandboxForHome, homeLeftOutMark, homeSavedWhole } from "../home-left-out.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -28035,6 +28035,8 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (piHome && directory.location === "runner") {
                     // Fork: a home that the archive would refuse doesn't take the conversation down with it.
                     homeLeftOut = await measureHome({ runner: activeRemoteRunner, stateDirectory: sourcePath, home: piHome, excludeEntries });
+                    const leaseId = runCtx.remoteLeaseId ?? remoteTarget?.leaseId;
+                    if (homeLeftOut && leaseId) await holdSandboxForHome(input.db, { id: leaseId, companyId: input.execution.binding.companyId }, nativeSessionKey(input.execution));
                     if (homeLeftOut) await Promise.resolve(runCtx.onLog?.("stderr",
                       `[paperclip-runner] The agent's home is too large for one save; this save leaves out ${homeLeftOut.length} of its folders.\n`)).catch(() => undefined);
                   }
