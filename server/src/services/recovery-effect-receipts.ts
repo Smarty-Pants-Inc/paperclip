@@ -1,5 +1,10 @@
-import { and, desc, eq, sql, ne, or, inArray } from "drizzle-orm";
-import { activityLog, heartbeatRuns, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { createHash } from "node:crypto";
+import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
+import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { issueDocumentKeySchema, normalizeIssueIdentifier } from "@paperclipai/shared";
+import { mayContainInventedHostLink } from "@paperclipai/shared/agent-invented-host-links";
+import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
+import { redactCurrentUserText } from "../log-redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { classifyRemoteConnectionError, CONNECT_TIMEOUT_CODE } from "./remote-connection-failure.js";
@@ -17,7 +22,100 @@ export const RUNNER_API_RELEASED_ACTION = "runner.api_released";
 const unknownApiOutcome = (priorRunId: string, lifts: string) => ({ ok: false, status: null, error: "api_outcome_unknown",
   outcome: "unknown", priorRunId, guidance: "An earlier run on this task made this operation on the same target, or on one "
     + `that cannot be told apart from it, and it may already have applied. This call was not sent. Reading the current state does not lift this; ${lifts} `
-    + "Independent work, reads and other operations remain available." });
+    + "Read the target first. If what you meant to write stands there, do not write it again. If it is missing, say so in your answer on this task, and write it anew once this lifts. "
+    + "Independent work, reads and other operations remain available, and so is this operation on another target." });
+
+export type RunnerApiTarget = { params: Record<string, string>; digest: string };
+const CANONICAL_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+/** The target of a runner API call as its route reads it: companyId defaults to the bound company (as runnerApiUrl does), an
+ * issue identifier resolves within it and a document's key is normalized (as the issues routes do). Null unless every other
+ * path parameter is a UUID: such a target cannot be told apart from another. A receipt keeps only the digest. */
+export async function runnerApiTarget(db: Db, companyId: string, operationId: string, pathParams: unknown): Promise<RunnerApiTarget | null> {
+  const params: Record<string, string> = {};
+  for (const [name, value] of Object.entries({ ...(operationId.includes("{companyId}") ? { companyId } : {}), ...record(pathParams) })) {
+    if (typeof value !== "string") return null;
+    if (name === "key" && operationId.includes("/issues/{id}/documents/{key}")) {
+      const key = issueDocumentKeySchema.safeParse(value.trim().toLowerCase());
+      if (!key.success) return null;
+      params[name] = key.data;
+      continue;
+    }
+    const identifier = operationId.includes(`/issues/{${name}}`) ? normalizeIssueIdentifier(value) : null;
+    params[name] = (identifier && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+      eq(issues.identifier, identifier))))[0]?.id || value).toLowerCase();
+    if (!CANONICAL_UUID.test(params[name])) return null;
+  }
+  const sorted = Object.fromEntries(Object.keys(params).sort().map(name => [name, params[name]!]));
+  return { params: sorted, digest: createHash("sha256").update(JSON.stringify({ operationId, params: sorted })).digest("hex") };
+}
+
+/** No request of a run reaches a route after the run has ended, but a route that began before can outlast it. No limit
+ * in the code bounds how long, so this is far beyond any: the caller itself gives up after 30 seconds. */
+const NOTHING_UNDER_WAY_MS = 24 * 60 * 60 * 1000;
+
+/** The calls whose effect the database shows: a row that names the run. */
+const COMMENT_CALL = "POST /api/issues/{id}/comments";
+const DOCUMENT_CALL = "PUT /api/issues/{id}/documents/{key}";
+
+/** A digest of the words of a call's comment, for its receipt: a comment that a run writes twice in the same words is one row.
+ * The digest is of the words as they are stored. None for a link that the server may rewrite: such a call can't be compared. */
+export function commentWordsDigest(operationId: string, body: unknown): string | undefined {
+  const sent = operationId === COMMENT_CALL ? record(body).body : record(body).comment;
+  if (typeof sent !== "string") return undefined;
+  const words = redactCurrentUserText(normalizeEscapedLineBreaks(sent));
+  return mayContainInventedHostLink(words) ? undefined : createHash("sha256").update(words).digest("hex");
+}
+
+/**
+ * Whether an uncertain call of an earlier run certainly had no effect on this call's target: it was aimed at another one,
+ * or that run ended long ago and nothing it wrote stands on this one. What a run wrote keeps its run id when somebody edits
+ * it, deletes the comment or saves a later revision; a deleted document takes its revisions with it, so then nothing is certain.
+ */
+async function hadNoEffectOnTarget(db: Db, input: { companyId: string; operationId: string; target?: RunnerApiTarget | null },
+  source: { id: string; createdAt: Date; finishedAt: Date | null; result: Record<string, unknown> | null }, receipt: Record<string, unknown>): Promise<boolean> {
+  if (!input.target) return false;
+  let earlier = receipt.targetDigest;
+  if (typeof earlier !== "string") {
+    // A receipt from before targets were kept, or of a document. The run's own record of the call still names its parameters.
+    const [called] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.companyId, input.companyId), eq(activityLog.runId, source.id), eq(activityLog.action, "runner.api_called"),
+      sql`${activityLog.details}->>'operationId' = ${input.operationId}`,
+      sql`${activityLog.details}->>'requestFingerprint' = ${String(receipt.digest)}`)).limit(1);
+    earlier = called && (await runnerApiTarget(db, input.companyId, input.operationId, record(called.details).pathParams))?.digest;
+  }
+  if (earlier && earlier !== input.target.digest) return true;
+  if (!source.finishedAt || Date.now() - source.finishedAt.getTime() < NOTHING_UNDER_WAY_MS) return false;
+  const { id: issueId, key } = input.target.params;
+  let written: Array<{ id: string }>;
+  if (input.operationId === COMMENT_CALL) {
+    // The run's final answer, which the server posts itself, is none of its calls. Once it is changed, or was
+    // joined with a comment in the same words, it counts.
+    written = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+      eq(issueComments.issueId, issueId!), eq(issueComments.createdByRunId, source.id),
+      sql`(${issueComments.metadata}->>'authorizationReason' = 'allow_chat_run_presentation' and ${issueComments.updatedAt} = ${issueComments.createdAt}) is not true`));
+  } else if (input.operationId === DOCUMENT_CALL) {
+    const [deleted] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, input.companyId),
+      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId!), eq(activityLog.action, "issue.document_deleted"),
+      gt(activityLog.createdAt, source.createdAt))).limit(1);
+    if (deleted) return false;
+    // A save over a locked document goes to a new key: this one, cut to make room, and a number. A longer key may count too.
+    written = await db.select({ id: documentRevisions.id }).from(documentRevisions)
+      .innerJoin(issueDocuments, eq(issueDocuments.documentId, documentRevisions.documentId)).where(and(
+        eq(issueDocuments.companyId, input.companyId), eq(issueDocuments.issueId, issueId!), eq(documentRevisions.createdByRunId, source.id),
+        sql`starts_with(${issueDocuments.key}, ${key!.slice(0, 60).replace(/[-_]+$/, "")})`));
+  } else return false;
+  // What the run got an answer for is not the call without one. But a call that repeats the words of the lost comment is answered with
+  // the row that the lost one wrote. So a comment counts as another call's only when the words of the two calls are known to differ.
+  const answered = new Set(Object.values(record(source.result?.apiToolReceipts)).map(record)
+    .filter(call => input.operationId !== COMMENT_CALL || typeof call.wordsDigest === "string" && typeof receipt.wordsDigest === "string"
+      && call.wordsDigest !== receipt.wordsDigest)
+    .map(call => record(call.result)).filter(result => result.ok === true).flatMap(result => {
+      const data = record(result.data);
+      return [data.id, record(data.comment).id, data.latestRevisionId];
+    }));
+  return written.every(row => answered.has(row.id));
+}
 
 async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issueId: string },
   source: { id: string; finishedAt: Date | null }, callKey: string, receipt: Record<string, unknown>,
@@ -139,8 +237,8 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
  * and unrelated operations remain available for authoritative reconciliation. */
 export async function priorRecoveryApiReceipt(db: Db, input: {
   companyId: string; issueId: string; runId: string; operationId: string; digest: string;
-  /** SHA-256 of the call's canonical target; absent unless every path parameter resolved to a UUID. */
-  targetDigest?: string;
+  /** Absent when the call's target cannot be told apart from another. */
+  target?: RunnerApiTarget | null;
 }): Promise<Record<string, unknown> | null> {
   // Start at the current run so persisted automatic retry edges inherit the
   // same protection as a deliberate Retry or explicit continuation receipt.
@@ -148,7 +246,7 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     issueId: input.issueId, sourceRunIds: [input.runId] }))
     .map(source => source.id).filter(id => id !== input.runId));
   if (!ancestry.size) return null;
-  const sources = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson,
+  const sources = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson, createdAt: heartbeatRuns.createdAt,
     finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
@@ -163,16 +261,18 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     for (const [callKey, value] of Object.entries(record(source.result?.apiToolReceipts))) {
       const receipt = record(value);
       if (receipt.operationId !== input.operationId) continue;
-      // Only two canonical targets that differ prove a distinct target. Without both (an older receipt, an
-      // unknown alias, a failed resolution) an uncertain receipt fences the whole operation.
-      if (typeof receipt.targetDigest === "string" && input.targetDigest && receipt.targetDigest !== input.targetDigest) continue;
+      // Only two canonical targets that differ prove a distinct target. Without both (an older receipt, an unknown
+      // alias, a failed resolution) an uncertain receipt fences the whole operation, unless hadNoEffectOnTarget proves more.
+      if (typeof receipt.targetDigest === "string" && input.target && receipt.targetDigest !== input.target.digest) continue;
       const result = receipt.encryptedResult
         ? record(JSON.parse(await getSecretProvider("local_encrypted").resolveVersion({ material: record(receipt.encryptedResult), externalRef: null })))
         : record(receipt.result);
       if (receipt.state !== "completed" || result.outcome === "unknown" || result.error === "api_outcome_unknown") {
         const settlement = await settleUnknownApiReceipt(db, input, source, callKey, receipt);
+        if (settlement === "fenced" && await hadNoEffectOnTarget(db, input, source, receipt)) continue;
         if (settlement === "fenced") return { state: "pending", result: unknownApiOutcome(source.id, "it lifts when the server records "
           + `that the earlier call succeeded or was refused, ${receipt.arrival === "marked" ? "when that run has ended with no record that the call reached the server, " : ""}`
+          + `${[COMMENT_CALL, DOCUMENT_CALL].includes(input.operationId) ? "a day after that run ended if nothing it wrote stands on the target, " : ""}`
           + "or when a board user comments on or changes this task after that run ended.") };
         if (typeof settlement === "object" && ancestry.has(source.id) && receipt.digest === input.digest) {
           completed = { digest: receipt.digest, operationId: receipt.operationId, state: "completed",
@@ -186,6 +286,7 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
       // Preserve the transport owner's uncertainty classification above.
       if (result.ok === false && typeof result.status === "number" &&
           result.status >= 400 && result.status < 500 && result.status !== 408) continue;
+      if (result.ok !== true && await hadNoEffectOnTarget(db, input, source, receipt)) continue;
       if (result.ok !== true) return { state: "pending", result: unknownApiOutcome(source.id,
         "the server's answer to the earlier call does not show whether it applied, so no later record lifts it.") };
       // Successful effects belong to their original intent, not every later

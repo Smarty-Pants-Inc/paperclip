@@ -50,7 +50,7 @@ import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { nativeRunKeyScope, nativeSkillTestToolAllowed, assertNativeSkillTestTool } from "./native-skill-test-scope.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { requiredQualityReviewSchema, type RequestCheckboxConfirmationOption } from "@paperclipai/shared";
-import { priorRecoveryApiReceipt } from "../recovery-effect-receipts.js";
+import { commentWordsDigest, priorRecoveryApiReceipt, runnerApiTarget } from "../recovery-effect-receipts.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { readBoundAcceptedInteractionId } from "../stopped-accepted-confirmation.js";
 import { skillAccessService } from "../skill-access.js";
@@ -70,7 +70,7 @@ import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { fastResponseHistoryBody, normalizeIssueIdentifier, setIssueTitleSchema } from "@paperclipai/shared";
+import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -344,7 +344,6 @@ const idSimilarity = (left: string, right: string) => {
 };
 const toolCallKey = (callId: string) => createHash("sha256").update(callId).digest("hex");
 const toolInputDigest = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
-const CANONICAL_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const codeModeDisabledError = () =>
   forbidden(
     "Code Mode is not enabled on this instance. Enable Code Mode in Experimental settings to use run_paperclip_script.",
@@ -1934,25 +1933,17 @@ export class PaperclipRunnerToolAuthority {
     // outcome rather than replaying a possibly committed external mutation.
     const key = toolCallKey(callId);
     const digest = toolInputDigest(input);
-    // A receipt keeps no path parameter, only a digest of the canonical target: companyId defaults to the bound company
-    // (as runnerApiUrl does) and an issue identifier resolves within it (as the issues routes do). Unless every parameter
-    // is then a UUID there is no digest, and an uncertain receipt of this call fences the whole operation.
-    const params: Record<string, string> = { ...input.pathParams };
-    if (operation.path.includes("{companyId}")) params.companyId ??= this.binding.companyId;
-    for (const [name, value] of Object.entries(params)) {
-      const identifier = operation.path.includes(`/issues/{${name}}`) ? normalizeIssueIdentifier(value) : null;
-      params[name] = (identifier && (await this.db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId,
-        this.binding.companyId), eq(issues.identifier, identifier))))[0]?.id || value).toLowerCase();
-    }
-    const targetDigest = Object.values(params).every(value => CANONICAL_UUID.test(value))
-      ? toolInputDigest({ operationId: operation.operationId, params }) : undefined;
-    const reservedApiReceiptScope = { arrival: "marked", ...(targetDigest ? { targetDigest } : {}) };
+    // A receipt keeps no path parameter, only a digest of the call's target. Without one, an uncertain receipt of this
+    // call fences the whole operation.
+    const target = await runnerApiTarget(this.db, this.binding.companyId, operation.operationId, input.pathParams);
+    const wordsDigest = commentWordsDigest(operation.operationId, input.body);
+    const reservedApiReceiptScope = { arrival: "marked", ...(target ? { targetDigest: target.digest } : {}), ...(wordsDigest ? { wordsDigest } : {}) };
     const prior = await this.db.transaction(async (tx) => {
       const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       const resultJson = record(locked.run.resultJson);
       const receipts = record(resultJson.apiToolReceipts);
       const inherited = await priorRecoveryApiReceipt(tx as unknown as Db, { companyId: this.binding.companyId,
-        issueId: this.binding.issueId, runId: this.binding.runId, operationId: operation.operationId, digest, targetDigest });
+        issueId: this.binding.issueId, runId: this.binding.runId, operationId: operation.operationId, digest, target });
       if (inherited) return { result: await this.#apiReceiptResult(inherited) };
       const existing = record(receipts[key]);
       if (receipts[key]) {
