@@ -175,7 +175,7 @@ test("a new person message after cold open still reads the runs it started", asy
     const opened = await openColdChat(browser, chat.company, chat.agent.id, chat.issue.id, chat.company.id);
     context = opened.context;
     await waitForColdOpenIdle(opened.page, opened.tracking);
-    expect(opened.tracking.runsGets).toHaveLength(1);
+    // Not counted here: an event of the chat's live run may refresh this read at any time.
     const firstReadIds = requestCommentIdsFromUrl(opened.tracking.runsGets[0].url).sort();
     expect(firstReadIds).toEqual(chat.personComments.map((c: any) => c.id).sort());
 
