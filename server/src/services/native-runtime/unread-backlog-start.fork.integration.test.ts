@@ -8,6 +8,7 @@ import { issueComments, issues, nativeRunFinalizations, provisionProcessWorkClai
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { attentionService } from "../attention.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../controller-instance-lease.js";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, startCrossProcessWork } from "../cross-process-work.js";
@@ -22,7 +23,7 @@ afterEach(async () => { await leave?.(); leave = undefined; });
 /** With PAPERCLIP_CROSS_PROCESS_WORK a server starts runs only when it has its own lease and hears the others, as in index.ts. */
 async function joinServers(db: Db, directDatabaseUrl: string): Promise<void> {
   if (!crossProcessWorkEnabled()) return;
-  const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(error) });
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(boundedErrorFields(error)) });
   await provisionProcessWorkClaims(db);
   registerControllerInstanceDb(db);
   registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined });
