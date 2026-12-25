@@ -249,11 +249,13 @@ function createLocalS3Vectors() {
 
 type S3Request = { method: string; path: string; authorization: string | undefined; securityToken: string | undefined };
 
-/** Local S3 HTTP edge: stores PutObject and serves GetObject path-style. While `stall.on`, a GET sends half its body and then nothing. */
+/** Local S3 HTTP edge: stores PutObject with its `x-amz-meta-*` headers and serves GetObject path-style. While `stall.on`, a GET sends half its body and then nothing. */
 function createLocalS3() {
-  const objects = new Map<string, Buffer>();
+  const objects = new Map<string, { bytes: Buffer; metadata: Record<string, string> }>();
   const requests: S3Request[] = [];
   const stall = { on: false, open: 0, started: 0 };
+  /** What the store answers for an object that is not there: 403 when the caller may not list the bucket. */
+  const missing = { status: 404, code: "NoSuchKey" };
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     requests.push({
@@ -267,13 +269,15 @@ function createLocalS3() {
     const key = parts.slice(1).join("/");
     const fullKey = `${bucket}/${key}`;
     if (request.method === "GET" || request.method === "HEAD") {
-      const bytes = objects.get(fullKey);
-      if (!bytes) {
-        response.writeHead(404, { "content-type": "application/xml" });
-        response.end("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
+      const stored = objects.get(fullKey);
+      if (!stored) {
+        response.writeHead(missing.status, { "content-type": "application/xml" });
+        response.end(`<Error><Code>${missing.code}</Code><Message>${missing.code}</Message></Error>`);
         return;
       }
+      const { bytes, metadata } = stored;
       response.writeHead(200, {
+        ...metadata,
         "content-type": "application/json",
         "content-length": String(bytes.length),
         etag: `"${createHash("md5").update(bytes).digest("hex")}"`,
@@ -290,7 +294,8 @@ function createLocalS3() {
     }
     if (request.method === "PUT") {
       const bytes = await readBody(request);
-      objects.set(fullKey, bytes);
+      objects.set(fullKey, { bytes, metadata: Object.fromEntries(Object.entries(request.headers)
+        .flatMap(([name, value]) => name.startsWith("x-amz-meta-") && typeof value === "string" ? [[name, value]] : [])) });
       response.writeHead(200, { etag: `"${createHash("md5").update(bytes).digest("hex")}"` });
       response.end();
       return;
@@ -304,7 +309,7 @@ function createLocalS3() {
     response.writeHead(405);
     response.end();
   });
-  return { server, objects, requests, stall };
+  return { server, objects, requests, stall, missing };
 }
 
 /**
@@ -415,12 +420,18 @@ describe("search_traces honors the company deny list and fails closed", () => {
     unknown: {},
     ...overrides,
   });
-  const writeDenyObject = async (value: unknown) => {
+  /** The hour as the ingest job writes it, this many seconds from now. */
+  const checkedAt = (secondsFromNow: number) => new Date(Date.now() + secondsFromNow * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  /** Puts the list the way the ingest job does: the hour of its last whole pass and the sum of the bytes go along as metadata. */
+  const writeDenyObject = async (value: unknown, metadata: { "checked-at"?: string; sha256?: string } = {}) => {
+    const body = typeof value === "string" ? value : JSON.stringify(value);
+    const sent = { "checked-at": checkedAt(-60), sha256: createHash("sha256").update(body).digest("hex"), ...metadata };
     const url = `${s3Url}/${DENY_BUCKET}/${DENY_KEY(companyId).split("/").map(encodeURIComponent).join("/")}`;
     const response = await fetch(url, {
       method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: typeof value === "string" ? value : JSON.stringify(value),
+      headers: { "content-type": "application/json", ...Object.fromEntries(Object.entries(sent)
+        .flatMap(([name, text]) => text === undefined ? [] : [[`x-amz-meta-${name}`, text]])) },
+      body,
     });
     expect(response.ok).toBe(true);
   };
@@ -598,11 +609,19 @@ describe("search_traces honors the company deny list and fails closed", () => {
     await seed([listedPassage(), unlistedPassage()]);
     await removeDenyObject();
     await expectUnavailable();
+    // The query role may read this one object and not list its bucket, so a missing one answers like a forbidden one.
+    Object.assign(objectStore.missing, { status: 403, code: "AccessDenied" });
+    try {
+      await expectUnavailable();
+    } finally {
+      Object.assign(objectStore.missing, { status: 404, code: "NoSuchKey" });
+    }
   });
 
   it("answers the unavailable refusal when the deny list is malformed", async () => {
     await seed([listedPassage(), unlistedPassage()]);
     const cases: unknown[] = [
+      "",
       "{ not json",
       denyList([runs.listed], { format: "trace-search-deny/v3" }),
       // The older form had no map of unsettled runs: a job set back to it would leave them off the list.
@@ -625,6 +644,70 @@ describe("search_traces honors the company deny list and fails closed", () => {
   it("answers the unavailable refusal when the deny list names another company", async () => {
     await seed([listedPassage(), unlistedPassage()]);
     await writeDenyObject(denyList([runs.listed], { company_id: randomUUID() }));
+    await expectUnavailable();
+  });
+
+  it("refuses when the list was last checked more than three hours ago, or does not say when", async () => {
+    await seed([listedPassage(), unlistedPassage()]);
+    const list = denyList([runs.listed]);
+    const fresh = checkedAt(-60);
+    const refused: Array<[string, string | undefined]> = [
+      ["no hour", undefined],
+      ["empty", ""],
+      ["three hours and a minute old", checkedAt(-(3 * 60 + 1) * 60)],
+      ["a day old", checkedAt(-24 * 60 * 60)],
+      ["six minutes ahead", checkedAt(6 * 60)],
+      ["no time zone", fresh.replace("Z", "")],
+      ["another time zone", fresh.replace("Z", "+00:00")],
+      ["fractions of a second", fresh.replace("Z", ".000Z")],
+      ["a day the calendar does not have", "2026-02-30T10:20:00Z"],
+      ["words", "just now"],
+    ];
+    for (const [says, value] of refused) {
+      await writeDenyObject(list, { "checked-at": value });
+      const result = await search();
+      expect.soft(result, `checked-at: ${says}`)
+        .toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+    }
+    for (const seconds of [0, -(2 * 60 + 58) * 60, 4 * 60]) {
+      await writeDenyObject(list, { "checked-at": checkedAt(seconds) });
+      expect.soft((await search()).results?.map(hit => hit.entry_id), `checked ${seconds} seconds from now`).toEqual([`${runs.unlisted}#2`]);
+    }
+  });
+
+  it("refuses when the list is not the one its sum was taken of", async () => {
+    await seed([listedPassage(), unlistedPassage()]);
+    const list = JSON.stringify(denyList([runs.listed]));
+    const sum = createHash("sha256").update(list).digest("hex");
+    const refused: Array<[string, string, string | undefined]> = [
+      ["no sum", list, undefined],
+      ["an empty sum", list, ""],
+      ["the sum of an older list", JSON.stringify(denyList([])), sum],
+      ["a shortened sum", list, sum.slice(0, 16)],
+      ["a sum in capitals", list, sum.toUpperCase()],
+    ];
+    for (const [says, body, sha256] of refused) {
+      await writeDenyObject(body, { sha256 });
+      const result = await search();
+      expect.soft(result, `sha256: ${says}`)
+        .toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+    }
+    await writeDenyObject(list, { sha256: sum });
+    expect((await search()).results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
+  });
+
+  it("hides a run added in the middle of a pass at once, without the check looking any fresher", async () => {
+    await seed([listedPassage(), unlistedPassage(), passage(runs.secondUnlisted, 3,
+      "[seq 3 · assistant · 2026-12-21T12:00:02.000Z]\nharbor compass notes third passage")]);
+    const found = async () => (await search({ mode: "bm25", limit: 10 })).results?.map(hit => hit.entry_id).sort();
+    const lastWholePass = checkedAt(-(2 * 60 + 50) * 60);
+
+    await writeDenyObject(denyList([runs.listed]), { "checked-at": lastWholePass });
+    expect(await found()).toEqual([`${runs.unlisted}#2`, `${runs.secondUnlisted}#3`].sort());
+    await writeDenyObject(denyList([runs.listed, runs.unlisted]), { "checked-at": lastWholePass });
+    expect(await found()).toEqual([`${runs.secondUnlisted}#3`]);
+    // The pass never got through, and none has since: the grown list alone does not keep the search open.
+    await writeDenyObject(denyList([runs.listed, runs.unlisted]), { "checked-at": checkedAt(-(3 * 60 + 1) * 60) });
     await expectUnavailable();
   });
 
