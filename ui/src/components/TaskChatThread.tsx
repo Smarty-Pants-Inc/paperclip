@@ -6454,6 +6454,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
+          fitQuestion: isMobile && keepQuestionOpen(selectedPendingInput),
           openRequests,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
@@ -6972,6 +6973,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               isMobile && !historyRevealed && "task-chat-history-pending",
             )}
             data-testid="task-chat-thread"
+            data-mobile-chat-question={composerTakeover?.fitQuestion || undefined}
             data-status-active={Boolean(statusLine)}
             ref={historyShellRef}
           >
