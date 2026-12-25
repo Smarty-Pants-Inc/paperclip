@@ -7962,8 +7962,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!unclaimedBootstrap) {
       core.queueCommand("run.prepare", runAttachTemplate);
       const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session",
-        // Fork: a new conversation in a sandbox whose disk still comes back starts as slowly as a saved one.
-        ...(this.#sandboxDiskRestoring() ? this.#coldStartWaits() : {}) });
+        // Fork: a new conversation can start as slowly as a saved one. Only Pi's wait below is as long as the one that is named here.
+        ...(this.options.provider === "pi_rpc" ? this.#coldStartWaits() : {}) });
       this.#openingCommandId = opening?.commandId ?? null;
     }
     const registration = this.options.controlPlaneRegistration
