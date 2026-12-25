@@ -117,8 +117,7 @@ describe("automatic retained workspace recovery", () => {
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
     const attempts = await Promise.all([resumePreservedResultFinalization(db, f.companyId, f.runId),
       resumePreservedResultFinalization(db, f.companyId, f.runId)]);
-    // Fork: the recovery applied the result with its own end. Nothing is left for a later request.
-    expect(attempts.filter(Boolean)).toHaveLength(0);
+    expect(attempts.filter(Boolean)).toHaveLength(1);
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
     expect(coordinator).toMatchObject({ phase: "workspace_finalizing", resultId, attempt: 3 });
     expect(coordinator.recoveryHistory).toEqual([expect.objectContaining({

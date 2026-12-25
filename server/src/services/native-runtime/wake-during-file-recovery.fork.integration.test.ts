@@ -8,7 +8,7 @@ import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, environmentLeases, heartbeatRuns, issueComments,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -128,12 +128,12 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     return over;
   }
 
-  async function reportOwed() {
+  async function reportOwed(attempts = 0) {
     const [done] = await t.db.insert(issues).values({ companyId: t.companyId, title: "March figures", status: "done", completedAt: new Date(),
       identifier: `FIG-${randomUUID().slice(0, 4)}`, assigneeAgentId: t.agentId, responsibleUserId: t.owner }).returning();
     await t.db.insert(chatTaskHandoffs).values({ taskId: done!.id, companyId: t.companyId, conversationId: t.issueId, agentId: t.agentId,
       sessionGeneration: (await issue()).conversationSessionGeneration });
-    await t.db.insert(chatCompletionDeliveries).values({ companyId: t.companyId, taskId: done!.id, statusVersion: done!.statusVersion });
+    await t.db.insert(chatCompletionDeliveries).values({ companyId: t.companyId, taskId: done!.id, statusVersion: done!.statusVersion, attempts });
     return done!.id;
   }
   async function dependency() {
@@ -197,6 +197,28 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     await startServer();
     await gap;
     await expectOneRunAfter(held, kind);
+  }), 240_000);
+
+  boxIt.each([0, 4])("one refusal during recovery with %i tries spent, then no sweep until the result commits", attempts => onTask("chat", async () => {
+    let taskId!: string;
+    const delivery = async () => (await t.db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, taskId)))[0]!;
+    const gap = inTheGap(async () => {
+      taskId = await reportOwed(attempts);
+      await sweep("chat");
+      const key = `chat-completion:${(await delivery()).id}:${attempts}`;
+      const receipts = await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
+        eq(agentWakeupRequests.idempotencyKey, key)));
+      expect(receipts).toMatchObject([{ status: "skipped", reason: "execution_reconciliation_required", runId: null }]);
+      expect(await t.runs()).toHaveLength(2);
+    });
+    const held = await failedSave();
+    await startServer();
+    await gap;
+    await expect.poll(async () => (await coordinator(held.second.id)).phase, { timeout: 60_000 }).toBe("committed");
+    await sweep("chat");
+    expect(await delivery()).toMatchObject({ status: "pending", attempts });
+    await expectOneRunAfter(held, "chat");
+    expect(await delivery()).toMatchObject({ status: "delivered", attempts, targetRunId: (await t.runs())[2]!.id });
   }), 240_000);
 
   // Under the older storage the run after a recovery can fail while it opens the box, also when no wake came in the gap. So that
@@ -376,6 +398,24 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     // All passes of a new server start at once. When two want the same task's rows, the recovery can lose and is due again later.
     await expect.poll(async () => { await recoverNow(); return (await coordinator(held.second.id)).phase; }, { timeout: 60_000 }).toBe("committed").catch(() => undefined);
     await expectOneRunAfter(held, "task");
+  }), 240_000);
+
+  boxIt("two servers recovering the same hold apply the saved result only once", () => onTask("task", async () => {
+    const other = await t.otherServer();
+    const gap = inTheGap(async () => {
+      // The first worker still owns the save while the second sweeps the same running hold.
+      await other.recover();
+      expect(await recovery()).toBe("running");
+      await owe("task");
+    });
+    const held = await failedSave(YIELDED);
+    await startServer();
+    await gap;
+    await expectOneRunAfter(held, "task");
+    const result = await coordinator(held.second.id);
+    expect(result.recoveryHistory.filter(entry => entry.kind === "preserved_result_finalization"))
+      .toMatchObject([{ resultId: result.resultId }]);
+    expect(await t.db.select().from(statusDecisions).where(eq(statusDecisions.runId, held.second.id))).toHaveLength(1);
   }), 240_000);
 
   boxIt("nothing starts between the end of the recovery and the result it applies", () => onTask("task", async () => {
