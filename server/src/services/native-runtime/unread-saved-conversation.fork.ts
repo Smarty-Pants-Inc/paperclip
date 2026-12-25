@@ -126,7 +126,9 @@ async function lastTry(db: Db, run: { companyId: string; runId: string }): Promi
   return !!own && executionRetryAttemptCount(own, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= MOST_TRIES;
 }
 
-/** A comparison must be at least as old as the lost save: in a wrong bucket that can be written, every save made since then opens. */
+/** A comparison must be at least as old as the lost save: in a wrong bucket that can be written, every save made since then opens.
+ * A company with one conversation has nothing to compare with, and a Retry changes nothing about that. There the last try believes that the save is
+ * gone, and the person is answered in a new conversation. */
 async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
   const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost", "earlier"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
@@ -137,6 +139,7 @@ async function storageIsSound(db: Db, storage: StorageService, run: { companyId:
       sql`${nativeHarnessBackups.createdAt} <= (select max(lost.created_at) from native_harness_backups lost
         where lost.company_id = ${run.companyId} and lost.issue_id = ${run.issueId} and lost.status = 'current')`))
     .orderBy(sql`(${nativeHarnessBackups.reference}->>'byteSize')::bigint`).limit(3);
+  if (!others.length) return lastTry(db, run);
   const { restoreDurableNativeHarnessBackup } = await import("./native-harness-backup-storage.js");
   for (const other of others) {
     const root = await mkdtemp(join(os.tmpdir(), "pc-other-save-"));
