@@ -2371,7 +2371,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         placedWorkRunIds.has(run.id) || (!read && !inspectedRunIds.has(run.id)) ||
         terminalFullRunIds?.has(run.id) || !marks?.some(mark => mark.kind === "reasoning") ||
         transcriptByRun.get(run.id)?.some(entry => entry.kind === "thinking" && entry.text.trim())) return [];
-    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read } }] as const];
+    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read, startedAt: run.createdAt ? toMs(run.createdAt) : 0 } }] as const];
   })), [runs, companyId, reasoningViewerId, linkedRunMetaById, compactNativeRunIds, deferredTranscriptRunIds,
     fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun]);
 

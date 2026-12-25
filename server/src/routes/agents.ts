@@ -9009,22 +9009,41 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
 
   router.get("/heartbeat-runs/:runId/events", async (req, res) => {
-    const runId = readHeartbeatRunId(req);
-    const run = await getAccessibleResource(req, res, heartbeat.getRunReadAccess(runId), "Heartbeat run not found");
-    if (!run) return;
-    if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
-    if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
-    res.json(await readAndRedactHeartbeatRunEvents({
-      db,
-      heartbeat,
-      runRedactions,
-      getCurrentUserRedactionOptions,
-      runId,
-      run,
-      view: req.query.view,
-      afterSeq: req.query.afterSeq,
-      limit: req.query.limit,
-    }));
+    // Fork: a page gives a read up after 15 s and asks again. A server that works each of them to its end, once it is that
+    // late, works for nobody any more. So this read ends, wherever it is, when its reader has left.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancelRead = () => controller.abort();
+    res.once("close", cancelRead);
+    if (res.destroyed) cancelRead();
+    try {
+      signal.throwIfAborted();
+      const runId = readHeartbeatRunId(req);
+      const run = await getAccessibleResource(req, res, heartbeat.getRunReadAccess(runId), "Heartbeat run not found");
+      if (!run) return;
+      signal.throwIfAborted();
+      if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
+      signal.throwIfAborted();
+      if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
+      const events = await readAndRedactHeartbeatRunEvents({
+        db,
+        heartbeat,
+        runRedactions,
+        getCurrentUserRedactionOptions,
+        runId,
+        run,
+        view: req.query.view,
+        afterSeq: req.query.afterSeq,
+        limit: req.query.limit,
+        signal,
+      });
+      signal.throwIfAborted();
+      res.json(events);
+    } catch (error) {
+      if (!signal.aborted || error !== signal.reason) throw error;
+    } finally {
+      res.off("close", cancelRead);
+    }
   });
 
   router.get("/heartbeat-runs/:runId/log", async (req, res) => {
