@@ -117,7 +117,7 @@ export async function resolveGitHubAppCredential(
   db: Db,
   connection: Connection,
   grant: Grant,
-  options: { forceRefresh?: boolean; allowDraft?: boolean; issueReadRepository?: string; cloneRepository?: string } = {},
+  options: { forceRefresh?: boolean; allowDraft?: boolean; issueReadRepository?: string; clone?: { repository: string; runId: string } } = {},
 ) {
   const config = connection.config.methodConfig as Record<string, unknown> | undefined;
   // The connect-time health check runs on the still-draft connection (seam 0169 follow-up).
@@ -150,8 +150,8 @@ export async function resolveGitHubAppCredential(
       throw unprocessable("The GitHub App connection does not allow issue reads");
     tokenRepositories = [issueReadRepository];
     permissions = { issues: "read" };
-  } else if (options.cloneRepository !== undefined) {
-    cloneRepository = options.cloneRepository.trim().toLowerCase();
+  } else if (options.clone) {
+    cloneRepository = options.clone.repository.trim().toLowerCase();
     if (!repositories.includes(cloneRepository))
       throw unprocessable("The requested repository is not in the GitHub App repository selection");
     if (!Object.hasOwn(permissions, "contents") || (permissions.contents !== "read" && permissions.contents !== "write"))
@@ -191,11 +191,11 @@ export async function resolveGitHubAppCredential(
   }
   const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? ""), appSlug: installation.app_slug };
   const usable = Boolean(credential.token.trim()) && Number.isFinite(credential.expiresAt) && credential.expiresAt > Date.now() + margin;
-  if (cloneRepository !== undefined) {
+  if (options.clone && cloneRepository !== undefined) {
     if (usable && minted.permissions?.contents === "read"
       && Object.entries(minted.permissions).every(([name, level]) => ["contents", "metadata"].includes(name) && level === "read")
       && minted.repositories?.length === 1 && minted.repositories[0]?.full_name?.toLowerCase() === cloneRepository) return credential;
-    if (credential.token.trim()) await revokeGitHubAppToken(connection.id, credential.token);
+    if (credential.token.trim()) await revokeGitHubAppToken(options.clone.runId, connection.id, credential.token);
     throw unprocessable("GitHub did not confirm a token that can only read this repository");
   }
   if (!usable) throw unprocessable("GitHub returned an invalid installation access token");
@@ -214,11 +214,15 @@ export const isLastingGitHubAppRefusal = (error: unknown) => error instanceof Ht
 
 /** Ends one installation token (`DELETE /installation/token`, 204). A 401 means GitHub no longer accepts it. Any other
  * failure is logged, never with the token, and does not fail the caller: the token expires within an hour by itself. */
-export async function revokeGitHubAppToken(connectionId: string, token: string) {
+export async function revokeGitHubAppToken(runId: string, connectionId: string, token: string) {
+  let status: number | undefined;
   try {
-    await githubBotRequest<void>(fetch, token, "/installation/token", { method: "DELETE" });
+    // The client returns undefined for 204 and parses a body for other successes.
+    const response = await githubBotRequest<unknown>(fetch, token, "/installation/token", { method: "DELETE" });
+    if (response === undefined) status = 204;
   } catch (error) {
-    const status = error instanceof HttpError ? (error.details as { providerStatus?: number } | undefined)?.providerStatus : undefined;
-    if (status !== 401) logger.warn({ connectionId, status }, "GitHub App token not revoked; it expires within an hour");
+    if (error instanceof HttpError) status = (error.details as { providerStatus?: number } | undefined)?.providerStatus;
   }
+  if (status === 204 || status === 401) logger.info({ runId, connectionId, status }, "GitHub login for a sandbox clone ended");
+  else logger.warn({ runId, connectionId, status }, "GitHub App token not revoked; it expires within an hour");
 }

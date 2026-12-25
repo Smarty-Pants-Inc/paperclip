@@ -318,6 +318,8 @@ export async function retireReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId: string;
+  /** A clone checked the provider turns before moving. Recheck them at cleanup. */
+  turnsSaved?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -325,6 +327,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   // Fork: even a destroy can become a stop-only release. Never resume this predecessor.
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(), disposition: "retire",
+    ...(input.turnsSaved ? { turnsSaved: true } : {}),
   } };
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({

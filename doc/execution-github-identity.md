@@ -93,24 +93,43 @@ only an instance admin can read or change. An empty or missing list allows none.
 The clone then gets a new GitHub App token that can only read that repository.
 Every active App whose saved list names the repository is tried, and the clone
 is refused only when each of them says no for good.
-When the clone ends, also when it fails, the controller asks GitHub to revoke
-the token. If GitHub does not confirm this, the token stays valid until it
-expires, within one hour. A personal login or a personal access token cannot be
-limited this way, so it is not used, also when the run has one. A public
-repository that these rules do not allow is cloned without a login. Every other
-repository is refused before Git starts, and the run fails with
-`low_trust_clone_login_refused`. The agent has no login after the clone, so a
-later command in a partial clone cannot fetch file contents that the checkout
-did not need.
+A personal login or a personal access token cannot be limited this way, so the
+controller uses neither. When the clone ends, even on failure, the controller
+asks GitHub to revoke the token. It logs the run ID, connection ID and status
+(204 for revoked, 401 for no longer accepted), never the token. If GitHub does
+not confirm revocation, or the server itself stops during the clone, the token
+can live for up to an hour from issue.
+
+Without an eligible login, a public repository is cloned anonymously. If GitHub
+cannot say whether the repository is public (a rate limit, 401, 403, server
+error or no answer), Git still tries without a login. This grants no access to
+a private repository. A known private repository, a 404 or another definite
+refusal stops the clone before Git starts with `low_trust_clone_login_refused`.
+The agent has no login afterwards, so a later command in a partial clone cannot
+fetch file contents that the checkout did not need.
 
 The login only goes into a sandbox in which nothing has run yet. A provision
 command or an agent could have left a program there, and it could read the login
 from the clone's environment. The clone itself runs no hook, filter or submodule
-of the repository. When a later run of the task has a further repository to
-clone, for example because the task now mentions another project, that run gets a
-new sandbox with the saved work, and its saved session continues there. If the
-old sandbox holds the only copy of unsaved files or of a session, the run stays
-in it, and the clone gets no login.
+of the repository. Only a repository still to be cloned **on the instance list**
+calls for an unused sandbox. An unlisted public repository or an empty list
+does not change the usual choice of sandbox. The controller checks the boundary,
+list and sandbox again before issuing a login.
+
+The task stays in its sandbox if its files are unsaved or the saved folder is
+missing from storage. It also stays if any run that used that sandbox did
+provider work after the last session save the server can read, or did any such
+work with no readable save. This includes a later session, a Runner that lives
+for only one turn, and work before a run that took over but did nothing.
+The controller first gives a warm Runner a chance to save. If the sandbox must
+stay, a clone needing a login is refused. Retry after the work is saved, or use
+a new task for that repository.
+
+Otherwise the task can continue with its saved folder and session in a new
+sandbox. The old one stays through restore and until the new sandbox's final
+workspace save. A missing save during the move does not authorize removal.
+Cleanup respects file holds and waits if the old run or another lease uses
+the sandbox again.
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
 

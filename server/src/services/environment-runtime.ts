@@ -36,7 +36,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
-import { sandboxWasUsed } from "./unused-sandbox.js";
+import { sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -2171,6 +2171,9 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
+      // Keep the identities, not a cleanup claim: restore may need the idle
+      // source, and a failed preparation must leave it available to retry.
+      const clonePredecessors: ClonePredecessor[] = [];
       const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
         if (candidates.length === 0) return [];
         const checked = await measureRunPhase("environment.acquire.guards", () => Promise.all(
@@ -2185,7 +2188,15 @@ function createSandboxEnvironmentDriver(
                   }))
                 : false,
             ]);
-            return used || exportPending || shutdownProtected || neverLaunched ? null : lease;
+            if (exportPending || shutdownProtected) return null;
+            if (used) {
+              if (storedParsed.driver === "sandbox" && lease.provider === storedParsed.config.provider
+                && lease.providerLeaseId && lease.status !== "active") {
+                clonePredecessors.push({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId });
+              }
+              return null;
+            }
+            return neverLaunched ? null : lease;
           }),
         ));
         return checked.filter((lease): lease is EnvironmentLease => lease !== null);
@@ -2805,6 +2816,7 @@ function createSandboxEnvironmentDriver(
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
           ...sanitizedProviderMetadata,
+          lowTrustClonePredecessors: clonePredecessors.length ? clonePredecessors : undefined,
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -3003,6 +3015,7 @@ function createSandboxEnvironmentDriver(
         driver: input.environment.driver,
         executionWorkspaceMode: input.executionWorkspaceMode,
         ...providerLease.metadata,
+        lowTrustClonePredecessors: clonePredecessors.length ? clonePredecessors : undefined,
         sandboxLeaseAcquisition:
           reusableLease && providerLease.providerLeaseId === reusableLease.providerLeaseId
             ? {
@@ -4187,6 +4200,7 @@ const INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS = new Set([
   "sandboxProviderPlugin",
   "creationOperationId",
   "sandboxLeaseAcquisition",
+  "lowTrustClonePredecessors",
   "nativeHarnessBackup",
   "nativeWorkspaceSync",
   // The host process that holds the lease (ownership proof); never provider config.

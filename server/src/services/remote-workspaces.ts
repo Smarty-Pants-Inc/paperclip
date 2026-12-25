@@ -11,11 +11,11 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
-import { sandboxWasUsed } from "./unused-sandbox.js";
+import { clonePredecessors, currentSandboxHolder, retireClonePredecessors, sandboxHasUnsavedTurns, sandboxWasUsed } from "./unused-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -30,8 +30,8 @@ import { loadConfig } from "../config.js";
 import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { createGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
-import { resolveLowTrustSandboxCloneAuth } from "./github-operation-credentials.js";
+import { createGitRemoteAuthProvider, gitHubRepositoryHint, isSupportedGitHubRemoteUrl, type GitRemoteAuthProvider } from "./git-credentials.js";
+import { lowTrustCloneRepositories, resolveLowTrustSandboxCloneAuth } from "./github-operation-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
@@ -684,41 +684,45 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
   return answer;
 }
 
-/**
- * Before a low-trust run gets its sandbox: whether it needs one in which nothing has run, because it has a repository to
- * clone. The clone's login may only go there (see sandboxWasUsed). Such a run gets a new sandbox with the saved work, and
- * the saved session continues there. It keeps the last one while that holds the only copy of something: unsaved files, or
- * a warm session, which saves the agent's last turn only when it closes. The clone then gets no login.
- */
+/** A database receipt alone cannot tell us whether the store still has the folder. */
+async function savedFolderPresent(db: Db, workspace: Workspace, snapshotId: string, storage?: StorageService) {
+  try {
+    const saved = await getWorkspaceSnapshot(db, { companyId: workspace.companyId, workspaceId: workspace.id, snapshotId });
+    if (!saved) return false;
+    const head = await (storage ?? getStorageService()).headObject(saved.companyId, saved.objectKey);
+    return head.exists && head.contentLength === saved.byteSize;
+  } catch {
+    return false;
+  }
+}
+
+/** Placement only. The clone still checks both permissions and the actual
+ * sandbox immediately before obtaining a login. */
 export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace: Workspace | null; source: RemoteWorkspaceSource; runId: string }) {
-  const { workspace, source, runId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata), repositories = source.repositories ?? [];
-  const saved = workspace && authority?.snapshotId;
-  if (authority?.dirty || (saved ? repositories.every(repository => isSavedWorkspaceRepository(workspace, authority, repository))
-    : source.kind !== "git" && !repositories.length)) return false;
+  const { workspace, source, runId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+  if (authority?.dirty) return false;
+  const pending = (source.repositories ?? [])
+    .filter(repo => !workspace || !authority?.snapshotId || !isSavedWorkspaceRepository(workspace, authority, repo))
+    .map(repo => repo.repoUrl);
+  if (!authority?.snapshotId && source.kind === "git") pending.push(source.repoUrl);
+  if (!pending.length) return false;
+  const listed = await lowTrustCloneRepositories(db);
+  if (!pending.some(url => isSupportedGitHubRemoteUrl(url) && listed.has(gitHubRepositoryHint(url) ?? ""))) return false;
   if (!workspace || !authority?.location) return true;
-  const { environmentId, providerLeaseId } = authority.location, { warmSessionBackupOwed } = await import("./environment-runtime.js");
-  const kept = async () => (await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, workspace.companyId),
-    eq(environmentLeases.environmentId, environmentId), eq(environmentLeases.providerLeaseId, providerLeaseId)))
-    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt)).limit(1))[0];
-  const { readNativeHarnessBackupStamp } = await import("./native-runtime/native-harness-backup-stamp.js");
-  const { providerWorkAfterBackup } = await import("./native-runtime/native-retired-backup-source.js");
-  const owed = async (lease: Awaited<ReturnType<typeof kept>>) => {
-    if (!lease) return false;
-    // As before a destroy: the last run in the sandbox can have ended before it did anything, and an earlier run's turn is still there.
-    if (await warmSessionBackupOwed(db, lease, { earlierRuns: true })) return true;
-    // A save from the middle of a run lacks its last turn. The restore in a new sandbox refuses such a save by the same rule.
-    const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, providerLeaseId);
-    return stamp !== null && providerWorkAfterBackup(db, { companyId: lease.companyId, normalizedSessionId: stamp.normalizedSessionId,
-      currentRunId: runId, completedAt: stamp.completedAt });
+  if (authority.snapshotId && !await savedFolderPresent(db, workspace, authority.snapshotId)) return false;
+
+  const location = authority.location;
+  const { warmSessionBackupOwed } = await import("./environment-runtime.js");
+  const unsaved = async () => {
+    const lease = await currentSandboxHolder(db, workspace.companyId, location);
+    return lease && (await warmSessionBackupOwed(db, lease, { earlierRuns: true }) || await sandboxHasUnsavedTurns(db, lease));
   };
-  let lease = await kept();
-  if (await owed(lease)) {
+  if (await unsaved()) {
     const { closeWarmNativeSessionsForEnvironment } = await import("./native-runtime/native-session-executor.js");
-    await closeWarmNativeSessionsForEnvironment({ environmentId, providerLeaseId, db, forceStopUnsettled: false,
-      reason: "the task's next run clones a repository in a new sandbox" }).catch(() => undefined);
-    lease = await kept();
-    if (await owed(lease)) {
-      logger.warn({ runId, leaseId: lease?.id }, "kept a sandbox whose warm session is not saved; a clone there gets no login");
+    await closeWarmNativeSessionsForEnvironment({ environmentId: location.environmentId, providerLeaseId: location.providerLeaseId,
+      db, forceStopUnsettled: false, reason: "the task's next run clones a repository in a new sandbox" }).catch(() => undefined);
+    if (await unsaved()) {
+      logger.warn({ runId, leaseId: location.leaseId }, "kept a sandbox with unsaved turns; a clone there gets no login");
       return false;
     }
   }
@@ -726,7 +730,9 @@ export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace
 }
 
 async function assertUnusedSandbox({ db, lease, runId }: { db: Db; lease: EnvironmentLease; runId: string }) {
-  if (await sandboxWasUsed(db, lease, runId)) throw unprocessable("This clone needs a sandbox in which nothing has run yet.", { retryable: true });
+  if (await sandboxWasUsed(db, lease, runId)) throw unprocessable(
+    "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept because it holds work that is not saved. "
+    + "If a retry does not help, use a new task for this repository.", { retryable: true });
 }
 
 export async function prepareRemoteWorkspace(input: {
@@ -828,6 +834,7 @@ export async function prepareRemoteWorkspace(input: {
   }
   if (!sameAllocation) {
     if (initial.snapshotId) {
+      const movingForClone = clonePredecessors(input.lease).some(ref => ref.providerLeaseId === initial.location?.providerLeaseId);
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup", saved: Awaited<ReturnType<typeof getWorkspaceSnapshot>> = null;
       try {
         const retiredCheckPromise = migration === null && !initial.dirty
@@ -842,7 +849,7 @@ export async function prepareRemoteWorkspace(input: {
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
           const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
-            temporaryParent: scratch, timing: restoreTiming }));
+            temporaryParent: scratch, timing: restoreTiming, bypassCache: movingForClone }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
             step = "snapshot_lookup";
@@ -865,6 +872,9 @@ export async function prepareRemoteWorkspace(input: {
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
+        // The object disappeared after placement. Don't fall back to an older
+        // folder and then retire the sandbox that still has the latest files.
+        if (objectMissing && movingForClone) throw new RemoteWorkspaceRestoreError(step, true, error);
         if (objectMissing && saved) {
           // Fork: the key is without the prefix in the storage settings.
           logger.warn({ companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, objectKey: saved.objectKey },
@@ -1347,6 +1357,10 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  // A final save (including a proven unchanged folder) and the hand-off to
+  // cleanup commit together. No cleanup for initial or intermediate saves.
+  const retirePrior = boundary === "final" && clonePredecessors(input.lease).length > 0
+    && (!expected.snapshotId || await savedFolderPresent(input.db, input.workspace, expected.snapshotId, input.storage));
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1369,6 +1383,7 @@ export async function saveRemoteWorkspace(input: {
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
           eq(executionWorkspaceSnapshots.id, released.authority.snapshotId)));
         if (!snapshot?.sha256) throw new Error("remote_workspace_snapshot_missing");
+        if (retirePrior) await retireClonePredecessors(tx as unknown as Db, input.lease, workspace.id, input.runId);
         return { kind: "unchanged" as const, saved: { snapshotId: snapshot.id, generation: snapshot.generation, sha256: snapshot.sha256,
           savedAt: snapshot.updatedAt.toISOString(), unchanged: true as const } };
       }
@@ -1576,6 +1591,7 @@ export async function saveRemoteWorkspace(input: {
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
       if (boundary === "final") {
+        if (retirePrior) await retireClonePredecessors(tx as unknown as Db, input.lease, workspace.id, input.runId);
         await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
         await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);

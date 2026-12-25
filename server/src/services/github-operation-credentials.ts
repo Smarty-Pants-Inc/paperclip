@@ -334,8 +334,8 @@ async function lowTrustCloneLogin(
   for (const { grant, connection } of apps) {
     let failure = "connection_changed";
     try {
-      const { token } = await resolveGitHubAppCredential(db, connection, grant, { cloneRepository: repository });
-      const release = () => revokeGitHubAppToken(connection.id, token);
+      const { token } = await resolveGitHubAppCredential(db, connection, grant, { clone: { repository, runId: run.id } });
+      const release = () => revokeGitHubAppToken(run.id, connection.id, token);
       // The connection may have been changed while GitHub made the token.
       if ((await serving().catch(() => [])).some(app => app.grant.id === grant.id))
         return { ...buildGitAuthInvocation({ token, source: "managed_connection", secretName: null }, repository), release };
@@ -351,6 +351,12 @@ async function lowTrustCloneLogin(
   return "No GitHub App connection of this run can make a login that only reads this repository.";
 }
 
+/** Read past the settings cache both when choosing a sandbox and again at the point of authorization. */
+export async function lowTrustCloneRepositories(db: Db) {
+  const settings = await instanceSettingsService(db).getExperimentalReadOnly();
+  return new Set(settings.lowTrustCloneRepositories?.map(entry => entry.toLowerCase()));
+}
+
 /**
  * GitHub login for the controller's clone into a low-trust run's sandbox, or
  * undefined when the clone signs in as usual (a standard run, or a remote that
@@ -361,8 +367,8 @@ async function lowTrustCloneLogin(
  * `release` ends that token with the clone. Two rules must both allow the
  * repository: the run's trust boundary (`git.read`, and a project that has the
  * repository), and the instance operator's `lowTrustCloneRepositories`, because
- * a boundary changes in everyday work. A public repository outside these rules
- * is cloned without a login. Every other one is refused here, before Git runs.
+ * a boundary changes in everyday work. Without a login Git can still try a public
+ * repository, or one whose visibility GitHub could not confirm.
  *
  * `assertUnusedSandbox` runs before a login is made. It throws when a program of
  * a repository or of an agent may still run in the sandbox: it could read the login.
@@ -392,9 +398,7 @@ export async function resolveLowTrustSandboxCloneAuth(
   const repository = gitHubRepositoryHint(input.remoteUrl);
   const inBoundary = repository && trustContext
     && await allowsLowTrustWorkspacePrepareCheckout(db, run!, input.remoteUrl, trustContext);
-  // Read past the settings cache, so a repository taken off the list is refused at once.
-  const listed = inBoundary && (await instanceSettingsService(db).getExperimentalReadOnly())
-    .lowTrustCloneRepositories?.some(entry => entry.toLowerCase() === repository);
+  const listed = inBoundary && (await lowTrustCloneRepositories(db)).has(repository);
   const login = listed && context ? await lowTrustCloneLogin(db, live, context, repository, assertUnusedSandbox)
     : listed ? "This run predates managed GitHub credentials."
     : inBoundary ? "The repository is not on this instance's list for low-trust clones."
@@ -403,10 +407,9 @@ export async function resolveLowTrustSandboxCloneAuth(
   const isPrivate = !repository || await projectRepositoryIsPrivate(db, input.companyId,
     { repoUrl: `https://github.com/${repository}`, metadata: null }).catch((error: unknown) => {
     const code = error instanceof HttpError ? (error.details as { code?: string } | undefined)?.code : undefined;
-    if (code === "github_repo_not_accessible") return true;
-    // GitHub hides a private repository (404). Its 401 or 403, also used for its limits, says nothing about this one.
-    if (code === "github_auth_required") throw unprocessable("GitHub did not say whether this repository is public.", { retryable: true });
-    throw error;
+    // A 404 or another definite refusal stops us. Limits, 401/403, outages and
+    // unanswered requests say nothing about visibility. Git can try anonymously.
+    return code === "github_repo_not_accessible";
   });
   if (isPrivate) {
     throw unprocessable(`${login} Paperclip did not start the clone.`, { code: "low_trust_clone_login_refused" });
