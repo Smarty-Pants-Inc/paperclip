@@ -10,6 +10,10 @@ test.use({ serviceWorkers: "block", trace: "retain-on-failure", viewport: { widt
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
 
+// The thread opens by itself after 15 s, whatever is missing, and then says so in the same frame. A chat that opens
+// with this notice while a read is held did not open because of its reply. This tells the two apart on a slow machine.
+const OPENED_BY_LIMIT = "Some task history is still loading.";
+
 async function boardUserId(request: APIRequestContext): Promise<string> {
   const me = await json(await request.get("/api/cli-auth/me"));
   return me.userId as string;
@@ -149,49 +153,30 @@ test("a chat whose newest person message has a visible reply reveals it before t
     const { comments } = await seedConversation(request, f, 12);
     const newestReply = comments.at(-1)!;
     expect(newestReply.body).toBe("Newest saved agent reply.");
-    const startedMs = Date.now();
     const held = new Promise<void>((resolve) => { release = resolve; });
     let heldCount = 0;
-    let heldAt: number | null = null;
     await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => {
       heldCount += 1;
-      heldAt ??= Date.now() - startedMs;
       await held;
       await route.continue();
     });
-    await page.addInitScript(() => {
+    await page.addInitScript(({ replyId, notice }) => {
       const check = () => {
-        const node = [...document.querySelectorAll('[id^="comment-"]')].find((candidate) =>
-          candidate.textContent?.includes("Newest saved agent reply."));
-        if (node) {
-          const rect = node.getBoundingClientRect();
-          if (rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== "hidden") {
-            (window as unknown as { __newestShownAtMs?: number }).__newestShownAtMs ??= Date.now();
-            return;
-          }
-        }
-        requestAnimationFrame(check);
+        const node = document.getElementById(`comment-${replyId}`);
+        const rect = node?.getBoundingClientRect();
+        if (node && rect && rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== "hidden") {
+          (window as unknown as { firstShown?: object }).firstShown = { at: Math.round(performance.now()), byLimit: document.body.innerText.includes(notice) };
+        } else requestAnimationFrame(check);
       };
       requestAnimationFrame(check);
-    });
+    }, { replyId: newestReply.id, notice: OPENED_BY_LIMIT });
     await page.goto(f.route);
     await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
-    const newest = page.getByText(newestReply.body, { exact: true });
-    let showedBeforeRelease = false;
-    try {
-      // Shorter than the thread's own 15 s limit, which would open the chat without the shortcut.
-      await expect(newest).toBeVisible({ timeout: 10_000 });
-      showedBeforeRelease = true;
-    } catch {
-      // Reported with the measured show/release times below.
-    }
-    const releasedAt = Date.now() - startedMs;
-    release();
-    await expect(newest).toBeVisible({ timeout: 30_000 });
-    const shownAt = await page.evaluate(() => (window as unknown as { __newestShownAtMs?: number }).__newestShownAtMs ?? null);
-    const shown = shownAt === null ? null : shownAt - startedMs;
-    console.log(`newest-visible=${shown}ms hold-seen=${heldAt}ms hold-released=${releasedAt}ms showedBeforeRelease=${showedBeforeRelease} requestCommentRuns=${heldCount}`);
-    expect(showedBeforeRelease, `newest message showed at ${shown} ms; hold released at ${releasedAt} ms`).toBe(true);
+    // The read stays held until the reply is on the page.
+    await page.waitForFunction(() => "firstShown" in window, undefined, { timeout: 30_000 });
+    const first = await page.evaluate(() => (window as unknown as { firstShown: { at: number; byLimit: boolean } }).firstShown);
+    console.log(`answered-reply first=${JSON.stringify(first)} requestCommentRuns=${heldCount}`);
+    expect(first.byLimit, "the chat must open because of its reply, not because the 15 s limit ended").toBe(false);
   } finally {
     release();
     await f.restore();
@@ -211,14 +196,14 @@ test("the first reply frame has a usable composer and a stable position with a p
     const runsStarted = page.waitForRequest(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/);
     await page.route(/\/api\/plugins$/, async (route) => { await plugins; await route.continue(); });
     await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => { await runs; await route.continue(); });
-    await page.addInitScript((id) => {
+    await page.addInitScript(({ id, notice }) => {
       const visible = (node: Element | null) => {
         if (!node) return false;
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
           getComputedStyle(node).visibility !== "hidden";
       };
-      type Frame = { at: number; top: number; editable: boolean; question: boolean };
+      type Frame = { at: number; top: number; editable: boolean; question: boolean; byLimit: boolean };
       const w = window as unknown as { firstReply?: Frame; laterReply?: Frame };
       const sample = () => {
         const reply = document.getElementById(`comment-${id}`);
@@ -229,6 +214,7 @@ test("the first reply frame has a usable composer and a stable position with a p
             at: performance.now(), top: reply.getBoundingClientRect().top,
             editable: !!editor && visible(editor) && editor.isContentEditable && !editor.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]'),
             question: visible(dock?.querySelector('[data-testid="task-chat-composer-takeover"]') ?? null),
+            byLimit: document.body.innerText.includes(notice),
           };
           w.firstReply ??= frame;
           if (frame.at - w.firstReply.at >= 1_000) { w.laterReply = frame; return; }
@@ -236,7 +222,7 @@ test("the first reply frame has a usable composer and a stable position with a p
         requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
-    }, reply.id);
+    }, { id: reply.id, notice: OPENED_BY_LIMIT });
     await page.goto(f.route);
     await Promise.all([pluginsStarted, runsStarted]);
     // The real availability check can finish later than the saved transcript.
@@ -244,16 +230,16 @@ test("the first reply frame has a usable composer and a stable position with a p
     const early = await page.waitForFunction(() => "firstReply" in window, undefined, { timeout: 2_500 })
       .then(() => true, (error) => { if (error.name !== "TimeoutError") throw error; return false; });
     releasePlugins();
-    // Shorter than the thread's own 15 s limit, which would open the chat without the shortcut.
-    await page.waitForFunction(() => "firstReply" in window, undefined, { timeout: 10_000 });
+    await page.waitForFunction(() => "firstReply" in window, undefined, { timeout: 30_000 });
     releaseRuns();
     await page.waitForFunction(() => "laterReply" in window);
     const [first, later] = await page.evaluate(() => {
-      type Frame = { at: number; top: number; editable: boolean; question: boolean };
+      type Frame = { at: number; top: number; editable: boolean; question: boolean; byLimit: boolean };
       const w = window as unknown as { firstReply: Frame; laterReply: Frame };
       return [w.firstReply, w.laterReply] as const;
     });
     console.log(`reply-before-availability=${early} first=${JSON.stringify(first)} later=${JSON.stringify(later)}`);
+    expect(first.byLimit, "the chat must open because of its reply, not because the 15 s limit ended").toBe(false);
     expect(first.editable).toBe(true);
     expect(first.question).toBe(true);
     expect(later.top).toBe(first.top);
@@ -281,8 +267,8 @@ test("a visible reply on a still-running turn has the warm status row on the fir
       intercepted = true;
       await held;
       await route.continue();
-    }, { times: 1 });
-    await page.addInitScript(({ replyId, run }) => {
+    });
+    await page.addInitScript(({ replyId, run, notice }) => {
       const visible = (node: Element | null) => {
         if (!node) return false;
         const rect = node.getBoundingClientRect();
@@ -293,6 +279,7 @@ test("a visible reply on a still-running turn has the warm status row on the fir
         const status = document.querySelector('[data-testid="task-chat-status-line"]');
         return {
           reply: visible(document.getElementById(`comment-${replyId}`)),
+          byLimit: document.body.innerText.includes(notice),
           status: status && visible(status) ? {
             state: status.getAttribute("data-state"),
             label: status.querySelector('[role="status"]')?.textContent,
@@ -307,18 +294,16 @@ test("a visible reply on a still-running turn has the warm status row on the fir
         else requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
-    }, { replyId: reply.id, run: runId });
+    }, { replyId: reply.id, run: runId, notice: OPENED_BY_LIMIT });
     const coldResponse = page.waitForResponse(requestRuns);
     await page.goto(f.route);
     await expect.poll(() => intercepted).toBe(true);
-    // Shorter than the thread's own 15 s limit, which would open the chat without the shortcut.
-    const beforeRelease = await page.waitForFunction(() => "firstChatFrame" in window, undefined, { timeout: 10_000 })
-      .then(() => true, (error) => { if (error.name !== "TimeoutError") throw error; return false; });
+    // The read stays held until the chat is open.
+    await page.waitForFunction(() => "firstChatFrame" in window, undefined, { timeout: 30_000 });
     release();
     expect((await coldResponse).ok()).toBe(true);
     await expect(page.getByText(reply.body, { exact: true })).toBeVisible();
-    await page.waitForFunction(() => "firstChatFrame" in window);
-    const first = await page.evaluate(() => (window as unknown as { firstChatFrame: { reply: boolean; status: unknown } }).firstChatFrame);
+    const first = await page.evaluate(() => (window as unknown as { firstChatFrame: { reply: boolean; byLimit: boolean; status: unknown } }).firstChatFrame);
 
     const warmResponse = page.waitForResponse(requestRuns);
     await page.reload();
@@ -327,8 +312,8 @@ test("a visible reply on a still-running turn has the warm status row on the fir
     await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     const warm = await page.evaluate(() => (window as unknown as { currentChatFrame: () => { reply: boolean; status: unknown } }).currentChatFrame());
     expect((await json(await request.get(`/api/heartbeat-runs/${runId}`))).status).toBe("running");
-    console.log(`running-reply before-release=${beforeRelease} first=${JSON.stringify(first)} warm=${JSON.stringify(warm)}`);
-    expect(beforeRelease, "the chat must open while the runs read is still held").toBe(true);
+    console.log(`running-reply first=${JSON.stringify(first)} warm=${JSON.stringify(warm)}`);
+    expect(first.byLimit, "the chat must open because of its reply, not because the 15 s limit ended").toBe(false);
     expect(first.status, "the first frame must show this run's status").toMatchObject({ state: "working", thisRun: true });
     expect(warm.reply).toBe(true);
     expect(first.reply).toBe(true);
