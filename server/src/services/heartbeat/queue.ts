@@ -4094,7 +4094,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           or exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
             and ${issues.priority} = 'critical'))` : sql<boolean>`false`,
         critical: inLine ? sql<boolean>`exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
-          and ${issues.priority} = 'critical')` : sql<boolean>`false`, askedBy: inLine ? askedInTask() : sql<string[]>`'[]'::jsonb` })
+          and ${issues.priority} = 'critical')` : sql<boolean>`false`, asked: inLine ? askedInTask() : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4129,25 +4129,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // while the task waits for another one.
     // A person's come first among them, then the critical ones, then what carries a broken-off run on. Together they get every second place at most while somebody waits in the line: there is no end
     // to what may go before it.
-    const early = inLine ? others.filter(run => run.beforeLine || run.askedBy.length) : [], ready = new Set(await thatCanStart(early));
-    const before = early.filter(run => ready.has(run) || allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
-    // The rows are in age order. A request cannot outrank an earlier one from the same person to this agent,
-    // or an earlier message on this task. Apply the constraint before sorting: a conditional tie-break isn't transitive.
-    const lastRank = new Map<string, number>(), rank = new Map<string, number>(), orderedAgents = new Set<string>();
-    for (const run of before) {
-      const keys = run.askedBy.map(id => `person:${run.agentId}:${id}`);
-      if (run.contextSnapshot.issueId) keys.push(`task:${run.companyId}:${run.contextSnapshot.issueId}`);
-      let place = (run.askedBy.length ? 0 : 2) + (run.critical ? 0 : 1);
-      for (const key of keys) {
-        const earlier = lastRank.get(key);
-        if (earlier === undefined) continue;
-        orderedAgents.add(run.agentId);
-        place = Math.max(place, earlier);
-      }
-      for (const key of keys) lastRank.set(key, place);
-      rank.set(run.id, place);
-    }
-    before.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+    const early = inLine ? others.filter(run => run.beforeLine || run.asked) : [], ready = new Set(await thatCanStart(early));
+    // The rows are in age order. Priority can move a different task ahead, even for the same person,
+    // but a later message on one task cannot outrank its predecessor. Equal ranks keep their order.
+    const lastRank = new Map<string, number>(), orderedAgents = new Set<string>();
+    const before = early.filter(run => ready.has(run) || allowsIssueInteractionWake(run.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS))
+      .map(run => {
+        let rank = (run.asked ? 0 : 2) + (run.critical ? 0 : 1);
+        const issueId = readNonEmptyString(run.contextSnapshot.issueId);
+        if (issueId) {
+          const key = `${run.companyId}:${issueId}`, earlier = lastRank.get(key);
+          if (earlier !== undefined) { orderedAgents.add(run.agentId); rank = Math.max(rank, earlier); }
+          lastRank.set(key, rank);
+        }
+        return { id: run.id, agentId: run.agentId, rank };
+      }).sort((a, b) => a.rank - b.rank);
     const exceptRunIds = new Set(before.map(run => run.id)), isEarly = new Set(early);
     // One whose task still waits goes last in the line: the claim closes it, or starts it when that has changed.
     const line: AgentInLine[] = inLine ? await agentsInLine(others.filter(run => !isEarly.has(run) || exceptRunIds.has(run.id)), exceptRunIds) : [...agentsOf(others)].map(agentId => ({ agentId, running: 0, places: [] }));
@@ -4200,15 +4196,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const byPerson = sql`from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${heartbeatRuns.companyId} and ${agentWakeupRequests.requestedByActorType} = 'user'
       and ${memberWithOwnAgentSql(agentWakeupRequests.companyId, agentWakeupRequests.requestedByActorId)}`;
     // The same task, as the index of its runs reads it (heartbeat_runs_attention_resumed_idx).
-    const madeByPerson = sql`select ${issues.createdByUserId} from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
-        and ${issues.originKind} = 'manual' and ${issues.createdByAgentId} is null and ${memberWithOwnAgentSql(issues.companyId, issues.createdByUserId)}
+    const madeByPerson = sql`exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
+        and ${issues.originKind} = 'manual' and ${issues.createdByAgentId} is null and ${memberWithOwnAgentSql(issues.companyId, issues.createdByUserId)})
       and not exists (select 1 from ${heartbeatRuns} as begun where begun.company_id = ${heartbeatRuns.companyId} and begun.status in ('running', 'succeeded')
         and coalesce(begun.issue_id::text, begun.native_issue_id::text, begun.context_snapshot->>'issueId', begun.context_snapshot->>'taskId') = ${heartbeatRuns.issueId}::text)`;
-    return sql<string[]>`to_jsonb(array(${madeByPerson}
-      union select ${agentWakeupRequests.requestedByActorId} ${byPerson} and ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' in (${reasons})
-        and (${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId} or ${agentWakeupRequests.runId} = ${heartbeatRuns.id})
-      union select ${agentWakeupRequests.requestedByActorId} ${byPerson} and ${keptPlaceSql("reason")} in (${reasons})
-        and (${agentWakeupRequests.id} = ${keptPlaceSql("wake")}::uuid or ${agentWakeupRequests.runId} = ${keptPlaceSql("first")}::uuid)))`;
+    return sql<boolean>`${madeByPerson} or case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' in (${reasons})
+      then exists (select 1 ${byPerson} and ${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId})
+        or exists (select 1 ${byPerson} and ${agentWakeupRequests.runId} = ${heartbeatRuns.id}) else false end
+      or case when ${keptPlaceSql("reason")} in (${reasons})
+      then exists (select 1 ${byPerson} and ${agentWakeupRequests.id} = ${keptPlaceSql("wake")}::uuid)
+        or exists (select 1 ${byPerson} and ${agentWakeupRequests.runId} = ${keptPlaceSql("first")}::uuid) else false end`;
   }
 
   /** Fork: of these runs, the ones whose task waits for no other task. */
