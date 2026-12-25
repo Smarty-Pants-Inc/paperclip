@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, issueThreadInteractions, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  agents, agentWakeupRequests, companies, companyMemberships, issueThreadInteractions, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { capWakeRoutes } from "../__tests__/helpers/cap-wake-routes.fork.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./heartbeat/run-admission.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -120,9 +122,10 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
   type Case = { chat: boolean; shared: string; left: Left; messages: Written[]; people?: number;
     /** An answered card beside the messages, answered before them. */ card?: boolean;
     /** What somebody does with the task before the files are given up. */ meanwhile?: (f: Awaited<ReturnType<typeof seed>>) => Promise<unknown>;
-    /** The server ends right after the files are given up. The next one only makes its usual passes. */ dies?: boolean };
+    /** The server ends right after the files are given up. The next one only makes its usual passes. */ dies?: boolean;
+    beforeLook?: (f: Awaited<ReturnType<typeof seed>>, write: (body: string, user: string, between: () => Promise<void>) => Promise<unknown>) => Promise<void> };
   /** The person's Stop as the board's route records it, and messages around it, written while nothing proves yet that the sandbox has stopped. */
-  async function stopped({ chat, shared, messages, people = 1, dies = false, left, card, meanwhile }: Case) {
+  async function stopped({ chat, shared, messages, people = 1, dies = false, left, card, meanwhile, beforeLook }: Case) {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared);
     const f = await seed("fenced", "user_stop", left === "open" ? "todo" : "blocked"), early = left === "blocked";
     if (chat) await db.update(issues).set({ conversationAgentId: f.agentId, conversationUserId: "board-user", conversationState: "active" }).where(eq(issues.id, f.issueId));
@@ -188,6 +191,7 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
       await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(eq(agentWakeupRequests.agentId, f.agentId));
       for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
     };
+    await beforeLook?.(f, write);
     await look();
     const after = await readFacts(f);
     /** The runs that waited for a place end well, one after the other, and the server looks again after each. */
@@ -327,6 +331,59 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     await db.$client.unsafe("drop trigger refuse_test_run on heartbeat_runs; drop function refuse_test_run()");
     await look();
     expect((await starts()).map(row => [row.status, row.contextSnapshot?.wakeCommentId])).toEqual([["queued", comments[0]]]);
+  }, 60_000);
+
+  async function boardMessage(f: Awaited<ReturnType<typeof seed>>, agentId: string) {
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: "board-user", principalType: "user", status: "active", membershipRole: "owner" });
+    closeProcessRunAdmission();
+    try {
+      const board = capWakeRoutes(db, f.companyId, agentId, "board-user");
+      const id = await board.boardInput(f.issueId, "POST");
+      // The board answers before it finishes sending the wake.
+      await expect.poll(async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+        .map(wake => wake.payload?.commentId), { timeout: 15_000 }).toContain(id);
+      await board.heartbeat.drainActiveRunExecutions();
+      return id;
+    } finally { resetProcessRunAdmissionForTests(); }
+  }
+
+  it("keeps the block without promising a start while on-demand wakes are off, then hears both messages", async () => {
+    const setWakes = (id: string, wakeOnDemand: boolean) => db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand } } }).where(eq(agents.id, id));
+    const { after, starts, f, comments, look } = await stopped({ chat: false, shared: process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "", left: "blocked",
+      messages: ["after"], meanwhile: f => setWakes(f.agentId, false) });
+    expect(await starts()).toEqual([]);
+    expect([after.task.status, says(after.hold)]).toEqual(["blocked", "you stopped it"]);
+    expect(after.task).toMatchObject(route);
+    await setWakes(f.agentId, true);
+    const next = await boardMessage(f, f.agentId);
+    await look();
+    expect((await starts()).map(words)).toEqual([expect.arrayContaining([comments[0], next])]);
+  }, 60_000);
+
+  it("retires the delayed look after reassignment and lets the new assignee's own message resume", async () => {
+    const agentId = randomUUID();
+    let next: string | undefined;
+    const { after, starts } = await stopped({ chat: false, shared: process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "", left: "open", dies: true,
+      messages: ["after"], beforeLook: async (f, write) => {
+        expect((await readFacts(f)).hold.evidence).toHaveProperty("stoppedRunInputWaits", true);
+        await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Editor", adapterType: "paperclip_runner", status: "paused" });
+        // Reassignment cancels the old receipts. A comment already written can still have its wake in flight.
+        await expect(write("And the appendix.", "board-user", async () => {
+          await issueService(db).update(f.issueId, { assigneeAgentId: agentId, actorUserId: "board-user" });
+          await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+        })).rejects.toMatchObject({ status: 409 });
+        const old = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+        expect(old.map(wake => wake.status).sort()).toEqual(["cancelled", "deferred_issue_execution"]);
+        await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+        next = await boardMessage(f, agentId);
+        const saved = await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(eq(agentWakeupRequests.agentId, agentId)).returning();
+        expect(saved).toMatchObject([{ status: "deferred_issue_execution", runId: null, payload: { executionWait: { reason: "agent.not_invokable" } } }]);
+        await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+      } });
+    expect(await starts()).toEqual([]);
+    expect(after.hold.evidence).not.toHaveProperty("stoppedRunInputWaits");
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs.map(words)).toEqual([[next]]);
   }, 60_000);
 
   it("keeps the block and the way on while the agent is paused", async () => {
