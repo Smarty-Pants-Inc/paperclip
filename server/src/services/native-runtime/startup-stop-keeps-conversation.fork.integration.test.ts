@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -24,16 +25,33 @@ import { giveBackClaimOfStoppedStart } from "./stopped-before-runner.fork.js";
 // is still starting (after the runtime chose the native path, before its executor claims the run), through the board's
 // own Stop route; then a message continues the task. Real heartbeat, queue admission, runnerd, PRP and run completion;
 // the provider command is a proxy around the fake app server that records each thread the Runner opens or resumes.
+/** The way from the Runner to its server, through a port of its own that a test can cut. It is open again at once. */
+async function line(target: string) {
+  const { hostname, port } = new URL(target), open = new Set<Socket>();
+  const server = createServer(runner => {
+    const upstream = connect(Number(port), hostname);
+    for (const [from, to] of [[runner, upstream], [upstream, runner]] as const) {
+      open.add(from);
+      from.pipe(to);
+      from.on("error", () => to.destroy()).on("close", () => { open.delete(from); to.destroy(); });
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  server.unref();
+  return { url: target.replace(`:${port}`, `:${(server.address() as { port: number }).port}`), cut: () => { for (const socket of open) socket.destroy(); } };
+}
+
 describeEmbeddedPostgres("a person's Stop while a run is still starting (fork)", () => {
   const fixture = nativeRestartFixture();
 
-  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm" } = {}) {
+  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; diskWhole?: boolean } = {}) {
     const provider = options.provider ?? "pi_rpc", lifecycle = options.lifecycle ?? "per_turn";
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), hold = join(root, "hold"), held = join(root, "held");
+    const slow = join(root, "slow"), reading = join(root, "reading"), lines: Awaited<ReturnType<typeof line>>[] = [];
     await mkdir(root);
     await writeFile(calls, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -67,6 +85,8 @@ createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start' || method === 'thread/resume') appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
+  // The sandbox's disk is still coming back: the saved conversation can't be read while the file 'slow' is there. 'reading' says so.
+  if (method === 'thread/resume' && existsSync(${JSON.stringify(slow)})) return writeFileSync(${JSON.stringify(reading)}, '');
   child.stdin.write(line+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -98,13 +118,17 @@ child.on('exit', code => process.exit(code ?? 0));
         const bundle = createRunnerdCodexTransport({
           ...(provider === "pi_rpc" ? { provider: "pi_rpc" as const, piProxyPath: proxy, piRpcModel: model, codexCommand: fakeCodexAppServer }
             : { codexCommand: proxy }),
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [],
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [], sandboxDiskRestoring: () => !options.diskWhole && existsSync(slow),
           stateDirectory: join(root, execution.session.normalizedSessionId!),
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
-          controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
+          controlPlaneRegistration: async authority => {
+            const registration = await registerRunnerPrpAuthority({ companyId, runId, authority }), way = await line(registration.connectUrl);
+            lines.push(way);
+            return { ...registration, connectUrl: way.url };
+          },
         });
         transports.push(bundle);
         return bundle.transport;
@@ -190,15 +214,28 @@ child.on('exit', code => process.exit(code ?? 0));
       let mine: Awaited<ReturnType<typeof claim>> | undefined;
       edits.beforeRunner = async runId => {
         mine = await claim(runId);
-        answer = stop(runId, author);
-        for (let recorded = false; !recorded;) recorded = (await db.select({ is: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? 'startupCancellation', false)` })
-          .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.is;
+        const pressed = Date.now(); answer = stop(runId, author);
+        void answer.then(a => console.log("OBS-E stop answered " + a.status + " after " + (Date.now() - pressed) + " ms " + JSON.stringify(a.body).slice(0, 700)), e => console.log("OBS-E stop threw " + e));
+        const since = Date.now(); let looks = 0;
+        for (let recorded = false; !recorded;) {
+          recorded = (await db.select({ is: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? 'startupCancellation', false)` })
+            .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.is; looks += 1;
+          if (!recorded && Date.now() - since > 25_000) {
+            const [row] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, result: heartbeatRuns.resultJson, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+            const waits = await db.execute(sql`select pid, state, wait_event_type, wait_event, left(query, 160) as query, extract(epoch from now() - xact_start) as age from pg_stat_activity where datname = current_database() and state <> 'idle' and pid <> pg_backend_pid()`);
+            console.log("OBS-E no mark after 30 s, looks " + looks + " row " + JSON.stringify(row) + " waits " + JSON.stringify(waits));
+            throw new Error("OBS-E the mark never came");
+          }
+        }
+        console.log("OBS-E mark seen after " + (Date.now() - since) + " ms, looks " + looks);
       };
       await comment(author, "Check April too.");
       const [, stopped] = await drain();
       expect(mine).toMatchObject({ attempt: 1, leaseOwner: expect.any(String) });
       const pressed = await answer!;
       expect(pressed.status, JSON.stringify(pressed.body)).toBe(200);
+      // The run can be closed a moment before its executor gives the claim back. Left standing, the claim would end by itself only when it runs out.
+      await expect.poll(async () => (await claim(stopped!.id)).leaseOwner, { timeout: Math.max(1, mine!.leaseExpiresAt!.getTime() - Date.now()), interval: 50 }).toBeNull();
       return { stopped: (await runs()).find(run => run.id === stopped!.id)!, mine: mine!, claim: await claim(stopped!.id) };
     }
     /** The "New session" line the thread shows for a run that started a new conversation. */
@@ -215,6 +252,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, comment, stop, commentThenStopWhileStarting, commentThenStopBeforeRunner,
       newSessionLine, providerWork, hold: () => writeFile(hold, ""), held: () => existsSync(held),
+      diskIsSlow: () => writeFile(slow, ""), diskIsBack: () => rm(slow), reading: () => existsSync(reading), cutLine: () => lines.at(-1)!.cut(),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
   type Task = Awaited<ReturnType<typeof task>>;
@@ -318,6 +356,12 @@ child.on('exit', code => process.exit(code ?? 0));
   realProcessIt.each([["one server", false], ["servers that share their work", true]] as const)(
     "(e) a start that is refused because of the Stop before its server heard of it gives its claim back, and the next message goes on at once (%s)", async (_what, shared) => {
       const t = await task(), own = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+      const look = setTimeout(() => { void (async () => {
+        const rows = await t.runs();
+        console.log("OBS-E 90 s: " + JSON.stringify(rows.map(r => ({ id: r.id.slice(0, 8), status: r.status, code: r.errorCode, started: r.startedAt, finished: r.finishedAt, keys: Object.keys(r.resultJson ?? {}) }))));
+        console.log("OBS-E 90 s claims: " + JSON.stringify(await t.db.select({ runId: nativeRunFinalizations.runId, phase: nativeRunFinalizations.phase, owner: nativeRunFinalizations.leaseOwner, until: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations)));
+        console.log("OBS-E 90 s waits: " + JSON.stringify(await t.db.execute(sql`select pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) as by, left(query, 200) as query, extract(epoch from now() - xact_start) as age from pg_stat_activity where datname = current_database() and state <> 'idle' and pid <> pg_backend_pid()`)));
+      })().catch(e => console.log("OBS-E look failed " + e)); }, 90_000);
       if (shared) process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; else delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
       try {
         const { stopped, mine, claim } = await t.commentThenStopBeforeRunner(t.avery);
@@ -333,15 +377,62 @@ child.on('exit', code => process.exit(code ?? 0));
           expect(await giveBackClaimOfStoppedStart(tx as unknown as typeof t.db, stopped, its), what).toBe(what === "its own");
           tx.rollback();
         }).catch((error: Error) => { if (error.constructor.name !== "TransactionRollbackError") throw error; });
-        const since = Date.now();
-        await t.comment(t.avery, "Only April, please.");
-        const next = (await t.drain()).at(-1)!;
-        expect(Date.now() - since, "ms until the message was answered").toBeLessThan(20_000);
+        const said = Date.now(); await t.comment(t.avery, "Only April, please."); console.log("OBS-E message taken in " + (Date.now() - said) + " ms");
+        const next = (await t.drain()).at(-1)!; console.log("OBS-E drained after " + (Date.now() - said) + " ms");
         expect(next.id).not.toBe(stopped.id);
+        expect(next.startedAt!.getTime(), "the message did not wait until the claim had run out").toBeLessThan(mine.leaseExpiresAt!.getTime());
         expect(next.status, next.error ?? "the next run").toBe("succeeded");
         expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
         expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
         expect(await t.newSessionLine(next.id)).toBe(false);
-      } finally { if (own === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = own; }
+      } finally { clearTimeout(look); if (own === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = own; }
     }, 180_000);
+  // The server waits up to 162 s for such a start. A person who presses Stop doesn't.
+  realProcessIt.each(["per_turn", "warm"] as const)(
+    "(e) a person's Stop while Pi waits for the sandbox's disk ends the start, and the next message goes on in the same conversation (%s Runner)",
+    async lifecycle => {
+      const t = await task({ lifecycle });
+      await t.diskIsSlow();
+      const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+      await waitForCondition("Pi asks for the saved conversation", async () => t.reading(), 60_000);
+      const runId = (await t.runs()).find(run => run.id !== t.first.id)!.id, pressed = performance.now();
+      const answer = await t.stop(runId, t.avery), answered = performance.now() - pressed;
+      await draining;
+      const ended = performance.now() - pressed, stopped = (await t.runs()).find(run => run.id === runId)!;
+      expect({ status: answer.status, answered: answered < 20_000, ended: ended < 25_000 }, `${Math.round(answered)} ms, ${Math.round(ended)} ms, ${JSON.stringify(answer.body)}`)
+        .toEqual({ status: 200, answered: true, ended: true });
+      expect(stopped).toMatchObject({ status: "cancelled", resultJson: { cancelledByUserId: t.avery,
+        nativeCancellation: { scope: "run", dispatchState: "acknowledged" } } });
+      await t.diskIsBack();
+      await t.comment(t.avery, "Only April, please.");
+      const next = (await t.drain()).at(-1)!;
+      expect(next.status, next.error ?? "the next run").toBe("succeeded");
+      expect(next.sessionIdBefore).toBe(t.first.sessionIdAfter);
+      expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
+      expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+      expect(await t.newSessionLine(next.id)).toBe(false);
+    }, 240_000);
+
+  // A Runner whose line breaks while it starts Pi signs in again only after the start, so it can't hear the Stop before.
+  realProcessIt.each(["per_turn", "warm"] as const)(
+    "(f) the line to the Runner breaks while Pi starts, then a person presses Stop: the next message goes on in the same conversation (%s Runner)",
+    async lifecycle => {
+      const t = await task({ lifecycle, diskWhole: true });
+      await t.diskIsSlow();
+      const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+      await waitForCondition("Pi asks for the saved conversation", async () => t.reading(), 60_000);
+      t.cutLine();
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+      const runId = (await t.runs()).find(run => run.id !== t.first.id)!.id, answer = await t.stop(runId, t.avery);
+      await draining;
+      const stopped = (await t.runs()).find(run => run.id === runId)!;
+      expect(["cancelled", "failed"], `${stopped.status}, the Stop was answered with ${answer.status}`).toContain(stopped.status);
+      await t.diskIsBack();
+      await t.comment(t.avery, "Only April, please.");
+      const next = (await t.drain()).at(-1)!;
+      expect(next.id).not.toBe(runId);
+      expect(next.status, next.error ?? "the next run").toBe("succeeded");
+      expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+      expect(await t.newSessionLine(next.id)).toBe(false);
+    }, 240_000);
 });
