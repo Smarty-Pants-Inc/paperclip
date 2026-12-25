@@ -1,13 +1,14 @@
 // Fork: a start that can't READ the saved conversation says nothing against that conversation. It waits for the file storage and tries
 // again (the storage wait), and the next start opens the same conversation. Only a save that is gone or damaged at a second look, while
 // the storage is shown to be sound, lets the task go on in a new conversation, which says so.
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
 import { and, desc, DrizzleQueryError, eq, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { findEarlierSave, keepSandboxOfMissingTurn, sandboxOfLastSaveStands, type EarlierSave } from "./earlier-save.fork.js";
+import { clearSaveCheck, findEarlierSave, keepSandboxOfMissingTurn, sandboxOfLastSaveStands, type EarlierSave } from "./earlier-save.fork.js";
 import { HttpError } from "../../errors.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import type { StorageService } from "../../storage/types.js";
@@ -125,23 +126,23 @@ async function lastTry(db: Db, run: { companyId: string; runId: string }): Promi
   return !!own && executionRetryAttemptCount(own, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= MOST_TRIES;
 }
 
-/** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone.
- * One that is at least as old as the lost one: in a wrong bucket that can be written, every save made since then opens. */
+/** A comparison must be at least as old as the lost save: in a wrong bucket that can be written, every save made since then opens. */
 async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
   const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost", "earlier"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
       gte(nativeRunFinalizations.updatedAt, new Date(Date.now() - LOST_SAVE.withinMs))));
   if (gone!.others + 1 >= LOST_SAVE.atOnce) return false;
-  const others = await db.select({ companyId: nativeHarnessBackups.companyId, scopeDigest: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups)
-    .where(and(eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId), sql`${nativeHarnessBackups.createdAt} <= (select max(lost.created_at)
-      from native_harness_backups lost where lost.company_id = ${run.companyId} and lost.issue_id = ${run.issueId} and lost.status = 'current')`))
-    .orderBy(sql`(${nativeHarnessBackups.companyId} = ${run.companyId}) desc`, sql`(${nativeHarnessBackups.reference}->>'byteSize')::bigint`).limit(3);
+  const others = await db.select({ scopeDigest: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups)
+    .where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId),
+      sql`${nativeHarnessBackups.createdAt} <= (select max(lost.created_at) from native_harness_backups lost
+        where lost.company_id = ${run.companyId} and lost.issue_id = ${run.issueId} and lost.status = 'current')`))
+    .orderBy(sql`(${nativeHarnessBackups.reference}->>'byteSize')::bigint`).limit(3);
   const { restoreDurableNativeHarnessBackup } = await import("./native-harness-backup-storage.js");
   for (const other of others) {
     const root = await mkdtemp(join(os.tmpdir(), "pc-other-save-"));
     try {
-      if (await restoreDurableNativeHarnessBackup({ db, storage, ...other, backupRoot: root, downloadIdleTimeoutMs: 10_000, restoreMaxMs: 60_000 })) return true;
-    } catch { /* It doesn't open either. */ } finally { await rm(root, { recursive: true, force: true }); }
+      if (await restoreDurableNativeHarnessBackup({ db, storage, companyId: run.companyId, scopeDigest: other.scopeDigest, backupRoot: root, downloadIdleTimeoutMs: 10_000, restoreMaxMs: 60_000 })) return true;
+    } catch { /* It doesn't open either. */ } finally { await clearSaveCheck(root, run.runId); }
   }
   return false;
 }
@@ -169,16 +170,16 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
       if (await lastTry(db, run)) wayOn = await findEarlierSave(db, storage, run, saveIsGone).catch(() => null);
     } else if (!await storageIsSound(db, storage, run)) {
       words = WORDS.doubted;
-      logger.error({ err: error, ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
+      logger.error({ ...boundedErrorFields(error), ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
     } else if ((earlier = await findEarlierSave(db, storage, run, saveIsGone).catch(failure => {
       words = WORDS[unreadSave(failure) === "refused" ? "refused" : "away"];
-      logger.warn({ err: failure, ...run }, "A saved conversation is missing or damaged, and an earlier save of it can't be read at the moment; the task waits");
+      logger.warn({ ...boundedErrorFields(failure), ...run }, "A saved conversation is missing or damaged, and an earlier save of it can't be read at the moment; the task waits");
       return "asked again" as const;
     })) === "asked again") {
       earlier = null; // The mark stays "gone", so the next start looks for it again at once.
     } else if (earlier) {
       words = earlierWords(earlier);
-      logger.error({ err: error, ...run, ...earlier }, "A saved conversation is missing or damaged in the file storage; the task goes on from an earlier save of it");
+      logger.error({ ...boundedErrorFields(error), ...run, ...earlier }, "A saved conversation is missing or damaged in the file storage; the task goes on from an earlier save of it");
     } else {
       // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.
       // So does its sandbox, when one stands that no start got: it holds the only copy.
@@ -188,7 +189,7 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
         if (marked) await keepSandboxOfMissingTurn(tx as unknown as Db, run, typeof sandbox === "object" ? sandbox.failed : undefined);
         return marked;
       });
-      if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
+      if (lost) logger.error({ ...boundedErrorFields(error), ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
       if (lost && typeof error === "object" && error !== null) lostSaves.add(error);
       return error;
     }
