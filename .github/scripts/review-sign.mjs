@@ -13,8 +13,11 @@ const CREDENTIAL_TITLE = /(secret|credential|redact|mask|oauth|api[-_]?key|token
 const COUNT_FILE = /^(\.github\/(workflows\/(fix-line-ci|count-start|count-sign)\.yml$|actions\/)|scripts\/(ci|ci-profile)\/)/;
 // The programs that the full run starts by name, itself or through package.json.
 const COUNT_PROGRAM = /^(\.github\/scripts\/(check-lockfile-release-age|check-pr-migration-order|check-refresh-report-proof|lockfile-trust)|tests\/runner-e2e\/(run-unit|source-sdk-public-inputs)|scripts\/(check-(docker-deps-stage|module-boundaries|no-git-push|node-version-policy|query-error-rendering|release-package-bootstrap|test-budget)|ci-typecheck-lane|e2e-shard|ensure-(plugin-build-deps|workspace-package-links)|release-package-map|run-(typecheck-build-gaps|vitest-stable)|runner-(debug|release)-crate-cache|test-sandbox-providers|typecheck-test-(programs|projects)))\.mjs$|^scripts\/(release|server-boot-smoke)\.sh$/;
-// The second reader may not read what its own model wrote, and nothing on GitHub says yet which model wrote a change.
-const secondReaderMayRead = () => undefined;
+// The second reader may not read what its own model wrote. This label says that another one did. Without it, or without a
+// second reader, somebody else has to have read the change: see secondReading.
+const secondReaderMayRead = (pull) => pull.labels.some((label) => label.name === 'writer/gpt-6.3');
+// The user of our own App, by its number. Anybody may comment here, so nobody else's comment counts.
+const OURS = 333979660;
 
 const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, APP_TOKEN, SIGN_BY, SIGN_NAME, COUNT_BY, COUNT_NAME, RUN_URL } = process.env;
 
@@ -57,8 +60,23 @@ async function review({ name, app }, pull, since) {
   const newest = runs.filter((run) => run.app.id === app).sort((a, b) => b.id - a.id)[0];
   if (newest?.status !== 'completed') return waits(`Waits for ${name}.`);
   if (Date.parse(newest.started_at) < since) return waits(`${name} read this head before it came to ${pull.base.ref}. It has to read it again.`);
-  if (newest.conclusion !== 'success') return { state: 'failure', text: `${name} hasn't passed: ${newest.output.title || newest.conclusion}.` };
-  return passed(`${name} has passed.`);
+  const ended = { score: newest.output.title, at: newest.completed_at };
+  if (newest.conclusion !== 'success') return { state: 'failure', text: `${name} hasn't passed: ${newest.output.title || newest.conclusion}.`, ...ended };
+  return { ...passed(`${name} has passed.`), ...ended };
+}
+
+// "Second reading: yes for <full commit>, review <n>/5." on the pull request, as a line of its own: somebody who didn't write
+// this head has read it, and it may land. It has to name this commit and the score of the newest review, and to be younger
+// than that review. The newest such line for the commit counts, so "no" takes a "yes" back. A review of 2/5 or 1/5 needs the
+// longer line, "Second reading: yes for <full commit>, review 2/5, let in by name.": the maintainer who decides on such a
+// change has said yes to this one.
+async function secondReading(pull, first) {
+  const lines = (await list(`/issues/${pull.number}/comments`))
+    .filter((comment) => comment.user.id === OURS && Date.parse(comment.created_at) >= Date.parse(first.at))
+    .flatMap((comment) => [...comment.body.matchAll(/^Second reading: (yes|no) for ([0-9a-f]{40})(?:, review (\d\/5)(, let in by name)?)?\.?\s*$/gm)])
+    .filter(([, , commit]) => commit === pull.head.sha);
+  const [, answer, , score, byName] = lines.at(-1) ?? [];
+  return { read: answer === 'yes' && score === first.score, byName };
 }
 
 async function whySecond(pull) {
@@ -128,13 +146,22 @@ async function judge(pull) {
   const moves = (await list(`/issues/${pull.number}/events`)).filter((event) => ['base_ref_changed', 'automatic_base_change_succeeded'].includes(event.event));
   const since = Math.max(...[pull, ...moves].map((event) => Date.parse(event.created_at)));
   const first = await review(FIRST, pull, since);
-  if (first.state !== 'success') return first;
+  if (first.state === 'pending') return first;
+  const { read, byName } = await secondReading(pull, first);
+  let text = first.text;
+  if (first.state !== 'success') {
+    if (!/^[1-4]\/5$/.test(first.score)) return first;
+    const low = /^[12]/.test(first.score);
+    if (!read || (low && !byName)) return { ...first, text: `${first.text} It needs "Second reading: yes"${low ? ', "let in by name",' : ''} for this commit.` };
+    text = low ? `Let in by name: Paperclip Review ${first.score}.` : `Paperclip Review ${first.score}, and "Second reading: yes" for this commit.`;
+  }
   const why = await whySecond(pull);
-  if (!why) return first;
+  if (!why) return passed(text);
   const second = await review(SECOND, pull, since);
-  if (second.state !== 'success') return { ...second, text: `Changes ${why}. ${second.text}` };
-  if (!secondReaderMayRead(pull)) return waits(`Changes ${why}. Both reviews have passed, but nothing says which model wrote it.`);
-  return passed('Both reviews have passed.');
+  if (second.state === 'failure') return { ...second, text: `Changes ${why}. ${second.text}` };
+  if (read) return passed(first.state === 'success' ? 'Paperclip Review has passed, and "Second reading: yes" for this commit.' : text);
+  if (!secondReaderMayRead(pull)) return waits(`Changes ${why}. It needs "Second reading: yes" for this commit.`);
+  return second.state === 'success' ? passed('Both reviews have passed.') : waits(`Changes ${why}. ${second.text}`);
 }
 
 async function openPulls(head, numbers = []) {
@@ -187,8 +214,9 @@ async function landed(sha, line) {
   if (failed) throw failed;
 }
 
-const { check_run: check, workflow_run: run } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
-if (run?.event === 'push') await landed(run.head_sha, run.head_branch);
+const { check_run: check, workflow_run: run, issue } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+if (issue) await signHead((await call(`/pulls/${issue.number}`)).head.sha, [issue.number]);
+else if (run?.event === 'push') await landed(run.head_sha, run.head_branch);
 else {
   const named = check ? check.pull_requests.map((pull) => pull.number) : [Number(/^Review #(\d+)$/.exec(run.display_title)?.[1])];
   await signHead((check ?? run).head_sha, named.filter(Boolean));

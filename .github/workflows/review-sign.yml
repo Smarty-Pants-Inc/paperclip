@@ -2,10 +2,12 @@ name: Review sign
 
 # Sets the check `review` on the head of each open pull request into fix-line or future-line. review-sign.mjs says when it
 # passes: after Paperclip Review, for some changes after the second reader too, and at once for a pull request that takes
-# back exactly the newest landing. In every other case the check says what is missing.
+# back exactly the newest landing. A review of 4/5 or 3/5 passes with the line "Second reading: yes for <full commit>,
+# review <n>/5." from our own App on the pull request, one of 2/5 or 1/5 only if that line ends with ", let in by name.".
+# In every other case the check says what is missing.
 #
-# It starts when a review starts or ends, and when "Review start" on the lines has seen a new head, a move to another
-# branch, a new title or a landing. GitHub blocks `pull_request_target` in public repositories by default, so it isn't used:
+# It starts when a review starts or ends, on such a line, and when "Review start" on the lines has seen a new head, a move to
+# another branch, a new title or a landing. GitHub blocks `pull_request_target` in public repositories by default, so it isn't used:
 # https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target
 #
 # It runs the script as it stands on `master`, and only asks GitHub's API. No file of a pull request is fetched or run.
@@ -17,6 +19,8 @@ name: Review sign
 on:
   check_run:
     types: [created, completed]
+  issue_comment:
+    types: [created]
   workflow_run:
     workflows: [Review start]
     types: [completed]
@@ -26,14 +30,16 @@ permissions: {}
 jobs:
   sign:
     name: Read the reviews and sign
-    # The Apps are those of the two reviews. By the name, a check that this workflow signs doesn't start it again.
+    # The Apps are those of the two reviews, and the user is that of our own App. By the name, a check that this workflow signs doesn't start it again.
     if: >-
       (github.event_name == 'check_run' && startsWith(github.event.check_run.name, 'Paperclip Review') &&
       contains(fromJSON('[6092669, 6340618]'), github.event.check_run.app.id)) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' &&
+      github.event.comment.user.id == 333979660 && contains(github.event.comment.body, 'Second reading: ')) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.display_title != 'Nothing to sign')
     # One head at a time. It stands here and not above, because there a skipped event would push a waiting one out.
     concurrency:
-      group: review-sign-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha }}
+      group: review-sign-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha || github.event.issue.number }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
