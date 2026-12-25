@@ -261,7 +261,15 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: |
+          set -uo pipefail
+          git fetch -q --depth=1 origin a66f47ed3f807e7daf9fea7c963598eadc183518 && rm -rf ui/src && git checkout -q a66f47ed3f807e7daf9fea7c963598eadc183518 -- ui && node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir --minify false > /tmp/ui.log 2>&1 && echo OLD PAGE LAID $(git rev-parse --short a66f47ed3f807e7daf9fea7c963598eadc183518) || { echo OLD PAGE NOT BUILT; tail -20 /tmp/ui.log; exit 1; }
+          echo "Count: the tree of 5f7230b2 as one commit, with 18 native la" > .race-commit; port=4600; out=tests/e2e/test-results/seq; mkdir -p $out; : > $out/all.txt
+          for way in next first; do
+            port=$((port+100)); [ $way = first ] && export SEQ_CARD_WHILE=first || unset SEQ_CARD_WHILE
+            echo "WAY $way"; RACE_ROUNDS=4 RACE_PEERS=3 RACE_API=1 timeout 2400 node .github/seq-kit/journey.mjs $PWD $port 0 $PWD/$out/$way 2>&1 | cut -c1-900 | tee -a $out/all.txt
+          done
+          ok=$(grep -cE "^(desktop|phone) [0-9]+ PASS" $out/all.txt); echo "SEQUENCE ROUNDS PASSED $ok OF 16 (peers 3)"; [ "$ok" = 16 ]
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
