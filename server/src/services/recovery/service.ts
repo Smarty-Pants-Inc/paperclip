@@ -231,6 +231,7 @@ import {
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+  RETRY_SANDBOX_STOP_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
 import {
@@ -970,6 +971,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // process starts. Known transient preflight failures use dedicated bounded
   // retry paths instead of generic issue continuation recovery.
   "setup_failed",
+  "retry_sandbox_stop_ordered",
   // Setup owns the shared durable retry budget for temporary Git scans.
   // Generic continuation must not retry permanent failures or reset that budget.
   "workspace_git_scan_timeout",
@@ -3308,6 +3310,7 @@ export function recoveryService(
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : leavesSave ? leavesSave
+        : input.latestRun?.errorCode === "retry_sandbox_stop_ordered" ? RETRY_SANDBOX_STOP_ACTION
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON

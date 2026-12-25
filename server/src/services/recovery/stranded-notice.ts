@@ -85,6 +85,9 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   context_window_exhausted: "Context window full — session reset",
 };
 
+export const RETRY_SANDBOX_STOP_ACTION = "Paperclip asked the sandbox service to stop the previous session and keep its disk. "
+  + "Press Retry again or send a message to continue.";
+
 /** Public failure copy is classified, never a provider's diagnostic or URL. */
 export function classifiedRunFailure(run: {
   errorCode?: string | null;
@@ -112,6 +115,7 @@ export function classifiedRunFailure(run: {
     detail: "The agent's machine could not be started or resumed. No agent work started. Your message is saved." };
   if (code === "previous_session_unconfirmed") return { code, title: "Couldn't confirm the previous session stopped",
     detail: "The previous session could not be confirmed stopped, so no new agent work started. Your message is saved." };
+  if (code === "retry_sandbox_stop_ordered") return { code, title: "Stop requested for the previous session", detail: RETRY_SANDBOX_STOP_ACTION };
   const notice = WORKSPACE_SCAN_NOTICES[code] ?? SETUP_FAILURE_NOTICES[code];
   return { code, title: STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[code]
     ?? notice?.title ?? STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE[code] ?? "The agent's run failed",
@@ -154,6 +158,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
 };
 
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
+  retry_sandbox_stop_ordered: { title: "Stop requested for the previous session", body: RETRY_SANDBOX_STOP_ACTION,
+    nextAction: RETRY_SANDBOX_STOP_ACTION, tone: "warning" },
   [NATIVE_TURN_START_REFUSED]: { title: NATIVE_TURN_START_REFUSED_TITLE, body: NATIVE_TURN_START_REFUSED_ACTION,
     nextAction: "Change the task's mode or choose another agent, then press Retry.", tone: "danger" },
   runner_revision_mismatch: {

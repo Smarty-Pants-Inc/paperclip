@@ -47,9 +47,10 @@ export function reusableSandboxNotKeptAfterReplacementSql() {
 }
 
 /** Fork: kept for good, by an acquisition that knew that its provider can stop it with its disk. The warm expiry stops it once,
- * unless a Retry has already ordered that stop. */
+ * unless a Retry already did so. A subsequent resume attempt puts the lease back in retained before
+ * the provider call: even an expired reply can have started the sandbox. */
 export function keptSandboxToStopSql() {
   const marker = sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}`;
   return sql`coalesce(${marker}->>'stopAfterWindow' = 'true' and ${marker}->>'disposition' is null
-    and not ${environmentLeases.metadata} ? ${STOPPED_BY_RETRY_KEY}, false)`;
+    and (${environmentLeases.status} = 'retained' or not ${environmentLeases.metadata} ? ${STOPPED_BY_RETRY_KEY}), false)`;
 }

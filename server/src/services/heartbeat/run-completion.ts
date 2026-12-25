@@ -71,6 +71,7 @@ import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
 import { EnvironmentRunError } from "../environment-run-orchestrator.js";
+import { OutdatedSandboxTurnNotEndedError } from "../environment-runtime.js";
 import { environmentProviderWaitHonoursUnavailableUntil } from "../environment-provider-wait.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError, findTransientEnvironmentRpcUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
@@ -2679,6 +2680,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
+      (outerErr instanceof EnvironmentRunError && outerErr.cause instanceof OutdatedSandboxTurnNotEndedError
+        && outerErr.cause.stopOrdered ? "retry_sandbox_stop_ordered" : null) ??
       reusableSandboxResumeFailure?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??

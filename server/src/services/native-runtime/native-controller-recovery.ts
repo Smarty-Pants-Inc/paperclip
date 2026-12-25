@@ -25,6 +25,11 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
+import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
+import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { stoppedByRetry } from "../reusable-sandbox-kept-marker.js";
+import { nativeManualAdmissionHoldMatches } from "./native-runner-ownership.js";
+import { readReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
@@ -482,13 +487,33 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
   } catch { /* measuring only */ }
 }
 
+/** A stop order is not a receipt. Only the immediate handoff from the confirmed, stopped
+ * box can bind a read of its old writer's suspended Runner. No live adoption. */
+async function retryStoppedWriter(db: Db, input: { companyId: string; issueId: string; runId: string },
+  target: Extract<AdapterExecutionTarget, { kind: "remote" }>) {
+  const box = target.sandboxLeaseAcquisition?.providerLeaseId;
+  if (!box || !target.providerKey || !target.environmentId || !target.leaseId) return false;
+  const history = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, target.providerKey),
+    eq(environmentLeases.providerLeaseId, box)));
+  const current = history.find(row => row.id === target.leaseId);
+  if (!current || current.status !== "active" || current.environmentId !== target.environmentId || current.issueId !== input.issueId) return false;
+  const chain = retiredReusableLeasePredecessors(current, history.filter(row => row.id !== current.id));
+  const previous = chain?.[0];
+  if (!previous || previous.issueId !== input.issueId || !stoppedByRetry(previous) || !hasRemoteTerminationReceipt(previous)
+    || (previous.metadata?.remoteExecutionTermination as { state?: unknown }).state !== "stopped") return false;
+  const marker = readReplaceBeforeReuseMarker(previous.metadata);
+  return marker?.runId === previous.heartbeatRunId && marker?.predecessorRunId === input.runId
+    && chain!.some(row => row.heartbeatRunId === input.runId && row.issueId === input.issueId);
+}
+
 /** Bind a read of retained Runner lifecycle to the surviving sandbox and
  * return the directory that Runner wrote under. The ordinary admission owner
  * still checks current permissions before execution. */
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "model_refusal" }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "model_refusal" | "retry_stopped" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -530,7 +555,9 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   // Fork: the failed attachment owns the suspension, not a result. The lease,
   // allocation and Runner's own settled identity must still match below.
   const modelRefusal = owner?.failureCode === "native_provider_model_rejected" && Boolean(await suspendedModelRefusal(db, input));
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal;
+  const retryStopped = owner && !stoppedFollower && (!owner.recoveryState || owner.recoveryState === "blocked")
+    && nativeManualAdmissionHoldMatches(input, owner) && await retryStoppedWriter(db, input, target);
+  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal || retryStopped;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -550,7 +577,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   }
   return { remoteCwd: recordedCwd,
     admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
-      : refusedTurnFollower ? "refused_turn_follower" : modelRefusal ? "model_refusal" : "committed_result" };
+      : refusedTurnFollower ? "refused_turn_follower" : modelRefusal ? "model_refusal"
+        : retryStopped ? "retry_stopped" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards

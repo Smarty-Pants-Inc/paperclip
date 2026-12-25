@@ -5,7 +5,7 @@ import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, he
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { nativeTurnEnded } from "./execution-blocker.js";
+import { nativeTurnEnded, nativeTurnState } from "./execution-blocker.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
@@ -15,7 +15,7 @@ import { nativeHarnessBackupKeyOpens, nativeHarnessBackupProvenUnusable, verifyR
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxUnprotectedSql, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxUnprotectedSql, stoppedByRetry, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -226,9 +226,9 @@ export async function reusableSandboxReplacementPlan(input: {
   unretiredOwnerRunId?: string | null;
   /** Set for a Retry that may give up the conversation: `oldConversationForRetry`, read once for the whole acquisition. */
   oldConversation?: () => Promise<OldConversation>;
-  /** Any Retry. For it, a resume that timed out is no proof that an older writer's turn there has ended. */
-  retry?: boolean;
-}): Promise<ReusableSandboxReplacementPlan | null> {
+  /** Only after a failed resume. A timeout alone is not proof that the older writer's turn ended. */
+  failedRetryResume?: { canStop: boolean };
+}): Promise<ReusableSandboxReplacementPlan | "stop" | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
   if (!input.executionWorkspaceId || lease.executionWorkspaceId !== input.executionWorkspaceId) return null;
@@ -273,6 +273,14 @@ export async function reusableSandboxReplacementPlan(input: {
     if (conversation !== "given_up" || (error instanceof Error && error.name === "AbortError")) throw error;
     return input.unretiredOwnerRunId ? "unsaved_owner" as const : "unavailable" as const;
   });
+  // This is after the access, idle owner, committed workspace and storage checks. Never order a stop
+  // just because the sandbox fits poorly: give the matching box its actual resume attempt first.
+  if (input.failedRetryResume?.canStop && input.unretiredOwnerRunId && backup !== "current") {
+    if (stoppedByRetry(lease)) return "keep";
+    const turn = await nativeTurnState(db, lease.companyId, input.unretiredOwnerRunId);
+    if (turn === "pending") return null;
+    if (turn === "gave_up") return "stop";
+  }
   if (backup === "unsaved_owner") {
     // Fork: a spent export is not a warm close still paying. The result
     // exists but this box could not return it. Never send the next turn
@@ -294,7 +302,7 @@ export async function reusableSandboxReplacementPlan(input: {
   if (conversation === "given_up") return !input.unretiredOwnerRunId
     || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   if (backup === "unavailable") {
-    if (input.providerCannotStart === true) return !input.retry || !input.unretiredOwnerRunId
+    if (input.providerCannotStart === true) return !input.failedRetryResume || !input.unretiredOwnerRunId
       || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
@@ -378,6 +386,21 @@ function predecessor(lease: EnvironmentLease, companyId: string) {
     sql`${environmentLeases.issueId} is not distinct from ${lease.issueId}`,
     sql`${environmentLeases.provider} is not distinct from ${lease.provider}`,
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId!));
+}
+
+/** A provider can start a stopped box and then fail its identity check. Arm the ordinary warm
+ * expiry before dispatch, even if this start never gets as far as recording a replacement.
+ * Keep the disk protection; only a successful handoff retires the old lease. */
+export async function retainBeforeRetrySandboxResume(db: Db, lease: EnvironmentLease) {
+  if (!stoppedByRetry(lease)) return true;
+  if (!lease.heartbeatRunId || !lease.providerLeaseId || !["released", "retained"].includes(lease.status)) return false;
+  const [armed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+    status: "retained", releasedAt: null, updatedAt: new Date(),
+  }).where(and(predecessor(lease, lease.companyId), eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId!),
+    eq(environmentLeases.status, lease.status),
+    sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
+  )).returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId: lease.heartbeatRunId });
+  return !!armed;
 }
 
 async function markOnly(db: Db, lease: EnvironmentLease, companyId: string, marker: Record<string, unknown>, retiring = false) {
