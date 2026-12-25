@@ -81,7 +81,7 @@ import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAp
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
-import { compactWorkLabel } from "@/components/task-chat/TaskChatRunnerTimeline";
+import { compactWorkLabel, isWorkNote } from "@/components/task-chat/TaskChatRunnerTimeline";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
 import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./task-chat/adjacent-errors";
@@ -1873,6 +1873,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const meta = linkedRunMetaById.get(run.id);
       if (acceptedSemanticResultDisposition(meta?.resultJson) === "yielded" ||
         pendingInteractionRunIds.has(run.id)) continue;
+      // A note between two thoughts is shown in words, which only the transcript holds.
+      if (meta?.workPreview?.some((mark, index, marks) => isWorkNote(mark) && marks[index + 1]?.kind === "reasoning")) continue;
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
     for (const id of inspectedRunIds) deferred.delete(id);
@@ -2219,11 +2221,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
     const marks = linkedRunMetaById.get(run.id)?.workPreview;
     const read = !fullToolDisplay && (compactNativeRunIds.has(run.id) || deferredTranscriptRunIds.has(run.id));
-    if (!companyId || !reasoningViewerId || !isNativePaperclipRunnerRun(run) || run.status !== "succeeded" ||
+    if (!companyId || !reasoningViewerId || !isNativePaperclipRunnerRun(run) || !isTerminalRunStatus(run.status) ||
         placedWorkRunIds.has(run.id) || (!read && !inspectedRunIds.has(run.id)) ||
-        terminalFullRunIds?.has(run.id) || !marks?.some(mark => mark.kind === "reasoning") ||
+        terminalFullRunIds?.has(run.id) || !marks?.length ||
         transcriptByRun.get(run.id)?.some(entry => entry.kind === "thinking" && entry.text.trim())) return [];
-    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read } }] as const];
+    return [[run.id, { marks, failed: run.status !== "succeeded", source: marks.some(mark => mark.kind === "reasoning")
+      ? { companyId, viewerId: reasoningViewerId, runId: run.id, read } : undefined }] as const];
   })), [runs, companyId, reasoningViewerId, linkedRunMetaById, compactNativeRunIds, deferredTranscriptRunIds,
     fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun]);
 

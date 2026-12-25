@@ -3,6 +3,7 @@ import type { RunWorkMark } from "@/api/activity";
 import { useNativeRunReasoning } from "@/components/transcript/useNativeRunReasoning";
 import { useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatThinking } from "./TaskChatThinking";
+import { completedActivitySummary } from "./completed-activity-summary";
 import { Terminal } from "lucide-react";
 import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity } from "./TaskChatRunnerActivityGroup";
 import { TaskChatExpansionState, ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
@@ -31,6 +32,17 @@ function commandLabel(count: number, name?: string | null) {
   return number ? `Ran ${number} commands` : "Ran commands";
 }
 
+/** A note the agent wrote between its steps: the full read starts a new fold there. */
+export const isWorkNote = (mark: RunWorkMark) => mark.kind === "progress" && mark.name === null;
+
+/** A failed reply's groups are named by the open page's own summary. */
+function failedWorkLabel(marks: readonly RunWorkMark[]) {
+  const work = marks.flatMap((mark): object[] => mark.kind === "tool" ? [{ kind: "tool", name: mark.name ?? "", status: "completed" }]
+    : mark.kind === "check" ? [{ kind: "protocol", surface: "provider_activity", family: "verification", status: "completed", details: [] }]
+    : []) as Activity[];
+  return work.length ? completedActivitySummary(work).label : undefined;
+}
+
 export function compactWorkLabel(marks: readonly RunWorkMark[] | undefined, start = -Infinity, end = Infinity) {
   // A compaction divides the work, and an earlier answer is the agent's reply: neither is work of its own.
   return workLabel(marks?.filter(mark => mark.kind !== "compaction" && mark.kind !== "answer" &&
@@ -50,32 +62,38 @@ function spanAnchor(eventSeq: number | undefined, fallback: string) {
 type CompactWorkRow = { kind: "work"; id: string; atMs: number; eventSeq?: number; anchor: string; label: string }
   | (TaskChatThinkingItem & { atMs: number; eventSeq: number });
 
-/** A mounted reply hydrates only its marked run; folded views never subscribe. */
-export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined, completed: boolean) {
+/** A mounted reply hydrates only its marked run; folded views never subscribe. `notes` are the shown notes' times. */
+export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined, completed: boolean, notes: readonly number[] = []) {
   const inline = useFinishedInlineReasoning();
-  const compact = inline && completed ? history?.compact : undefined;
-  const { reasoning, pending } = useNativeRunReasoning(compact?.source);
+  const compact = completed ? history?.compact : undefined;
+  const { reasoning, pending } = useNativeRunReasoning(inline ? compact?.source : undefined);
   return useMemo(() => {
     if (!compact) return undefined;
     // While this span's reasoning is still being read, draw nothing: a fallback label would only be
     // replaced by the line. A failed or empty read keeps the ordinary disclosure, which opens the full history.
     if (pending) return compact.marks.some(mark => mark.kind === "reasoning" &&
       Date.parse(mark.at) >= compact.startMs && Date.parse(mark.at) < compact.endMs) ? [] : undefined;
-    if (!reasoning?.length) return undefined;
-    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction" && mark.kind !== "answer");
-    const thoughts = reasoning.map(({ text, ...position }) => ({
+    const thoughts = (inline && reasoning || []).map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));
-    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts]
+    // A succeeded reply with no thought or note keeps its one disclosure, which also draws compaction dividers.
+    if (!thoughts.length && (compact.marks.some(mark => mark.kind === "compaction") ||
+      !compact.failed && !compact.marks.some(isWorkNote))) return undefined;
+    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction" && mark.kind !== "answer");
+    // A failed reply leaves out a note that its saved reply repeats, so only its shown notes start a group.
+    const breaks = (compact.failed ? notes : []).map(atMs => ({ kind: "note" as const, atMs, eventSeq: undefined }));
+    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts, ...breaks]
       .filter(row => row.atMs >= compact.startMs && row.atMs < compact.endMs)
       // Older previews have no cursor; keep their timestamp order and reasoning-first ties.
       .sort((a, b) => a.atMs - b.atMs || (a.eventSeq ?? Infinity) - (b.eventSeq ?? Infinity));
     const rows: CompactWorkRow[] = [];
     let span: typeof marks = [];
-    const flush = () => {
-      const label = workLabel(span);
+    const flush = (beforeThought = false) => {
+      // A note with no work of its own is read as words before a thought, and in a failed reply.
+      const wordsOnly = span.every(isWorkNote) && (beforeThought || compact.failed);
+      const label = wordsOnly ? undefined : compact.failed ? failedWorkLabel(span) : workLabel(span);
       const first = span[0];
-      if (!label || !first) return;
+      if (!label || !first) { span = []; return; }
       // As in the full fold, the first tool anchors inspection even if other work leads the span.
       const inspect = span.find(mark => mark.kind === "tool") ?? first;
       const anchor = spanAnchor(inspect.eventSeq, `time:${Date.parse(inspect.at)}`);
@@ -83,21 +101,27 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       span = [];
     };
     for (const entry of ordered) {
-      if ("mark" in entry) span.push(entry.mark);
-      else { flush(); rows.push(entry); }
+      if (!("mark" in entry)) {
+        flush(entry.kind === "thinking");
+        if (entry.kind === "thinking") rows.push(entry);
+        continue;
+      }
+      if (!compact.failed && isWorkNote(entry.mark)) flush();
+      span.push(entry.mark);
     }
     flush();
     return rows;
-  }, [compact, reasoning, pending]);
+  }, [compact, reasoning, pending, inline, notes.join()]);
 }
 
-export function TaskChatCompactWorkRow({ row, turnId, history }: {
+export function TaskChatCompactWorkRow({ row, turnId, history, expanded, onExpandedChange }: {
   row: CompactWorkRow;
   turnId: string;
   history: TaskChatWorkHistory;
-}) {
+} & Pick<TimelineProps, "expanded" | "onExpandedChange">) {
   return row.kind === "thinking" ? <TaskChatThinking item={row} inline active={false} />
     : <RunnerWorkFold turnId={`${turnId}:${row.id}`} expansionKey={`${turnId}:span:${row.anchor}`} openedWith={`${turnId}:work`}
+      expanded={expanded} onExpandedChange={onExpandedChange}
       rows={[]} completed history={{ ...history, label: row.label }} renderChild={() => null} />;
 }
 
