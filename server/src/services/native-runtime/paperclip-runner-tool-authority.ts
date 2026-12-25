@@ -64,6 +64,7 @@ import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefin
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
+import { ownCardInstruction } from "../answer-first-cards.fork.js";
 import { maskedProjection } from "../withheld-answers.js";
 import { isConversation } from "../agent-conversations.js";
 import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
@@ -5246,7 +5247,8 @@ export class PaperclipRunnerToolAuthority {
           },
         });
         publication = activity.publication;
-        return { interaction, disposition: "applied" };
+        const instruction = ownCardInstruction(interaction, context.issue);
+        return { interaction, disposition: "applied", ...(instruction ? { instruction } : {}) };
       };
     // Fork: an agent reads a refused call as its message alone, so the addressee refusals carry their code there.
     const result = await this.#withMutationReceipt(

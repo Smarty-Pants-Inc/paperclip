@@ -107,7 +107,8 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
+import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
+import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
@@ -1236,8 +1237,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const sessionId = livenessRun.nativeSessionId;
         if (!finalAgentMessage && issueId && sessionId && !skipRunIssueComment && !externalChatPresentationContext &&
             livenessRun.runtimeMode === "native" && livenessRun.status === "succeeded" && isConversation(issueContext) &&
-            chatProseBesideCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
-            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
+            chatCommentaryBeforeCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
+            (await runHasOwnWaitingCard(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id }) ||
+              await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id }))) {
           finalAgentMessage = await measureRunPhase("response.resolve", () => findCommentaryBeforeOwnCard(db, {
             companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
           }));
@@ -1266,7 +1268,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
-            && chatProseBesideCardEnabled(),
+            && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
+              (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,

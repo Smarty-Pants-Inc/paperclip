@@ -142,7 +142,8 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
-import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
+import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
+import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -1495,7 +1496,8 @@ async function recoverCommittedNativeChatResponseInScope(
         });
         // A parked turn has no final. Only the accepted chat turn can supply display text for its own card.
         if (!finalAgentMessage && !input.steeredRepliesOnly && currentConversation && accepted.turnId && run.nativeSessionId &&
-            result.reportedWorkDisposition === "yielded" && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
+            result.reportedWorkDisposition === "yielded" && chatCommentaryBeforeCardEnabled() &&
+            (await runHasOwnWaitingCard(tx, input) || await hasChatRunOwnedProviderInteraction(tx, input))) {
           finalAgentMessage = await findCommentaryBeforeOwnCard(tx, {
             companyId: input.companyId, runId: run.id, agentId: run.agentId, sessionId: run.nativeSessionId,
             turnId: accepted.turnId, resultJson: run.resultJson,
@@ -1515,7 +1517,8 @@ async function recoverCommittedNativeChatResponseInScope(
           // Chosen from the accepted result as written; the resolver masks the text it posts.
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
-          chatProseBesideCard: conversation && chatProseBesideCardEnabled(),
+          chatProseBesideCard: conversation && (chatProseBesideCardEnabled() || displayOnly ||
+            (finalAgentMessage !== null && await finalFollowsOwnCard(tx, { companyId: input.companyId, issueId: input.issueId, runId: run.id, finalSeq: finalAgentMessage.seq }))),
           nativeFinalAnswer: true,
           runComments: comments,
           // The same answered rule as live run completion.
