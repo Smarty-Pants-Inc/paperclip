@@ -67,6 +67,12 @@ describeEmbeddedPostgres("a write to a task whose crashed resume the system repe
   const minutes = (n: number) => new Date(Date.now() + n * 60_000);
   const timer = (at: Date) => ({ monitor: { nextCheckAt: at.toISOString(), notes: "Look at the March file again", scheduledBy: "assignee" as const } });
   const stored = async (t: Held) => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+  /** The agent sets the timer. The task keeps the new time, in its policy and for the server's timer pass. */
+  const setTimer = async (t: Held, at: Date, beside = {}) => {
+    const response = await t.api("agent").patch(`/api/issues/${t.issueId}`).send({ executionPolicy: { ...timer(at), ...beside } });
+    expect(await stored(t)).toMatchObject({ executionPolicy: { ...beside, monitor: { nextCheckAt: at.toISOString() } }, monitorNextCheckAt: at });
+    return response;
+  };
   /** The task had this policy before its provider ended. */
   const had = (t: Held, policy: { monitor: { nextCheckAt: string } } & Record<string, unknown>) => t.db.update(issues).set({
     executionPolicy: { mode: "normal", commentRequired: true, stages: [], ...policy }, monitorNextCheckAt: new Date(policy.monitor.nextCheckAt),
@@ -84,11 +90,10 @@ describeEmbeddedPostgres("a write to a task whose crashed resume the system repe
       .send({ body: words }) },
     { write: "a person's document", wakes: false, act: (t: Held) => t.api("person").put(`/api/issues/${t.issueId}/documents/notes`)
       .send({ title: "Notes", format: "markdown", body: "The March file is there now." }) },
-    { write: "an agent's new timer", wakes: false, act: (t: Held) => t.api("agent").patch(`/api/issues/${t.issueId}`)
-      .send({ executionPolicy: timer(minutes(30)) }) },
+    { write: "an agent's new timer", wakes: false, act: (t: Held) => setTimer(t, minutes(30)) },
     { write: "an agent's later timer beside an unchanged review limit", wakes: false, act: async (t: Held) => {
       await had(t, { ...timer(minutes(30)), maxReviewRounds: 3 });
-      return t.api("agent").patch(`/api/issues/${t.issueId}`).send({ executionPolicy: { ...timer(minutes(60)), maxReviewRounds: 3 } });
+      return setTimer(t, minutes(60), { maxReviewRounds: 3 });
     } },
     { write: "a person takes the timer away", wakes: false, act: async (t: Held) => {
       await had(t, timer(minutes(30)));
