@@ -201,7 +201,7 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
         await look();
       }
     };
-    return { f, comments, starts, after, finish };
+    return { f, comments, starts, after, finish, look };
   }
   const ways = ["", "true"].flatMap(shared => [false, true].map(chat => ({ shared, chat, where: chat ? "chat" : "task", how: shared ? "several servers" : "one server" })))
     .flatMap(way => [false, true].map(dies => ({ ...way, dies, then: dies ? "the server ends in between" : "the server goes on" })))
@@ -273,6 +273,16 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     } });
     expect([after.task.status, says(after.hold)]).toEqual(["blocked", "you stopped it"]);
     expect((await starts()).length).toBeLessThanOrEqual(1);
+  }, 60_000);
+
+  it("looks again when the next server's look fails on an error", async () => {
+    const { starts, comments, look } = await stopped({ chat: false, shared: "", left: "open", dies: true, messages: ["after"], meanwhile: f => db.$client.unsafe(`
+      create function refuse_test_run() returns trigger language plpgsql as $$ begin raise exception 'no new run now'; end $$;
+      create trigger refuse_test_run before insert on heartbeat_runs for each row when (new.company_id = '${f.companyId}') execute function refuse_test_run()`) });
+    expect(await starts()).toEqual([]);
+    await db.$client.unsafe("drop trigger refuse_test_run on heartbeat_runs; drop function refuse_test_run()");
+    await look();
+    expect((await starts()).map(row => [row.status, row.contextSnapshot?.wakeCommentId])).toEqual([["queued", comments[0]]]);
   }, 60_000);
 
   it("keeps the block and the way on while the agent is paused", async () => {

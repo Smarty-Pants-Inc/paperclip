@@ -4,7 +4,7 @@ import { requeueNativePreDispatchInput } from "../native-runtime/native-predispa
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -1703,11 +1703,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         for (const hold of await db.select({ id: issueRecoveryActions.id, runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions)
           .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId), stoppedInputWaits))) {
           const stopped = isUuidLike(hold.runId) ? await getRunExecutionWait(wake.companyId, hold.runId) : null;
-          if (stopped) await resumeRemoteStopComments(stopped).catch(err => {
+          // Only a look that went through counts: after an error the note stays, and the next pass looks again.
+          const looked = !stopped || await resumeRemoteStopComments(stopped).then(() => true, err => {
+            if (err instanceof PersistedExecutionWaitRefusal) return true;
             scope.onError?.(err);
             logger.warn({ err, runId: stopped.id }, "failed to resume saved input after a stopped run's files were given up");
+            return false;
           });
-          await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - ${STOPPED_RUN_INPUT_WAITS_KEY}::text` })
+          if (looked) await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - ${STOPPED_RUN_INPUT_WAITS_KEY}::text` })
             .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.id, hold.id)));
         }
         continue;
