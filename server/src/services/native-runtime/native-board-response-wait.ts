@@ -567,71 +567,104 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
               and entered.payload #>> '{prpEvent,itemId}' = ${turnId} || ':input:' || ${issueComments.id}::text)`) : undefined,
       ),
     )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-  // Only absence of input permits a Retry lookup. Changed or deleted input stops it.
+  // Only absence of input permits a search along the saved links. Changed or deleted input stops it.
   if (!message) return undefined;
   return message.eligible && message.body.trim() ? message : null;
 }
 
-/** A manual Retry can have no wake input. Follow its own receipt, not the latest task message.
- * The intervening automatic attempt, if any, has a separate delivered schedule_retry effect.
- * Never requeue work: the Retry must already have the same whole revision in its prompt. */
-async function retryMessage(db: Db, binding: Binding, runId: string) {
-  const { companyId, issueId, agentId } = binding;
-  const [receipt] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
-    userId: heartbeatRuns.responsibleUserId, previous: sql<string>`${heartbeatRuns.contextSnapshot}->>'previousRunId'`,
-    delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'` })
-    .from(heartbeatRuns).innerJoin(agentWakeupRequests, and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.runId, runId), eq(agentWakeupRequests.status, "coalesced"),
-      eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
-      eq(agentWakeupRequests.requestedByActorId, heartbeatRuns.responsibleUserId),
-      sql`${agentWakeupRequests.id}::text = ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`,
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
-    .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNull(issues.conversationAgentId)))
-    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
-      sql`exists (select 1 from ${agentWakeupRequests} dispatch where dispatch.company_id = ${companyId}
-        and dispatch.id = ${heartbeatRuns.wakeupRequestId} and dispatch.run_id = ${runId} and dispatch.agent_id = ${agentId}
-        and dispatch.idempotency_key = 'task-retry-dispatch:' || ${agentWakeupRequests.id}::text)`));
-  if (!receipt?.userId || !receipt.delivered) return null;
-  const { readTaskRetryIntent } = await import("../task-retry.js");
-  const intent = readTaskRetryIntent(receipt.payload);
-  if (!intent || intent.generationId !== receipt.id || intent.actorId !== receipt.userId ||
-      intent.sourceRunId !== receipt.previous || intent.initiatedBy || intent.canonicalIntentId ||
-      intent.chatActionId || intent.queuedChatRequestId || intent.acceptedConfirmationOrigin) return null;
+type Message = NonNullable<Awaited<ReturnType<typeof receivedMessage>>>;
 
-  let sourceId = intent.sourceRunId;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const [source] = await db.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceId), eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.responsibleUserId, receipt.userId),
-      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "failed"), isNotNull(heartbeatRuns.finishedAt),
-      sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop','personStopHeld','startupCancellation','cancelledByUserId','cancellation'], false)`));
-    if (!source) return null;
-    // A failed turn's generated failure summary is not an answer. Its own visible reply is.
-    const decision = record(source.resultJson?.presentationDecision);
-    const comments = await db.select({ id: issueComments.id, presentation: issueComments.presentation })
-      .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-        eq(issueComments.createdByRunId, source.id), eq(issueComments.authorType, "agent"),
-        eq(issueComments.authorAgentId, agentId), isNull(issueComments.deletedAt)));
-    if (findHeartbeatRunCompletionComment(comments.filter(c =>
-      decision.chosenSource !== "semantic_result_summary" || decision.commentId !== c.id), source.resultJson)) return null;
+/** A run of this agent on this task, outside a chat. With `failedFor`: only if it failed for this person and nobody
+ * stopped it. A run that failed before its provider started names the task only in its context. */
+async function readAttempt(db: Db, binding: Binding, runId: string, failedFor?: string) {
+  const context = heartbeatRuns.contextSnapshot;
+  const [run] = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    wakeupRequestId: heartbeatRuns.wakeupRequestId, retryOfRunId: heartbeatRuns.retryOfRunId,
+    responsibleUserId: heartbeatRuns.responsibleUserId, nativeSessionId: heartbeatRuns.nativeSessionId,
+    contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('previousRunId', ${context}->'previousRunId',
+      'nativeStatusWakeIntentId', ${context}->'nativeStatusWakeIntentId')`,
+    delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'`,
+  }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.companyId, binding.companyId), eq(issues.id, binding.issueId), isNull(issues.conversationAgentId)))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${context}->>'issueId') = ${binding.issueId}`,
+      failedFor === undefined ? undefined : and(
+        eq(heartbeatRuns.responsibleUserId, failedFor), eq(heartbeatRuns.status, "failed"), isNotNull(heartbeatRuns.finishedAt),
+        sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop','personStopHeld','startupCancellation','cancelledByUserId','cancellation'], false)`)));
+  return run;
+}
+type Attempt = NonNullable<Awaited<ReturnType<typeof readAttempt>>>;
 
-    const message = await receivedMessage(db, binding, source, null);
-    if (message !== undefined) return message && receipt.delivered[message.id] === message.updatedAt.toISOString() ? message : null;
-    if (attempt || !await isFailedTurnContinuationRun(db, source, issueId)) return null;
-    const [parent] = await db.select({ id: statusDecisions.runId }).from(statusDecisions)
-      .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.decisionId, statusDecisions.id),
-        eq(statusDecisionEffects.companyId, companyId), eq(statusDecisionEffects.issueId, issueId),
-        eq(statusDecisionEffects.effectKind, "schedule_retry"), eq(statusDecisionEffects.deliveryState, "delivered"),
-        eq(statusDecisionEffects.targetType, "agent_wakeup_request"),
-        eq(statusDecisionEffects.targetId, String(source.contextSnapshot?.nativeStatusWakeIntentId))))
-      .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId),
-        eq(statusDecisions.applicationState, "applied")));
-    if (!parent) return null;
-    sourceId = parent.id;
+/** The run that this one continues, or null. The wake that started this run is the link: an automatic attempt copies the
+ * context of the run before it, so a Retry id in the context alone can belong to that run. */
+async function continuedRunId(db: Db, { companyId, issueId, agentId }: Binding, run: Attempt): Promise<string | null> {
+  if (!run.wakeupRequestId) return null;
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.runId, run.id)));
+  if (!wake) return null;
+  // A person's Retry.
+  const retryId = wake.idempotencyKey?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/i)?.[1];
+  if (retryId) {
+    const [receipt] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+      .from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.id, retryId), eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.runId, run.id),
+        eq(agentWakeupRequests.status, "coalesced"), eq(agentWakeupRequests.reason, "task_retry"),
+        eq(agentWakeupRequests.requestedByActorType, "user"),
+        eq(agentWakeupRequests.requestedByActorId, String(run.responsibleUserId)),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+    const { readTaskRetryIntent } = await import("../task-retry.js");
+    const intent = readTaskRetryIntent(receipt?.payload);
+    return !receipt || !intent || intent.generationId !== receipt.id || intent.actorId !== run.responsibleUserId ||
+      intent.sourceRunId !== run.contextSnapshot.previousRunId || intent.initiatedBy || intent.canonicalIntentId ||
+      intent.chatActionId || intent.queuedChatRequestId || intent.acceptedConfirmationOrigin ? null : intent.sourceRunId;
   }
-  return null;
+  if (wake.requestedByActorType !== "system") return null;
+  // An automatic attempt that names the failed run, for example after "model at capacity".
+  if (run.retryOfRunId && record(wake.payload).retryOfRunId === run.retryOfRunId) return run.retryOfRunId;
+  // The one automatic attempt after a failed turn: the decision on that turn delivered it.
+  if (!await isFailedTurnContinuationRun(db, run, issueId)) return null;
+  const [failed] = await db.select({ id: statusDecisions.runId }).from(statusDecisions)
+    .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.decisionId, statusDecisions.id),
+      eq(statusDecisionEffects.companyId, companyId), eq(statusDecisionEffects.issueId, issueId),
+      eq(statusDecisionEffects.effectKind, "schedule_retry"), eq(statusDecisionEffects.deliveryState, "delivered"),
+      eq(statusDecisionEffects.targetType, "agent_wakeup_request"),
+      eq(statusDecisionEffects.targetId, String(run.contextSnapshot.nativeStatusWakeIntentId))))
+    .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId),
+      eq(statusDecisions.applicationState, "applied")));
+  return failed?.id ?? null;
+}
+
+/** A longer chain of failed attempts stays quiet. */
+const MAX_CONTINUED_RUNS = 32;
+
+/** The message that a run without input of its own answers. A Retry or an automatic attempt continues a failed run:
+ * follow the saved links back to the run that really got a message, never to the task's latest one. Never requeue work:
+ * this run's prompt must already hold the same whole revision. `known` keeps what earlier searches found. */
+async function continuedMessage(db: Db, binding: Binding, runId: string, known = new Map<string, Message | null>()) {
+  const run = await readAttempt(db, binding, runId);
+  if (!run?.responsibleUserId || !run.delivered) return null;
+  const passed: string[] = [];
+  let current = run;
+  let message: Message | null | undefined;
+  while (message === undefined) {
+    const previousId = await continuedRunId(db, binding, current);
+    if (previousId && passed.length === MAX_CONTINUED_RUNS) return null;
+    const previous = previousId && !passed.includes(previousId)
+      ? await readAttempt(db, binding, previousId, run.responsibleUserId) : undefined;
+    if (!previous) {
+      message = null;
+      break;
+    }
+    message = known.has(previous.id) ? known.get(previous.id)
+      : await receivedMessage(db, binding, { ...previous, resultJson: null }, null);
+    passed.push(previous.id);
+    current = previous;
+  }
+  for (const id of passed) known.set(id, message);
+  return message && run.delivered[message.id] === message.updatedAt.toISOString() ? message : null;
 }
 
 /** What the earlier runs that got this message posted after it. */
@@ -642,7 +675,6 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
       'queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
       'semanticToolReceipts', ${heartbeatRuns.resultJson}->'semanticToolReceipts')`,
     turnId: nativeRunResults.turnId,
-    retry: sql<boolean>`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null`,
     comment: { id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation },
   }).from(heartbeatRuns)
     .innerJoin(issueComments, and(eq(issueComments.createdByRunId, heartbeatRuns.id),
@@ -659,7 +691,8 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
       isNotNull(heartbeatRuns.finishedAt), or(
         sql`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'->'commentIds' ? ${commentId}`,
         inOpeningSql(commentId),
-        and(sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null`,
+        and(or(isNotNull(heartbeatRuns.retryOfRunId),
+          sql`${heartbeatRuns.contextSnapshot} ?| array['taskRetryRequestId','nativeStatusWakeIntentId']`),
           sql`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages' ? ${commentId}`),
         sql`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' ? ${commentId}`,
         sql`exists (select 1 from ${heartbeatRunEvents} history where history.run_id = ${heartbeatRuns.id}
@@ -674,10 +707,11 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
     else byRun.set(row.id, [row]);
   }
   const replies: RunComments[] = [];
+  const known = new Map<string, Message | null>();
   for (const [prior, ...rest] of byRun.values()) {
     const final = await readFinalMessage(db, { ...binding, runId: prior.id }, prior.nativeSessionId, prior.turnId);
     const received = await receivedMessage(db, binding, prior, prior.turnId, final?.seq, commentId);
-    if (received || (received === undefined && prior.retry && (await retryMessage(db, binding, prior.id))?.id === commentId))
+    if (received || (received === undefined && (await continuedMessage(db, binding, prior.id, known))?.id === commentId))
       replies.push({ comments: [prior.comment, ...rest.map(row => row.comment)], resultJson: prior.resultJson });
   }
   return replies;
@@ -694,8 +728,7 @@ export async function readNativeCarriedMessageReply(db: Db, binding: Binding) {
   const reply = await readAcceptedReply(db, binding, run);
   if (!reply) return null;
   const received = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
-  const comment = received === undefined && run.contextSnapshot?.taskRetryRequestId
-    ? await retryMessage(db, binding, run.id) : received;
+  const comment = received === undefined ? await continuedMessage(db, binding, run.id) : received;
   if (!comment || await hasNewerCauseOrGate(db, binding, comment.id)) return null;
   return { parts: reply.parts, source: { sourceCommentId: comment.id }, carried: true };
 }
