@@ -222,5 +222,6 @@
   "server/src/services/native-runtime/retry-after-two-broken-turns.fork.integration.test.ts",
   "server/src/services/native-runtime/held-start-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts",
-  "server/src/services/native-runtime/wake-during-file-recovery.fork.integration.test.ts"
+  "server/src/services/native-runtime/wake-during-file-recovery.fork.integration.test.ts",
+  "server/src/services/native-runtime/run-ended-without-owner.fork.integration.test.ts"
 ]
