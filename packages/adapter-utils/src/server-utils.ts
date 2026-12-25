@@ -2375,9 +2375,6 @@ export function selectPaperclipPromptSections(
   };
 }
 
-// Runtime-only connector skills are supplied by the server after assignment resolution.
-// Shared-home adapters consume them here on fresh and resumed runs without installing
-// files into a user-wide skills directory. They are not part of serialized wake data.
 export interface PaperclipWakeHeldInputCardClosed {
   kind: string | null;
   closedHow: "dismissed" | "cancelled" | "skipped" | "withdrawn" | "declined";
@@ -2397,6 +2394,9 @@ function normalizePaperclipWakeHeldInputCardClosed(value: unknown): PaperclipWak
     byPerson: card.byPerson === true, title: title ? title.slice(0, 200) : null };
 }
 
+// Runtime-only connector skills are supplied by the server after assignment resolution.
+// Shared-home adapters consume them here on fresh and resumed runs without installing
+// files into a user-wide skills directory. They are not part of serialized wake data.
 export function renderPaperclipWakePrompt(
   value: unknown,
   options: Parameters<typeof renderPaperclipWakePromptBody>[1] = {},
@@ -3050,18 +3050,15 @@ function renderPaperclipWakePromptBody(
     // A question is a question card; a confirmation or a checkbox confirmation is a confirmation request.
     const noun = card.kind === "ask_user_questions" ? "question card" : "confirmation request";
     // Name the person only for a close the person made.
-    const how = {
-      dismissed: `The person dismissed your ${noun} without answering it.`,
-      skipped: `The person skipped your ${noun} without answering it.`,
-      declined: `The person declined your ${noun}.`,
-      withdrawn: card.byPerson ? `The person withdrew your ${noun}.` : `Your ${noun} was withdrawn before the person answered it.`,
-      cancelled: `Your ${noun} was cancelled before the person answered it.`,
-    }[card.closedHow];
+    const how = !card.byPerson
+      ? `Your ${noun} was ${card.closedHow}${card.closedHow === "declined" ? "" : " before the person answered it"}.`
+      : card.closedHow === "dismissed" || card.closedHow === "skipped" ? `The person ${card.closedHow} your ${noun} without answering it.`
+      : `The person ${card.closedHow === "withdrawn" ? "withdrew" : card.closedHow} your ${noun}.`;
     lines.push(
       "",
-      "## Your card was closed without an answer",
+      "## Your card was closed",
       "",
-      `${how} It is closed and the person no longer sees it.`,
+      `${how} It no longer waits in front of the person${card.closedHow === "dismissed" ? ", and they can still answer it later" : ""}.`,
       ...(card.title ? ["", "[the card's title, as you wrote it]", markdownFencedText(card.title), ""] : []),
       "The messages below were held for your card and come to you now that it is closed.",
     );

@@ -2739,14 +2739,8 @@ export async function buildPaperclipWakePayload(input: {
     return message;
   };
   const session = sessionMessage();
-  const heldInputCardClosed = (() => {
-    const card = parseObject(input.contextSnapshot.heldInputCardClosed);
-    const closedHow = readNonEmptyString(card.closedHow);
-    if (!closedHow || !["dismissed", "cancelled", "skipped", "withdrawn", "declined"].includes(closedHow)) return null;
-    const title = readNonEmptyString(card.title);
-    return { kind: readNonEmptyString(card.kind), closedHow, byPerson: card.byPerson === true,
-      title: title ? maskForProvider(title).slice(0, 200) : null };
-  })();
+  // The renderer checks the rest (normalizePaperclipWakeHeldInputCardClosed).
+  const closedCard = parseObject(input.contextSnapshot.heldInputCardClosed);
   const issueSummary =
     input.issueSummary ??
     (issueId
@@ -3297,7 +3291,7 @@ export async function buildPaperclipWakePayload(input: {
       : null,
     agentMessage: session,
     // The agent's own card that held the person's messages, closed with no answer (steered-wake-release.ts).
-    ...(heldInputCardClosed ? { heldInputCardClosed } : {}),
+    ...(closedCard.closedHow ? { heldInputCardClosed: { ...closedCard, title: maskForProvider(readNonEmptyString(closedCard.title) ?? "") } } : {}),
     childIssueSummaries: Array.isArray(
       input.contextSnapshot.childIssueSummaries,
     )

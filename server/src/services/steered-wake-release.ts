@@ -261,8 +261,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       card.dismissed_at is not null as dismissed,
       -- A card can have had several requests (a failed, skipped or cancelled one leaves its key free): the newest speaks.
       (select ${cutByTheSystem(sql`answer.result_json`)} ${answerRun} order by asked.requested_at desc, asked.id desc limit 1) as cut_by_system,
-      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, 
-      coalesce(card.resolved_by_user_id = (select chat.conversation_user_id from issues chat
+      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user,
+      coalesce(case when card.status = 'pending' then card.dismissed_by_user_id else card.resolved_by_user_id end = (select chat.conversation_user_id from issues chat
         where chat.company_id = card.company_id and chat.id = card.issue_id), false) as by_person, card.source_comment_id::text as source_comment_id,
       card.continuation_policy as "continuationPolicy", card.payload
     from issue_thread_interactions card
@@ -366,7 +366,6 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
     const heldInputCardClosed = closedHow ? { cardId, kind: card.kind, title: card.title ?? null, closedHow, byPerson: card.by_person === true } : null;
     const payload = record(wake.payload);
     await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...payload, ...(close ? { ...close, mutation: "interaction" } : {}),
-      ...(heldInputCardClosed ? { heldInputCardClosed } : {}),
       _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...(close ?? {}),
         ...(close && card.kind === "ask_user_questions" ? { mutation: "interaction" } : {}), ...(heldInputCardClosed ? { heldInputCardClosed } : {}) } } })
       .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
