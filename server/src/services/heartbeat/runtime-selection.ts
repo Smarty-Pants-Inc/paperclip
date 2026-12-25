@@ -1305,9 +1305,24 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const wakeNow = wakeWithHomeNotice(context, normalizedSessionId);
             const maskedWake = maskForProvider(finishedCallsIn?.(normalizedSessionId) === false ? { ...parseObject(wakeNow), finishedCalls: null } : wakeNow);
             const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
-            const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
+            const assignmentInput = { brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
-              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
+              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes };
+            const assignmentDigest = nativeAssignmentDigest(assignmentInput);
+            // Recovery left a question for its own turn. The short turn carries that verified answer itself
+            // (buildNativeContinuationPrompt). Compare the rest of the brief with what the session actually got,
+            // or the full opening will ask again for the message it just answered. Record the whole new brief below.
+            let previousBrief = assignmentDigest;
+            if (previousNativeRun?.contextSnapshot?.leavesWaitingMessages === true && currentHumanResponseId &&
+                previousNativeRun.runnerProfileJson.nativeDeliveredAssignmentDigest !== assignmentDigest &&
+                parseObject(maskedWake).interactionId === currentHumanResponseId &&
+                interactionResponses.some(answer => answer.interactionId === currentHumanResponseId &&
+                  answer.kind === "ask_user_questions" && answer.response.status === "answered")) {
+              const otherCards = (entries: unknown) => Array.isArray(entries)
+                ? entries.filter(entry => parseObject(entry).id !== currentHumanResponseId) : entries;
+              previousBrief = nativeAssignmentDigest({ ...assignmentInput,
+                wakeDecisions: otherCards(assignmentInput.wakeDecisions), wakeOutcomes: otherCards(assignmentInput.wakeOutcomes) });
+            }
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
@@ -1325,7 +1340,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               resumedSession,
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
-                assignmentDigest, previousSubmitted: previousTurnSubmitted,
+                assignmentDigest: previousBrief, previousSubmitted: previousTurnSubmitted,
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,

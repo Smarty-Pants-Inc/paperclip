@@ -620,6 +620,17 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(await t.waiting()).toEqual([]);
   }, 180_000);
 
+  realProcessIt.each([true, false])("a card answered during recovery reaches just its own turn (separate wake: %s)", async separate => {
+    const t = await task();
+    if (separate) await t.answerCard(ORANGE);
+    else await t.answeredCard(ORANGE, t.owner);
+    await t.recover("ok");
+    const runs = await t.passes(true, 5);
+    expect(await t.waiting()).toEqual([]);
+    expect(runs.slice(2).map(run => run.status)).toEqual(separate ? ["succeeded", "succeeded"] : ["succeeded"]);
+    expect((await t.inputs()).map(input => input.includes(ORANGE))).toEqual(separate ? [false, false, true] : [false, true]);
+  }, 180_000);
+
   realProcessIt("what still waits is not in the history of the server's own start, nor its objective", async () => {
     const t = await task();
     await t.write(ORANGE, await t.person());
@@ -856,10 +867,12 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
   }, 240_000);
 
   // An answer to a card has no message of its own. It waits like one, and comes back like one.
-  realProcessIt.each(["alone", "alone, and so does the start it gets", "with nothing left to save", "beside a message", "and somebody else stops that start as it falls", "and the person who answered stops that start as it falls"])(
+  realProcessIt.each(["alone", "alone, and so does the start it gets", "with nothing left to save", "with nothing left to save and another answer", "beside a message", "and somebody else stops that start as it falls", "and the person who answered stops that start as it falls"])(
     "a card is answered during the wait, and the server's start falls too (%s)", async how => {
     // With nothing left to save the first run had a message, which the server's start takes along.
-    const t = await task("exit", how === "with nothing left to save" ? "opening" : "workspace"), second = await t.person();
+    const hasMessage = how.startsWith("with nothing left to save"), anotherAnswer = how.endsWith("and another answer");
+    const t = await task("exit", hasMessage ? "opening" : "workspace"), second = await t.person();
+    const extra = "Check the blue ledger";
     await t.answerCard(ORANGE);
     if (how === "beside a message") await t.write(VIOLET);
     expect((await t.waiting()).map(wake => (wake.payload as any).executionWait.reason)).toEqual(how === "beside a message" ? ["crash_continuation_pending", "crash_continuation_pending"] : ["crash_continuation_pending"]);
@@ -869,21 +882,27 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
         personStop: { requestedAt: new Date().toISOString(), userId: how.includes("somebody else") ? second : t.owner } })}::jsonb` }).where(eq(heartbeatRuns.id, execution.binding.runId));
       // The provider works again from the start after the server's own.
       if (start > 2 && how !== "alone, and so does the start it gets") await writeFile(t.mode, "ok");
+      // The older message's opening is prepared. This other answer has no wake, so the next turn must give the full history.
+      if (start === 3 && anotherAnswer) await t.answeredCard(extra, t.owner);
     };
     await t.recover("exit");
-    t.edits.beforeResume = undefined;
+    if (!anotherAnswer) t.edits.beforeResume = undefined;
     await writeFile(t.mode, "ok");
     const fallen = how === "alone, and so does the start it gets" ? 4 : 3;
     await t.passes(true, 5);
+    t.edits.beforeResume = undefined;
     const { violet, orange } = await t.heard(), later = (await t.runs()).slice(fallen);
     if (how.includes("the person who answered")) {
       expect([sum(orange), later.filter(run => run.startedAt), (await t.waiting()).length], "it stays, and is not lost").toEqual([0, [], 1]);
       return;
     }
     expect((await t.waiting()).map(wake => (wake.payload as any).executionWait)).toEqual([]);
-    if (how === "with nothing left to save") {
-      // Every turn is told the answers so far. The message that the first run brought is older, and gets its turn before the answer's own.
-      expect([(await t.took()).slice(fallen).flat(), later.map(run => [run.status, run.contextSnapshot?.interactionId !== undefined]), sum(violet)]).toEqual([[1], [["succeeded", false], ["succeeded", true]], 1]);
+    if (hasMessage) {
+      // The older message gets its turn before the answer's own. The answer must wait for that turn.
+      expect([(await t.took()).slice(fallen).flat(), later.map(run => [run.status, run.contextSnapshot?.interactionId !== undefined])]).toEqual([[1], [["succeeded", false], ["succeeded", true]]]);
+      expect(orange.map(Boolean)).toEqual([false, false, true]);
+      if (anotherAnswer) expect((await t.inputs()).map(input => input.includes(extra))).toEqual([false, false, true]);
+      else expect(sum(violet)).toBe(1);
       return;
     }
     expect(orange.filter(Boolean), "the answer reaches the agent, in one turn").toHaveLength(1);

@@ -839,6 +839,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       contextSnapshot: sql<{
         paperclipWake: unknown;
         paperclipIssue: unknown;
+        leavesWaitingMessages?: boolean;
         contextCompactionRequestId?: unknown;
         goalControlRequestId?: unknown;
         resumeSessionGoalHeartbeat?: unknown;
@@ -849,6 +850,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
             from jsonb_each(${heartbeatRuns.contextSnapshot}->'paperclipIssue') as brief
             where brief.key in ('id', 'title', 'description')) else ${heartbeatRuns.contextSnapshot}->'paperclipIssue' end
       ) || jsonb_strip_nulls(jsonb_build_object(
+        'leavesWaitingMessages', ${heartbeatRuns.contextSnapshot}->'leavesWaitingMessages',
         'contextCompactionRequestId', ${heartbeatRuns.contextSnapshot}->'contextCompactionRequestId',
         'goalControlRequestId', ${heartbeatRuns.contextSnapshot}->'goalControlRequestId',
         'resumeSessionGoalHeartbeat', ${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat'

@@ -164,10 +164,12 @@ export async function buildNativeSessionHandoff(input: {
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
-      missing ? or(inArray(issueThreadInteractions.sourceRunId, missing.runIds),
-        and(missing.ownCardIds.length ? notInArray(issueThreadInteractions.id, missing.ownCardIds) : undefined,
-          or(missing.cardIds.length ? inArray(issueThreadInteractions.id, missing.cardIds) : undefined, and(gte(issueThreadInteractions.resolvedAt, missing.since),
-            cutoff ? lte(issueThreadInteractions.resolvedAt, cutoff.createdAt) : input.throughCommentId ? sql`false` : undefined)))) : undefined,
+      // A forgotten turn may have asked the question without ever hearing the answer. Only a turn that
+      // actually brought the answer can put it in history beyond the current message's cutoff.
+      missing ? and(missing.ownCardIds.length ? notInArray(issueThreadInteractions.id, missing.ownCardIds) : undefined,
+        or(missing.cardIds.length ? inArray(issueThreadInteractions.id, missing.cardIds) : undefined,
+          and(or(inArray(issueThreadInteractions.sourceRunId, missing.runIds), gte(issueThreadInteractions.resolvedAt, missing.since)),
+            cutoff ? lte(issueThreadInteractions.resolvedAt, cutoff.createdAt) : input.throughCommentId ? sql`false` : undefined))) : undefined,
       lte(issueThreadInteractions.resolvedAt, input.before), afterBoundary(issueThreadInteractions.createdAt),
       cutoff && !missing ? and(lte(issueThreadInteractions.createdAt, cutoff.createdAt), lte(issueThreadInteractions.resolvedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),

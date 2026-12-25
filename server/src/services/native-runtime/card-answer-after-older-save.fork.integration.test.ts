@@ -22,6 +22,7 @@ describeEmbeddedPostgres("the person's answer to a card, after the conversation 
   /** Turn 1 is saved. `second` makes turn 2, which is answered and never saved. Then its sandbox is gone. */
   async function twoTurns(chat: boolean, second?: (task: Awaited<ReturnType<typeof refusingSandboxTask>>, answer: () => Promise<string>, wake: (card: string) => Promise<unknown>) => Promise<unknown>) {
     const t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
     try {
       if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
       const succeeds = async () => {
@@ -38,12 +39,12 @@ describeEmbeddedPostgres("the person's answer to a card, after the conversation 
       // Only from turn 2 on: before it, a task can save turn 1 once more.
       t.provider.refuse = async ({ providerLeaseId, direction, to }) => providerLeaseId === box && direction === "out" && to.includes("/failover-backups/")
         && (await t.model()).filter(event => event.event === "turn").length > 1 && ++refused > 0;
-      /** The card of turn 1 gets the person's answer now. */
-      const answer = async () => (await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, kind: "ask_user_questions", status: "answered",
-        createdByAgentId: t.agentId, sourceRunId: first.id, title: "Which account?", continuationPolicy: "wake_assignee",
+      /** The card gets the person's answer now, not when it was asked. */
+      const answer = async (asked = first) => (await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, kind: "ask_user_questions", status: "answered",
+        createdByAgentId: t.agentId, sourceRunId: asked.id, title: "Which account?", continuationPolicy: "wake_assignee",
         payload: { version: 1, questions: [{ id: "q1", prompt: "Which account?", selectionMode: "single", options: [{ id: "a", label: "Alpha" }, { id: "b", label: "Bravo-4711" }] }] },
         result: { version: 1, answers: [{ questionId: "q1", optionIds: ["b"] }], summaryMarkdown: ANSWER },
-        createdAt: first.createdAt, resolvedByUserId: t.owner, resolvedAt: new Date() }).returning({ id: issueThreadInteractions.id }))[0]!.id;
+        createdAt: asked.createdAt, resolvedByUserId: t.owner, resolvedAt: new Date() }).returning({ id: issueThreadInteractions.id }))[0]!.id;
       /** The turn that the answer starts. */
       const wake = async (card: string) => {
         await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
@@ -56,7 +57,7 @@ describeEmbeddedPostgres("the person's answer to a card, after the conversation 
       const lost = await succeeds();
       expect(lost.id, "a turn of its own").not.toBe(first.id);
       await expect.poll(() => refused, { timeout: 15_000 }).toBeGreaterThan(0);
-      return { t, answer, wake, /** The turn after going back, as the agent reads it. */
+      return { t, answer, wake, lost, /** The turn after going back, as the agent reads it. */
         goesBack: async (starts: () => Promise<unknown>) => {
           for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
           t.provider.refuse = () => false;
@@ -81,34 +82,38 @@ describeEmbeddedPostgres("the person's answer to a card, after the conversation 
     } finally { await t.close(); }
   }, 240_000);
 
-  boxIt("is read when it was given since that turn began and no turn has brought it", async () => {
-    const { t, answer, goesBack } = await twoTurns(true);
+  boxIt.each(["saved", "forgotten"])("is read when no turn has brought it (asked in the %s turn)", async when => {
+    const { t, answer, goesBack, lost } = await twoTurns(true);
     try {
-      await answer();
+      await answer(when === "forgotten" ? lost : undefined);
       expect(await goesBack(() => t.say("Please go on."))).toContain(ANSWER);
     } finally { await t.close(); }
   }, 240_000);
 
-  boxIt("is no history when this very turn brings it", async () => {
-    const { t, answer, wake, goesBack } = await twoTurns(true);
+  boxIt.each(["saved", "forgotten"])("is no history when this very turn brings it (asked in the %s turn)", async when => {
+    const { t, answer, wake, goesBack, lost } = await twoTurns(true);
     try {
-      const text = await goesBack(async () => wake(await answer()));
+      const text = await goesBack(async () => wake(await answer(when === "forgotten" ? lost : undefined)));
       expect(text, "the turn's own text has it").toContain("Bravo-4711");
       expect(text).not.toContain("resolved_interaction");
     } finally { await t.close(); }
   }, 240_000);
 
-  boxIt("is no history when it came after the message that is answered now", async () => {
-    const { t, answer, goesBack } = await twoTurns(true);
+  boxIt.each(["saved", "forgotten"])("is no history before its own turn (asked in the %s turn)", async when => {
+    const { t, answer, wake, goesBack, lost } = await twoTurns(true);
     try {
-      const text = await goesBack(() => t.say("Please go on.", {}, async (...wake) => {
+      let card = "";
+      const text = await goesBack(() => t.say("Please go on.", {}, async (...message) => {
         const [asked] = await t.db.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.body, "Please go on.")));
-        while (Date.now() <= asked!.createdAt.getTime() + 1) await new Promise(resolve => setImmediate(resolve));
-        await answer();
-        while (Date.now() <= asked!.createdAt.getTime() + 10) await new Promise(resolve => setImmediate(resolve));
-        return t.heartbeat.wakeup(...wake);
+        await expect.poll(Date.now).toBeGreaterThan(asked!.createdAt.getTime());
+        card = await answer(when === "forgotten" ? lost : undefined);
+        return t.heartbeat.wakeup(...message);
       }));
       expect(text).toContain("Check April too.");
+      await wake(card);
+      expect((await t.drain()).at(-1)?.status).toBe("succeeded");
+      expect((await t.model()).filter(event => event.event === "turn").map(event => event.text?.includes("Bravo-4711")))
+        .toEqual([false, false, false, true]);
       expect(text).not.toContain("Bravo-4711");
     } finally { await t.close(); }
   }, 240_000);
