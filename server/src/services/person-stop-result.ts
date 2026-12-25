@@ -23,9 +23,9 @@ export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; c
 }
 
 /** What only a person's Stop writes on a run: the mark, a held press, the routed presses and attempts, the messages it
- * admitted again, and the Stop of a failed Retry. */
+ * admitted again, and Stops on a failed Retry or a limit continuation opening its first turn. */
 const personStopKeys = sql.raw(`array['personStop', 'personStopHeld', 'personStopPresses', 'personStopAttempts',
-  'personStopReadmitted', 'retirementRetryStop']`);
+  'personStopReadmitted', 'retirementRetryStop', 'sourceRunStop']`);
 const startupKey = sql.raw("'startupCancellation'");
 /** A stored result can also be a JSON null; only an object has keys to merge. */
 const objectSql = (value: SQL) => sql`(select case when jsonb_typeof(result.value) = 'object' then result.value else '{}'::jsonb end

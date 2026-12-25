@@ -9,7 +9,9 @@ import { requestedRunCancellation } from "../run-cancellation.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
-import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
+import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { personStopOnLimitedRun } from "./native-person-stop-delivery.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
@@ -142,7 +144,10 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   // starts the task either. These rows are read after the status above: a Stop on a live run is on it before the run is over.
   const earlier = await tx.select({ id: heartbeatRuns.id, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), inArray(heartbeatRuns.id, [source, run.retryOfRunId!])));
-  let stop = run.resultJson?.[STOPPED_BEFORE_START_KEY] as { userId?: string | null } | null | undefined;
+  // Only a second try inherits the Stop on its failed start, never a later link of the chain.
+  const failedStart = earlier.find(before => before.id !== source);
+  let stop = (failedStart?.resultJson?.[STOPPED_BEFORE_START_KEY] ?? run.resultJson?.[STOPPED_BEFORE_START_KEY]) as
+    { userId?: string | null } | null | undefined;
   for (const before of earlier) stop ??= await personStopOnLimitedRun(tx, { id: before.id, companyId: run.companyId }, before.resultJson);
   if (stop) {
     const mark = { cancelledByActorType: "user", cancelledByUserId: stop.userId ?? null };
@@ -249,7 +254,7 @@ async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
 /** A terminal attempt that never reserved the turn cannot lend its cap
  * authority to a replacement, regardless of the scheduler's retry reason. */
 export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">
-  & Partial<Pick<Run, "contextSnapshot">>, reconciliationActionId?: string | null) {
+  & Partial<Pick<Run, "contextSnapshot">>, reconciliationActionId?: string | null, retryReason?: string) {
   if (!candidate.scheduledRetryReason || !candidate.issueId) return false;
   const issueId = candidate.issueId;
   if (!isRunLimitContinuationCode(candidate.scheduledRetryReason)) {
@@ -277,6 +282,10 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
       readPredecessorRetirementFallback(run.resultJson) !== null;
     const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
     if (result === "quiet") return false;
+    // Only the bounded scheduler can save this second try. Its start records the cancellation just as
+    // it does when Stop arrives after scheduling. No other recovery path may replace a stopped run.
+    if (result === "stopped" && freshBoxNext && retryReason === INTERRUPTED_PREPARATION_RETRY_REASON &&
+        run.resultJson?.[STOPPED_BEFORE_START_KEY]) return false;
     if ((result === "restored" || result === "handed_over") && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
     return true;
@@ -290,12 +299,27 @@ export async function stopContinuationOf(db: Db, stopped: Pick<Run, "id" | "comp
   const issueId = stopped.nativeIssueId;
   if (!issueId) return null;
   return db.transaction(async tx => {
-    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("update");
+    const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("no key update");
+    if (!task) return null;
+    const onTask = and(eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.issueId, issueId));
     // Its continuation, or the second try of one whose start failed.
-    const next = (await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.issueId, issueId),
+    let next = (await tx.select().from(heartbeatRuns).where(and(onTask,
       inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]), or(eq(heartbeatRuns.retryOfRunId, stopped.id),
-        sql`${heartbeatRuns.contextSnapshot}->>'livenessContinuationSourceRunId' = ${stopped.id}`))).for("update")).find(beforeCapTurn);
-    if (!next) return null;
+        sql`${heartbeatRuns.contextSnapshot}->>'livenessContinuationSourceRunId' = ${stopped.id}`))).for("no key update")).find(beforeCapTurn);
+    if (!next) {
+      // Failure precedes the fallback receipt. Until the scheduler transfers the task claim, a Stop on
+      // the first attempt or its source belongs on that attempt. Never follow a copied context here.
+      next = (await tx.select().from(heartbeatRuns).where(and(onTask, eq(heartbeatRuns.status, "failed"),
+        task.executionRunId ? eq(heartbeatRuns.id, task.executionRunId) : undefined,
+        or(eq(heartbeatRuns.id, stopped.id), eq(heartbeatRuns.retryOfRunId, stopped.id)))).for("no key update"))
+        .find(first => isRunLimitContinuationCode(first.scheduledRetryReason) && beforeCapTurn(first) &&
+          (first.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE || readFailedBeforeProviderTurnRecord(first.runnerProfileJson) ||
+            readPredecessorRetirementFallback(first.resultJson)));
+      // The terminal claim can be cleared before scheduling. Then use the scheduler's own supersession check.
+      if (!next || (!task.executionRunId && await hasNewerIssueRun(tx as unknown as Db,
+        { companyId: stopped.companyId, issueId, runId: next.id }))) return null;
+    }
     if (next.resultJson?.[STOPPED_BEFORE_START_KEY]) return "standing";
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${JSON.stringify({ [STOPPED_BEFORE_START_KEY]: { requestedAt: press.pressedAt, userId: press.userId } })}::jsonb` }).where(eq(heartbeatRuns.id, next.id));

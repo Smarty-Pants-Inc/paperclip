@@ -30,7 +30,7 @@ type Owned = NativeCommandOwnerTarget & { issueId: string; agentId: string };
 /** The run cancellation a single server's Stop falls back to when its interrupt fails. */
 export type PersonStopRunCancellation = Pick<ReturnType<typeof heartbeatService>, "cancelRun">;
 export type PersonStopAdmission = { kind: "turn"; pressId: string; attemptId: string; turnId: string; state: Attempt["state"] }
-  | { kind: "hold"; pressId: string } | { kind: "no_op" } | { kind: "startup"; run: Run }
+  | { kind: "hold"; pressId: string } | { kind: "no_op"; recorded: boolean } | { kind: "startup"; run: Run }
   | { kind: "retirement_retry_stopped"; run: Run } | { kind: "finalization"; pressId: string };
 const topic = DELIVERY_QUEUES.nativeCancellation;
 const endedTurn = ["turn.completed", "turn.failed", "turn.cancelled"];
@@ -191,7 +191,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     if (!run || run.status !== "running") {
       const stoppedRetry = run && !input.requestId ? await recordRetirementRetryStop(tx, task, run, input) : null;
       if (stoppedRetry) return { kind: "retirement_retry_stopped", run: stoppedRetry };
-      return { kind: "no_op" };
+      return { kind: "no_op", recorded: false };
     }
     const records = readRecords(run.resultJson, run.id), presses = records.presses;
     let attempts = records.attempts;
@@ -247,7 +247,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       afterTurnId: latest?.turnId ?? null }] });
     await tx.insert(personStopReceipts).values({ runId: run.id })
       .onConflictDoNothing({ target: personStopReceipts.runId });
-    return { kind: "no_op" };
+    return { kind: "no_op", recorded: true };
   });
 }
 

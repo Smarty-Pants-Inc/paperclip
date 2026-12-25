@@ -8448,7 +8448,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
         if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
-        if (admitted.kind === "no_op") await stopContinuationOfEnded(current);
+        // A recorded miss belongs to its turn even if another turn finished before this reply.
+        if (admitted.kind === "no_op" && !admitted.recorded) await stopContinuationOfEnded(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }

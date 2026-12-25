@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, environmentLeases, heartbeatRuns,
-  issueComments, issues, nativeRunFinalizations, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
+  issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -772,7 +772,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
 
   /** The continuation's start fails only because the previous run's Runner on the reused box cannot be retired. The server
    * then plans a second try on a fresh box. Returns the failed first attempt and that second try. */
-  async function secondTry(w: World, t: Task, run: Run) {
+  async function failFirstStart(w: World, t: Task, run: Run, duringStart?: () => Promise<void>) {
     const [first] = (await w.outcome(t, run.runId)).retries, { db, companyId } = w;
     expect(first).toMatchObject({ status: "scheduled_retry" });
     await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, w.worker.id));
@@ -783,21 +783,99 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const setting = process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "";
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
     const starting = heartbeatService(db, {
-      beforeRunAttempt: async id => { await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" }); },
+      beforeRunAttempt: async id => {
+        await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
+        await duringStart?.();
+      },
       nativeSessionBackendFactory: () => {
         throw new NativePredecessorRetirementUnprovenError(run.runId, box.providerLeaseId, new Error("the transfer was refused"));
       } });
     await starting.resumeQueuedRunsForAgent(companyId, w.worker.id);
     await starting.drainActiveRunExecutions();
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", setting);
-    const [second] = (await w.outcome(t, first!.id)).retries;
     expect(await readRun(w, first!.id)).toMatchObject({ status: "failed", resultJson: { predecessorRetirementFallback: { providerWorkStarted: false } } });
-    expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation", retryOfRunId: first!.id });
     // The box's provider has settled the failed start's hold on it; this fixture has no provider.
     await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
       eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, first!.id)));
-    return { first: first!, second: second! };
+    return first!;
   }
+  async function secondTry(w: World, t: Task, run: Run) {
+    const first = await failFirstStart(w, t, run), [second] = (await w.outcome(t, first.id)).retries;
+    expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation", retryOfRunId: first.id });
+    return { first, second: second! };
+  }
+
+  // The first start fails, and its second try is not saved yet. A Stop that is answered 200 in that time must last.
+  it.each(eachServer.flatMap(([limit, count]) => ["the source, while the first start is opening", "the source, as soon as the first start has failed", "the source, before the second try is saved",
+    "the failed first attempt, before the second try is saved"].map(moment => [moment, limit, count] as const)))(
+    "a Stop on %s ends the second try at the limit on %s (%s)", async (moment, limit, count) => {
+      processes(count);
+      const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+      await run.turn("turn.completed");
+      const [planned] = (await w.end(t, run)).retries;
+      let answer: Awaited<ReturnType<typeof pressStop>> | undefined, pressed = false;
+      const press = async () => {
+        pressed = true; // The press has transactions of its own.
+        const setting = process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "";
+        processes(count);
+        answer = await pressStop(moment.startsWith("the source") ? run.runId : planned!.id);
+        vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", setting);
+      };
+      const transact = w.db.transaction;
+      // The scheduler asks whether the failed start may have a second try, and saves that try in its next transaction.
+      if (!moment.endsWith("is opening")) w.db.transaction = (async (...args: Parameters<typeof transact>) => {
+        const value: unknown = await transact.apply(w.db, args);
+        if (!pressed && (value === false || moment.endsWith("has failed")) && (await readRun(w, planned!.id)).status === "failed") await press();
+        return value;
+      }) as typeof transact;
+      try { await failFirstStart(w, t, run, moment.endsWith("is opening") ? press : undefined); } finally { w.db.transaction = transact; }
+      expect(answer).toMatchObject({ status: 200 });
+      expect((await readRun(w, planned!.id)).resultJson).toMatchObject({ sourceRunStop: { userId } });
+      // The second try may be saved. Its own start check ends it, and the task waits for the person.
+      const tries = (await w.outcome(t, planned!.id)).retries;
+      for (const next of tries) if (next.status === "scheduled_retry") await w.promote(next);
+      expect((await w.outcome(t, planned!.id)).retries).toMatchObject([{ status: "cancelled", startedAt: null, errorCode: STOOD_DOWN,
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } }]);
+      expect((await w.outcome(t, run.runId)).issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+      await expectStopped(w, t);
+      const message = await asPerson(`/issues/${t.issueId}/comments`, "POST", { body: "Please finish the remaining notes." });
+      expect(message.status).toBe(201);
+      await expect.poll(async () => (await w.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId),
+        eq(heartbeatRuns.issueId, t.issueId), sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${message.body.id}`))).length, { timeout: 15_000 }).toBe(1);
+    }, 120_000);
+
+  it.each(limits)("a missed Stop that an earlier version answered, with a receipt and no press, plans nothing at the limit on %s", async limit => {
+    processes("one process");
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    await run.turn("turn.completed");
+    await w.db.insert(personStopReceipts).values({ runId: run.runId });
+    expect((await continuations(w, t, (await w.end(t, run), run))).filter(retry => retry.status !== "cancelled" || retry.startedAt)).toEqual([]);
+  }, 120_000);
+
+  it.each(limits)("a missed Stop whose answer is late does not cancel what a later turn plans at the limit on %s", async limit => {
+    processes("several processes");
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    await run.turn("turn.completed");
+    let release = () => {}, admitted = () => {};
+    const late = new Promise<void>(resolve => { release = resolve; }), recorded = new Promise<void>(resolve => { admitted = resolve; });
+    const transact = w.db.transaction;
+    w.db.transaction = (async (...args: Parameters<typeof transact>) => {
+      const value: unknown = await transact.apply(w.db, args);
+      if ((value as { kind?: string } | undefined)?.kind === "no_op") { admitted(); await late; }
+      return value;
+    }) as typeof transact;
+    const answer = pressStop(run.runId);
+    try {
+      await recorded;
+      const later = `turn-${run.runId}-later`;
+      await run.turn("turn.started", later);
+      if (limit === "tool calls") await run.toolLimit(later);
+      await run.turn("turn.completed", later);
+      expect((await w.end(t, run, "plain reply", undefined, true, undefined, later)).retries).toMatchObject([{ status: "scheduled_retry" }]);
+    } finally { release(); w.db.transaction = transact; }
+    expect((await answer).status).toBe(200);
+    expect(await continuations(w, t, run)).toMatchObject([{ status: "queued" }]);
+  }, 120_000);
 
   it.each(eachServer)("a second try after a failed start keeps the count of continuations at the limit on %s (%s)", async (limit, count) => {
     processes(count);

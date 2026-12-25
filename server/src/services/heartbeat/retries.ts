@@ -555,7 +555,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       latestRunSeenId?: string;
     },
   ) {
-    if (await refuseCapRetry(db, run)) {
+    if (await refuseCapRetry(db, run, undefined, opts?.retryReason)) {
       return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
     }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,

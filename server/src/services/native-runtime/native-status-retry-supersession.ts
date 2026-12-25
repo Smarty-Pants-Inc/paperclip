@@ -110,7 +110,9 @@ export async function personStoppedRun(db: Db, run: { companyId: string; id: str
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).for("share");
   if (!row) return false;
   if (personStopOutcome(row.resultJson) === "confirmed") return true;
-  if (!countMiss) return false;
+  // Older single-process servers saved only a receipt. Defer to the turn check only with a press to check.
+  const presses = row.resultJson?.personStopPresses;
+  if (!countMiss && Array.isArray(presses) && presses.length) return false;
   const [receipt] = await db.select({ runId: personStopReceipts.runId }).from(personStopReceipts)
     .where(eq(personStopReceipts.runId, run.id)).limit(1);
   return Boolean(receipt);
