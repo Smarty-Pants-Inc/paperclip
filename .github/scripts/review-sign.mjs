@@ -16,7 +16,7 @@ const COUNT_PROGRAM = /^(\.github\/scripts\/(check-lockfile-release-age|check-pr
 // The second reader may not read what its own model wrote, and nothing on GitHub says yet which model wrote a change.
 const secondReaderMayRead = () => undefined;
 
-const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, APP_TOKEN, SIGN_BY, SIGN_NAME, RUN_URL } = process.env;
+const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, APP_TOKEN, SIGN_BY, SIGN_NAME, COUNT_BY, COUNT_NAME, RUN_URL } = process.env;
 
 async function call(path, body) {
   for (let attempt = 1; ; attempt++) {
@@ -88,11 +88,13 @@ async function pureRevert(pull) {
 }
 
 // The merge queue tests a pull request that is behind its line on a draft of its own, and there it asks for every check that
-// GitHub requires. That draft may pass if the queue itself made it, from the line and heads that pass.
+// GitHub requires. That draft may pass if the queue itself made it, from the line and heads that pass. The count is carried
+// over in the same way, because no full run starts on such a draft.
 async function queueCopy(pull) {
   if (pull.user.login !== 'mergify[bot]' || !pull.head.ref.startsWith('mergify/merge-queue/')) return null;
   const line = pull.base.ref;
   const inside = [];
+  let counted = true;
   let at = pull.head.sha;
   do {
     const made = await commit(at);
@@ -105,9 +107,19 @@ async function queueCopy(pull) {
     const verdict = await judge(one);
     if (verdict.state !== 'success') return { ...verdict, text: `The merge queue's copy of #${one.number}. ${verdict.text}` };
     inside.push(`#${one.number}`);
+    counted &&= await countPassed(head);
     at = made.parents[0].sha;
   } while (!['identical', 'behind'].includes((await call(`/compare/${line}...${at}?per_page=1`)).status));
-  return passed(`The merge queue's copy of ${inside.join(' and ')}, which passed.`);
+  return { ...passed(`The merge queue's copy of ${inside.join(' and ')}, which passed.`), counted };
+}
+
+async function countPassed(head) {
+  if (COUNT_BY === 'app') {
+    const runs = await list(`/commits/${head}/check-runs?check_name=${COUNT_NAME}&app_id=${SECOND.app}&filter=all`, 'check_runs');
+    return runs.sort((a, b) => b.id - a.id)[0]?.conclusion === 'success';
+  }
+  const newest = (await list(`/commits/${head}/statuses`)).find((status) => status.context === COUNT_NAME);
+  return newest?.state === 'success' && newest.creator.login === 'github-actions[bot]';
 }
 
 async function judge(pull) {
@@ -131,13 +143,13 @@ async function openPulls(head, numbers = []) {
   return pulls.filter((pull) => pull.state === 'open' && pull.head.sha === head);
 }
 
-async function sign(head, { state, text }) {
+async function sign(head, { state, text }, name = SIGN_NAME, by = SIGN_BY) {
   const title = text.slice(0, 139);
-  console.log(`${SIGN_NAME} on ${head.slice(0, 8)}: ${state}. ${text}`);
-  if (SIGN_BY !== 'app') return call(`/statuses/${head}`, { state, context: SIGN_NAME, description: title, target_url: RUN_URL });
+  console.log(`${name} on ${head.slice(0, 8)}: ${state}. ${text}`);
+  if (by !== 'app') return call(`/statuses/${head}`, { state, context: name, description: title, target_url: RUN_URL });
   // Without a result the check stays in progress, so it is never green. The newest check of a name counts.
   const result = state === 'pending' ? { status: 'in_progress' } : { status: 'completed', conclusion: state };
-  return call('/check-runs', { name: SIGN_NAME, head_sha: head, details_url: RUN_URL, output: { title, summary: text }, ...result });
+  return call('/check-runs', { name, head_sha: head, details_url: RUN_URL, output: { title, summary: text }, ...result });
 }
 
 // A signature belongs to the commit and shows in every pull request with that head. So it is given only if one is open.
@@ -150,6 +162,7 @@ async function signHead(head, numbers) {
   const now = await call(`/pulls/${pull.number}`);
   if (same(now) !== same(pull)) return console.log(`Nothing is signed: #${pull.number} has changed meanwhile, and that starts this workflow again.`);
   await sign(head, verdict);
+  if (verdict.counted) await sign(head, verdict, COUNT_NAME, COUNT_BY);
   // A landing in between: its own run may have looked before this signature was there.
   if (verdict.tip && (await tipOf(pull.base.ref)) !== verdict.tip) await sign(head, await judge(pull));
 }

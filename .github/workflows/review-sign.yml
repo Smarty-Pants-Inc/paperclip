@@ -47,10 +47,13 @@ jobs:
       # The one place that says who signs, and under which name.
       SIGN_BY: ${{ vars.CI_REVIEW_SIGNER == 'app' && 'app' || 'status' }}
       SIGN_NAME: ${{ vars.CI_REVIEW_CONTEXT || 'review-trial' }}
+      # The same for the count, as count-sign.yml has it: it is carried over to the merge queue's own drafts.
+      COUNT_BY: ${{ vars.CI_COUNT_SIGNER == 'app' && 'app' || 'status' }}
+      COUNT_NAME: ${{ vars.CI_COUNT_CONTEXT || 'ci-count-trial' }}
     steps:
       # If the App can't sign in, the job ends here and nothing is signed: never with the other token instead.
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        if: env.SIGN_BY == 'app'
+        if: env.SIGN_BY == 'app' || env.COUNT_BY == 'app'
         id: app
         with:
           client-id: ${{ vars.CI_COUNT_APP_CLIENT_ID }}
