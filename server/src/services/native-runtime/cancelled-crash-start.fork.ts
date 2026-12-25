@@ -42,10 +42,11 @@ async function personAskedForNewConversation(tx: Db, { companyId, issueId, agent
   const [request] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
     eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.requestedAt} > ${since}`, asks(waited))).limit(1);
   if (request) return true;
-  const [said] = await tx.select({ id: issueComments.id }).from(issueComments).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueComments.issueId),
-    eq(issues.conversationUserId, issueComments.authorUserId))).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), sql`btrim(${issueComments.body}) = '/new'`,
-    isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration), sql`${issueComments.createdAt} > ${since}`)).limit(1);
-  return said !== undefined;
+  const said = await tx.select({ body: issueComments.body }).from(issueComments).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueComments.issueId),
+    eq(issues.conversationUserId, issueComments.authorUserId))).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), sql`${issueComments.body} like '%/new%'`,
+    isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration), sql`${issueComments.createdAt} > ${since}`));
+  // As isConversationReset reads it (agent-conversations.ts).
+  return said.some(comment => comment.body.trim() === "/new");
 }
 
 /** The Stop of a waiting run puts its task back to "todo" (stopped-waiting-task.ts). That is no other decision about the task. */
