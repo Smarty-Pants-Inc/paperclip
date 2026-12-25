@@ -2,16 +2,18 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { afterEach, expect } from "vitest";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
 import { fakeCodexAppServer, nativeRestartFixture, processAlive, waitForCondition } from "./native-restart.js";
+import { joinSplitServers } from "./split-server.fork.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { attentionService } from "../../services/attention.js";
+import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { closeWarmNativeSessionsForEnvironment, idleWarmNativeSessionOwners } from "../../services/native-runtime/native-session-executor.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
@@ -26,11 +28,14 @@ type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset"
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
-export function piConversationFixture(externalRunner?: ExternalRunner) {
-  const fixture = nativeRestartFixture();
+export function piConversationFixture(externalRunner?: ExternalRunner, fixture = nativeRestartFixture()) {
+  // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+  let leave: (() => Promise<void>) | null = null;
+  afterEach(async () => { await leave?.(); leave = null; });
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
+    if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), mode = join(root, "mode"), turns = join(root, "turns"), asked = join(root, "asked-models"), refusal = join(root, "refusal.json"), inputs = join(root, "inputs");
@@ -45,12 +50,30 @@ const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
   ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
+    : readFileSync(${JSON.stringify(mode)}, 'utf8').startsWith('cut') ? ['--hold-turn']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap' ? [] : ['--terminal-result-file', ${JSON.stringify(report)}]),
   '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
-let threadId;
+let threadId, cutting;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (cutting && frame.id === 'cut') return;
+  if (cutting && frame.method === 'turn/completed') {
+    // The Pi driver's own end of a turn whose history could not be sealed in time: its warning carries no turn id
+    // (pi-proxy-events.ts), then one 'turn/completed' whose status is 'cancelled', or 'failed' when the last save failed too.
+    const { turnId, ending } = cutting, why = 'seal_tool_call:deadline_7500ms';
+    cutting = undefined;
+    const send = value => process.stdout.write(JSON.stringify(value)+'\\n');
+    // The agent can write the same words itself, and another warning can quote them; neither is the driver's notice.
+    if (ending === 'cut-quoted') send({ method: 'warning', params: { threadId, code: 'pi_warning', message: 'Saved after pi_history_boundary:' + why } }), send({ method: 'item/completed', params: { threadId, turnId,
+      item: { id: 'quoted', type: 'agentMessage', text: 'pi_history_boundary:' + why } } });
+    else send({ method: 'warning', params: { threadId, code: 'pi_history_failure', message: 'pi_history_boundary:' + why, historyCode: 'boundary', why, detail: {} } });
+    send({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, ...(ending === 'cut-unsaved'
+      ? { status: 'failed', error: { code: 'pi_history_unverified', why,
+        message: 'The history store could not verify this Pi turn (why=' + why + '). The local session was kept.' } }
+      : { status: 'cancelled' }) } } });
+    return;
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -79,6 +102,17 @@ createInterface({input:child.stdout}).on('line', line => {
   if (frame.method === 'turn/started' && readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap') {
     process.stdout.write(JSON.stringify({ method: 'warning', params: { threadId, turnId: frame.params.turn.id,
       code: 'pi_tool_call_limit_reached', message: 'Paperclip tool-call limit for one run reached (450).' } })+'\\n');
+  }
+  const ending = readFileSync(${JSON.stringify(mode)}, 'utf8');
+  if (frame.method === 'turn/started' && ending.startsWith('cut')) {
+    const turnId = frame.params.turn.id;
+    // The Pi driver aborts its idle-to-be Pi first: the provider's own turn is over before the driver reports the end.
+    const cut = () => { cutting = { turnId, ending }; child.stdin.write(JSON.stringify({ id: 'cut', method: 'turn/interrupt', params: { threadId, turnId } })+'\\n'); };
+    if (ending !== 'cut-held') cut();
+    else {
+      appendFileSync(${JSON.stringify(join(root, "held"))}, '');
+      const released = setInterval(() => { if (existsSync(${JSON.stringify(join(root, "release"))})) { clearInterval(released); cut(); } }, 10);
+    }
   }
 });
 createInterface({input:process.stdin}).on('line', line => {

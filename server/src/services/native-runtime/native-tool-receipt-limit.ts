@@ -46,14 +46,17 @@ export async function readPersistedNativeToolReceiptLimitStop(db: Pick<Db, "sele
 /** Source order, not timestamps or message text, establishes whether a refused finish followed the cap. */
 export async function verifiedTurnSignalSequence(
   db: Pick<Db, "select">, run: NativeRun, turnId: string | null,
-  match: { eventType: "harness.diagnostic" | "provider.notice.recorded"; field: "code" | "category"; value: string },
+  match: { eventType: "harness.diagnostic" | "provider.notice.recorded" } & ({ field: "code" | "category"; value: string }
+    // Fork: a notice that only its fixed first words name (native-history-cut.fork.ts).
+    | { field: "summary"; pattern: string }),
   afterCap?: number,
 ): Promise<number | null> {
   if (run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || !turnId) return null;
   const rows = await db.select().from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, match.eventType),
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>${match.field} = ${match.value}`,
+    match.field === "summary" ? sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'summary' ~ ${match.pattern}`
+      : sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>${match.field} = ${match.value}`,
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`,
     afterCap === undefined ? undefined : and(gt(heartbeatRunEvents.sourceSeq, afterCap),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'tool' = 'paperclip_finish'`),

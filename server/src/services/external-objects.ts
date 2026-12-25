@@ -94,6 +94,8 @@ export interface ExternalObjectResolver {
     object: ExternalObjectRecord;
     signal?: AbortSignal;
   }): Promise<ExternalObjectResolveResult>;
+  /** Fork: when to look again, while the provider refuses every question of this company. Must not ask the provider. */
+  pausedUntil?(companyId: string): Promise<number | null>;
 }
 
 type ExternalObjectRecord = typeof externalObjects.$inferSelect;
@@ -231,8 +233,9 @@ const DEFAULT_REFRESH_LEASE_SECONDS = 300;
 const REFRESH_LEASE_RENEW_INTERVAL_MS = 60_000;
 
 type RefreshScope = { companyId: string; objectId?: string; identity?: ExternalObjectRefreshIdentity };
-type RefreshDeadline = { id: string; companyId: string; dueAt: number; providerKey: string; objectType: string; externalId: string };
-
+type RefreshDeadline = { id: string; companyId: string; dueAt: number; providerKey: string; objectType: string; externalId: string;
+  /** Fork: the last real answer, good or bad; a refusal for the provider's limit is none. */
+  answeredAt: number };
 
 function refreshableObjectWhere() {
   return or(eq(externalObjects.isTerminal, false), and(
@@ -1336,6 +1339,7 @@ export function externalObjectService(
       const cursor = cursors.get(key);
       const rows = await db.select({ id: externalObjects.id, companyId: externalObjects.companyId,
         nextRefreshAt: externalObjects.nextRefreshAt, refreshStartedAt: externalObjects.refreshStartedAt,
+        lastResolvedAt: externalObjects.lastResolvedAt, lastErrorAt: externalObjects.lastErrorAt, liveness: externalObjects.liveness,
         providerKey: externalObjects.providerKey, objectType: externalObjects.objectType, externalId: externalObjects.externalId }).from(externalObjects)
         .innerJoin(companies, eq(companies.id, externalObjects.companyId))
         .where(and(
@@ -1353,7 +1357,8 @@ export function externalObjectService(
       else cursors.delete(key);
       return { rows: entries, complete: rows.length < 250 };
     }
-    function deadline(object: Pick<ExternalObjectRecord, "id" | "companyId" | "nextRefreshAt" | "refreshStartedAt" | "providerKey" | "objectType" | "externalId">): RefreshDeadline {
+    function deadline(object: Pick<ExternalObjectRecord, "id" | "companyId" | "nextRefreshAt" | "refreshStartedAt" | "providerKey" | "objectType" | "externalId"
+      | "lastResolvedAt" | "lastErrorAt" | "liveness">): RefreshDeadline {
       const rawDueAt = Math.max(object.nextRefreshAt!.getTime(), object.refreshStartedAt
         ? object.refreshStartedAt.getTime() + DEFAULT_REFRESH_LEASE_SECONDS * 1000 : 0);
       const floor = retryFloors.get(object.id);
@@ -1367,11 +1372,15 @@ export function externalObjectService(
         objectType: object.objectType,
         externalId: object.externalId,
         dueAt: Math.max(rawDueAt, retryFloors.get(object.id) ?? 0),
+        answeredAt: Math.max(object.lastResolvedAt?.getTime() ?? 0,
+          object.liveness === "rate_limited" ? 0 : object.lastErrorAt?.getTime() ?? 0),
       };
     }
     return registerScopedDeadlineWork<RefreshDeadline, RefreshScope>(coordinator, {
       queue: DELIVERY_QUEUES.externalObjectRefresh,
       batchSize: 50,
+      // Fork: whoever waits longest for an answer goes first, so a provider's few answers go round all objects.
+      priority: entry => -entry.answeredAt,
       minimumPassIntervalMs: 0,
       // Eligibility changes affect every object in the company. Coalesce repeated
       // rebuilds while object/identity hints and saved deadlines remain immediate.
@@ -1385,6 +1394,8 @@ export function externalObjectService(
       load,
       check: async (entry, signal) => {
         if (signal?.aborted || !canRun()) return entry;
+        const pausedUntil = await resolverRegistry.find(entry)?.pausedUntil?.(entry.companyId);
+        if (pausedUntil) return { ...entry, dueAt: pausedUntil };
         const current = await load({ companyId: entry.companyId, objectId: entry.id });
         const scheduled = Array.isArray(current) ? current[0] : current.rows[0];
         if (!scheduled) { retryFloors.delete(entry.id); return null; }
