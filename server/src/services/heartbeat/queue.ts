@@ -3903,7 +3903,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
     const stoppedAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
-    if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false };
+    // Fork: once the stopped run's files are given up, the task goes on with the first message written after the Stop. What came before the Stop, or
+    // was only saved after it, does not keep that one back.
+    const written = stoppedAt && action.evidence.retainedSourceFallback && undelivered.size ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, hinted.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, [...undelivered].filter(isUuidLike)),
+      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), sql`${issueComments.createdAt} > ${stoppedAt.toISOString()}::timestamptz`)) : [];
+    const later = written.length ? saved.find(receipt => !receipt.idempotencyKey?.startsWith("chat-inbound:")
+      && queuedCommentIdsFromWakePayload(receipt.payload).some(id => written.some(comment => comment.id === id))) : undefined;
+    if (later) return { wake: later, predatesStop: false };
+    const saidBefore = Boolean(stoppedAt && action.evidence.retainedSourceFallback && queuedCommentIdsFromWakePayload(wake.payload).length);
+    if (!stoppedAt || (wake.requestedAt > stoppedAt && !saidBefore)) return { wake, predatesStop: false };
     // A Retry can be newer than the source Stop. This is only a hint;
     // admission verifies the same evidence again under the task lock.
     const retry = await returnedPersonRetry(db, issueId, wake);
