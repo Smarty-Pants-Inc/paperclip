@@ -1,5 +1,11 @@
 // Fork-only. The agent's own open question beside a native run that was cut off before it finished.
 //
+// After pnpm install, build the SDK before Vitest imports this file and its helpers (beforeAll is too late).
+// On Linux with OpenSSL, build the Runner too for the full suite:
+//   pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+//   (cd packages/paperclip-runner/runner && cargo build --locked --bin paperclip-runnerd --bin fake-codex-app-server)
+//   pnpm exec vitest run server/src/__tests__/own-question-wait.fork.integration.test.ts --maxWorkers=2
+//
 // Real server processes on a real database, reached only through their HTTP routes, and their own workers: restart
 // recovery, the release that blocks the task, workspace recovery, the recovery passes and the fresh-continuation
 // fallback. Each case has its own company, and nothing is deleted between cases. Two shapes:
@@ -31,8 +37,8 @@
 // `ownQuestionOnly`. The T cases start covered, let one fact change, and read the view on the next request, with no check
 // in between: it is again the view from before the change, and the cover is back once the fact is taken back. The W cases
 // read what the server tells the agent of a task that waits for this one: at each moment the same text as before. What waits
-// for the fallback's hourly check (S2, S3's second answer, a cancelled or withdrawn question, each hold's second check, a
-// check that never comes) is followed on the real server by a drive, not here.
+// for the fallback's hourly check (S2, S3's second answer, a cancelled or withdrawn question, a check that never comes)
+// is followed on the real server by a drive. The last case here makes two hourly checks due for each of two runs.
 // The reads are written to the probe file ($OWN_QUESTION_PROBE, or a file under the temp directory).
 //
 // R1's shape leaves two holds: the file save's, and the release's own, which has the receipt of the block. R2's leaves
@@ -1039,5 +1045,78 @@ describeDatabase("the agent's own open question beside a native run that was cut
       ["native_continuation_requires_reconciliation", "system", "resolved", "blocked"], ["native_event_replay_conflict", "board", "resolved", "blocked"]]);
     expect({ status: seen.status, inbox: boxInbox(seen), canRetry: seen.canRetry }).toEqual({
       status: "blocked", inbox: ["blocker_attention", "issue_thread_interaction"], canRetry: true });
+  }, 1_500_000);
+
+  // Reuse three settled R1 fixtures after the box runs. A pass checks one hold per run, newest run first.
+  // Hold A at the first run's coordinator while B checks the other two. Move only the deadlines in the
+  // test database, never write a verdict. The counts and pass times below must prove the inversion.
+  itInBox("overlapping passes: the last observation wins even when its pass started first", async () => {
+    await Promise.allSettled([s2, ...boxCases.values()]);
+    const db = reader!.$client;
+    const tasks = await Promise.all(["R1", "R1two", "newerYes"].map(name => boxCases.get(name)!));
+    const rows = await db`select h.source_issue_id as task, h.id, h.evidence->'freshContinuationCheck' as mark
+      from issue_recovery_actions h join heartbeat_runs r on r.company_id = h.company_id and r.id::text = h.evidence->>'runId'
+      where h.source_issue_id in ${db(tasks.map(t => t.issueId))} and h.evidence#>>'{automaticRecovery,replay}' = 'blocked'
+      order by r.finished_at desc, h.id`;
+    expect(rows).toHaveLength(6);
+    const [gate, yes, no] = [...new Set(rows.map(row => row.task as string))].map(id => tasks.find(t => t.issueId === id)!);
+    if (!gate || !yes || !no) throw new Error("Expected two holds on each of three cut runs");
+    const pair = (task: Seeded) => rows.filter(row => row.task === task.issueId);
+    for (const task of tasks) expect(pair(task)).toHaveLength(2);
+    const extra = (task: Seeded) => server!.api<Json>("POST", `/issues/${task.issueId}/interactions`, boardQuestion);
+    const cancel = (task: Seeded, card: Json) => server!.api("POST", `/issues/${task.issueId}/interactions/${card.id}/cancel`, {});
+    const first = await extra(yes);
+    await server!.stop();
+    const due = (ids: string[], time: number) => db`update issue_recovery_actions set evidence =
+      jsonb_set(evidence, '{freshContinuationCheck,nextCheckAt}', to_jsonb(${time}::bigint)) where id in ${db(ids)}`;
+    const checked = async (task: Seeded, index: number) => {
+      const row = pair(task)[index]!;
+      const [current] = await until("another hourly check", 90_000,
+        () => db`select evidence->'freshContinuationCheck' as mark from issue_recovery_actions where id = ${row.id}`,
+        result => result[0]?.mark.checks > row.mark.checks);
+      expect(current!.mark.checks).toBe(row.mark.checks + 1);
+      expect(current!.mark.nextCheckAt - current!.mark.checkedAt).toBe(3_600_000);
+      return current!.mark;
+    };
+    const lock = await db.reserve();
+    let other: Server | undefined;
+    let last: Json | undefined;
+    try {
+      await lock`begin`;
+      const [held] = await lock`select pg_backend_pid() as pid from native_run_finalizations where run_id = ${gate.cutRunId} for update`;
+      const a = tasks.map(t => pair(t)[0]!.id as string);
+      await due(a, Date.now());
+      // Run the disposition worker alone: a normal boot also starts a second pass for person input.
+      server = await startMaintenanceServer(database!.connectionString, { enabled: false });
+      await until("pass A waiting on the first coordinator", 90_000, () =>
+        db`select 1 from pg_stat_activity where ${held!.pid} = any(pg_blocking_pids(pid))`, result => result.length > 0);
+      // A already selected its rows. Leave only the other hold on each target due for B.
+      await due(a, Date.now() + 3_600_000);
+      await due([yes, no].map(t => pair(t)[1]!.id as string), Date.now());
+      other = await startMaintenanceServer(database!.connectionString, { enabled: false });
+      const before = await Promise.all([checked(yes, 1), checked(no, 1)]);
+      probe("overlap_before", { before });
+      expect(before.map(mark => mark.ownQuestionOnly === true)).toEqual([false, true]);
+      await cancel(yes, first);
+      last = await extra(no);
+    } finally {
+      await lock`rollback`;
+      lock.release();
+      await other?.stop();
+    }
+    const after = await Promise.all([yes, no].map(async task => ({ task, a: await checked(task, 0), b: await checked(task, 1) })));
+    // Only the agent's question is open on both tasks when the Inbox is read.
+    await cancel(no, last!);
+    for (const { task, a, b } of after) {
+      const seen = await view(task);
+      probe("overlap_after", { laterYes: task === yes, issueId: task.issueId, a, b, inbox: boxInbox(seen), canRetry: seen.canRetry, status: seen.status });
+      expect(a.checkedAt).toBeLessThan(b.checkedAt);
+      expect(a.ownQuestionOnly === true).toBe(task === yes);
+      expect(b.ownQuestionOnly === true).toBe(task === no);
+      expect(seen.status).toBe("blocked");
+      expect(seen.runs.map(run => run.id)).toEqual([task.cutRunId]);
+      if (task === yes) readCover(seen);
+      else expect({ inbox: boxInbox(seen), canRetry: seen.canRetry }).toEqual({ inbox: ["blocker_attention", "issue_thread_interaction"], canRetry: true });
+    }
   }, 1_500_000);
 });

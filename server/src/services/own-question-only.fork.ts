@@ -23,7 +23,7 @@ export type OwnQuestionNote = {
 export const OWN_QUESTION_CHECK_GRACE_MS = 5 * 60_000;
 
 type Task = { issueId: string; agentId: string };
-type Mark = { kind?: unknown; reason?: unknown; checkedAt?: unknown; nextCheckAt?: unknown } & { [key in keyof OwnQuestionNote]?: unknown };
+type Mark = { kind?: unknown; reason?: unknown; checkedAt?: unknown; nextCheckAt?: unknown; observationOrder?: unknown } & { [key in keyof OwnQuestionNote]?: unknown };
 
 /** A hold that stops new runs of its task: open, or settled without permission to replay (`blocksExecution`). */
 export function blockingHoldSql() {
@@ -36,14 +36,33 @@ export function holdsWrittenAt(holds: ReadonlyArray<{ createdAt: Date; updatedAt
   return Math.max(...holds.flatMap(hold => [hold.createdAt.getTime(), hold.updatedAt.getTime()]));
 }
 
+/**
+ * The task lock serializes observations, not pass starts. Take the next number in that same
+ * transaction, across the task's holds, for negative answers too. Read JSON as JSON: a bad
+ * number must never abort the worker's transaction. This is part of its existing mark read.
+ */
+export function lastObservationOrderSql() {
+  return sql<unknown>`(select sibling.evidence#>'{freshContinuationCheck,observationOrder}'
+    from ${issueRecoveryActions} sibling
+    where sibling.company_id = issue_recovery_actions.company_id
+      and sibling.source_issue_id = issue_recovery_actions.source_issue_id
+    order by sibling.evidence#>'{freshContinuationCheck,observationOrder}' desc nulls last limit 1)`;
+}
+
 /** The newest check mark among the task's blocking holds says so, and none of those holds was written after that check read them. */
 function newestCheckSaysOwnQuestion(holds: ReadonlyArray<{ mark: Mark | null; createdAt: Date; updatedAt: Date }>, now: number): boolean {
-  const marks = holds.flatMap(hold => hold.mark ? [hold.mark] : []);
-  const times = marks.map(mark => mark.checkedAt).filter((time): time is number => Number.isSafeInteger(time));
-  if (!times.length || times.length !== marks.length) return false;
-  const newest = Math.max(...times), writtenAt = holdsWrittenAt(holds);
-  // Two holds can carry one check time. Then both marks have to say it.
-  return marks.every(mark => mark.checkedAt !== newest || (mark.ownQuestionOnly === true && mark.kind === "person_owned"
+  const marks = holds.flatMap(hold => hold.mark === null ? [] : [hold.mark]);
+  if (!marks.length || !marks.every(mark => Number.isSafeInteger(mark.checkedAt))) return false;
+  // Older releases saved no order. If any mark is unordered we can only trust unanimous
+  // evidence; otherwise every mark tied for last must agree. Never rank by pass start.
+  let newest: number | null = 0;
+  for (const { observationOrder } of marks) {
+    if (observationOrder === undefined) newest = null;
+    else if (typeof observationOrder !== "number" || !Number.isSafeInteger(observationOrder) || observationOrder < 1) return false;
+    else if (newest !== null) newest = Math.max(newest, observationOrder);
+  }
+  const writtenAt = holdsWrittenAt(holds);
+  return marks.every(mark => (newest !== null && mark.observationOrder !== newest) || (mark.ownQuestionOnly === true && mark.kind === "person_owned"
     && mark.reason === "question_pending" && typeof mark.nextCheckAt === "number" && now <= mark.nextCheckAt + OWN_QUESTION_CHECK_GRACE_MS
     && typeof mark.ownQuestionHoldsWrittenAt === "number" && writtenAt <= mark.ownQuestionHoldsWrittenAt));
 }

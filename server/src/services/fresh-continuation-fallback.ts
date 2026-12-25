@@ -43,7 +43,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { blockingHoldSql, holdsWrittenAt, tasksWithOnlyOwnQuestions, tasksWithSavedPersonWake, type OwnQuestionNote } from "./own-question-only.fork.js";
+import { blockingHoldSql, holdsWrittenAt, lastObservationOrderSql, tasksWithOnlyOwnQuestions, tasksWithSavedPersonWake, type OwnQuestionNote } from "./own-question-only.fork.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -1766,8 +1766,12 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
     : result.kind === "person_owned" && result.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON ? null
     : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
-  const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
+  const [row] = await db.select({ evidence: issueRecoveryActions.evidence, lastOrder: lastObservationOrderSql() })
+    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
+  // A failed transaction records its backoff outside the task lock. It cannot attest to an observation.
+  const last = row?.lastOrder ?? 0;
+  const observationOrder = result.kind === "exact_recovery_pending" && result.reason === "fallback_failed" ? undefined
+    : typeof last === "number" && Number.isSafeInteger(last) && last >= 0 && last < Number.MAX_SAFE_INTEGER ? last + 1 : undefined;
   const prior = object(row?.evidence[FRESH_CONTINUATION_CHECK_KEY]);
   const same = prior.kind === result.kind;
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
@@ -1776,7 +1780,7 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   // Fork: when the task stopped waiting for another one. The system's time for the hold begins then.
   const waitedUntil = result.kind === "dependency_wait" ? undefined : prior.kind === "dependency_wait" ? now.getTime()
     : typeof prior.waitedUntil === "number" ? prior.waitedUntil : undefined;
-  const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
+  const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt, observationOrder,
     ...(waitedUntil !== undefined ? { waitedUntil } : {}),
     ...(result.kind === "person_owned" && result.ownQuestionOnly
       ? { ownQuestionOnly: true, ownQuestionHoldsWrittenAt: result.ownQuestionHoldsWrittenAt } : {}),
