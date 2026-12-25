@@ -105,11 +105,13 @@ import { readContinuationAttempt } from "../../../services/recovery/run-liveness
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
+import { markRolledBack } from "../../../services/transient-lock-contention.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
@@ -155,7 +157,21 @@ export type IssueAdmissionTarget = {
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
   deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
+  /** Fork: this wake has no receipt yet, and its caller tries again when the admission was rolled back whole. Any other caller hears null. */
+  tellWhenLost?: boolean;
+  /** Fork: how long this admission waits at most for each row that it needs once it holds the task's. */
+  rowWaitMs?: number;
 };
+
+/**
+ * Fork: a message can come after one that was written later: its own wake found a busy row and was tried again meanwhile. It then takes
+ * its place in the order of writing. Waiting messages that stand in another order were put there on purpose: those stay, and it comes last.
+ */
+async function stillInWrittenOrder(tx: Pick<IssueAdmissionDbTransaction, "select">, companyId: string, issueId: unknown, waiting: string[], merged: string[]): Promise<string[]> {
+  if (!waiting.length || merged.length < 2 || typeof issueId !== "string" || !isUuidLike(issueId) || merged.every(id => waiting.includes(id))) return merged;
+  const written = await inSavedOrder(tx, companyId, issueId, merged);
+  return written.filter(id => waiting.includes(id)).every((id, at) => id === waiting[at]) ? written : merged;
+}
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
@@ -1726,7 +1742,11 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if ((current.status === "scheduled_retry" || current.status === "queued") &&
           (savedDecision(current) ||
             (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
-      const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      const mergedIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      const commentIds = current.status === "queued" ? await stillInWrittenOrder(tx, input.companyId, current.nativeIssueId ?? current.issueId ?? input.mergedContextSnapshot.issueId,
+        queuedCommentIdsFromRunContext(current.contextSnapshot), mergedIds) : mergedIds;
+      const mergedContextSnapshot = commentIds === mergedIds ? input.mergedContextSnapshot
+        : withQueuedCommentIdsInRunContext(input.mergedContextSnapshot, commentIds);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
       // wake is saved behind the run instead.
@@ -1762,7 +1782,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: withRunRedactionHistory(mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),
@@ -1807,7 +1827,9 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       )).for("update");
       if (!prior) throw new Error("wake-queue: the deferred wake to merge into was not found for this company");
       const priorPayload = parseObject(prior.payload), issueId = readNonEmptyString(priorPayload.issueId);
-      const previousComments = new Set(queuedCommentIdsFromWakePayload(priorPayload));
+      const previousComments = new Set(queuedCommentIdsFromWakePayload(priorPayload)), mergedIds = queuedCommentIdsFromWakePayload(input.mergedPayload);
+      const orderedIds = await stillInWrittenOrder(tx, input.companyId, issueId, [...previousComments], mergedIds);
+      const mergedPayload = orderedIds === mergedIds ? input.mergedPayload : withQueuedCommentIdsInWakePayload(input.mergedPayload, orderedIds);
       const newComments = queuedCommentIdsFromWakePayload(input.mergedPayload).some(id => !previousComments.has(id));
       const newInteraction = readNonEmptyString(input.mergedPayload.interactionId);
       if (newComments || newInteraction && newInteraction !== readNonEmptyString(priorPayload.interactionId))
@@ -1843,7 +1865,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       const rows = await tx
         .update(agentWakeupRequests)
         .set({
-          payload: input.mergedPayload,
+          payload: mergedPayload,
           coalescedCount: input.nextCoalescedCount,
           ...(input.manualUserWakeActorId ? {
             requestedByActorType: "user",
@@ -1960,7 +1982,7 @@ export class FreshIssueAdmissionRollbackError extends Error {
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused, tellWhenLost, rowWaitMs }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -1986,6 +2008,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           return lockedIssue;
         };
         const issue = await lockIssue();
+        if (rowWaitMs) await tx.execute(sql`select set_config('lock_timeout', ${String(rowWaitMs)}, true)`);
         if (status === "paused") {
           // A temporary pause can win after preflight. Preserve the message
           // in this transaction, without authorizing a run or promoting a wake.
@@ -2058,7 +2081,10 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         });
       }));
     } catch (error) {
-      if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
+      // A busy row, or a continuation that could not be made: nothing of the wake is kept, also not what was saved for it on the way.
+      const nothingKept = isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError;
+      if (nothingKept && !tellWhenLost) return null;
+      markRolledBack(error, { nothingKept });
       throw error;
     }
   };

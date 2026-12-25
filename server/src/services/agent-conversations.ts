@@ -9,6 +9,7 @@ import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/nat
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { isRolledBackVictim } from "./transient-lock-contention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND, type AgentOrgChainHealth } from "@paperclipai/shared";
@@ -804,6 +805,9 @@ async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: str
       and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`));
 }
 
+/** Fork: how long a message waits that found the ended run's row busy, before it is delivered again. */
+const BUSY_DELIVERY_RETRY_MS = 30_000;
+
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
@@ -889,6 +893,14 @@ export async function deliverConversationComments(
             ? (error.details as Record<string, unknown>).reason : null;
           if (current && !current.invokable && reason === current.reason) {
             await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
+            return "deferred" as const;
+          }
+          // Fork: a row it needed stayed busy, and nothing of the wake is kept. The message is saved and still owed: it isn't the
+          // person who has to send it again. The task's own recovery comes back for it.
+          if (isRolledBackVictim(error)) {
+            await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
+            if (options.onDeferredDeadline) options.onDeferredDeadline(Date.now() + BUSY_DELIVERY_RETRY_MS);
+            else await notifyIssueRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             return "deferred" as const;
           }
           throw error;
