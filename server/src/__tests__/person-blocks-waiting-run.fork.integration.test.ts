@@ -271,6 +271,52 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     expect((await runsOf(id)).filter(run => run.agentId === t.workerId && run.startedAt)).toEqual([]);
   }, 90_000);
 
+  it.each([
+    ["after Stop", true, false], ["without Stop", false, false], ["after Stop and a new message", true, true],
+  ] as const)("what the third agent hears when the second never began: %s", async (_name, stop, writeAgain) => {
+    const t = await setup(), id = await message(t), heartbeat = heartbeatService(db);
+    const [third] = await db.insert(agents).values({ companyId: t.companyId, name: "Third worker", role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "0"], cwd: tmpdir() }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } }).returning();
+    const busy = await db.insert(heartbeatRuns).values([t.otherAgentId, third!.id].map(agentId => ({ companyId: t.companyId, agentId, status: "running", startedAt: new Date() }))).returning();
+    const waiting = async (agentId: string) => (await runsOf(id)).find(run => run.agentId === agentId && run.status === "queued");
+    const [original] = await runsOf(id);
+    expect(original!.contextSnapshot?.wakeCommentIds).toHaveLength(1);
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
+    await expect.poll(async () => (await waiting(t.otherAgentId))?.contextSnapshot?.handedOverCommentIds, { timeout: 15_000 })
+      .toEqual(original!.contextSnapshot?.wakeCommentIds);
+    if (stop) await request(t.person).post(`/api/heartbeat-runs/${(await waiting(t.otherAgentId))!.id}/cancel`).send({}).expect(200);
+    await patch(t.person, id, { assigneeAgentId: third!.id });
+    await expect.poll(() => waiting(third!.id), { timeout: 15_000 }).toBeDefined();
+    const receivingId = (await waiting(third!.id))!.id, more = "Please add May.";
+    if (writeAgain) {
+      const next = await say(t.person, id, more);
+      await expect.poll(async () => (await waiting(third!.id))?.contextSnapshot?.wakeCommentIds, { timeout: 15_000 }).toContain(next);
+    }
+    for (const run of busy) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    t.free();
+    const receiving = async () => (await runsOf(id)).find(run => run.id === receivingId);
+    await expect.poll(async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); return (await receiving())?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    expect((await runsOf(id)).filter(run => run.startedAt && run.agentId !== third!.id)).toEqual([]);
+    const wake = (await receiving())!.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> };
+    expect((wake.comments ?? []).map(comment => comment.body)).toEqual(writeAgain ? [more] : stop ? [] : [WORDS]);
+  }, 90_000);
+
+  it("hands the waiting messages on in the order the person chose", async () => {
+    const t = await setup(), id = await message(t), list = `/api/issues/${id}/queued-comments`;
+    const first = (await runsOf(id))[0]!.contextSnapshot!.wakeCommentId;
+    const second = await say(t.person, id, "First check March.");
+    await expect.poll(async () => (await runsOf(id))[0]!.contextSnapshot?.wakeCommentIds, { timeout: 15_000 }).toEqual([first, second]);
+    const { queueId, revision } = (await request(t.person).get(list).expect(200)).body;
+    await request(t.person).put(`${list}/order`).send({ queueId, revision, orderedCommentIds: [second, first] }).expect(200);
+    expect((await runsOf(id))[0]!.contextSnapshot?.wakeCommentIds).toEqual([second, first]);
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
+    t.free();
+    const next = async () => (await runsOf(id)).find(run => run.agentId === t.otherAgentId);
+    await expect.poll(async () => (await next())?.status, { timeout: 40_000 }).toBe("succeeded");
+    const wake = (await next())!.contextSnapshot?.paperclipWake as { comments: Array<{ body: string }> };
+    expect(wake.comments.map(comment => comment.body)).toEqual(["First check March.", WORDS]);
+  }, 90_000);
+
   it("a note written with the hand-over reaches the agent that gets the task back", async () => {
     const t = await setup(), id = await message(t), heartbeat = heartbeatService(db);
     const [other] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.otherAgentId, status: "running", startedAt: new Date() }).returning();
