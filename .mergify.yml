@@ -32,10 +32,12 @@ queue_rules:
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
-      # A PR that edits the check judging it (the snapshots workflow or the test-layout script) never queues:
-      # the workflow runs from the PR's own copy, so the line's merger lands it by hand after reading the change.
+      # A PR that edits the check judging it (pr.yml, which starts its CI, the snapshots workflow or the test-layout
+      # script) never queues: the workflow runs from the PR's own copy, so the line's merger lands it by hand after
+      # reading the change.
       - &check_edits_by_hand
         and:
+          - '-files ~= ^\.github/workflows/pr\.yml$'
           - '-files ~= ^\.github/workflows/fork-migration-snapshots\.yml$'
           - '-files ~= ^scripts/ci/fork-test-layout\.mjs$'
       - label = revert
