@@ -2,7 +2,7 @@ import type { Issue } from "@paperclipai/shared";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL, EARLY_CHAT_BOOTSTRAP_GLOBAL, EARLY_MINE_BOOTSTRAP_GLOBAL } from "./issue-detail-preload-events";
 
 /** Fork, build 17 only: what the page says where the server asks for Retry. THE ONE PLACE to change the words. */
-export const HOLD_OFF_WORDS = "Please don't press Retry. Write a message instead: your agent then goes on in the same conversation.";
+export const HOLD_OFF_WORDS = "Please don't press Retry. Write a message instead, and say briefly what it's about. Your agent may have to start a new conversation; the old one stays saved.";
 /** The server's own sentence: NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION in status-arbiter.ts. It says it only after a turn
  * that broke off twice, never after a start that fell while opening: there a message keeps nothing either. */
 const SERVER_WORDS = "The agent's turn failed again after Paperclip continued it automatically. The saved work is kept. Check the failed run, then Retry the task.";
