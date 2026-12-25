@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -8,12 +8,12 @@ import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import {
-  activityLog, agents, authUsers, companies, companyMemberships, companySecretVersions, connectionGrants, createDb, environmentLeases, environments,
+  activityLog, agents, authUsers, companies, companyMemberships, companySecretVersions, connectionGrants, createDb, environmentLeases, environments, executionWorkspaceSnapshots,
   heartbeatRunEvents, heartbeatRuns, issues, plugins, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { LOW_TRUST_REVIEW_PRESET, readRemoteWorkspaceAuthority, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import express from "express";
 import { symbols } from "pino";
 import request from "supertest";
@@ -49,6 +49,8 @@ const SECOND = "acme/second-repo";
 /** What every login that GitHub made here looks like, as it is and as Git sends it. */
 const ANY_MADE_LOGIN = ["ghs_made_up", Buffer.from("x-access-token:ghs_made_up").toString("base64").slice(0, 32)];
 const REFUSED = { status: 422, details: { code: "low_trust_clone_login_refused" } };
+const USED_SANDBOX = "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept because it holds work that is not saved. "
+  + "If a retry does not help, use a new task for this repository.";
 /** An agent command that leaves a program in the sandbox, which looks for logins and writes "found" when it sees one. */
 const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ ! -e $SANDBOX/watching ]; do sleep 0.1; done";
 
@@ -62,6 +64,9 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
   const storage = createMaintenanceS3Boundary(), workers = createPluginWorkerManager(), undo: (() => unknown)[] = [];
   const logged: string[] = [];
   let tables: string[];
+
+  /** How many logins the server's log names as ended for a run. */
+  const endedInLog = (runId: string) => logged.filter(line => line.includes(runId) && line.includes('"status":204')).length;
 
   /** The tables, and the server's log, that hold one of these texts. */
   async function recordsWith(texts: string[]) {
@@ -79,7 +84,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     log.write = function (line) { logged.push(line); return write.call(this, line); };
     undo.push(() => { log.write = write; });
     root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-sandbox-clone-login-")));
-    github = await startLocalGitHub(root, { private: [PRIVATE, UNLISTED, OUTSIDE, SECOND], public: PUBLIC, ownerLogin: OWNER_LOGIN });
+    github = await startLocalGitHub(root, { private: [PRIVATE, UNLISTED, OUTSIDE, SECOND], public: [PUBLIC], ownerLogin: OWNER_LOGIN });
     sandboxEnv = { PATH: process.env.PATH!, https_proxy: github.proxyUrl, GIT_SSL_CAINFO: github.certFile };
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     // This process, the server's side, reaches the same stand-in under GitHub's own names.
@@ -97,8 +102,10 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
 
   afterEach(async () => {
     vi.unstubAllEnvs();
-    // After every case: no login that GitHub made is in a run's record, an error, another row or the log.
+    // After every case: no login that GitHub made is in a run's record, an error, another row or the log, nor in any file
+    // of the sandboxes or of their provider.
     expect(await recordsWith(ANY_MADE_LOGIN)).toEqual([]);
+    await expect(execFileAsync("grep", ["-rlaF", ...ANY_MADE_LOGIN.flatMap(text => ["-e", text]), root])).rejects.toMatchObject({ code: 1, stdout: "" });
   });
 
   afterAll(async () => {
@@ -267,6 +274,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       // It could not write, and it is gone when the clone ends.
       expect(pushes).toEqual(Array.from({ length: 2 }, () => expect.stringContaining("The requested URL returned error: 403")));
       expect(github.ended).toEqual(tokens);
+      expect(endedInLog(run.runId)).toBe(2);
       for (const [index, sandbox] of sandboxes.entries()) {
         expect((await sandbox.run("git", ["ls-remote", "origin"], logins[index], sandbox.folder)).exitCode).toBe(128);
         await expectNoLoginLeft(sandbox, tokens[index]!);
@@ -411,6 +419,24 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect(await agentLogin(run)).toEqual(NO_LOGIN);
   });
 
+  it.each([
+    ["at its limit for questions without a login", { status: 403, headers: { "x-ratelimit-remaining": "0" } }],
+    ["at its limit for many questions at once", { status: 403 }],
+    ["when it asks for a login", { status: 401 }],
+    ["when it is down", { status: 503 }],
+    ["when it does not answer", "none"],
+  ] as const)("goes on without a login when GitHub does not say whether a repository is public: %s", async (_label, visibility) => {
+    const [open, unlisted] = [await seedRun({ trust: "low", repository: PUBLIC }), await seedRun({ trust: "low", repository: UNLISTED })];
+    await addTwoSharedApps(unlisted);
+    github.answer.visibility = visibility;
+    await cloneIntoSandbox(open, { repository: PUBLIC });
+    expect(github.cloned()).toEqual([null]);
+    // Git asks for the private one without a login too, and GitHub refuses it there.
+    await expect(cloneIntoSandbox(unlisted, { repository: UNLISTED })).rejects.toThrow("git=auth_failed");
+    expect([...new Set(github.asked.map(({ repository, password }) => `${repository} ${password}`))]).toEqual([`${PUBLIC} null`, `${UNLISTED} null`]);
+    expect([github.cloned(), github.made]).toEqual([[null], []]);
+  });
+
   it("still signs a standard run in with its responsible person's login", async () => {
     const run = await seedRun({ trust: "standard" });
     await addOwnerLogin(run);
@@ -442,7 +468,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
    * The worker of the other cases, now with the native Runner in the sandbox of a real provider plugin. Its runs go
    * from their wake through the heartbeat to that sandbox, with the workspace saved in object storage.
    */
-  async function sandboxedWorker(seeded: Run, input: { reuseLease?: boolean } = {}) {
+  async function sandboxedWorker(seeded: Run, input: { reuseLease?: boolean; oneRunnerPerTurn?: boolean } = {}) {
     const { companyId, agentId, userId } = seeded;
     const directory = await mkdtemp(path.join(root, "provider-")), pluginId = randomUUID(), driverKey = "folder";
     const manifest: PaperclipPluginManifestV1 = { id: `test.sandbox.${pluginId}`, apiVersion: 1, version: "1.0.0", displayName: "Folder sandbox",
@@ -454,8 +480,8 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "@test/sandbox", version: manifest.version, apiVersion: 1,
       categories: manifest.categories, status: "ready", manifestJson: manifest });
     const [environment] = await db.insert(environments).values({ name: manifest.id, driver: "sandbox", status: "active",
-      config: { provider: driverKey, root: directory, home: github.home, env: sandboxEnv, reuseLease: input.reuseLease === true } }).returning();
-    for (const [name, value] of Object.entries({ DATABASE_URL: database.connectionString, PAPERCLIP_STORAGE_PROVIDER: "s3",
+      config: { provider: driverKey, root: directory, home: github.home, env: sandboxEnv, reuseLease: input.reuseLease === true, ...(input.oneRunnerPerTurn ? { runnerLifecycleMode: "per_turn" } : {}) } }).returning();
+    for (const [name, value] of Object.entries({ DATABASE_URL: database.connectionString, PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_RUNNER_STATE_DIR: path.join(root, "runner-state"),
       PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${(storage.server.address() as AddressInfo).port}`, PAPERCLIP_STORAGE_S3_BUCKET: "maintenance-test",
       PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true", AWS_ACCESS_KEY_ID: "made-up", AWS_SECRET_ACCESS_KEY: "made-up" })) vi.stubEnv(name, value);
     const projectId = (await db.select().from(issues).where(eq(issues.companyId, companyId)))[0]!.projectId!;
@@ -476,18 +502,20 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       },
       /** Every command that a sandbox was given, in order. */
       commands: async () => (await readFile(path.join(directory, "commands.jsonl"), "utf8")).trim().split("\n")
-        .map(line => JSON.parse(line) as { box: string; args: string[]; env: Record<string, string> }) };
+        .map(line => JSON.parse(line) as { box: string; args: string[]; env: string[] }),
+      /** The provider's own folder: its sandboxes, and its record of the commands. */ directory };
   }
 
   /** Turns of one task as the heartbeat takes them: reserve the workspace, get a sandbox, clone into it, run the agent, save, let go. */
-  async function taskTurns(seeded: Run) {
+  async function taskTurns(seeded: Run, input: { oneRunnerPerTurn?: boolean } = {}) {
     const { companyId, agentId } = seeded;
-    const { environmentId, projectId, taskId: issueId, commands } = await sandboxedWorker(seeded, { reuseLease: true });
+    const { heartbeat, environmentId, projectId, taskId: issueId, commands, directory } = await sandboxedWorker(seeded, { reuseLease: true, ...input });
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers }), workspaces = executionWorkspaceService(db);
     const orchestrator = environmentRunOrchestrator(db, { pluginWorkerManager: workers, environmentRuntime: runtime });
     const boundTo = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionWorkspaceId;
     const turn = async (input: { agent?: string; further?: string[]; late?: string; keepSandbox?: true; stopBeforeSave?: "sandbox lost" | "sandbox kept";
-      /** The turn runs in a Runner. Its session is never saved, or only before the run's last turn. */ leavesSession?: "never saved" | "saved midway"; endsWhilePreparing?: true }) => {
+      /** The turn runs in a Runner. Its session is never saved, or only before the run's last turn, or only an earlier session is. */
+      leavesSession?: "never saved" | "saved midway" | "an earlier one saved" | "saved whole"; endsWhilePreparing?: true }) => {
       const runId = randomUUID(), end = (status: "succeeded" | "failed") =>
         db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
@@ -503,15 +531,26 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
         const { environment, lease } = await orchestrator.acquireForRun({ ...run, agentId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(),
           persistedExecutionWorkspace: reserved as never, executionWorkspaceSettings: null, unusedSandboxOnly });
         if (input.endsWhilePreparing) return void await end("failed");
-        if (input.leavesSession) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: PROCESS_IDENTITY_RECORDED });
-        if (input.leavesSession === "saved midway") {
-          const normalizedSessionId = randomUUID(), completedAt = new Date(Date.now() + 1).toISOString();
-          await db.update(heartbeatRuns).set({ nativeSessionId: normalizedSessionId }).where(eq(heartbeatRuns.id, runId));
+        if (input.leavesSession) {
+          await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+          await db.insert(heartbeatRunEvents).values([{ companyId, runId, agentId, seq: 1, eventType: PROCESS_IDENTITY_RECORDED },
+            { companyId, runId, agentId, seq: 2, eventType: "turn.started", createdAt: new Date(Date.now() + (input.leavesSession === "saved whole" ? 0 : 1_000)) }]);
+        }
+        if (input.leavesSession && input.leavesSession !== "never saved") {
+          // A save that this server can read, as the Runner's own save leaves it.
+          const normalizedSessionId = randomUUID(), completedAt = new Date(Date.now() + 1).toISOString(), runnerInstanceId = randomUUID();
+          const sessionScopeSha256 = createHash("sha256").update(normalizedSessionId).digest("hex"), content = "a saved session\n";
+          const backup = path.join(root, "runner-state", sessionScopeSha256, "failover-backups", "current");
+          await mkdir(path.join(backup, "runner"), { recursive: true });
+          await writeFile(path.join(backup, "runner", "state"), content, { mode: 0o600 });
+          const manifest = JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId, runnerInstanceId, sourceProviderLeaseId: lease.providerLeaseId,
+            directories: [{ name: "runner", bytes: content.length, sha256: `sha256:${createHash("sha256").update(`file:state:${0o600}:${content.length}\0${content}`).digest("hex")}` }] });
+          await writeFile(path.join(backup, "manifest.json"), manifest);
+          if (input.leavesSession !== "an earlier one saved") await db.update(heartbeatRuns).set({ nativeSessionId: normalizedSessionId }).where(eq(heartbeatRuns.id, runId));
           await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ nativeHarnessBackup: {
-            schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId, runnerInstanceId: randomUUID(), sessionScopeSha256: "a".repeat(64),
-            sourceProviderLeaseId: lease.providerLeaseId, authorizedProviderLeaseId: lease.providerLeaseId, manifestSha256: `sha256:${"b".repeat(64)}`,
+            schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId, runnerInstanceId, sessionScopeSha256,
+            sourceProviderLeaseId: lease.providerLeaseId, authorizedProviderLeaseId: lease.providerLeaseId, manifestSha256: `sha256:${createHash("sha256").update(manifest).digest("hex")}`,
             completedAt } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
-          await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, eventType: "turn.started", createdAt: new Date(Date.now() + 1_000) });
         }
         const ready = await orchestrator.realizeForRun({ ...run, environment, lease, executionWorkspace: { cwd: reserved.cwd } as never, deferInitialSave: input.stopBeforeSave !== undefined,
           effectiveExecutionWorkspaceMode: "isolated_workspace", persistedExecutionWorkspace: await workspaces.getStoredById(companyId, reserved.id) });
@@ -545,46 +584,69 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       }
     };
     return { turn, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
-      clones: async () => (await commands()).filter(({ env }) => env?.PAPERCLIP_GIT_TOKEN).map(({ box, env }) => ({ box, token: env.PAPERCLIP_GIT_TOKEN! })) };
+      commands,
+      /** The object of the task's last save goes from the store, as when somebody deletes it there. */
+      loseLastSave: async () => {
+        const [last] = await db.select({ key: executionWorkspaceSnapshots.objectKey }).from(executionWorkspaceSnapshots).where(and(
+          eq(executionWorkspaceSnapshots.companyId, companyId), isNotNull(executionWorkspaceSnapshots.objectKey))).orderBy(desc(executionWorkspaceSnapshots.generation)).limit(1);
+        const stored = storage.snapshot().objects.map(({ key }) => key).find(key => key.endsWith(last!.key!));
+        expect(await fetch(`http://127.0.0.1:${(storage.server.address() as AddressInfo).port}/maintenance-test/${stored}`, { method: "DELETE" })).toMatchObject({ status: 204 });
+      },
+      sweep: () => heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }),
+      /** The sandbox of each clone that got a login. */
+      clones: async () => (await commands()).filter(({ env }) => env.includes("PAPERCLIP_GIT_TOKEN")).map(({ box }) => box),
+      /** The sandboxes that the provider still has for this task after the server's clean-up. */
+      kept: async () => (await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }), await readdir(path.join(directory, "boxes"))).map(name => path.join(directory, "boxes", name)) };
   }
 
   it("brings no login into a sandbox where the agent left a program, and clones in a new one instead", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
-    const { turn, clones, addToProject } = await taskTurns(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded);
     // The first turn clones into a new sandbox, and its agent leaves a program there that looks for logins.
     await turn({ agent: LEAVE_A_WATCHER, late: PRIVATE });
-    const [{ box: used }, ...more] = await clones() as [{ box: string; token: string }];
+    const [used, ...more] = await clones() as [string];
     expect(more).toEqual([]);
     // Later turns use the same sandbox, until the task gets another private repository.
     await turn({ agent: "test -e $SANDBOX/watching" });
     await addToProject(SECOND);
     // Even if a run still got that sandbox, the clone would get no login there.
     await expect(turn({ agent: "true", further: [SECOND], keepSandbox: true })).rejects.toMatchObject({ status: 422,
-      message: "This clone needs a sandbox in which nothing has run yet.", details: { retryable: true } });
+      message: USED_SANDBOX, details: { retryable: true } });
     expect(github.made).toHaveLength(1);
-    // The run gets a new sandbox instead, with the saved work and both repositories, and stays there.
-    await turn({ agent: "test ! -e $SANDBOX/watching && cat README.md .paperclip-repositories/further-0/README.md", further: [SECOND] });
-    // The program still runs in the old sandbox, and it found nothing.
+    // The program still runs there, and it found nothing.
     process.kill(Number(await readFile(path.join(used, "watching"), "utf8")), 0);
     await expect(access(path.join(used, "found"))).rejects.toMatchObject({ code: "ENOENT" });
+    // The run gets a new sandbox instead, with the saved work and both repositories, and stays there. The old one stays
+    // until the work is saved from the new one, and then goes.
+    await turn({ agent: `test ! -e $SANDBOX/watching && test -d ${used} && cat README.md .paperclip-repositories/further-0/README.md`, further: [SECOND] });
+    expect(await kept()).toEqual((await clones()).slice(1));
     await turn({ agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND] });
-    // A further repository after that means one more new sandbox, not the first one, which is still kept.
+    // A further repository after that means one more new sandbox, and the second one is gone too.
     await addToProject(OUTSIDE);
     await turn({ agent: "cat .paperclip-repositories/further-1/README.md", further: [SECOND, OUTSIDE] });
-    const boxes = (await clones()).map(({ box }) => box);
+    const boxes = await clones();
     expect([boxes.length, new Set(boxes).size, boxes[0]]).toEqual([3, 3, used]);
+    expect(await kept()).toEqual([boxes[2]]);
     expect(github.made.map(({ repositories }) => repositories)).toEqual([["private-repo"], ["second-repo"], ["outside-repo"]]);
     expect(github.live.size).toBe(0);
   }, 120_000);
 
-  it.each(["never saved", "saved midway"] as const)("keeps the sandbox that holds the only copy of the agent's last turn, also when a later run took it over and did nothing: %s", async leavesSession => {
+  it.each([
+    ["a warm Runner, never saved", false, "never saved"],
+    ["a warm Runner, saved midway", false, "saved midway"],
+    ["one Runner per turn, never saved", true, "never saved"],
+    ["one Runner per turn, saved midway", true, "saved midway"],
+    ["one Runner per turn, only an earlier session saved", true, "an earlier one saved"],
+  ] as const)("keeps the sandbox that holds the only copy of the agent's last turn, also when a later run took it over and did nothing: %s", async (_label, oneRunnerPerTurn, leavesSession) => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
-    const { turn, clones, addToProject } = await taskTurns(seeded);
+    const { turn, clones, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn });
     await turn({ agent: "true", leavesSession });
+    expect((await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, seeded.companyId))).map(({ metadata }) => "warmSandboxIdleTimeoutMs" in metadata!))
+      .toEqual([!oneRunnerPerTurn]);
     await addToProject(SECOND);
-    const needsClone = { agent: "true", further: [SECOND] }, refused = { status: 422, message: "This clone needs a sandbox in which nothing has run yet." };
+    const needsClone = { agent: "true", further: [SECOND] }, refused = { status: 422, message: USED_SANDBOX };
     await expect(turn(needsClone)).rejects.toMatchObject(refused);
     await turn({ endsWhilePreparing: true });
     await expect(turn(needsClone)).rejects.toMatchObject(refused);
@@ -592,30 +654,124 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect(github.made.map(({ repositories }) => repositories)).toEqual([["private-repo"]]);
   }, 120_000);
 
-  it("takes a new sandbox when an earlier run held the kept one, even if that run got no further than its clone", async () => {
+  it("goes on in a new sandbox when the turn of a Runner that lives for one turn is saved, and removes the old one", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
-    const { turn, clones } = await taskTurns(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+    await turn({ agent: "true", leavesSession: "saved whole" });
+    await addToProject(SECOND);
+    await turn({ agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND] });
+    const boxes = await clones();
+    expect(new Set(boxes).size).toBe(2);
+    expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it("keeps the sandbox whose saved folder is missing in the store, with the file that is only there", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject, loseLastSave } = await taskTurns(seeded);
+    await turn({ agent: "true" });
+    await turn({ agent: "echo draft > draft.txt" });
+    await loseLastSave();
+    await addToProject(SECOND);
+    const needsClone = { agent: "cat draft.txt .paperclip-repositories/further-0/README.md", further: [SECOND] };
+    await expect(turn(needsClone)).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    const [used] = await clones();
+    expect(await kept()).toEqual([used]);
+    // The task goes on there, and that saves the file again. Then it can leave.
+    await turn({ agent: "cat draft.txt && echo more >> draft.txt" });
+    await turn(needsClone);
+    expect(await kept()).toEqual((await clones()).slice(1));
+    expect(github.live.size).toBe(0);
+  }, 120_000);
+
+  it.each(["its own run goes on in it", "another lease holds it"] as const)(
+    "does not remove the sandbox that a task left while it is in use again: %s", async use => {
+      const seeded = await seedRun({ trust: "low" });
+      await addTwoSharedApps(seeded);
+      const { turn, clones, kept, addToProject, sweep } = await taskTurns(seeded);
+      await turn({ agent: "true" });
+      await addToProject(SECOND);
+      await turn({ agent: "true", further: [SECOND] });
+      const [used, next] = await clones();
+      const [left] = await db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, path.basename(used!)));
+      expect(left).toMatchObject({ status: "pending_cleanup" });
+      const runs = (status: "running" | "succeeded") => db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, left!.heartbeatRunId!)), other = randomUUID();
+      if (use === "another lease holds it") await db.insert(environmentLeases).values({ ...left!, id: other, status: "active", cleanupStatus: null, metadata: {} });
+      else await runs("running");
+      expect((await kept()).sort()).toEqual([used, next].sort());
+      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.id, left!.id))).toMatchObject([{ status: "retained", cleanupStatus: "success",
+        metadata: { reusableSandboxKeptAfterReplacement: { disposition: "retire", turnsSaved: true } } }]);
+      // Once that use has ended, it goes.
+      if (use === "another lease holds it") await db.update(environmentLeases).set({ status: "expired" }).where(eq(environmentLeases.id, other));
+      else await runs("succeeded");
+      await sweep();
+      expect(await kept()).toEqual([next]);
+    }, 120_000);
+
+  it.each([
+    ["clones two repositories side by side into a new sandbox, each with a login of its own", SECOND, undefined],
+    ["refuses a second repository that the list does not name, while the first one is cloned", UNLISTED, undefined],
+    ["ends the second repository's login when the first one's clone fails", SECOND, PRIVATE],
+  ])("%s", async (_label, further, broken) => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, commands, addToProject } = await taskTurns(seeded);
+    await addToProject(further);
+    github.answer.broken = broken;
+    const first = turn({ agent: "cat README.md .paperclip-repositories/further-0/README.md", further: [further] });
+    if (broken) await expect(first).rejects.toThrow("git=network");
+    else if (further === UNLISTED) await expect(first).rejects.toMatchObject(REFUSED);
+    else await first;
+    const signedIn = (await commands()).filter(({ env }) => env.includes("PAPERCLIP_GIT_TOKEN"));
+    // The second one goes to a place beside the task's folder while the first one is cloned.
+    if (!broken) expect(signedIn.map(({ args }) => args.some(arg => arg.includes(".staging-"))).sort()).toEqual(further === SECOND ? [false, true] : [false]);
+    expect(new Set(signedIn.map(({ box }) => box)).size).toBe(1);
+    expect(github.made.map(({ repositories }) => repositories.join()).sort()).toEqual(further === SECOND ? ["private-repo", "second-repo"] : ["private-repo"]);
+    expect([github.live.size, github.ended.length]).toEqual([0, github.made.length]);
+  }, 120_000);
+
+  it.each([["with one Runner per turn, whose session is not saved", "never saved"], ["whose session is saved", undefined]] as const)(
+    "stays in its sandbox for a further repository that gets no login: a task %s", async (_label, leavesSession) => {
+      const seeded = await seedRun({ trust: "low" });
+      await addTwoSharedApps(seeded);
+      const { turn, clones, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+      await turn({ agent: LEAVE_A_WATCHER, leavesSession });
+      await addToProject(PUBLIC);
+      await turn({ agent: "test -e $SANDBOX/watching && cat .paperclip-repositories/further-0/README.md", further: [PUBLIC] });
+      expect(await clones()).toHaveLength(1);
+      expect(github.cloned()).toEqual([github.made[0]!.token, null]);
+    }, 120_000);
+
+  it("takes a new sandbox for each try when an earlier run held the kept one and got no further than its clone, and keeps only the last", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept } = await taskTurns(seeded);
     github.answer.broken = PRIVATE;
-    await expect(turn({ agent: "true" })).rejects.toThrow();
+    for (let tries = 0; tries < 2; tries += 1) await expect(turn({ agent: "true" })).rejects.toThrow();
     github.reset();
     await turn({ agent: "cat README.md" });
-    const boxes = (await clones()).map(({ box }) => box);
-    expect(new Set(boxes).size).toBe(2);
+    const boxes = [...new Set(await clones())];
+    expect(boxes).toHaveLength(3);
+    expect(await kept()).toEqual([boxes[2]]);
     expect(github.live.size).toBe(0);
   }, 120_000);
 
   it("makes a workspace again in a new sandbox when its first turn stopped before the first save", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
-    const { turn, clones } = await taskTurns(seeded);
+    const { turn, clones, kept } = await taskTurns(seeded);
     await turn({ stopBeforeSave: "sandbox kept", agent: LEAVE_A_WATCHER });
     // The next turn clones the task's own repository again. The stopped sandbox could still be used, and its program runs.
     await turn({ agent: "test ! -e $SANDBOX/watching && cat README.md" });
-    const boxes = (await clones()).map(({ box }) => box);
+    const boxes = await clones();
     expect([boxes.length, new Set(boxes).size]).toEqual([2, 2]);
     process.kill(Number(await readFile(path.join(boxes[0]!, "watching"), "utf8")), 0);
     await expect(access(path.join(boxes[0]!, "found"))).rejects.toMatchObject({ code: "ENOENT" });
+    // The clean-up leaves the first sandbox alone for as long as its unsaved files are held.
+    expect((await kept()).sort()).toEqual([...boxes].sort());
+    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, path.basename(boxes[0]!))))
+      .toMatchObject([{ status: "retained", failureReason: "abandoned_workspace_files_held", metadata: { remoteExecutionTermination: { state: "stopped" } } }]);
     expect(github.made.map(({ repositories }) => repositories)).toEqual([["private-repo"], ["private-repo"]]);
     expect(github.live.size).toBe(0);
   }, 120_000);
@@ -655,18 +811,16 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
   it.each([
     ["stops at a refused clone, under a code of its own, and starts no further run", "refused"],
     ["tries again when GitHub did not answer for the App that serves the repository, instead of refusing", "no answer"],
-    ["tries again when GitHub limits the question whether the repository is public, instead of refusing", "limited"],
     ["tries again when the App's key cannot be read, and records nothing of the key store's own error", "unreadable key"],
     ["tries again when the key of an App that GitHub knows already cannot be read", "unreadable key later"],
   ] as const)("%s", async (_label, cause) => {
     const seeded = await seedRun({ trust: "low" }), { companyId } = seeded;
-    if (cause !== "refused" && cause !== "limited") await addTwoSharedApps(seeded);
+    if (cause !== "refused") await addTwoSharedApps(seeded);
     if (cause === "no answer") {
       github.answer.failingInstallation = "202";
       // This App lists the repository and answers, but it was set up for issues only.
       await addSharedApp(seeded, { installationId: "303", repositories: [PRIVATE], createdAt: new Date("2026-03-01"), permissions: '{"issues":"read"}' });
     }
-    github.answer.visibilityLimited = cause === "limited";
     if (cause === "unreadable key later") await cloneIntoSandbox(seeded);
     if (cause.startsWith("unreadable key")) for (const { id, material } of await db.select().from(companySecretVersions))
       await db.update(companySecretVersions).set({ material: { ...material, ciphertext: Buffer.from("not the key").toString("base64") } })
@@ -675,8 +829,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     const { heartbeat, taskId, run, commands } = await sandboxedWorker(seeded);
     const failed = await run();
     expect(failed).toMatchObject({ status: "failed", errorCode: cause === "refused" ? "low_trust_clone_login_refused" : "setup_failed",
-      error: expect.stringContaining(cause === "refused" ? "Paperclip did not start the clone."
-        : cause === "limited" ? "GitHub did not say whether this repository is public." : "The GitHub login for this clone is temporarily unavailable."),
+      error: expect.stringContaining(cause === "refused" ? "Paperclip did not start the clone." : "The GitHub login for this clone is temporarily unavailable."),
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(isPersonOwnedFailureCode(failed.errorCode)).toBe(false);
     // The run got as far as its sandbox, looked for the folder there, and ran no clone.

@@ -61,9 +61,9 @@ look();
  * http-backend). A private repository answers only a live login that may read it, and a push only one that may
  * write. Real Git and real HTTPS clients reach it through `proxyUrl` under GitHub's own names, and trust `certFile`.
  */
-export async function startLocalGitHub(directory: string, repositories: { private: string[]; public: string; ownerLogin: string }) {
+export async function startLocalGitHub(directory: string, repositories: { private: string[]; public: string[]; ownerLogin: string }) {
   const { seed, home } = await makeRepository(directory, repositories.private[0]!);
-  for (const name of [...repositories.private, repositories.public])
+  for (const name of [...repositories.private, ...repositories.public])
     git(directory, "clone", "-q", "--bare", seed, path.join(directory, "origin", `${name}.git`));
   const keyFile = path.join(directory, "tls.key"), certFile = path.join(directory, "tls.crt");
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", keyFile, "-out", certFile,
@@ -72,10 +72,12 @@ export async function startLocalGitHub(directory: string, repositories: { privat
   const made: Login[] = [], live = new Map<string, Login>(), ended: string[] = [];
   /** Every Git request, with the password it came with. */
   const asked: { repository: string; password: string | null; body: boolean }[] = [];
-  const answer: { wider?: Partial<Login>; revokeFails?: boolean; failingInstallation?: string; visibilityLimited?: boolean;
+  const answer: { wider?: Partial<Login>; revokeFails?: boolean; failingInstallation?: string;
+    /** What the question whether a repository is public gets instead of an answer; "none" ends the connection. */
+    visibility?: { status: number; headers?: Record<string, string> } | "none";
     /** This repository's content stops half way, and the error text repeats the login. */ broken?: string } = {};
 
-  const api = (request: http.IncomingMessage, body: string): [number, unknown?] => {
+  const api = (request: http.IncomingMessage, body: string): [number, unknown?, Record<string, string>?] => {
     const bearer = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
     if (request.method === "DELETE" && request.url === "/installation/token") {
       if (answer.revokeFails) return [503, { message: "Service unavailable" }];
@@ -83,8 +85,9 @@ export async function startLocalGitHub(directory: string, repositories: { privat
       ended.push(bearer);
       return [204];
     }
-    if (answer.visibilityLimited && request.url?.startsWith("/repos/")) return [403, { message: "You have exceeded a secondary rate limit." }];
-    if (request.url === `/repos/${repositories.public}`) return [200, { full_name: repositories.public, private: false }];
+    const [, shown] = /^\/repos\/(.+)$/.exec(request.url ?? "") ?? [];
+    if (shown && answer.visibility && answer.visibility !== "none") return [answer.visibility.status, { message: "No answer" }, answer.visibility.headers];
+    if (shown && repositories.public.includes(shown)) return [200, { full_name: shown, private: false }];
     const [, installation, mint] = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(request.url ?? "") ?? [];
     if (!installation) return [404, { message: "Not Found" }];
     if (!mint && answer.failingInstallation === installation) return [503, { message: "Service unavailable" }];
@@ -106,7 +109,7 @@ export async function startLocalGitHub(directory: string, repositories: { privat
     const password = Buffer.from(/^Basic (.+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "", "base64").toString().split(":")[1] || null;
     const login = password ? live.get(password) : undefined;
     const pushing = url.pathname.endsWith("/git-receive-pack") || url.searchParams.get("service") === "git-receive-pack";
-    const allowed = (repository === repositories.public && !pushing) || password === repositories.ownerLogin
+    const allowed = (repositories.public.includes(repository) && !pushing) || password === repositories.ownerLogin
       || (login && login.repositories.includes(repository.split("/")[1]!)
         && (pushing ? login.permissions.contents === "write" : login.permissions.contents));
     const content = url.pathname.endsWith("/git-upload-pack");
@@ -146,9 +149,10 @@ export async function startLocalGitHub(directory: string, repositories: { privat
     if (request.headers.host !== "api.github.com") return void serveGit(request, response);
     let body = "";
     for await (const chunk of request) body += String(chunk);
-    const [status, answer] = api(request, body);
-    response.writeHead(status, { "content-type": "application/json" });
-    response.end(answer === undefined ? undefined : JSON.stringify(answer));
+    if (answer.visibility === "none" && request.url?.startsWith("/repos/")) return void request.socket.destroy();
+    const [status, content, headers] = api(request, body);
+    response.writeHead(status, { "content-type": "application/json", ...headers });
+    response.end(content === undefined ? undefined : JSON.stringify(content));
   });
   const port = await listen(server);
   const proxy = http.createServer().on("connect", (_request, socket, head) => {

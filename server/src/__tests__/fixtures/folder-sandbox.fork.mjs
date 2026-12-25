@@ -6,7 +6,8 @@ import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 
 // A sandbox provider whose sandboxes are folders on this host. Each one has its own workspace, home and temp folder, and
 // each command is a real child process with only the sandbox's own environment (`config.env`) and what the server passes.
-// `config.root` holds the sandboxes. Beside them, out of their reach, `commands.jsonl` records what each command was given.
+// `config.root` holds the sandboxes. Beside them, out of their reach, `commands.jsonl` records each command, with
+// only the names of what the server put in its environment, since a value can be a login.
 const boxOf = (config, providerLeaseId) => path.join(config.root, "boxes", path.basename(providerLeaseId));
 const leaseOf = (config, providerLeaseId) => ({ providerLeaseId,
   metadata: { provider: config.provider, remoteCwd: path.join(boxOf(config, providerLeaseId), "work") } });
@@ -71,7 +72,8 @@ runWorker(definePlugin({
   async onEnvironmentRealizeWorkspace({ lease }) { return { cwd: lease.metadata.remoteCwd }; },
   async onEnvironmentExecute({ config, lease, command, args, cwd, env, stdin, timeoutMs }) {
     const box = boxOf(config, lease.providerLeaseId);
-    await appendFile(path.join(config.root, "commands.jsonl"), `${JSON.stringify({ box, command, args, env, stdin })}\n`);
+    await appendFile(path.join(config.root, "commands.jsonl"), `${JSON.stringify({ box, command, args,
+      env: Object.keys(env ?? {}).filter(name => env[name]) })}\n`);
     return await run({ command, args, cwd: cwd ?? box, env: { ...environmentOf(config, box), ...env }, stdin, timeoutMs });
   },
   async onEnvironmentSyncIn({ config, lease, ...input }) { return transfer(input, environmentOf(config, boxOf(config, lease.providerLeaseId))); },
