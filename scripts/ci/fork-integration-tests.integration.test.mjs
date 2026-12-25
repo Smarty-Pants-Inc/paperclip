@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const rule = fileURLToPath(new URL("./fork-integration-tests.mjs", import.meta.url));
-const LIST = "scripts/run-vitest-stable-fork-native-suites.json", DAY_BEFORE = "2027-01-02T11:59:00Z", DAY_OF = "2027-01-02T12:00:00Z";
+const LIST = "scripts/run-vitest-stable-fork-native-suites.json", DAY_BEFORE = "2027-01-08T11:59:00Z", DAY_OF = "2027-01-08T12:00:00Z";
 const files = {
   "server/src/good.integration.test.ts": 'import { store } from "./store.js";\n',
   "server/src/keeps.integration.test.ts": 'vi.mock("./store.js", async importOriginal => {\n  const real = await importOriginal<typeof import("./store.js")>();\n  return { ...real, slow: () => real.slow(3) };\n});\n',

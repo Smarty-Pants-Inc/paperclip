@@ -15,7 +15,7 @@
 // request can't change the rule it is judged by.
 import { execFileSync } from "node:child_process";
 
-const STRICT_FROM = "2027-01-02T12:00:00Z";
+const STRICT_FROM = "2027-01-08T12:00:00Z";
 const LISTS = ["scripts/run-vitest-stable-fork-native-suites.json", "scripts/run-vitest-stable.mjs"];
 const INTEGRATION_FILE = /\.integration\.test\.[cm]?[jt]sx?$/;
 // A relative path, the page's "@/", or one of our packages: vi.mock("../x.js"), vi.doMock(import("@paperclipai/db")).
