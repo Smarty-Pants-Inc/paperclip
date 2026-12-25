@@ -12,6 +12,7 @@ import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
@@ -9628,6 +9629,13 @@ export function issueService(db: Db) {
     });
   }
 
+  /** Whether this live run is bound to a task other than the given one. A run without a task of its own is not. */
+  async function liveRunOfAnotherTask(runId: string, issueId: string): Promise<boolean> {
+    const [run] = await db.select({ status: heartbeatRuns.status, issueId: boundRunIssueIdSql() }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId));
+    return Boolean(run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status) && run.issueId && run.issueId !== issueId);
+  }
+
   async function clearExecutionRunIfTerminal(
     issueId: string,
     expectedCompanyId?: string,
@@ -15616,6 +15624,12 @@ export function issueService(db: Db) {
           return { ownership: sameRunOwnership, latest: null };
 
         if (canAdoptUnownedCheckout(candidate)) {
+          // Fork: a run takes a free task's lock only for its own task. A run that works on another task may write
+          // here, as before, but holding this task would keep the task's own runs waiting for it, and the task's
+          // idle session could not be saved when it closes.
+          if (candidate.executionRunId == null && await liveRunOfAnotherTask(actorRunId!, id)) {
+            return { ownership: { ...candidate, adoptedFromRunId: null as string | null }, latest: null };
+          }
           const adopted = await adoptUnownedCheckoutRun({
             issueId: id,
             actorAgentId,
