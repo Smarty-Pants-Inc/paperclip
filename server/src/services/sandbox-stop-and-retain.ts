@@ -20,7 +20,7 @@ type Lease = Pick<typeof environmentLeases.$inferSelect,
 export const SANDBOX_STOP_AND_RETAIN_KEY = "sandboxStopAndRetain";
 /** Fork: what a cleanup answers when a provider without a stop call has put a sandbox away for its next use. */
 export const SANDBOX_PUT_AWAY = Symbol("sandbox put away");
-/** Fork: when that was, and until when the cleanup leaves the sandbox alone. Nobody saw it stop, so it is looked at again. */
+/** Fork: the next disk review and the earlier check for an unconfirmed release. Neither allows deletion. */
 export const SANDBOX_PUT_AWAY_KEY = "sandboxPutAway";
 /** Top-level marker an ownership settle leaves on a lease whose sandbox it
  * stopped and kept. It outlives the stop intent, so the retained orphan can
@@ -294,24 +294,28 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
 }
 
 /** Fork: the provider took the sandbox back without an error, as at the end of its every use. That is no proof of a stop: no
- * receipt is written, its marker stays, and after the time that other unsaved files are kept the cleanup takes it up again. */
+ * receipt is written. A check of the stop does not postpone the ordinary review of the disk. */
 async function settlePutAwaySandbox(db: Db, lease: Lease, attemptId: string) {
   const now = new Date();
+  const before = lease.metadata?.[SANDBOX_PUT_AWAY_KEY] as { at?: string; until?: string } | undefined;
+  const at = before?.at && Date.parse(before.until ?? "") > now.getTime() ? before.at : now.toISOString();
   const [updated] = await writeEnvironmentCleanup(db, async tx => {
     await notifyRetainedNativeSessionCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId! });
     return tx.update(environmentLeases).set({
       status: "retained", cleanupStatus: "success", failureReason: null, lastUsedAt: cleanupLastUsedAt(now), updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetain') || ${JSON.stringify({
-        [SANDBOX_PUT_AWAY_KEY]: { at: now.toISOString(), until: new Date(now.getTime() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() },
+        [SANDBOX_PUT_AWAY_KEY]: { at, until: new Date(Date.parse(at) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString(),
+          checkAt: new Date(now.getTime() + 30 * 60_000).toISOString() },
         pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
     }).where(stopOnlyAttempt(lease, attemptId)).returning();
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;
 }
 
-async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId: string },
+async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId: string; receipt?: unknown },
   intent: NonNullable<ReturnType<typeof readStopOnlyCleanup>>, receipt: ReturnType<typeof remoteTerminationReceipt>) {
   const stopped = receipt?.state === "stopped";
+  const byRelease = (options.receipt as { [SANDBOX_PUT_AWAY]?: boolean } | undefined)?.[SANDBOX_PUT_AWAY] === true;
   // The provider confirmed the sandbox is gone: the stop settles with that
   // receipt, and nothing claims its files were retained.
   const gone = receipt?.state === "destroyed";
@@ -336,8 +340,8 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
       failureReason: stopped ? null : gone ? "workspace_source_unavailable" : "sandbox_stop_pending",
       releasedAt: now, lastUsedAt: cleanupLastUsedAt(now), updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' ${removeIntent}) || ${JSON.stringify({
-        ...(gone ? { remoteExecutionTermination: receipt } : {}),
-        ...(stopped ? { remoteExecutionTermination: receipt, sandboxStopAndRetainReceipt: {
+        ...(gone || stopped ? { remoteExecutionTermination: receipt } : {}),
+        ...(stopped && !byRelease ? { sandboxStopAndRetainReceipt: {
           schema: "paperclip.sandbox-stop-and-retain-receipt.v1", requestId: intent.requestId,
           companyId: lease.companyId, runId: lease.heartbeatRunId, leaseId: lease.id,
           provider: lease.provider, providerLeaseId: lease.providerLeaseId,

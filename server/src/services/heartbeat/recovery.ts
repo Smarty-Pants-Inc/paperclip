@@ -1,5 +1,5 @@
 import { replacedBoxAwaitsSave } from "../native-runtime/obsolete-box-owner.fork.js";
-import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
+import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse, warnAboutUnconfirmedStop } from "../replaced-sandbox-cleanup.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
@@ -2186,6 +2186,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           // Tear the sandbox down from the recorded provider config and the
           // cleanup-authorized secret versions. Preserve any provider receipt;
           // a completed retry must grant the same evidence as initial cleanup.
+          await warnAboutUnconfirmedStop(db, lease, claimed);
           const receipt = await environmentRuntime.retryPendingSandboxTeardown({
             environment,
             lease,

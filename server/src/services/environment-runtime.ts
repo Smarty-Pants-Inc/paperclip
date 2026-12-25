@@ -3404,9 +3404,13 @@ function createSandboxEnvironmentDriver(
               driverKey: recordedProvider, companyId: input.lease.companyId,
               environmentId: input.lease.environmentId ?? "", issueId: input.lease.issueId,
               config: workerConfig, providerLeaseId: input.lease.providerLeaseId,
-              leaseMetadata: input.lease.metadata ?? {},
+              // An add-on whose pause fails deletes the sandbox, unless this mark is there. It is only here because the last turn isn't
+              // saved, so the mark goes along also when there is no save at all.
+              leaseMetadata: { ...input.lease.metadata, nativeHarnessBackup: input.lease.metadata?.nativeHarnessBackup ?? {} },
             }, Math.min(resolvePluginSandboxRpcTimeoutMs(workerConfig) ?? 60_000, 60_000, stopOnlyDispatchMs(input.dispatch))));
-            return remoteTerminationReceipt(input.lease, receipt)?.state === "destroyed" ? receipt : SANDBOX_PUT_AWAY;
+            const termination = remoteTerminationReceipt(input.lease, receipt);
+            // A release can confirm the stop, but it isn't a dedicated stop-and-retain call.
+            return termination ? { ...termination, [SANDBOX_PUT_AWAY]: true } : SANDBOX_PUT_AWAY;
           }
           if (!pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")) {
             throw new Error("Workspace export recovery requires verified stop-only cleanup.");
