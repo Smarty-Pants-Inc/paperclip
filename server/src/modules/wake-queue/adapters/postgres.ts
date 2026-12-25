@@ -18,7 +18,7 @@ import { canonicalExecutionUuid } from "../../../services/execution-identity.js"
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision, savedInputFollowsStops } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -384,6 +384,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+      const skipped = [...(excludedWakeIds ?? [])];
       while (true) {
         const row = await tx
           .select()
@@ -395,7 +396,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-              excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              skipped.length ? notInArray(agentWakeupRequests.id, skipped) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -418,6 +419,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // promote its original request here without the same task authority.
         if (task && !interruptQueueId && !row.payload?.queuedCommentInterrupt) {
           const wait = parseObject(row.payload?.executionWait);
+          // A Stop can meet a falling start before its waiting messages have been handed back. A later
+          // release can get here before even the first check of a message. Recheck the writer's Stop,
+          // leaving that request saved and letting the drain consider the others.
+          if (row.requestedByActorType === "user" && row.requestedByActorId && !row.idempotencyKey?.startsWith("chat-inbound:") &&
+              candidate.wakeReason === "issue_commented" && !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length) {
+            const ids = candidate.queuedCommentIds.filter(isUuidLike);
+            const [last] = ids.length ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(
+              eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, row.requestedByActorId),
+              inArray(issueComments.id, ids), isNull(issueComments.deletedAt))).orderBy(sql`${issueComments.createdAt} desc`).limit(1) : [];
+            if (last && !await savedInputFollowsStops(tx, task, row.agentId, last.at, null, row.requestedByActorId, ids)) {
+              skipped.push(row.id);
+              continue;
+            }
+          }
           const dependency = candidate.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON &&
             row.reason === "issue_execution_deferred" && !row.payload?.executionWait;
           const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);

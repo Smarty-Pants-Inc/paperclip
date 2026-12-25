@@ -1,32 +1,35 @@
 // Fork: what waits for its own turn while the server starts a task again after a crash (crash-start-owed.fork.ts).
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { runOfTaskSql } from "../recovery/task-runs.fork.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { CRASH_START_WAIT, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 
 export const CRASH_START_OWED_TEXT = "Your message is waiting until the last turn is saved. This can take up to 20 minutes. Your agent answers after that. You don't need to do anything.";
 
-/** What still waits for its own turn, or went back to the composer instead. The comment can still be on the task
- * until the browser takes it back. Neither the next turn's objective nor the history of a new session should carry it. */
-export async function messagesLeftWaiting(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; runId?: string }): Promise<Set<string>> {
-  const wakes = await db.select({ runId: agentWakeupRequests.runId, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
-    or(and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution")),
-      input.runId ? eq(agentWakeupRequests.runId, input.runId) : undefined)));
-  const left = new Set(wakes.flatMap(wake => wake.runId ? [] : queuedCommentIdsFromWakePayload(wake.payload)).filter(id => isUuidLike(id)));
-  // Only the stopped start that gave this run its input, not every Stop in the task's history.
-  const starts = wakes.filter(wake => wake.runId).map(wake => wake.payload?.crashStartReturned)
-    .filter((id): id is string => typeof id === "string" && isUuidLike(id));
-  if (starts.length) {
-    const stops = await db.select({ returned: sql<unknown>`${heartbeatRuns.resultJson}#>'{personStop,returned}'` }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      inArray(heartbeatRuns.id, starts)));
-    for (const { returned } of stops) if (Array.isArray(returned)) {
-      for (const id of returned) if (typeof id === "string" && isUuidLike(id)) left.add(id);
-    }
-  }
-  return left;
+/** A Stop returns a comment to its author. Until the browser removes it, it still appears on the task.
+ * A later turn need not name that Stop: read the task's returns, by ID (a new send has a new ID),
+ * and compare the author with the person this run acts for. Several people can stop the same run.
+ * Only crash recovery also leaves out messages still waiting for their own turns. */
+export async function historyExclusions(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; leavesWaitingMessages: boolean;
+}): Promise<ReadonlySet<string>> {
+  const { companyId, issueId, agentId, runId } = input;
+  const returned = sql`${heartbeatRuns.resultJson}#>'{personStop,returned}'`;
+  const ids = db.select({ id: sql<string>`jsonb_array_elements_text(case when jsonb_typeof(${returned}) = 'array' then ${returned} end)` })
+    .from(heartbeatRuns).where(runOfTaskSql(companyId, issueId));
+  const omitted = db.select({ id: sql<string | null>`${issueComments.id}::text`, payload: sql<unknown>`null::jsonb` }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
+    sql`${issueComments.id} = any(array(select ${canonicalExecutionUuid(sql`stopped.comment_id`)} from (${ids.getSQL()}) as stopped(comment_id)))`,
+    sql`not exists (select 1 from heartbeat_runs current_run where current_run.company_id = ${companyId}
+      and current_run.agent_id = ${agentId} and current_run.id = ${runId}
+      and current_run.responsible_user_id = ${issueComments.authorUserId})`));
+  const rows = input.leavesWaitingMessages ? await omitted.unionAll(db.select({ id: sql<string | null>`null::text`, payload: sql<unknown>`${agentWakeupRequests.payload}` })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))) : await omitted;
+  return new Set(rows.flatMap(row => row.id ? [row.id] : queuedCommentIdsFromWakePayload(row.payload).filter(id => isUuidLike(id))));
 }
 
 /** What the page says over the task while somebody waits for that start: the same as beside the message. The hold's own words ask the person to
