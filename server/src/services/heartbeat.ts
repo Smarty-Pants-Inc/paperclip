@@ -986,7 +986,7 @@ const PROJECT_PREPARED_CONTEXT_PATHS = [
   ["connectionInstructions"], ["paperclipWake", "connectionInstructions"],
   ["paperclipWake", "connectorSkillInstructions"], ["paperclipWake", "mcpAppContext"],
   ["paperclipTaskMarkdown"], ["paperclipTaskMarkdownCompact"], ["paperclipTaskMarkdownAssignment"],
-  ["paperclipTaskMarkdownAssignmentCompact"], ["paperclipTaskBriefSha256"], ["paperclipTaskBriefStatuses"], ["paperclipTurnContext"],
+  ["paperclipTaskMarkdownAssignmentCompact"], ["paperclipTaskBriefSha256"], ["paperclipTurnContext"],
 ];
 /** A session that a person chose to resume, with its directory. The run after that one goes on with the task's session. */
 const RESUMED_SESSION_CONTEXT_PATHS = [["resumeFromRunId"], ["resumeSessionDisplayId"], ["resumeSessionParams"]];

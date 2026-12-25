@@ -113,7 +113,7 @@ import { configuredSecretGuidance } from "../native-runtime/configured-secret-gu
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
-import { assignmentStatuses, statusChangesSince, type AssignmentStatuses } from "./assignment-statuses.fork.js";
+import { assignmentStatuses, briefWithoutStatuses, statusChangesSince, statusesAfterShortTurn, type AssignmentStatuses } from "./assignment-statuses.fork.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 import { taskNotice } from "./task-notice.js";
@@ -175,9 +175,11 @@ export function assignmentStatusesToRecord(input: {
   context: unknown;
   statuses: AssignmentStatuses | null;
   previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null;
+  shortTurn: boolean;
 }) {
-  if (!submitsNoTaskOpening(input.context)) return input.statuses;
-  return input.previous?.submitted ? parseObject(input.previous.run.runnerProfileJson).nativeDeliveredAssignmentStatuses ?? null : null;
+  const recorded = input.previous?.submitted ? parseObject(input.previous.run.runnerProfileJson).nativeDeliveredAssignmentStatuses ?? null : null;
+  if (submitsNoTaskOpening(input.context)) return recorded;
+  return input.shortTurn ? statusesAfterShortTurn(recorded, input.statuses) : input.statuses;
 }
 
 /** Whether a run's turn was accepted by its session (an autonomous turn.started alone proves no submission). */
@@ -1317,11 +1319,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
             // Fork: the same assignment without its statuses, so that a changed status can be told alone. The workspace's branch stands
             // beside it: only the full framing names it, so a new branch with a new status takes that one.
-            const wakeNow = parseObject(maskedWake), wakeIssue = parseObject(wakeNow.issue), briefStatuses = parseObject(context.paperclipTaskBriefStatuses);
+            const wakeNow = parseObject(maskedWake), wakeIssue = parseObject(wakeNow.issue), briefStatuses = briefWithoutStatuses.get(context);
             const mask = (text: string) => maskForProvider(text);
-            const statuses = assignmentStatuses({ task: wakeIssue.status, parents: briefStatuses.parents, mask,
-              digest: nativeAssignmentDigest({ brief: nativeReviewRequest ? null : briefStatuses.sha256, sections: JSON.stringify([ownSections,
-                parseObject(wakeNow.executionWorkspace).branchName ?? null]), wakeIssue: { ...wakeIssue, status: null },
+            const statuses = assignmentStatuses({ task: wakeIssue.status, parents: briefStatuses?.parents, branch: parseObject(wakeNow.executionWorkspace).branchName, mask,
+              digest: nativeAssignmentDigest({ brief: nativeReviewRequest ? null : briefStatuses?.sha256, sections: ownSections, wakeIssue: { ...wakeIssue, status: null },
                 wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes }) });
             let longWakeReason = nativeReviewRequest ? "review_request" : executionMode === "plan" ? "planning_turn" : "unknown";
             const built = buildNativeExecutionInput({
@@ -1392,10 +1393,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             });
             deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
               previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
-            deliveredAssignmentStatusesByPrompt.set(built.task.prompt, assignmentStatusesToRecord({ context, statuses,
+            const shortTurn = !!("continuationPrompt" in built && built.continuationPrompt) || !!("resumedTaskPrompt" in built && built.resumedTaskPrompt);
+            deliveredAssignmentStatusesByPrompt.set(built.task.prompt, assignmentStatusesToRecord({ context, statuses, shortTurn,
               previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
-            if (resumedSession && context.conversationMode !== true && !("continuationPrompt" in built && built.continuationPrompt)
-              && !("resumedTaskPrompt" in built && built.resumedTaskPrompt)) longWakeReasonByPrompt.set(built.task.prompt, longWakeReason);
+            if (resumedSession && context.conversationMode !== true && !shortTurn) longWakeReasonByPrompt.set(built.task.prompt, longWakeReason);
             else longWakeReasonByPrompt.delete(built.task.prompt);
             return built;
       };

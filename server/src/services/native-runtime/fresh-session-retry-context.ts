@@ -6,7 +6,7 @@ const CONSUMED_WAKE_INPUT_KEYS = [
   "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
   "commentIds", "latestCommentId", "resumeIntent", "followUpRequested",
   "paperclipWake", "paperclipWakeComment", "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact",
-  "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTaskBriefSha256", "paperclipTaskBriefStatuses", "paperclipTurnContext",
+  "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTaskBriefSha256", "paperclipTurnContext",
   "carriedQuestionCommentIds", "preTurnRetrySession",
 ] as const;
 

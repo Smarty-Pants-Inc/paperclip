@@ -29,6 +29,7 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { briefWithoutStatuses } from "./assignment-statuses.fork.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY, promptSectionsBeyondTask } from "../managed-ai-session-personal-use.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
@@ -733,11 +734,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the same brief without the statuses of the tasks above, and those statuses beside it (assignment-statuses.fork.ts).
   // As many of them as the brief names (task-markdown.ts). Each title counts by itself: in the brief's text, two of several lines can exchange one.
   const namedAncestors = issueAncestors.slice(0, 6);
-  if (taskBriefSha256) context.paperclipTaskBriefStatuses = {
+  if (taskBriefSha256) briefWithoutStatuses.set(context, {
     sha256: createHash("sha256").update(JSON.stringify([briefSha256({ ancestors: issueAncestors.map(ancestor => ({ ...ancestor, status: null })) }),
       namedAncestors.map(ancestor => [ancestor.identifier ?? ancestor.id, ancestor.title, ancestor.priority])])).digest("hex"),
-    parents: namedAncestors.map(ancestor => ({ task: ancestor.identifier ?? ancestor.id, status: ancestor.status ?? null })) };
-  else delete context.paperclipTaskBriefStatuses;
+    parents: namedAncestors.map(ancestor => ({ task: ancestor.identifier ?? ancestor.id, status: ancestor.status ?? null })) });
+  else briefWithoutStatuses.delete(context);
   if (taskMarkdownCompact && taskMarkdownCompact !== taskMarkdown) {
     context.paperclipTaskMarkdownCompact = taskMarkdownCompact;
   } else {

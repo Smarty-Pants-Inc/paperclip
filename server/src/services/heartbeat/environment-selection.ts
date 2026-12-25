@@ -4,6 +4,7 @@ import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
+import { briefWithoutStatuses } from "./assignment-statuses.fork.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { readGitCacheExpiration } from "../git-workspace-restoration.js";
@@ -206,9 +207,8 @@ export function applyConcurrentWorkspaceNoteToContext(
   if (typeof context.paperclipTaskBriefSha256 === "string") {
     context.paperclipTaskBriefSha256 = createHash("sha256").update(`${context.paperclipTaskBriefSha256}\n${concurrentWorkspaceNote}`).digest("hex");
     // Fork: and of the brief without its statuses.
-    const statuses = parseObject(context.paperclipTaskBriefStatuses);
-    if (typeof statuses.sha256 === "string") context.paperclipTaskBriefStatuses = { ...statuses,
-      sha256: createHash("sha256").update(`${statuses.sha256}\n${concurrentWorkspaceNote}`).digest("hex") };
+    const brief = briefWithoutStatuses.get(context);
+    if (brief) briefWithoutStatuses.set(context, { ...brief, sha256: createHash("sha256").update(`${brief.sha256}\n${concurrentWorkspaceNote}`).digest("hex") });
   }
   if (typeof context.paperclipTaskMarkdownCompact === "string") {
     context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(

@@ -118,7 +118,6 @@ export function withQueuedCommentIdsInRunContext(
   delete context.paperclipTaskMarkdownAssignment;
   delete context.paperclipTaskMarkdownAssignmentCompact;
   delete context.paperclipTaskBriefSha256;
-  delete context.paperclipTaskBriefStatuses;
   delete context.paperclipTurnContext;
   return context;
 }
