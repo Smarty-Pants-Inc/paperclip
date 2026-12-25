@@ -142,7 +142,7 @@ export async function confirmSandboxRecoveryRestart(db: Db, lease: typeof enviro
   return updated ?? null;
 }
 
-/** Fork: the open was never confirmed, and now the stop failed too. The earlier receipt comes back, for nobody's work may wait for this sandbox. But
+/** Fork: the open was never confirmed, or it was only for a look at the files, and now the stop failed. The earlier receipt comes back, for nobody's work may wait for this sandbox. But
  * it can be up all the same, so the lease says so, and the cleanup stops it later (stopSandboxesOpenedInDoubt). */
 export async function restoreSandboxStopAfterFailedRestart(db: Db, lease: typeof environmentLeases.$inferSelect, options: { attemptId: string }) {
   const prior = suspendedSandboxStop(lease);

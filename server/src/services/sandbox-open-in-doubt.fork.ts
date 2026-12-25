@@ -1,5 +1,5 @@
-// Fork: the server opens a stopped sandbox to save or copy its files, and the provider's answer doesn't come. The sandbox may be up. When it can't
-// be stopped either, the lease gets its earlier stop receipt back, so that nobody's message waits for it (restoreSandboxStopAfterFailedRestart).
+// Fork: the server opens a stopped sandbox to save or copy its files, and the provider's answer doesn't come, or the sandbox can't
+// be stopped again after a look at the files. When the stop fails, the lease gets its earlier stop receipt back, so that nobody's message waits for it (restoreSandboxStopAfterFailedRestart).
 // This note keeps the other half: somebody still has to stop that sandbox (sandbox-open-in-doubt-stop.fork.ts).
 import { and, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";

@@ -347,6 +347,36 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
       expect(provider.stops, "and not asked again").toBe(1);
     }, 600_000);
 
+  boxIt("keeps nobody waiting when it was opened for the copy and can't be stopped again", async () => {
+    const failed = await failedStart(), box = folder(failed).providerLeaseId;
+    openOnceElsewhere();
+    let noStop = true;
+    refuses = method => noStop && method === "environmentStopLease";
+    expect(await settled(failed.id, "captured")).toMatchObject({ state: "captured" });
+    expect(await copies()).toHaveLength(1);
+    // It is up, and nothing was started in it: its earlier stop counts as before. Only the note says that somebody has to stop it.
+    expect([asked.filter(what => what !== "stop"), asleep.has(box)]).toEqual([["open"], false]);
+    expect.soft(await leaseOf(failed.id)).toMatchObject({ ...goesOn, metadata: { ...goesOn.metadata, sandboxOpenInDoubt: { stops: expect.any(Number) } } });
+    await t.say("And May, please.");
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (let n = 0; n < 5 && !await t.heard("And May, please."); n++) {
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      await settleUnrecoverableExecutions(t.db, new Date());
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.heartbeat.promoteDueScheduledRetries(new Date());
+      await ended();
+      await advanceStoredTimeBesideWork(t.db, 60_000);
+    }
+    expect(await t.heard("And May, please."), "answered while the provider still refuses each stop, once").toBe(1);
+    const next = (await t.runs()).at(-1)!;
+    noStop = false;
+    await laterPasses();
+    // The run that answered can have taken this very sandbox. Then the stop is its own.
+    if (folder(next).providerLeaseId !== box) expect(asleep.has(box), "it is stopped once the provider does so again").toBe(true);
+    expect((await leaseOf(failed.id)).metadata).not.toHaveProperty("sandboxOpenInDoubt");
+  }, 600_000);
+
   boxIt("is not stopped after such an opening once another run has it", async () => {
     const failed = await failedStart(), box = folder(failed).providerLeaseId, other = (await t.runs())[0]!.id;
     openOnceElsewhere();

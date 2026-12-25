@@ -26,7 +26,7 @@ import { isTransientLockContention, retryTransientLockContention } from "./trans
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
-import { confirmSandboxRecoveryRestart, hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, SANDBOX_ALLOCATION_HOLDER_STATUSES, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, SANDBOX_ALLOCATION_HOLDER_STATUSES, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { blockedBesideUnreceiptedHold, holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
@@ -262,7 +262,7 @@ async function readSandbox<T>(db: Db, input: FallbackInput, source: { lease: Lea
       pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller }) : null;
   }));
   if (!claimed) return await read(lease);
-  let open: Lease = claimed, renewal = Promise.resolve();
+  let renewal = Promise.resolve();
   const keepalive = setInterval(() => { renewal = renewal.then(async () => {
     await input.ownership.assertHeld();
     await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{pendingCleanupLeaseExpiresAtMs}', ${JSON.stringify(Date.now() + 15 * 60_000)}::jsonb)` })
@@ -271,15 +271,18 @@ async function readSandbox<T>(db: Db, input: FallbackInput, source: { lease: Lea
   try {
     const opened = await input.environmentRuntime.resumeWorkspaceRecoveryLease({ source: input, leaseId: claimed.id,
       environmentId: environment.id, ownership: input.ownership, unverifiedCwd: source.remoteCwd });
-    open = await confirmSandboxRecoveryRestart(db, claimed, { attemptId }) ?? claimed;
+    const [ours] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, claimed.id),
+      eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`));
     // The folder that it was opened in may be another one: that alone brings a hold here. The recorded folder is read by its own path.
-    if (open === claimed || opened?.providerLeaseId !== lease.providerLeaseId) throw new Error("The stopped sandbox was not opened again.");
-    return await read(open);
+    if (!ours || opened?.providerLeaseId !== lease.providerLeaseId) throw new Error("The stopped sandbox was not opened again.");
+    return await read(claimed);
   } finally {
     clearInterval(keepalive); await renewal;
-    await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment, lease: open as EnvironmentLease })
-      .then(receipt => settleStopOnlyCleanup(db, open, { attemptId, receipt }),
-        async () => await restoreSandboxStopAfterFailedRestart(db, open, { attemptId }) ?? await settleStopOnlyCleanup(db, open, { attemptId }));
+    // Nothing was started in this sandbox, so what the earlier stop says of its run still holds. It stays on the claim until the new stop is
+    // confirmed. When that one is refused, it comes back with a note, and nobody's message waits for this sandbox.
+    await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment, lease: claimed as EnvironmentLease })
+      .then(receipt => settleStopOnlyCleanup(db, claimed, { attemptId, receipt }),
+        async () => await restoreSandboxStopAfterFailedRestart(db, claimed, { attemptId }) ?? await settleStopOnlyCleanup(db, claimed, { attemptId }));
   }
 }
 

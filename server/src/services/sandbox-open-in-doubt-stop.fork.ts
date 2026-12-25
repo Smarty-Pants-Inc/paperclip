@@ -10,7 +10,7 @@ import { readSandboxOpenInDoubt, SANDBOX_OPEN_IN_DOUBT_KEY, sandboxStopOwedAfter
 import { prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, SANDBOX_ALLOCATION_HOLDER_STATUSES, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 
 /**
- * Fork: stops each sandbox whose open was tried and never answered, once the provider answers again. The lease is without its receipt only while
+ * Fork: stops each sandbox that was opened for its files and could not be stopped then, once the provider stops one again. The lease is without its receipt only while
  * the provider is asked. One that another lease has taken since is that lease's to stop, and so is one that another lease has had and given back.
  */
 export async function stopSandboxesOpenedInDoubt(db: Db, environmentRuntime: Pick<ReturnType<typeof environmentRuntimeService>, "retryPendingSandboxTeardown">): Promise<void> {
@@ -35,6 +35,6 @@ export async function stopSandboxesOpenedInDoubt(db: Db, environmentRuntime: Pic
       .then(receipt => settleStopOnlyCleanup(db, claimed, { attemptId, receipt }),
         async () => await restoreSandboxStopAfterFailedRestart(db, claimed, { attemptId }) ?? await settleStopOnlyCleanup(db, claimed, { attemptId }));
     const still = readSandboxOpenInDoubt(settled?.metadata);
-    logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, stopped: !still && settled?.status === "released", stops: still?.stops }, "asked again to stop a sandbox whose open was never answered");
+    logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, stopped: !still && settled?.status === "released", stops: still?.stops }, "asked again to stop a sandbox that was opened for its files");
   }
 }
