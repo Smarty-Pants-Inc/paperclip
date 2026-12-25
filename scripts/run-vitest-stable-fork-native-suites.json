@@ -158,6 +158,7 @@
   "server/src/services/native-runtime/suspended-runner-lets-go.fork.integration.test.ts",
   "server/src/services/native-runtime/ended-after-stop.fork.integration.test.ts",
   "server/src/services/native-runtime/stopped-start-after-stopped-turn.fork.integration.test.ts",
+  "server/src/services/native-runtime/stopped-start-save.fork.integration.test.ts",
   "server/src/services/native-runtime/message-after-failed-start.fork.integration.test.ts",
   "server/src/services/native-runtime/card-answer-after-older-save.fork.integration.test.ts",
   "server/src/services/native-runtime/again-from-last-saved-turn.fork.integration.test.ts",
