@@ -3420,7 +3420,9 @@ function createSandboxEnvironmentDriver(
               driverKey: recordedProvider, companyId: input.lease.companyId,
               environmentId: input.lease.environmentId ?? "", issueId: input.lease.issueId,
               config: workerConfig, providerLeaseId: input.lease.providerLeaseId,
-              leaseMetadata: input.lease.metadata ?? {},
+              // An add-on that can't pause the sandbox deletes it, unless this mark says that it holds a conversation. Here it holds
+              // the only copy of a turn, so the mark goes along also when there is no save yet. Then the add-on throws.
+              leaseMetadata: { ...input.lease.metadata, nativeHarnessBackup: input.lease.metadata?.nativeHarnessBackup ?? {} },
             }, Math.min(resolvePluginSandboxRpcTimeoutMs(workerConfig) ?? 60_000, 60_000, stopOnlyDispatchMs(input.dispatch))));
             return remoteTerminationReceipt(input.lease, receipt)?.state === "destroyed" ? receipt : SANDBOX_PUT_AWAY;
           }
