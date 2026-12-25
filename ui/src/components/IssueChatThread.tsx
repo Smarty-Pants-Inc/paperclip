@@ -238,6 +238,7 @@ import {
 import { buildAgentMentionHref } from "@paperclipai/shared";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { useMessageBoxSettings } from "@/hooks/useMessageBoxSettings";
 import { agentUrl, cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { liveBlueBadge } from "../lib/status-colors";
 import {
@@ -4849,6 +4850,7 @@ const IssueChatComposer = forwardRef<
     null,
   );
   const resolvedIssueWorkMode: IssueWorkMode = issueWorkMode ?? "standard";
+  const { planModeHidden } = useMessageBoxSettings();
   const [pendingWorkMode, setPendingWorkMode] = useState<IssueWorkMode>(
     resolvedIssueWorkMode,
   );
@@ -5505,7 +5507,7 @@ const IssueChatComposer = forwardRef<
     const isPeriod = evt.code === "Period" || evt.key === ".";
     if (!(evt.metaKey || evt.ctrlKey) || !isPeriod) return;
     evt.preventDefault();
-    setPendingWorkMode((current) => nextWorkMode(current));
+    setPendingWorkMode((current) => nextWorkMode(current, planModeHidden));
   }
 
   return (
