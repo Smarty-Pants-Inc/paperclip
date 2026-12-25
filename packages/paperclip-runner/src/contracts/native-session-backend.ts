@@ -221,6 +221,20 @@ export function isNativeProviderRecoveryDeadlineError(error: unknown): error is 
   return error instanceof Error && "code" in error && error.code === "native_provider_recovery_deadline";
 }
 
+/**
+ * Fork: a person's Stop while a provider is being started. The driver ends the start as soon as its Runner can be told, and notes
+ * here whether what the Runner left can be opened by the next one: it settled its state, or it was never launched.
+ */
+export class ProviderStartStoppedError extends Error {
+  readonly code = "native_provider_start_stopped";
+  conversationSettled = false;
+
+  constructor() {
+    super("native_session_cancelled");
+    this.name = "ProviderStartStoppedError";
+  }
+}
+
 /** An authenticated, exactly bound runner event failed permanent integrity checks. */
 export class NativeSessionProtocolIntegrityError extends Error {
   readonly code = "native_event_replay_conflict";
