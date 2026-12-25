@@ -1,8 +1,10 @@
-import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { asString, isPaperclipAssignmentRefusal, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE,
+  PAPERCLIP_HARNESS_CHECKOUT_LINE, PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION, paperclipBlockerLabel, paperclipStalledDependencyLines, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { answerUnknown, isHeldBack, isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
+import type { StatusChanges } from "../heartbeat/assignment-statuses.fork.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -129,6 +131,8 @@ function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; 
 /** Wakes whose event is the wake itself, taken by a kept session as a compact turn framed by the wake's reason. */
 export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
   "issue_monitor_due", "issue_blockers_resolved", "issue_reopened_via_comment", "issue_continuation_needed",
+  // Fork: the compact turn carries what the full framing says of these two (the restored task's instruction, the stall's text).
+  "issue_recovery_action_restored", "issue_blocker_stalled",
 ] as const;
 
 export function buildNativeContinuationPrompt(input: {
@@ -140,19 +144,23 @@ export function buildNativeContinuationPrompt(input: {
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
   allowExternalChat?: boolean;
   previousGitHubReviewConfigurationKeys?: readonly string[];
+  /** Fork: the statuses that changed since the session's last turn, when nothing else of the assignment did. */
+  statusChanges?: StatusChanges | null;
+  /** Fork: hears why the session gets the full framing. */
+  onLong?: (reason: string) => void;
 }): string | null {
+  const long = (reason: string) => { input.onLong?.(reason); return null; };
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   const continuation = wake?.executionContinuation;
   const delta = continuation?.resumeDelta;
-  if (!wake || !delta || delta.baseRunId !== input.previousRunId) return null;
+  if (!wake || !delta || delta.baseRunId !== input.previousRunId) return long(delta ? "delta_of_another_run" : "no_delta");
   const rawWake = input.wakePayload && typeof input.wakePayload === "object"
     ? input.wakePayload as Record<string, unknown> : {};
-  // A kept session whose agent instructions changed takes the full turn framing:
-  // only it carries the one-time instructions notice, and the compact delta would
-  // leave the conversation on its earlier copy for good.
-  if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
-  // The same for the one-time notice that the agent's own agent-file change was refused and put back.
-  if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return null;
+  // Fork: the one-time notice that holds the agent's whole instructions as they are now. Without it the conversation
+  // would stay on its earlier copy for good, so the compact turn carries it as it is.
+  const agentInstructionsUpdate = asString(rawWake.agentInstructionsUpdate, "").trim();
+  // The one-time notice that the agent's own agent-file change was refused and put back takes the full framing.
+  if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return long("agent_files_notice");
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.
@@ -166,7 +174,7 @@ export function buildNativeContinuationPrompt(input: {
         ((comment as Record<string, unknown>).attachments as unknown[]).length > 0))) ||
     Number(parseObject(rawWake.commentWindow).cutAttachmentCount ?? 0) > 0;
   // The compact turn carries no file and no omitted-file notice.
-  if (hasAttachmentContext) return null;
+  if (hasAttachmentContext) return long("attachments");
   const externalChat = input.allowExternalChat === true &&
     (wake.externalChatProvider === "slack" || wake.externalChatProvider === "github") &&
     isPaperclipExternalChatContractTurn(input.wakePayload) &&
@@ -183,28 +191,37 @@ export function buildNativeContinuationPrompt(input: {
     });
   // A wake the kept session takes as a compact turn whose event is the wake itself: its reason is the framing the full
   // wake gives it (a monitor came due, blockers resolved, the task reopened by a comment, more work needed).
-  const framedWake = (KEPT_SESSION_FRAMED_WAKE_REASONS as readonly string[]).includes(wake.reason ?? "");
+  // Fork: a wake that goes on after a run's limit or blocker carries its instruction itself, under its own reason.
+  const continues = wake.livenessContinuation?.instruction && wake.livenessContinuation.reason === wake.reason ? wake.livenessContinuation : null;
+  const framedWake = (KEPT_SESSION_FRAMED_WAKE_REASONS as readonly string[]).includes(wake.reason ?? "") || continues !== null;
   // Other provider, attachment, question, approval, and recovery paths keep
   // their specialized framing. A matching prior run still gates every delta.
   // A wake input that only clipped comment bodies keeps the compact turn, which carries each clipped comment's own row
-  // whole. Any other cut (a comment left out of the batch, a missing comment, a clipped description) keeps the full
+  // whole. Any other cut (a comment left out of the batch, a missing comment) keeps the full
   // framing, which names what to fetch: the wake input never looked up a cut comment's files.
+  // Fork: a clipped description is no cut here. The session holds the whole one, a changed one gives another assignment
+  // digest, and `taskChanges` compares and carries the uncut text.
   const clippedBodies = wake.comments.filter((comment) => comment.bodyTruncated);
-  const onlyClippedBodies = wake.cutCount === 0 && wake.missingCount === 0 && !wake.issue?.descriptionTruncated &&
-    clippedBodies.length > 0 && clippedBodies.every((comment) => delta.messages.some((message) => message.id === comment.id));
-  if ((wake.fallbackFetchNeeded || wake.truncated) && !onlyClippedBodies) return null;
+  const onlyClippedBodies = wake.cutCount === 0 && wake.missingCount === 0 && (clippedBodies.length > 0 || wake.issue?.descriptionTruncated) &&
+    clippedBodies.every((comment) => delta.messages.some((message) => message.id === comment.id));
+  if ((wake.fallbackFetchNeeded || wake.truncated) && !onlyClippedBodies) return long("comments_left_out");
   // A comment wake includes the Plan even with no feedback. Other documents only appear for open threads.
   const plan = wake.planReviewContext;
-  if (plan && (plan.threads.length || plan.totals.openThreadCount || plan.interaction || plan.truncated)) return null;
-  if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
-    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !framedWake &&
-      !(externalChat && wake.reason === "External chat message received")) ||
-    wake.recovery || continuation?.interruptedRunId ||
-    (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
-    wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
-    wake.skillTest || wake.executionStage || wake.agentMessage ||
-    wake.documentReviewContext || wake.annotationDeltas.length > 0
-  ) return null;
+  if (plan && (plan.threads.length || plan.totals.openThreadCount || plan.interaction || plan.truncated)) return long("plan_feedback");
+  // Fork: each by its name, for the run's own record.
+  const fullFramingOnly = Object.entries({
+    chat_updates: rawWake.chatCompletionUpdates, external_chat: wake.externalChatProvider && !externalChat,
+    [`wake_reason:${wake.reason ?? "none"}`]: !['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !framedWake &&
+      !(externalChat && wake.reason === "External chat message received"),
+    recovery: wake.recovery, interrupted_run: continuation?.interruptedRunId,
+    external_chat_binding: wake.externalChatExecutionBound && !externalChat, external_chat_answer: wake.externalChatQuestionResponse,
+    task_watchdog: wake.taskWatchdog, liveness_continuation: wake.livenessContinuation && !continues, tree_hold: wake.activeTreeHold,
+    skill_test: wake.skillTest, execution_stage: wake.executionStage, agent_message: wake.agentMessage,
+    document_feedback: wake.documentReviewContext || wake.annotationDeltas.length > 0,
+    // A refused assignment is no stall, and a stall's wake without its text has nothing to say in short.
+    stall: wake.blockerStall ? isPaperclipAssignmentRefusal(wake.blockerStall) : wake.reason === "issue_blocker_stalled",
+  }).flatMap(([name, applies]) => applies ? [name] : []);
+  if (fullFramingOnly.length > 0) return long(fullFramingOnly.join(","));
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
       .filter((key) => !input.previousIssue || input.issue[key] !== input.previousIssue[key])
@@ -212,7 +229,7 @@ export function buildNativeContinuationPrompt(input: {
   );
   const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
   // Do not substitute an unverified interaction outcome for an authorized answer.
-  if (wake.interactionId && humanResponses.length === 0) return null;
+  if (wake.interactionId && humanResponses.length === 0) return long("answer_not_verified");
   // Compact resumes bypass the full wake renderer. The native wake carries
   // only this turn's connection notices, never the standing instructions.
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
@@ -224,6 +241,7 @@ export function buildNativeContinuationPrompt(input: {
   const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
   const finishedCalls = asString(rawWake.finishedCalls, "").trim();
   const events = {
+    ...(agentInstructionsUpdate ? { agentInstructionsUpdate } : {}),
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(savedFolderNotice ? { savedFolderNotice } : {}),
@@ -254,6 +272,9 @@ export function buildNativeContinuationPrompt(input: {
     }),
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
+    ...(input.statusChanges && Object.keys(input.statusChanges).length ? { statusChanges: input.statusChanges } : {}),
+    ...(continues ? { livenessContinuation: Object.fromEntries(Object.entries(continues).filter(([, value]) => value !== null)) } : {}),
+    ...(wake.blockerStall ? { stalledDependency: paperclipStalledDependencyLines(wake.blockerStall).join("\n") } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
     ...(wake.childIssueSummaryTruncated ? { childResultsTruncated: true } : {}),
     ...(wake.unresolvedBlockerIssueIds.length ? { unresolvedBlockerIssueIds: wake.unresolvedBlockerIssueIds } : {}),
@@ -281,12 +302,16 @@ export function buildNativeContinuationPrompt(input: {
   }
   if (framedWake) {
     Object.assign(events, { wake: { reason: wake.reason,
+      ...(wake.reason === "issue_recovery_action_restored" ? { instruction: PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION } : {}),
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
-  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
+  // Fork: what only the full framing told before. Beside it nothing is cut or left out.
+  const tellsMore = !!agentInstructionsUpdate || Object.keys(input.statusChanges ?? {}).length > 0 || continues !== null || !!wake.issue?.descriptionTruncated
+    || wake.reason === "issue_recovery_action_restored" || wake.reason === "issue_blocker_stalled";
+  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return long("nothing_new");
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
-  const render = (messages: DeltaMessage[], shortened = 0) => JSON.stringify({ ...events, messages: messages.map((message) =>
+  const render = (messages: DeltaMessage[], shortened = 0, beside = {}) => JSON.stringify({ ...events, ...beside, messages: messages.map((message) =>
     message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)),
     // Fork: what the turn does with new messages that don't fit in it together (boundDeltaMessages).
     ...(shortened ? { messagesNote: shortened === 1 ? "1 earlier message is shortened here; it follows whole."
@@ -296,13 +321,23 @@ export function buildNativeContinuationPrompt(input: {
   // the bootstrap prompt instead, whose continuation history is bounded. The
   // delta is serialized twice more (model envelope, then the PRP command), and
   // each layer escapes quotes and backslashes again, so measure that form.
-  if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return compact;
+  if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) {
+    // Fork: what the full framing also says of the wake: the names, titles and statuses of the tasks that this one waits for,
+    // and that the task is checked out already. Both give way in a turn that a long message fills: it comes whole without them.
+    // That holds for a turn with nothing but messages. One that names a change says all of it, or is the full framing.
+    const said = render(events.messages, 0, {
+      ...(wake.unresolvedBlockerSummaries.length ? { unresolvedBlockers: wake.unresolvedBlockerSummaries.map(paperclipBlockerLabel) } : {}),
+      ...(wake.checkedOutByHarness && !externalChat ? { checkout: PAPERCLIP_HARNESS_CHECKOUT_LINE } : {}),
+    });
+    if (commandBytes(said) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return said;
+    return tellsMore ? long("too_large") : compact;
+  }
   // Fork: when the conversation knows of everything else, the long form would only tell it the same history again, and
   // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
   // (an older server's receipt) takes the long form, once.
-  if (!delta.historyAccounted || externalChat) return null;
+  if (!delta.historyAccounted || externalChat || tellsMore) return long(externalChat || tellsMore ? "too_large" : "history_not_accounted");
   const owedWhole = messagesOwedWhole(continuation!);
   return boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
     makesRoom: (message) => isPersonMessage(message) || !!continuation?.originCommentIds?.includes(message.id),
-    followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" });
+    followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" }) ?? long("too_large");
 }

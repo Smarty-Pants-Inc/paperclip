@@ -549,6 +549,13 @@ const PAUSE_RESTART_WAKE_REASONS: ReadonlySet<string> = new Set(["agent_pause_re
 
 export const PAPERCLIP_EARLIER_READ_COMMENT_NOTE = "An earlier turn already read this comment and may have applied it. Check the current task state first, and do not repeat work that is already done.";
 
+/** Fork: the instruction of a wake that gives a task back after a recovery, in the full framing and in a short turn. */
+export const PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION =
+  "Do not narrate the recovery in your next comment — at most one short sentence; lead with the work.";
+
+/** Fork: the task is already checked out for this run, in the full framing and in a short turn. */
+export const PAPERCLIP_HARNESS_CHECKOUT_LINE = "already claimed by the harness for this run";
+
 type PaperclipWakeComment = {
   id: string | null;
   issueId: string | null;
@@ -1416,6 +1423,53 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
     userCard: text(stall.userCard), // Fork
     over: stall.over === true, // Fork
   };
+}
+
+/** Fork: a stall that tells the maker of an assignment that it was refused, not that a dependency waits. */
+export function isPaperclipAssignmentRefusal({ recoveryAction }: PaperclipWakeBlockerStall): boolean {
+  return recoveryAction.ownerType === "agent" &&
+    (recoveryAction.cause === "low_trust_boundary_mismatch" || recoveryAction.cause === "project_access_denied");
+}
+
+/** Fork: what a wake says about a stalled dependency, in the full framing and in a kept conversation's short turn. */
+export function paperclipStalledDependencyLines(stall: PaperclipWakeBlockerStall): string[] {
+  const label = stall.stalledIssueIdentifier ?? stall.stalledIssueId ?? "unknown";
+  const action = stall.recoveryAction;
+  // Fork: it ended while this wake waited. Neither the old instruction nor a card stands any more.
+  if (stall.over) {
+    return [`Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label} had stopped, and that is over: nobody has to act on it. Read its present state, then go on with this issue.`];
+  }
+  // Fork: the server found a card for this stop in the user's list. Asking them again in a comment tells them of one stop twice.
+  if (stall.userCard) {
+    return [
+      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits for a user's decision. The user already has a card for it, so do not ask them again.`,
+      `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
+      `- the user's card says: ${stall.userCard}`,
+      "",
+      "Choose one, then stop:",
+      `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+      `- Block this issue with ${label} as its blocker, if nothing else can move until the user acts. Do not name the user as its owner: that makes a second card.`,
+      `- Go on with work on this issue that does not need ${label}.`,
+      `Do not escalate this stop to the user in a comment or a question. Write to them only what the card does not say and what would change their decision, or to answer something they asked you here.`,
+      `Do not redo ${label}'s work yourself while it is assigned.`,
+    ];
+  }
+  return [
+    `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
+    `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
+    ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
+    "",
+    "Choose one, then stop:",
+    `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+    `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
+    `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
+    `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
+  ];
+}
+
+/** Fork: how a wake names a task that this one waits for, in the full framing and in a short turn. */
+export function paperclipBlockerLabel(blocker: PaperclipWakeBlockerSummary): string {
+  return `${blocker.identifier ?? blocker.id ?? "unknown"}${blocker.title ? ` ${blocker.title}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`;
 }
 
 function normalizePaperclipWakeBlockerSummary(
@@ -2687,7 +2741,7 @@ function renderPaperclipWakePromptBody(
       : []),
     ...(normalized.reason === "issue_recovery_action_restored"
       ? [
-          "- instruction: Do not narrate the recovery in your next comment — at most one short sentence; lead with the work.",
+          `- instruction: ${PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION}`,
         ]
       : []),
   ];
@@ -2971,7 +3025,7 @@ function renderPaperclipWakePromptBody(
     }
   }
   if (normalized.checkedOutByHarness && !externalChatContract) {
-    lines.push("- checkout: already claimed by the harness for this run");
+    lines.push(`- checkout: ${PAPERCLIP_HARNESS_CHECKOUT_LINE}`);
   }
   if (!resumedSession && normalized.executionWorkspace?.branchName) {
     lines.push(
@@ -2989,12 +3043,7 @@ function renderPaperclipWakePromptBody(
       "- execution scope: respond or triage the human comment; do not treat blocker-dependent deliverable work as unblocked",
     );
     if (normalized.unresolvedBlockerSummaries.length > 0) {
-      const blockers = normalized.unresolvedBlockerSummaries
-        .map(
-          (blocker) =>
-            `${blocker.identifier ?? blocker.id ?? "unknown"}${blocker.title ? ` ${blocker.title}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`,
-        )
-        .join("; ");
+      const blockers = normalized.unresolvedBlockerSummaries.map(paperclipBlockerLabel).join("; ");
       lines.push(`- unresolved blockers: ${blockers}`);
     } else if (normalized.unresolvedBlockerIssueIds.length > 0) {
       lines.push(
@@ -3399,44 +3448,9 @@ function renderPaperclipWakePromptBody(
   if (normalized.blockerStall) {
     const stall = normalized.blockerStall;
     const label = stall.stalledIssueIdentifier ?? stall.stalledIssueId ?? "unknown";
-    const action = stall.recoveryAction;
-    if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
-      lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
-    } else if (stall.over) {
-      // Fork: it ended while this wake waited. Neither the old instruction nor a card stands any more.
-      lines.push("", "## Stalled dependency", "",
-        `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label} had stopped, and that is over: nobody has to act on it. Read its present state, then go on with this issue.`);
-    } else if (stall.userCard) {
-      // Fork: the server found a card for this stop in the user's list. Asking them again in a comment tells them of one stop twice.
-      lines.push(
-        "",
-        "## Stalled dependency",
-        "",
-        `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits for a user's decision. The user already has a card for it, so do not ask them again.`,
-        `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
-        `- the user's card says: ${stall.userCard}`,
-        "",
-        "Choose one, then stop:",
-        `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
-        `- Block this issue with ${label} as its blocker, if nothing else can move until the user acts. Do not name the user as its owner: that makes a second card.`,
-        `- Go on with work on this issue that does not need ${label}.`,
-        `Do not escalate this stop to the user in a comment or a question. Write to them only what the card does not say and what would change their decision, or to answer something they asked you here.`,
-        `Do not redo ${label}'s work yourself while it is assigned.`,
-      );
-    } else lines.push(
-      "",
-      "## Stalled dependency",
-      "",
-      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
-      `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
-      ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
-      "",
-      "Choose one, then stop:",
-      `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
-      `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
-      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
-      `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
-    );
+    if (isPaperclipAssignmentRefusal(stall)) {
+      lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${stall.recoveryAction.nextAction}`);
+    } else lines.push("", "## Stalled dependency", "", ...paperclipStalledDependencyLines(stall));
   }
 
   if (normalized.childIssueSummaries.length > 0) {
