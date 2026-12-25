@@ -52,9 +52,9 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
-import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
-import { runFellOpeningConversation } from "./fallen-start.fork.js";
+import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
@@ -28275,6 +28275,16 @@ async function createRunnerdBackendWithinSessionClaim(
                 if (pi && !warm && existsSync(resolve(harnessBackupRoot(root), "current")) && await stoppedTurnNeverEnded(input.db, runCtx.execution.binding)) {
                   await runCtx.onLog?.("stderr", "[paperclip-runner] The stopped turn never ended, so this copy still has it open; the last save of the conversation was kept.\n");
                   onBackupStored();
+                  return;
+                }
+                // Fork: a start that never had a turn added nothing. When the sandbox shows less of the conversation than its save has,
+                // the save stays as it is: the copy of an older version would take the last turn away, and nobody would be told.
+                // Only a save that is whole says so. In the place of a damaged one the new copy is the better one.
+                const lastSave = resolve(harnessBackupRoot(root), "current");
+                if (pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
+                  && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))
+                  && await verifyNativeHarnessBackupStreamed({ db: input.db, recordRefusal: false, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, [lastSave])) {
+                  await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
                   return;
                 }
                 if (durableStorage && backupOwner) {
