@@ -716,7 +716,8 @@ type NativeSessionStartup = {
    * Nothing else aborts it: Stop and lease loss keep the pre-existing slow-startup path (Stop waits for startup, then
    * stays pending and is delivered again after startup ends or publishes). */
   bootstrapDiscoveryAbort: AbortController;
-  /** A fresh claim whose preparation failed before any provider turn. */
+  /** A fresh claim of a start that has not come to its provider yet. Fork: it stands from the claim until the provider's part begins,
+   * which settles its own failures. When the start falls in between, wherever that is, the claim is given back. */
   unstartedClaim?: { leaseOwner: string; attempt: number };
   /** A provider session handle was published; a turn may have followed it. */
   sessionPublished?: boolean;
@@ -15563,7 +15564,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       // Join preparation cleanup before release; keep cancellation reachable
       // until the exact retained owner has finished the handover.
       await startup.executionLeaseRenewal?.stop().catch(() => undefined);
-      if (startup.unstartedClaim && !nativeRunsDetachingForRestart.has(runId)) {
+      if (startup.unstartedClaim && !nativeRunsDetachingForRestart.has(runId)
+        && !(executionFailure instanceof NativeCancellationPendingRecoveryError)
+        && !(executionFailure instanceof NativeControllerDetachedForRestartError)) {
         await releaseUnstartedNativeExecutionClaim({ db: input.db, runId, companyId: input.execution.binding.companyId,
           issueId: input.execution.binding.issueId, ...startup.unstartedClaim }).catch(error => {
           logger.warn({ err: error, runId }, "Native preparation claim release failed; the control deadline will settle it");
@@ -16499,7 +16502,6 @@ async function executePaperclipNativeSessionAttempt(
   let providerPackAdmissionSource: NativeProviderPackAdmissionSource | undefined;
   let confirmedLeaseDeadline = 0;
   let claimedStartupContext: NativeExecutionContext | undefined;
-  let freshClaimAttempt: number | undefined;
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
   let preTurnRetrySession: unknown;
@@ -16800,7 +16802,10 @@ async function executePaperclipNativeSessionAttempt(
             bindRunAttemptOwner({ authorityRunId: input.execution.binding.runId, bootId: controller.bootId,
               generation: controllerGeneration });
           }
-          if (!input.restartRecovery) freshClaimAttempt = claimedAttempt;
+          // No provider turn started under this fresh claim. Leaving it held makes failure settlement treat this finished attempt as a
+          // live owner, and the run stands as running for good. The startup owner releases only this exact claim after renewal stops; a
+          // restart claim, startup cleanup, Stop or restart detach keeps its owner.
+          if (!input.restartRecovery && !claimedStartupContext) startup.unstartedClaim = { leaseOwner, attempt: claimedAttempt };
           // Own renewal as soon as the claim commits, including slow tracing,
           // accounting history and retained-session cleanup before dispatch.
           startup.executionLeaseRenewal = startNativeSessionExecutionLeaseRenewal({
@@ -16860,17 +16865,6 @@ async function executePaperclipNativeSessionAttempt(
     await recordUnscopedControllerTimings(trace, input.execution.binding.runId);
     await trace.end(taskPrepareScope, { outcome: "failed" });
     await trace.finish("failed");
-    // No provider turn started under this fresh claim. Leaving it held makes
-    // failure settlement treat this finished attempt as a live owner, so the
-    // run waits for the control deadline. The startup owner releases only this
-    // exact claim after renewal stops; a restart claim, startup cleanup, Stop or
-    // restart detach keeps its owner.
-    const startup = nativeSessionStartups.get(input.execution.binding.runId);
-    if (startup && freshClaimAttempt !== undefined && !claimedStartupContext
-      && !(error instanceof NativeCancellationPendingRecoveryError)
-      && !(error instanceof NativeControllerDetachedForRestartError)) {
-      startup.unstartedClaim = { leaseOwner, attempt: freshClaimAttempt };
-    }
     throw error;
   }
   const assertControllerActive = () => {
@@ -17962,6 +17956,8 @@ async function executePaperclipNativeSessionAttempt(
           },
         }
       : input.execution;
+  // Fork: from here on this execution settles its own failure, and its claim with it.
+  delete nativeSessionStartups.get(input.execution.binding.runId)?.unstartedClaim;
   try {
     if (preTurnRetrySession != null) {
       await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession, await controlPlane.loadSessionCheckpoint());
