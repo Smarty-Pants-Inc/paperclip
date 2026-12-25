@@ -49,7 +49,7 @@ type WakeRow = typeof agentWakeupRequests.$inferSelect;
 type RunRow = typeof heartbeatRuns.$inferSelect;
 
 function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
-  return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload: parseObject(row.payload) };
+  return { id: row.id, agentId: row.agentId, status: row.status, reason: row.reason, runId: row.runId, payload: parseObject(row.payload) };
 }
 
 function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {

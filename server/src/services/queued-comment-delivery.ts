@@ -57,13 +57,13 @@ async function undeliveredCommentIds(
   const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
     with candidate_runs as materialized (
       select
-        id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+        id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot, wakeup_request_id
       from ${heartbeatRuns}
       where company_id = ${companyId}::uuid
         and (context_snapshot->>'wakeCommentId') = any(string_to_array(${validIdsCsv}, ','))
       union all
       select
-        id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+        id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot, wakeup_request_id
       from ${heartbeatRuns}
       where company_id = ${companyId}::uuid
         and jsonb_typeof(context_snapshot->'wakeCommentIds') = 'array'
@@ -77,6 +77,9 @@ async function undeliveredCommentIds(
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
       and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
       and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      -- Fork: nor does one that waits for a request which was cancelled, as every change of the task's owner does. It never starts.
+      and not (${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null and exists (select 1 from ${agentWakeupRequests} withdrawn
+        where withdrawn.id = heartbeat_runs.wakeup_request_id and withdrawn.status = 'cancelled'))
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb, false)
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'

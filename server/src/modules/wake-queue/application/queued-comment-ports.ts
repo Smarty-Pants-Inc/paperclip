@@ -53,6 +53,8 @@ export type QueuedCommentWakeRow = {
   id: string;
   agentId: string;
   status: string;
+  /** Fork: what asked for the agent (`startsWithoutMessages`). */
+  reason?: string | null;
   runId: string | null;
   payload: Record<string, unknown>;
 };

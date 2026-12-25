@@ -1,6 +1,7 @@
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { CAME_ALONG_KEY } from "../heartbeat/handed-over-messages.fork.js";
 
 /** Saved with a person's block, in the same transaction (issues.ts `update`), and tied to that block by its time. */
 export const PERSON_BLOCKED_ACTION = "issue.blocked_by_person";
@@ -67,7 +68,10 @@ export async function personBlockedWaitingRun(db: Pick<Db, "select">, issue: Blo
       eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId))) : [];
     if (!request || request.at >= saidAt) return false;
   }
-  if (run.contextSnapshot?.wakeCommentId || queuedCommentIdsFromRunContext(run.contextSnapshot).length) return false;
+  // A message that only came along when the task changed hands is handed on again (handed-over-messages.fork.ts).
+  const cameAlong = run.contextSnapshot?.[CAME_ALONG_KEY];
+  if ([run.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(run.contextSnapshot)]
+    .some(id => id && !(Array.isArray(cameAlong) && cameAlong.includes(id)))) return false;
   // "Retry now" on a planned run is noted in the run itself; any other Retry is a request that joined it.
   const context = run.contextSnapshot;
   if (context?.retryNowRequestedByActorType === "user" && String(context.retryNowRequestedAt) > saidAt.toISOString()) return false;

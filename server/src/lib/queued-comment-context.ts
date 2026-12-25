@@ -48,6 +48,14 @@ export function returnedWakeCardClose(payloadValue: unknown): Record<string, unk
 }
 
 /**
+ * Fork: a person gave the agent the task, or set its status so that the agent starts. That starts the agent by itself: when the messages
+ * that go with it are all deleted before it begins, it still begins.
+ */
+export function startsWithoutMessages(reason: string | null | undefined): boolean {
+  return reason === "issue_assigned" || reason === "issue_status_changed";
+}
+
+/**
  * Fork: whether what this wake brings needs a turn of its own, and so is never given to the turn that runs. That is one
  * mark, and whether the turn opens a new conversation (`forceFreshSession`) is another: a native Pi task works on its
  * approved plan in the conversation that made it, but the turn that made it may only plan, so it can't start the work.

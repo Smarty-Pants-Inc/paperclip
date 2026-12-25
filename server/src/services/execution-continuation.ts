@@ -402,7 +402,7 @@ export async function buildExecutionContinuation(input: {
   const producerRunId = triggerInteraction?.sourceRunId ?? null;
   const requestedSourceRunId = resumeSourceRunId ?? producerRunId;
   const loadRun = async (id: string) => (await db
-    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson })
+    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson, startedAt: heartbeatRuns.startedAt })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)))
   )[0];
@@ -415,13 +415,18 @@ export async function buildExecutionContinuation(input: {
   // row. Unlike an explicit user resume or a retry chain, a hint that does
   // not resolve to this task must not fail the whole wake: degrade to "no
   // resume source" and continue.
-  const staleInterruptedSource =
+  const hintOnly =
     interruptedSource !== null
     && resumeSourceRunId === interruptedSource
     && explicitUserSource === null
     && string(input.context.retryOfRunId) === null
-    && string(input.context.previousRunId) === null
-    && sourceRun === null;
+    && string(input.context.previousRunId) === null;
+  const staleInterruptedSource = hintOnly && sourceRun === null;
+  // Fork: the hint can name a run that was ended while it waited, when the task changed hands. A message that its person deleted
+  // afterwards, before the next agent began, has no row any more. Nobody had read it, so it isn't missing here.
+  const endedBeforeStart = hintOnly && sourceRun?.startedAt === null;
+  const sourceOrigins = continuationOriginCommentIds(sourceRun?.context)
+    .filter(id => !endedBeforeStart || rows.some(row => row.id === id));
   // A degraded hint falls back to the interaction producer so interaction
   // wakes keep their source attribution.
   const sourceRunId = staleInterruptedSource ? (producerRunId ?? null) : requestedSourceRunId;
@@ -452,7 +457,7 @@ export async function buildExecutionContinuation(input: {
   const originCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context),
+      ...sourceOrigins,
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]

@@ -5,7 +5,7 @@ import {
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
 import { hasInteractionContinuationWakeContext, returnedWakeCardClose } from "../domain/context.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, startsWithoutMessages } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
@@ -349,6 +349,14 @@ function carriesCardClose(wake: QueuedCommentWakeRow, queueRun: QueuedCommentRun
     hasInteractionContinuationWakeContext(queueRun?.contextSnapshot ?? {}));
 }
 
+/** Fork: an assignment's request stays when its last message is deleted. While the company or the agent is paused or its budget is used up, an
+ * assignment is saved only because of its message, so there it goes with the message. */
+function goesOnWithoutMessages(wake: QueuedCommentWakeRow): boolean {
+  const wait = wake.payload.executionWait as { reason?: unknown } | null | undefined;
+  return startsWithoutMessages(wake.reason) && !(wake.status === "deferred_issue_execution" &&
+    ["company.inactive", "agent.not_invokable", "budget.blocked"].includes(String(wait?.reason)));
+}
+
 export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssueLockWriter }) {
   return async function discardQueuedComment(input: DiscardQueuedCommentInput): Promise<DiscardQueuedCommentResult> {
     return deps.issueLock.withLockedQueue(
@@ -398,7 +406,7 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         let nextWake = locked.wake;
         let nextQueueRun = locked.queueRun;
 
-        if (queueBecomesEmpty && !carriesCardClose(locked.wake, locked.queueRun)) {
+        if (queueBecomesEmpty && !goesOnWithoutMessages(locked.wake) && !carriesCardClose(locked.wake, locked.queueRun)) {
           await tx.cancelWake({
             wakeId: locked.wake.id,
             reason: QUEUED_MESSAGE_DISCARD_REASON,

@@ -29,6 +29,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { CAME_ALONG_KEY, handedOverMessageIds, PERSON_TASK_WAKES } from "./handed-over-messages.fork.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { blockedAfterContinuation, continuationDecisionCurrent, continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
@@ -207,8 +208,10 @@ import {
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
+  startsWithoutMessages,
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
+  WAKE_COMMENT_IDS_KEY,
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
@@ -2694,6 +2697,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ]);
               const wake = wakeRows[0] ?? null;
               const lockedRun = lockedRunRows[0] ?? null;
+              // Fork: whoever gives the task to somebody else cancels this request. Its run can never start and must not hold the task.
+              if (wake?.status === "cancelled" && wake.runId === run.id && lockedRun?.status === "queued" && !lockedRun.startedAt &&
+                lockedRun.wakeupRequestId === wake.id) return { kind: "withdrawn" as const, run: null };
               if (
                 !wake ||
                 (wake.status !== "queued" && !(wake.status === "claimed" &&
@@ -2878,7 +2884,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
-              if (liveIds.length === 0) {
+              // Fork: an assignment starts the agent also when its messages were deleted in the meantime.
+              if (liveIds.length === 0 && (closed || !startsWithoutMessages(wake.reason))) {
                 const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
@@ -3042,6 +3049,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Fire-and-forget: nothing else in this path depends on the emission,
       // so it must not delay the return.
       void emitAgentTaskRun(db, queuedCommentClaim.run);
+      return null;
+    }
+    if (queuedCommentClaim?.kind === "withdrawn") {
+      const reason = "The task was given to somebody else before this run could start";
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), error: reason, errorCode: "issue_assignee_changed" });
+      if (cancelled) {
+        await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn", message: reason });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
       return null;
     }
     const claimed = queuedCommentClaim
@@ -4707,6 +4723,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw new HttpError(403, "Manual wake requires an authenticated user");
       }
       payload = { ...payload, manualUserWake: true };
+    }
+    // Fork: the messages that waited for the task's earlier agent go along (handed-over-messages.fork.ts).
+    const givenIssueId = reason && PERSON_TASK_WAKES.includes(reason) && opts.requestedByActorType === "user"
+      ? readNonEmptyString(contextSnapshot.issueId) ?? readNonEmptyString(payload?.issueId) : null;
+    if (givenIssueId && opts.requestedByActorId) {
+      const messages = await handedOverMessageIds(db, { issueId: givenIssueId, agentId, personId: opts.requestedByActorId });
+      if (messages.length) Object.assign(contextSnapshot, { [CAME_ALONG_KEY]: messages,
+        [WAKE_COMMENT_IDS_KEY]: [...new Set([...messages, ...extractWakeCommentIds(contextSnapshot)])] });
     }
     const executionReconciliationWake =
       contextSnapshot.source === "execution.reconciled" ||
