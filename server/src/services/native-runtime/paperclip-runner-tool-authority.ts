@@ -50,7 +50,7 @@ import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { nativeRunKeyScope, nativeSkillTestToolAllowed, assertNativeSkillTestTool } from "./native-skill-test-scope.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { requiredQualityReviewSchema, type RequestCheckboxConfirmationOption } from "@paperclipai/shared";
-import { priorRecoveryApiReceipt, runnerApiTarget } from "../recovery-effect-receipts.js";
+import { commentWordsDigest, priorRecoveryApiReceipt, runnerApiTarget } from "../recovery-effect-receipts.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { readBoundAcceptedInteractionId } from "../stopped-accepted-confirmation.js";
 import { skillAccessService } from "../skill-access.js";
@@ -1936,7 +1936,8 @@ export class PaperclipRunnerToolAuthority {
     // A receipt keeps no path parameter, only a digest of the call's target. Without one, an uncertain receipt of this
     // call fences the whole operation.
     const target = await runnerApiTarget(this.db, this.binding.companyId, operation.operationId, input.pathParams);
-    const reservedApiReceiptScope = { arrival: "marked", ...(target ? { targetDigest: target.digest } : {}) };
+    const wordsDigest = commentWordsDigest(operation.operationId, input.body);
+    const reservedApiReceiptScope = { arrival: "marked", ...(target ? { targetDigest: target.digest } : {}), ...(wordsDigest ? { wordsDigest } : {}) };
     const prior = await this.db.transaction(async (tx) => {
       const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       const resultJson = record(locked.run.resultJson);

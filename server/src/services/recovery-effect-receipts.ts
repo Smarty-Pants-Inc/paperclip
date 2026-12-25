@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { issueDocumentKeySchema, normalizeIssueIdentifier } from "@paperclipai/shared";
+import { mayContainInventedHostLink } from "@paperclipai/shared/agent-invented-host-links";
+import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
+import { redactCurrentUserText } from "../log-redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { classifyRemoteConnectionError, CONNECT_TIMEOUT_CODE } from "./remote-connection-failure.js";
@@ -55,6 +58,15 @@ const NOTHING_UNDER_WAY_MS = 24 * 60 * 60 * 1000;
 const COMMENT_CALL = "POST /api/issues/{id}/comments";
 const DOCUMENT_CALL = "PUT /api/issues/{id}/documents/{key}";
 
+/** A digest of the words of a call's comment, for its receipt: a comment that a run writes twice in the same words is one row.
+ * The digest is of the words as they are stored. None for a link that the server may rewrite: such a call can't be compared. */
+export function commentWordsDigest(operationId: string, body: unknown): string | undefined {
+  const sent = operationId === COMMENT_CALL ? record(body).body : record(body).comment;
+  if (typeof sent !== "string") return undefined;
+  const words = redactCurrentUserText(normalizeEscapedLineBreaks(sent));
+  return mayContainInventedHostLink(words) ? undefined : createHash("sha256").update(words).digest("hex");
+}
+
 /**
  * Whether an uncertain call of an earlier run certainly had no effect on this call's target: it was aimed at another one,
  * or that run ended long ago and nothing it wrote stands on this one. What a run wrote keeps its run id when somebody edits
@@ -93,9 +105,12 @@ async function hadNoEffectOnTarget(db: Db, input: { companyId: string; operation
         eq(issueDocuments.companyId, input.companyId), eq(issueDocuments.issueId, issueId!), eq(documentRevisions.createdByRunId, source.id),
         sql`starts_with(${issueDocuments.key}, ${key!.slice(0, 60).replace(/[-_]+$/, "")})`));
   } else return false;
-  // What the run got an answer for is not the call without one.
-  const answered = new Set(Object.values(record(source.result?.apiToolReceipts)).map(value => record(record(value).result))
-    .filter(result => result.ok === true).flatMap(result => {
+  // What the run got an answer for is not the call without one. But a call that repeats the words of the lost comment is answered with
+  // the row that the lost one wrote. So a comment counts as another call's only when the words of the two calls are known to differ.
+  const answered = new Set(Object.values(record(source.result?.apiToolReceipts)).map(record)
+    .filter(call => input.operationId !== COMMENT_CALL || typeof call.wordsDigest === "string" && typeof receipt.wordsDigest === "string"
+      && call.wordsDigest !== receipt.wordsDigest)
+    .map(call => record(call.result)).filter(result => result.ok === true).flatMap(result => {
       const data = record(result.data);
       return [data.id, record(data.comment).id, data.latestRevisionId];
     }));

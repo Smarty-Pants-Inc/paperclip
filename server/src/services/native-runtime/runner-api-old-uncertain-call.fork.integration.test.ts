@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type AddressInfo } from "node:net";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { issueService } from "../issues.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
@@ -61,26 +63,28 @@ describe("what an earlier run's call without an answer holds back", () => {
 
   /** The route commits its write and then cannot answer: the database refuses that run's activity row, which the route
    * writes after the commit, with the error a full disk gives. The route answers 500; what it wrote stays. */
-  async function withoutAnswer(runId: string, write: () => Promise<Result>) {
+  async function withoutAnswer(runId: string, write: () => Promise<Result>, /** The route can't write there either: nothing stands. */ nothingIn?: "issue_comments" | "document_revisions") {
     await server.db.execute(sql.raw(`create or replace function refuse_activity() returns trigger language plpgsql as $$
       begin raise exception 'could not extend file' using errcode = '53100'; end $$`));
-    await server.db.execute(sql.raw(`create trigger refuse_activity before insert on activity_log for each row
-      when (new.action in ('issue.comment_added', 'issue.document_created') and new.run_id = '${runId}') execute function refuse_activity()`));
+    await server.db.execute(sql.raw(`create trigger refuse_activity before insert on ${nothingIn ?? "activity_log"} for each row
+      when (${nothingIn ? `new.created_by_run_id = '${runId}'` : `new.action in ('issue.comment_added', 'issue.document_created') and new.run_id = '${runId}'`}) execute function refuse_activity()`));
     try { expect(await write()).toMatchObject({ ok: false, status: 500, outcome: "unknown" }); }
-    finally { await server.db.execute(sql.raw("drop trigger refuse_activity on activity_log")); }
+    finally { await server.db.execute(sql.raw("drop trigger refuse_activity on " + (nothingIn ?? "activity_log"))); }
   }
   /** Ends a run, at a time in the past, and cuts the receipts of its calls without an answer back to what was kept before a
-   * call's target and arrival were. "cut off": the server also stopped before it wrote down that the call had ended. */
-  async function endOldRun(runId: string, endedAgo: number, kept: "recorded" | "cut off" = "cut off") {
+   * call's target, its arrival and its words were. "cut off": the server also stopped before it wrote down that the call had
+   * ended. "all": a run of today, whose receipts are whole. */
+  async function endOldRun(runId: string, endedAgo: number, kept: "recorded" | "cut off" | "all" = "cut off") {
     const [run] = await server.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const receipts = Object.fromEntries(Object.entries((run!.resultJson as Result).apiToolReceipts as Record<string, Result>).map(([key, receipt]) => {
-      const { targetDigest: _target, arrival: _arrival, ...old } = receipt;
+      if (kept === "all") return [key, receipt];
+      const { targetDigest: _target, arrival: _arrival, wordsDigest: _words, ...old } = receipt;
       return [key, kept === "cut off" && old.result.outcome === "unknown" ? { digest: old.digest, operationId: old.operationId, state: "pending" } : old];
     }));
     const endedAt = Date.now() - endedAgo;
     await server.db.update(heartbeatRuns).set({ status: "failed", createdAt: new Date(endedAt - DAY), finishedAt: new Date(endedAt),
       resultJson: { ...run!.resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, runId));
-    await server.db.delete(activityLog).where(and(eq(activityLog.runId, runId), sql`(${activityLog.action} in ('runner.api_received', 'runner.api_completed')
+    if (kept !== "all") await server.db.delete(activityLog).where(and(eq(activityLog.runId, runId), sql`(${activityLog.action} in ('runner.api_received', 'runner.api_completed')
       or (${kept === "cut off"} and ${activityLog.action} = 'runner.api_called' and ${activityLog.details}->>'outcome' = 'unknown'))`));
   }
   /** A later run on the task: a retry of `retryOf`, or one of its own. */
@@ -223,17 +227,51 @@ describe("what an earlier run's call without an answer holds back", () => {
     expect({ again, keys: keys.map(row => row.key).sort() }).toEqual({ again: refused(fixture.runId), keys: ["notes", "notes-2"] });
   });
 
-  it("does not take a comment the old run knows of, or its final answer, for the lost one", async () => {
+  // The server answers the repeated words with the row that is there already. So the run holds an answer that names the lost comment.
+  it.each([["the same words", "all"], ["the same words", "recorded"], ["the same words with a change of the task", "all"], ["the same words with a change of the task", "recorded"],
+    ["the same words, their line break written out", "all"], ["the words as they were stored, with a link that the server had rewritten", "all"],
+    ["the words as they were stored, with the server's user name masked", "all"]] as const)("writes no second comment after a run that had sent the lost one again itself: %s (receipts: %s)", async (how, kept) => {
+    const fixture = await server.fixture(), masked = how.endsWith("masked");
+    const [task] = await server.db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, fixture.issueId));
+    await instanceSettingsService(server.db).updateGeneral({ censorUsernameInLogs: masked });
+    const sent = `The gate is open.\n${how.includes("a link") ? `See https://paperclip.local/${task!.identifier!.split("-")[0]}/issues/${task!.identifier}.`
+      : masked ? `See /home/${userInfo().username}/gate.` : "Go on."}`;
+    await withoutAnswer(fixture.runId, () => comment(fixture.authority, fixture.issueId, sent));
+    const [words] = await commentsOn(fixture.authority, fixture.issueId) as [string];
+    expect(words !== sent).toBe(how.startsWith("the words as they were stored"));
+    const again = how === "the same words with a change of the task" ? await call(fixture.authority, "PATCH /api/issues/{id}", { id: fixture.issueId }, { priority: "high", comment: words })
+      : await comment(fixture.authority, fixture.issueId, how.endsWith("written out") ? words.replace("\n", "\\n") : words);
+    expect(again).toMatchObject({ ok: true });
+    expect(await commentsOn(fixture.authority, fixture.issueId)).toEqual([words]);
+    await endOldRun(fixture.runId, 2 * DAY, kept);
+    const retry = await retryFrom(fixture, "own");
+    expect(await comment(retry, fixture.issueId, `${words} Both of you.`)).toEqual(refused(fixture.runId));
+    expect(await commentsOn(retry, fixture.issueId)).toEqual([words]);
+  });
+
+  it("does not take a save the old run knows of for the lost one", async () => {
+    const fixture = await server.fixture({ connectionScenario: "fresh" });
+    expect(await save(fixture.authority, fixture.issueId, "report", "The report.")).toEqual(done(201));
+    const { latestRevisionId } = await documentAt(fixture.authority, fixture.issueId, "report");
+    await withoutAnswer(fixture.runId, () => save(fixture.authority, fixture.issueId, "report", "A better report.", latestRevisionId), "document_revisions");
+    await endOldRun(fixture.runId, 2 * DAY);
+    const retry = await retryFrom(fixture, "own");
+    expect(await save(retry, fixture.issueId, "report", "The best report.", latestRevisionId)).toEqual(done(200));
+    expect((await documentAt(retry, fixture.issueId, "report")).body).toBe("The best report.");
+  });
+
+  it.each([["all", "goes on"], ["cut off", "holds the retry back"]] as const)("tells a comment the old run knows of, and its final answer, from the lost one by their words (receipts: %s): %s", async (kept, what) => {
     const fixture = await server.fixture();
     expect(await comment(fixture.authority, fixture.issueId, "I have begun.")).toEqual(done(201));
-    expect(await comment(runAuthority(fixture, fixture.runId, nowhere), fixture.issueId, "Half done.")).toMatchObject({ outcome: "unknown" });
+    await withoutAnswer(fixture.runId, () => comment(fixture.authority, fixture.issueId, "Half done."), "issue_comments");
     // The server posts a run's final answer itself.
     await issueService(server.db).addComment(fixture.issueId, "My answer.", { agentId: fixture.agentId, runId: fixture.runId },
       { authorizationReason: "allow_chat_run_presentation", completionReply: true });
-    await endOldRun(fixture.runId, 2 * DAY);
-    const retry = await retryFrom(fixture, "another");
-    expect(await comment(retry, fixture.issueId, "All done.")).toEqual(done(201));
-    expect(await commentsOn(retry, fixture.issueId)).toEqual(["All done.", "I have begun.", "My answer."]);
+    expect(await call(fixture.authority, "PATCH /api/issues/{id}", { id: fixture.issueId }, { priority: "high", comment: "This is urgent." })).toMatchObject({ ok: true });
+    await endOldRun(fixture.runId, 2 * DAY, kept);
+    const retry = await retryFrom(fixture, "another"), goesOn = what === "goes on";
+    expect(await comment(retry, fixture.issueId, "All done.")).toEqual(goesOn ? done(201) : refused(fixture.runId));
+    expect(await commentsOn(retry, fixture.issueId)).toEqual([...(goesOn ? ["All done."] : []), "I have begun.", "My answer.", "This is urgent."]);
   });
 
   it("counts a lost comment that the run's final answer repeats word for word", async () => {
