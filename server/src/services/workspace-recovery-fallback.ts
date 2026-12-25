@@ -480,7 +480,7 @@ export async function goesOnFromLastSave(db: Db, input: Source): Promise<boolean
 /** Records why the fallback could not settle this generation yet. A transient
  * reason is checked again after a delay, a bounded number of times; a
  * permanent one waits for new input, Retry or a new recovery generation. */
-export async function recordRetainedSourceFallbackDeferral(db: Db, input: Source, reason: string) {
+export async function recordRetainedSourceFallbackDeferral(db: Db, input: Source, reason: string, checked?: SystemRecoveryState) {
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     eq(issueRecoveryActions.id, input.actionId)));
@@ -492,16 +492,22 @@ export async function recordRetainedSourceFallbackDeferral(db: Db, input: Source
   const transient = transientReasons.includes(reason) && checks < FALLBACK_MAX_CHECKS;
   const marker = { generationId: system.generationId, reason, checks, checkedAt: Date.now(),
     nextCheckAt: transient ? Date.now() + FALLBACK_RECHECK_MS : null };
-  await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} ||
+  const record = (writer: Db) => writer.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} ||
     jsonb_build_object(${RETAINED_SOURCE_FALLBACK_CHECK_KEY}::text, ${JSON.stringify(marker)}::jsonb)` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${system.generationId}`,
+    transient ? undefined : sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(system.revision)}`,
     sql`${issueRecoveryActions.evidence}->'retainedSourceFallback' is null`));
-  // Fork: nothing starts by itself any more. The failure's own hold, which was left to the system for that start, is a person's now.
-  if (!transient) await db.transaction(async tx => {
+  if (transient) { await record(db); return; }
+  // Fork: the last check and the hand-over must both stand or neither. A Retry can have replaced the save since the check.
+  if (system.state !== "exhausted" || system.sourceRunId !== input.runId || (checked &&
+    (checked.generationId !== system.generationId || checked.revision !== system.revision))) return;
+  await db.transaction(async tx => {
     const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, system.sourceRunId))).for("update");
-    if (task) await handOffHoldBesideSave(tx as unknown as Db, input, task, run, system.sourceRunId);
+    if (!task || !run) return;
+    const [written] = await record(tx as unknown as Db).returning({ id: issueRecoveryActions.id });
+    if (written) await handOffHoldBesideSave(tx as unknown as Db, input, task, run, system.sourceRunId);
   });
 }
 
@@ -522,7 +528,7 @@ export async function settleExhaustedRetainedHold(input: Source & { db: Db; envi
   if (!options.fallback || !retainedHoldFallbackEligible(row?.evidence, state)) {
     // A sibling marked recovered without a receipt that still verifies cannot
     // settle this hold. Record it so discovery does not select it again.
-    if (sibling === "unverified") await recordRetainedSourceFallbackDeferral(db, input, "sibling_receipt_unverified");
+    if (sibling === "unverified") await recordRetainedSourceFallbackDeferral(db, input, "sibling_receipt_unverified", state);
     return false;
   }
   let reason: string;
@@ -538,7 +544,7 @@ export async function settleExhaustedRetainedHold(input: Source & { db: Db; envi
     reason = "fallback_failed";
   }
   logger.info({ runId: input.runId, reason }, "Retained source fallback deferred");
-  await recordRetainedSourceFallbackDeferral(db, input, reason);
+  await recordRetainedSourceFallbackDeferral(db, input, reason, state);
   return false;
 }
 
