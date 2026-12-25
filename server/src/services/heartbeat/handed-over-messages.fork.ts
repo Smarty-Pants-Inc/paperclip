@@ -46,16 +46,28 @@ export async function handedOverMessageIds(db: Db, input: { issueId: string; age
         and later.created_at > ${agentWakeupRequests.createdAt} and begun.started_at > later.created_at
         and not coalesce(later.payload#>'{_paperclipWakeContext,wakeCommentIds}' ?| array(select jsonb_array_elements_text(
           case jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') when 'array'
-            then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end)), false))`));
+            then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end)), false))`))
+    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
   const waited = [...new Set(requests.flatMap(request => queuedCommentIdsFromWakePayload(request.payload)))];
   if (!waited.length) return [];
   const companyId = requests[0]!.companyId;
   const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
     eq(issueComments.issueId, input.issueId), inArray(issueComments.id, waited), eq(issueComments.authorUserId, input.personId),
-    isNull(issueComments.deletedAt))).orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+    isNull(issueComments.deletedAt),
+    // A Stop withdraws these messages even from the requests of earlier owners, which still name them.
+    sql`not exists (select 1 from ${heartbeatRuns} stopped
+      where stopped.company_id = ${issueComments.companyId} and stopped.created_at >= ${issueComments.createdAt}
+        and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = ${input.issueId}
+        and (stopped.result_json->>'cancelledByActorType' = 'user' or stopped.result_json ? 'personStop'
+          or (stopped.result_json ? 'startupCancellation' and stopped.result_json#>'{startupCancellation,budgetEnforcement}' is null
+            and coalesce(stopped.result_json#>>'{cancellation,initiator,type}', 'user') = 'user'))
+        and (stopped.context_snapshot->'wakeCommentIds' ? ${issueComments.id}::text
+          or stopped.context_snapshot->'handedOverCommentIds' ? ${issueComments.id}::text))`));
   const agents = await db.selectDistinct({ id: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`, eq(heartbeatRuns.nativeIssueId, input.issueId))));
-  let left = own.map(comment => comment.id);
+  // The waiting list can be reordered by hand. The comment lookup filters it, never sorts it.
+  const kept = new Set(own.map(comment => comment.id));
+  let left = waited.filter(id => kept.has(id));
   for (const agentId of new Set([input.agentId, ...agents.map(agent => agent.id)]))
     left = await undeliveredLegacyUserCommentIds(db, companyId, input.issueId, agentId, left);
   return left;
