@@ -1,6 +1,6 @@
 // Fork: what one run decided about the turns its conversation has to do without (last-saved-turn.fork.ts). It binds that run
 // alone: every later run looks for itself.
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
@@ -13,9 +13,11 @@ export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRu
 const missingTurns = ({ answers, missingFrom, missingTo }: Pick<LastSavedTurnPin, "answers" | "missingFrom" | "missingTo">) =>
   `${answers === 1 ? "last turn" : `last ${answers} turns`}${missingFrom && missingTo ? ` (from ${missingFrom} to ${missingTo})` : ""}`;
 
-export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string): Promise<LastSavedTurnPin | null> {
+type Run = { companyId: string; runId: string };
+
+export async function readLastSavedTurnPin(db: Pick<Db, "select">, { companyId, runId }: Run): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
-    .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   return run?.pin?.schema === "paperclip.last-saved-turn.v1" ? run.pin : null;
 }
 
@@ -41,13 +43,13 @@ export function mergeFreshSession(merged: Record<string, unknown>, ...wakes: Rec
 }
 
 /** Whether what the sandbox of this run holds is left behind: a turn that was cut, or a state that didn't open when the last save was lost. */
-export async function leavesSandboxStateBehind(db: Pick<Db, "select">, runId: string): Promise<boolean> {
-  return ["restarted", "save_lost"].includes((await readLastSavedTurnPin(db, runId))?.sandbox ?? "");
+export async function leavesSandboxStateBehind(db: Pick<Db, "select">, run: Run): Promise<boolean> {
+  return ["restarted", "save_lost"].includes((await readLastSavedTurnPin(db, run))?.sandbox ?? "");
 }
 
 /** One line for the agent, before the messages that it was never shown in this conversation. */
-export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string): Promise<string | null> {
-  const pin = await readLastSavedTurnPin(db, runId);
+export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Promise<string | null> {
+  const pin = await readLastSavedTurnPin(db, run);
   if (!pin) return null;
   if (pin.ended) return `${pin.ended.person ? "A person ended your last turn" : "Your last turn was ended"} before it was finished, and you don't remember it. What was said in it is in the messages of this turn. `
     + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + "Its files are in your folder and may be half done, and so may be any work outside it. Look at both before you go on.";

@@ -70,7 +70,7 @@ export async function runBeforeStoppedStarts(db: Db, selection: Selection, ended
   while (run?.status === "cancelled" && stopped.length < NATIVE_RESUME_CANDIDATE_WINDOW && await ended(db, { ...selection, runId: run.id })) {
     stopped.push(run.id);
     // A start that went back to the last saved turn (last-saved-turn.fork.ts) stands behind that one, not behind the turns it does without.
-    passOver.push(run.id, ...(await readLastSavedTurnPin(db, run.id))?.missingRunIds ?? []);
+    passOver.push(run.id, ...(await readLastSavedTurnPin(db, { companyId: selection.companyId, runId: run.id }))?.missingRunIds ?? []);
     run = await find();
   }
   // Without an earlier run there is no conversation to go on with. Everything stays as it was.

@@ -50,7 +50,7 @@ async function leftBox(db: Db, companyId: string, { sandbox, missingRunIds }: La
  * goes back only for a run that started after every run it leaves behind, and this server says so before that run's Runner asks.
  */
 export async function continueHistoryAfterSave(db: Db, input: { companyId: string; runId: string; normalizedSessionId: string; backupRoot: string }): Promise<void> {
-  const pin = await readLastSavedTurnPin(db, input.runId);
+  const pin = await readLastSavedTurnPin(db, input);
   if (!pin || !await historyStoreIsOn(db, and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)))) return;
   const place = await stampOf(input.backupRoot, input.normalizedSessionId);
   if (!place) throw new Error("runner_harness_state_mismatch: the save does not say where it ends in the history store");
