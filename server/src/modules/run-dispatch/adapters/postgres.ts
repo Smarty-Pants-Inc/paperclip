@@ -73,7 +73,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
-import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
+import { startsLikeMessage, withAnswerEntry, type OnMissingEntry } from "../../../services/person-answer-start.fork.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -823,6 +823,7 @@ export function createPostgresRunDispatchAdapter(
     _now: Date,
     tx?: unknown,
     prefetchedIssue?: StalenessIssueRow | null,
+    onMissing: OnMissingEntry = "decide",
   ): Promise<QueuedRunFacts> {
     const dbOrTx = (tx as Db | undefined) ?? db;
     const issueId = input.issueId;
@@ -966,7 +967,7 @@ export function createPostgresRunDispatchAdapter(
       liftedForAnswer: isResolvedInteractionContinuation && !decisionChanged && input.saved?.kind === "answer"
         && input.saved.status === "todo" && input.saved.liftedForAnswer === true,
       startsLikeMessageFrom: isResolvedInteractionContinuation && issue
-        ? (await startsLikeMessage(dbOrTx, { companyId: input.companyId, issueId, context }))?.status : null,
+        ? (await startsLikeMessage(dbOrTx, { companyId: input.companyId, issueId, context }, onMissing))?.status : null,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
@@ -1596,6 +1597,7 @@ export function createPostgresRunDispatchAdapter(
     now: Date,
     publications?: ActivityPublication[],
     prefetchedIssue?: StalenessIssueRow | null,
+    onMissing: OnMissingEntry = "decide",
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(contextSnapshot.issueId);
@@ -1639,6 +1641,7 @@ export function createPostgresRunDispatchAdapter(
         now,
         tx,
         prefetchedIssue,
+        onMissing,
       ),
     ]);
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
@@ -1747,8 +1750,14 @@ export function createPostgresRunDispatchAdapter(
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
   }
 
-  async function cancelStaleQueuedRun(
+  function cancelStaleQueuedRun(input: CancelStaleQueuedRunInput): Promise<CancelStaleQueuedRunOutcome> {
+    // Fork: release the task and run before waiting for an edit's activity, then take both locks anew.
+    return withAnswerEntry(db, onMissing => checkQueuedRun(input, onMissing));
+  }
+
+  async function checkQueuedRun(
     input: CancelStaleQueuedRunInput,
+    onMissing: OnMissingEntry,
   ): Promise<CancelStaleQueuedRunOutcome> {
     if (input.expectedStatus === "queued") {
       const hintedIssueId =
@@ -1803,6 +1812,7 @@ export function createPostgresRunDispatchAdapter(
               input.now,
               undefined,
               lockedIssueRows[0] ?? null,
+              onMissing,
             );
             if (decision.stale || !facts) return { kind: "fallback" as const };
             const existingProfile = parseObject(lockedRun.runnerProfileJson);
@@ -1827,7 +1837,7 @@ export function createPostgresRunDispatchAdapter(
 
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
-      const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
+      const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications, undefined, onMissing);
       // A retained lease may enter cleanup after promotion. Do not strand
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
