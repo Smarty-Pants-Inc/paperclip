@@ -33,7 +33,7 @@ import { blockedBesideUnreceiptedHold, holdOwnsBlockedStatus } from "./recovery-
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
-  interruptionOwnsRetiredAttach, RETIRED_ATTACH_DEFERRED,
+  interruptionOwnsRetiredAttach, RETIRED_ATTACH_DEFERRED, SOURCE_STOP_UNDER_WAY,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -59,7 +59,7 @@ const FALLBACK_RECHECK_MS = 5 * 60_000;
 const FALLBACK_MAX_CHECKS = 12;
 const outOfScopeReasons = ["not_unverifiable_source_hold", "not_remote_workspace_source"];
 const transientReasons = ["writer_active", "workspace_operation_running", "execution_not_stopped", "side_effect_pending",
-  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed"];
+  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed", SOURCE_STOP_UNDER_WAY];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
@@ -211,6 +211,8 @@ function unreadable(reason: string): Quarantine {
 }
 
 type Lease = typeof environmentLeases.$inferSelect;
+/** Fork: somebody else is stopping the source's sandbox at this moment. That says nothing about its files. */
+class SandboxBeingStoppedError extends Error {}
 type FallbackInput = Source & { environmentRuntime: EnvironmentRuntimeService; ownership: Ownership };
 
 /** Whether this folder is one that the server made in the sandbox's workspace root, or the root itself after a migration. A link in its
@@ -236,7 +238,11 @@ async function readSandbox<T>(db: Db, input: FallbackInput, source: { lease: Lea
   // One that was never stopped is still up.
   if (!hasRemoteTerminationReceipt(lease)) try { return await read(lease); } catch (error) {
     // It sleeps after all: its run's own release has stopped it just now, or the provider has. First its stop is confirmed.
-    if (!/transport=sandbox_not_running/.test((error as Error).message) || await confirmSourceAllocationStopped(db, input, lease.id) !== "stopped") throw error;
+    if (!/transport=sandbox_not_running/.test((error as Error).message)) throw error;
+    const stop = await confirmSourceAllocationStopped(db, input, lease.id);
+    // Its run's own release is still at it: the folder can be read once that has ended.
+    if (stop === "under_way") throw new SandboxBeingStoppedError();
+    if (stop !== "stopped") throw error;
     const [stopped] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
     if (!stopped) throw error;
     lease = stopped;
@@ -251,7 +257,8 @@ async function readSandbox<T>(db: Db, input: FallbackInput, source: { lease: Lea
   const claimed = await retryTransientLockContention(() => db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
-    return fresh && !isPendingCleanupInFlight(fresh.metadata) ? await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
+    if (fresh && isPendingCleanupInFlight(fresh.metadata)) throw new SandboxBeingStoppedError();
+    return fresh ? await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
       pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller }) : null;
   }));
   if (!claimed) return await read(lease);
@@ -316,7 +323,7 @@ async function quarantineRetainedRoot(db: Db, input: FallbackInput,
       await createTarballFromDirectory({ localDir: files, archivePath: tarball });
     } catch (error) {
       // Fork: a busy database says nothing about the files. The hold stays, and is looked at again.
-      if (isTransientLockContention(error)) throw error;
+      if (isTransientLockContention(error) || error instanceof SandboxBeingStoppedError) throw error;
       const message = error instanceof Error ? error.message : "";
       const reason = /^remote_workspace_readonly_capture_failed: .*reason=([a-z_]+)/.exec(message)?.[1];
       logger.warn({ err: error, runId: input.runId }, "Unverified retained files could not be read; continuing from the last save");
@@ -360,7 +367,7 @@ async function sandboxHeldByAnotherLease(db: Db, lease: Pick<Lease, "id" | "prov
  * same stop-only cleanup as normal recovery. A sandbox that another lease holds
  * is never stopped from here. */
 async function confirmSourceAllocationStopped(db: Db, input: Source & { environmentRuntime: EnvironmentRuntimeService; ownership: Ownership },
-  leaseId: string): Promise<"stopped" | "in_use" | "unconfirmed"> {
+  leaseId: string): Promise<"stopped" | "in_use" | "under_way" | "unconfirmed"> {
   const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.id, leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
   if (!lease?.environmentId || !lease.provider || !lease.providerLeaseId) return "unconfirmed";
@@ -373,7 +380,8 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   const pending = await retryTransientLockContention(() => db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
-    if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
+    if (!fresh) return null;
+    if (isPendingCleanupInFlight(fresh.metadata)) return "under_way" as const;
     const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
       ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
       : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
@@ -384,6 +392,7 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
     return claimed ?? null;
   }));
   if (!pending) return "unconfirmed";
+  if (pending === "under_way") return pending;
   const attemptId = input.ownership.token;
   const settled = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
     lease: pending as EnvironmentLease })
@@ -435,7 +444,8 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   if (sourceLease && !hasRemoteTerminationReceipt(sourceLease) && !hasRecoveredCleanupStopReceipt(sourceLease)
     && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
   // Read before stopping: a stopped sandbox cannot be read without resuming it.
-  const quarantine = await quarantineRetainedRoot(db, input, initial);
+  const quarantine = await quarantineRetainedRoot(db, input, initial).catch(error => { if (error instanceof SandboxBeingStoppedError) return null; throw error; });
+  if (!quarantine) return { kind: "ineligible", reason: SOURCE_STOP_UNDER_WAY };
   const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
   if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
   await input.ownership.assertHeld();

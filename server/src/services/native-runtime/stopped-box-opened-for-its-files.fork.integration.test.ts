@@ -2,6 +2,7 @@
 // stopped sandbox answers no command, so it is opened again for that copy, and stopped again with a receipt of its own. Real queue, file
 // worker, PostgreSQL, storage, executor and Runner. Only the sandbox provider and the model are stand-ins.
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdir, rename, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -16,8 +17,10 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
 import { logger } from "../../middleware/logger.js";
 import { getStorageService } from "../../storage/index.js";
+import { currentControllerProcess } from "../controller-process-identity.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
 type Call = (plugin: string, method: string, params: { providerLeaseId?: string; leaseStatus?: string; lease?: { providerLeaseId?: string } }, ...rest: unknown[]) => Promise<unknown>;
@@ -111,6 +114,9 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
     await t.db.execute(sql.raw(`create function on_hold() returns trigger language plpgsql as $$ begin ${what} return new; end $$`));
     await t.db.execute(sql.raw("create trigger on_hold before update on issue_recovery_actions for each row execute function on_hold()"));
   }
+  /** For onHold: once the files are given up, no stop of this run's box is on record. */
+  const noStopOnRecord = (runId: string) => `if new.evidence#>>'{systemRecovery,state}' = 'exhausted' and old.evidence#>>'{systemRecovery,state}' <> 'exhausted' then
+    update environment_leases set metadata = metadata - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt' where heartbeat_run_id = '${runId}'; end if;`;
   /** The first attempt opens the box and finds the folder elsewhere: it can't take it over, and stops the box. */
   function openOnceElsewhere(meanwhile: () => Promise<void> = async () => undefined) {
     const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
@@ -124,7 +130,8 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
     };
   }
   /** The server's periodic work, until the copy of this run's folder is made or given up. */
-  async function settled(runId: string, expected: "captured" | "unreadable", stoppedToo: () => boolean = () => true): Promise<Record<string, unknown>> {
+  async function settled(runId: string, expected: "captured" | "unreadable", stoppedToo: () => boolean = () => true,
+    afterFiles: () => Promise<void> = async () => undefined): Promise<Record<string, unknown>> {
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }), seen: unknown[] = [];
     for (const minute of [2, 5, 12, 18, 32, 40, 50, 60, 70, 80]) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
@@ -133,6 +140,10 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
       await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
       await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
       await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      // The server also works at them by itself. The clock below must not run on while an attempt is under way.
+      await expect.poll(async () => (await holds()).some(hold => hold.state === "running"
+        || (hold.state === "exhausted" && !hold.settled && !hold.evidence.retainedSourceFallbackCheck)), { timeout: 30_000 }).toBe(false).catch(() => undefined);
+      await afterFiles();
       // The copy is written down as soon as it is made. Without one, the hold says why when it is settled on this road. A new start of
       // the task can settle it first, on another road: then the server has just tried.
       const [copy] = await t.db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, runId),
@@ -257,6 +268,39 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
     expect(await leaseOf(failed.id)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
   }, 600_000);
 
+  boxIt("is copied once its run's own stop has ended, when that begins as the server looks", async () => {
+    const failed = await failedStart(), box = folder(failed).providerLeaseId, attemptId = randomUUID();
+    openOnceElsewhere();
+    await onHold(noStopOnRecord(failed.id));
+    // The box sleeps, and the server that asked for its stop still waits for the provider's word: it has the claim on the lease.
+    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+    let stopping: typeof environmentLeases.$inferSelect | undefined, ended = false;
+    manager.call = async (plugin, method, params, ...rest) => {
+      const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+      if (!stopping && id === box && asleep.has(box) && method === "environmentExecute" && (await holds()).some(hold => hold.state === "exhausted")) {
+        const lease = await leaseOf(failed.id);
+        const prepared = lease.status === "released" ? await prepareHistoricalSandboxStopVerification(t.db, lease) : await prepareSandboxStopAndRetain(t.db, lease);
+        const claim = { pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
+          pendingCleanupController: { ...await currentControllerProcess(), attemptId } };
+        [stopping] = await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(claim)}::jsonb` }).where(eq(environmentLeases.id, prepared!.id)).returning();
+      }
+      return call(plugin, method, params, ...rest);
+    };
+    const copied = await settled(failed.id, "captured", undefined, async () => {
+      if (!stopping || ended || !(await holds()).some(hold => hold.settled || hold.evidence.retainedSourceFallbackCheck)) return;
+      ended = true;
+      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+      const receipt = await runtime.retryPendingSandboxTeardown({ environment: null, lease: stopping as never });
+      expect(await settleStopOnlyCleanup(t.db, stopping, { attemptId, receipt })).toBeTruthy();
+      // That write makes the files due again at once, long before the clock of this test moves on.
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+    });
+    expect([stopping !== undefined, copied]).toMatchObject([true, { state: "captured" }]);
+    expect(await copies()).toEqual([{ name: `unverified-files-run-${failed.id}.tar`, month: "march 41" }]);
+    expect(asleep.has(box)).toBe(true);
+    expect(await leaseOf(failed.id)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+  }, 600_000);
+
   /** The provider opens the box and its answer is lost. From then on it refuses each stop, until it is back. */
   function openAnswerLost(box: string, state: "running" | "exhausted", message: string) {
     const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call, provider = { lost: false, down: false, stops: 0 };
@@ -327,8 +371,7 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
       if (how === "is still up" && method === "environmentStopLease" && (await holds()).some(hold => hold.state === "running")) asleep.delete(box);
       return answer;
     };
-    await onHold(`if new.evidence#>>'{systemRecovery,state}' = 'exhausted' and old.evidence#>>'{systemRecovery,state}' <> 'exhausted' then
-      update environment_leases set metadata = metadata - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt' where heartbeat_run_id = '${failed.id}'; end if;`);
+    await onHold(noStopOnRecord(failed.id));
     expect(await settled(failed.id, "captured")).toMatchObject({ state: "captured" });
     expect(await copies()).toHaveLength(1);
     // A box that is up is read as it is, unless the cleanup of its run stops it first: then it is opened like any other.
