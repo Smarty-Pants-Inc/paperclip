@@ -3943,7 +3943,8 @@ export function heartbeatService(
           delete context.unsavedOwnerHandoffRunId;
           if (back !== "given_up") preparedSession = await prepareSession();
           if (back === "given_up" || context.forceFreshSession || preparedSession.resetTaskSession || back !== "again" && !await goOnFromCrashedTurn(db, session, back)) {
-            Object.assign(context, { forceFreshSession: true, unsavedOwnerHandoffRunId });
+            // The turn that is given up is in no save: the task's page says so.
+            Object.assign(context, { forceFreshSession: true, unsavedOwnerHandoffRunId: unsavedOwnerHandoffRunId ?? (back === "given_up" ? run.id : undefined) });
             preparedSession = await prepareSession();
           }
         }

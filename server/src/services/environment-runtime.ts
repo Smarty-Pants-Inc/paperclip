@@ -3,6 +3,7 @@ import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleT
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
+import { failedTurnStaysUnsaved } from "./native-runtime/ended-turn-unsaved.fork.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
@@ -5717,7 +5718,9 @@ export function environmentRuntimeService(
               // Counts only: a close failure's text can carry paths or provider output.
               const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
                 runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
-              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested) {
+              // Fork: the next run waits for this sandbox. Not for a turn that failed and that no later close saves.
+              const nothingToSave = closeFailed && warmSessions.busy === 0 && !borrowedClose && !runnerCleanupPending() && await failedTurnStaysUnsaved(db, leaseRow);
+              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested && !nothingToSave) {
                 if (closeFailed && owed) {
                   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                     || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: { ...owed, failedCloses } })}::jsonb` })

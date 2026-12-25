@@ -86,7 +86,7 @@ function uncleanedEnvironmentLeaseCondition() {
  */
 export async function pendingRunCleanupRunIds(
   db: Db, companyId: string, runIds: readonly string[],
-  options?: { ignoreHeldReusableLease?: boolean },
+  options?: { ignoreHeldReusableLease?: boolean; ignoreUnconfirmedStop?: boolean },
 ): Promise<Set<string>> {
   const uniqueIds = [...new Set(runIds)], pending = new Set<string>();
   if (uniqueIds.length === 0) return pending;
@@ -105,6 +105,8 @@ export async function pendingRunCleanupRunIds(
       AND ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
       AND COALESCE(${environmentLeases.cleanupStatus}, 'success') = 'success'
       AND COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false'))`
+    : options?.ignoreUnconfirmedStop
+      ? sql`(${uncleanedEnvironmentLeaseCondition()} AND NOT (${environmentLeases.status} = 'pending_cleanup' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'))`
     : uncleanedEnvironmentLeaseCondition();
   const directPendingSql = sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
       WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
@@ -202,9 +204,10 @@ function recordedFinalizationErrorOnlyCondition(): SQL {
  * row (except one that only records a finalization error and waits for this
  * continuation, see recordedFinalizationErrorOnlyCondition), and any lease in
  * `pending_cleanup`, with a pending or failed cleanup, or with a cleanup in flight.
+ * Fork: `ignoreUnconfirmedStop` leaves out a reusable sandbox whose stop was ordered and isn't confirmed: nobody gets it until it is.
  */
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
-  ignoreHeldReusableLease?: boolean;
+  ignoreHeldReusableLease?: boolean; ignoreUnconfirmedStop?: boolean;
 }): Promise<boolean> {
   return (await pendingRunCleanupRunIds(db, companyId, [runId], options)).has(runId);
 }

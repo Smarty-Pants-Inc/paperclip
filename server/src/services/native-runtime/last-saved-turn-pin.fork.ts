@@ -37,12 +37,19 @@ export function mergeFreshSession(merged: Record<string, unknown>, ...wakes: Rec
   if (fresh.length && !fresh.every(onlyAfterUnfinishedRun)) freshAskedFor(merged);
 }
 
+/** Whether this run goes on behind a turn that failed and that nobody can save, in another sandbox than that turn's. Whoever still holds its session has nothing for this run. */
+export async function goesOnWithoutHeldSession(db: Pick<Db, "select">, run: Run): Promise<boolean> {
+  const pin = await readLastSavedTurnPin(db, run);
+  return pin?.ended?.failed === true && pin.sandbox === "unreachable";
+}
+
 /** One line for the agent, before the messages that it was never shown in this conversation. */
 export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Promise<string | null> {
   const pin = await readLastSavedTurnPin(db, run);
   if (!pin) return null;
   if (pin.ended) return `${pin.ended.failed ? "Your last turn failed" : `${pin.ended.person ? "A person ended your last turn" : "Your last turn was ended"} before it was finished`}, and you don't remember it. What was said in it is in the messages of this turn. `
-    + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + "Its files are in your folder and may be half done, and so may be any work outside it. Look at both before you go on.";
+    + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + (pin.ended.failed && pin.sandbox !== "restarted" ? "Its files can be missing from your folder or be half done" : "Its files are in your folder and may be half done")
+    + ", and so may be any work outside it. Look at both before you go on.";
   if (pin.sandbox === "restarted") {
     const before = !pin.answers ? "" : pin.answers === 1 ? " You don't remember the answer before it either."
       : ` You don't remember the ${pin.answers} answers before it either.`;

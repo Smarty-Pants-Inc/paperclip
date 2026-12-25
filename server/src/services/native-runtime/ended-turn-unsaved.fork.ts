@@ -1,9 +1,22 @@
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { setTimeout as delay } from "node:timers/promises";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { logger } from "../../middleware/logger.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { personStoppedTurn } from "../person-stop-result.js";
+
+/** Never a whole second in between: the server that still holds the conversation asks its sandbox once a second, and looks in step with that would meet its command each time. */
+const LOOK_AGAIN_MS = [300, 700, 1_100, 1_700, 2_300];
+
+/**
+ * A run's last event about its turn. When only the connection to its Runner broke, a server writes a "turn.failed" itself: that one isn't
+ * counted. Read from the end of the run by its own index: asked as an "exists" in a list of runs, the database reads every event there is.
+ */
+export const lastTurnEvent = (companyId: string, runId: string | SQL) => sql<string | null>`(select turn.event_type from heartbeat_run_events turn
+  where turn.company_id = ${companyId} and turn.run_id = ${runId} and turn.event_type in ('turn.started', 'turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled')
+  and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> 'notification_transport_failed' order by turn.seq desc limit 1)`;
 
 type Scope = { companyId: string; issueId: string; runId: string };
 
@@ -24,19 +37,46 @@ export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, {
   return ended !== undefined && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
 }
 
+/** The same, and this server has the provider's receipt that the sandbox was stopped then. */
+export async function turnFailedUnsavedAndItsSandboxStopped(db: Pick<Db, "select">, { companyId, issueId, runId, providerLeaseId }: Scope & { providerLeaseId: string | null }): Promise<boolean> {
+  return providerLeaseId !== null && await turnFailedUnsaved(db, { companyId, issueId, runId }) && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
+}
+
+/** Fork: nothing is gained by keeping the sandbox of this run awake for the close of its session: its turn failed, and no close can save it. */
+export async function failedTurnStaysUnsaved(db: Pick<Db, "select">, lease: { companyId: string; issueId: string | null; heartbeatRunId: string | null }): Promise<boolean> {
+  const { companyId, issueId, heartbeatRunId: runId } = lease;
+  return issueId !== null && runId !== null && await closeFoundNoRunner(db, { companyId, runId }) && await turnFailedUnsaved(db, { companyId, issueId, runId });
+}
+
+/** Whether a close of this run's session failed because its Runner didn't answer. That failure stays: no later close saves the turn. */
+export async function closeFoundNoRunner(db: Pick<Db, "select">, { companyId, runId }: Pick<Scope, "companyId" | "runId">): Promise<boolean> {
+  const [closed] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+    eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed"), sql`${heartbeatRunEvents.payload}->>'failureKind' = 'runner_did_not_stop'`)).limit(1);
+  return closed !== undefined;
+}
+
+/** That turn, and this start has another sandbox than the one where it is. */
+export async function turnFailedInOtherSandbox(db: Pick<Db, "select">, { companyId, issueId, runId, providerLeaseId }: Scope & { providerLeaseId: string | null }): Promise<boolean> {
+  if (!providerLeaseId || !await turnFailedUnsaved(db, { companyId, issueId, runId })) return false;
+  const leases = await db.select({ status: environmentLeases.status, box: environmentLeases.providerLeaseId }).from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
+  return leases.length > 0 && leases.every(lease => lease.box !== providerLeaseId && ["pending_cleanup", "released", "expired"].includes(lease.status));
+}
+
 /**
  * Fork: this run's turn failed, and it is in no save: the close of its session failed as well, or the server that held it is gone.
- * Nobody works on the run any more, and this server has the provider's receipt that the sandbox was stopped then.
+ * Nobody works on the run any more.
  */
-export async function turnFailedUnsavedAndItsSandboxStopped(db: Pick<Db, "select">, { companyId, issueId, runId, providerLeaseId }: Scope & { providerLeaseId: string | null }): Promise<boolean> {
-  if (!providerLeaseId) return false;
+export async function turnFailedUnsaved(db: Pick<Db, "select">, { companyId, issueId, runId }: Scope): Promise<boolean> {
   const [failed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, companyId),
       sql`${nativeRunFinalizations.phase} in ('committed', 'terminal_failure') and ${nativeRunFinalizations.leaseOwner} is null
         and coalesce(${nativeRunFinalizations.recoveryState}, 'blocked') = 'blocked'`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "failed"),
+      // The turn itself failed. A start that fell before it had one is something else.
+      sql`${lastTurnEvent(companyId, runId)} = 'turn.failed'`,
       sql`not exists (select 1 from ${nativeHarnessBackups} saved where saved.company_id = ${companyId} and saved.run_id = ${runId})`)).limit(1);
-  return failed !== undefined && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
+  return failed !== undefined;
 }
 
 /** The receipt of the stop, for this very sandbox and every lease of the run. */
@@ -66,20 +106,28 @@ export async function stoppedTurnNeverEnded(db: Pick<Db, "select">, { companyId,
 /**
  * Whether nothing of a conversation's Runner lives in its sandbox: neither the Runner nor the agent nor a tool, each of which names the
  * conversation's folder in its command or its environment. A sandbox that was stopped can go on where it stood when it is woken, so the
- * receipt of the stop is not enough. Only a full look says yes: a process that can't be read, or no answer, is a no.
+ * receipt of the stop is not enough. Only a full look says yes: a process that can't be read, or no answer, is a no. Another server can be
+ * asking the same sandbox about that conversation just then, and its command names the folder as well. It is gone a moment later, a Runner isn't.
  */
 export async function nothingLeftInSandbox(target: AdapterExecutionTarget | null | undefined, sessionId: string): Promise<boolean> {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
   const folder = createHash("sha256").update(sessionId).digest("hex");
   // A large sandbox that was just woken can read very slowly, and no answer costs the conversation. So this look has a whole minute.
   // The folder's name comes in two halves. So the command itself, and whatever the provider starts it with, doesn't name it.
-  const looked = await target.runner.execute({ command: "sh", args: ["-c",
+  const runner = target.runner, look = () => runner.execute({ command: "sh", args: ["-c",
     'set -u; name=$1$2; me=$(id -u); test "$(stat -c %u /proc/self/)" = "$me" && test -r /proc/self/environ || exit 3; for process in /proc/[0-9]*; do for part in cmdline environ; do '
     + 'if text=$(tr "\\000" "\\n" 2>/dev/null < "$process/$part"); then case "$text" in *"$name"*) echo "alive"; exit 0 ;; esac; '
     // The Runner is started as this command is. What another user of the sandbox runs keeps its environment to itself, and isn't the Runner's.
     + 'elif test "$(stat -c %u "$process" 2>/dev/null)" = "$me"; then echo "unread"; exit 0; fi; done; done; echo "nothing"',
     "paperclip-runner-left-in-sandbox", folder.slice(0, 32), folder.slice(32)], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
-  return looked?.exitCode === 0 && !looked.timedOut && looked.stdout.trim() === "nothing";
+  for (let looks = 1; ; looks += 1) {
+    const looked = await look(), said = looked?.exitCode === 0 && !looked.timedOut ? looked.stdout.trim() : null;
+    if (said === "nothing" || said === null || looks > LOOK_AGAIN_MS.length) {
+      if (said !== "nothing" || looks > 1) logger.info({ sessionId, looks, said }, "looked for a conversation's Runner in its sandbox");
+      return said === "nothing";
+    }
+    await delay(LOOK_AGAIN_MS[looks - 1]!);
+  }
 }
 
 /** What the agent has to know of such a turn: whether a person ended it, and whether a tool had run to its end in it. */

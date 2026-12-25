@@ -15,6 +15,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
@@ -29,7 +30,7 @@ import { letGoOfUnsavedWarmSession, remoteRunnerStateDirectory, retireWarmSessio
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
 import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
-import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped } from "./ended-turn-unsaved.fork.js";
+import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped, closeFoundNoRunner, lastTurnEvent, turnFailedInOtherSandbox, turnFailedUnsaved } from "./ended-turn-unsaved.fork.js";
 import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
@@ -156,44 +157,71 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   const newest = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId: sessionId, currentRunId: runId, beforeCreatedAt: input.createdAt });
   if (!newest || newest.runtimeMode !== "native" || newest.runnerProfileJson.driverKind !== "pi_rpc") return;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, newest.id)));
-  const left = leases.filter(reusableSandboxKeptAfterReplacement);
+  // A turn that failed is no answer. Its sandbox can also be one whose stop was ordered and never confirmed: no start gets that one, so
+  // this start has another. Whatever that turn's Runner still does there, nobody sends it anything any more.
+  const failed = await turnFailedUnsaved(db, { companyId, issueId, runId: newest.id });
+  const left = leases.filter(lease => reusableSandboxKeptAfterReplacement(lease) || failed && lease.status === "pending_cleanup");
   if (!leases.length || leases.some(lease => lease.providerLeaseId === box || !left.includes(lease) && !["released", "expired"].includes(lease.status))) return;
-  const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id });
+  const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id, failed });
   if (!await look()) return;
   // A start that went back and fell before its turn gets another try, for the person it acted for. Anybody else's message begins anew.
   for (const { actedFor } of await triesBehind(db, { companyId, agentId, issueId, turnRunId: newest.id })) {
     if (!await actsForTheSamePerson(db, input, actedFor)) return;
   }
-  for (const lease of leases) if (!left.includes(lease) && !await isDestroyed(db, lease, input.inspect)) return;
+  for (const lease of leases) if (!left.includes(lease) && !await isDestroyed(db, lease, input.inspect)) {
+    if (!failed) return;
+    // Its stop was confirmed only after this start had its own.
+    left.push(lease);
+  }
   if (left.length) {
-    if (await anotherServerHoldsWarmSession(db, companyId, newest.id)) return;
+    // The server that holds the session of a failed turn saves it no more, once its close has failed because the Runner didn't answer.
+    if (!(failed && await closeFoundNoRunner(db, { companyId, runId: newest.id })) && await anotherServerHoldsWarmSession(db, companyId, newest.id)) return;
     await input.prepared?.catch(() => undefined);
     if (!await retireWarmSessionInReplacedSandbox({ db, companyId, agentId, runId, ownerRunId: newest.id, target: target! })) return;
   }
   const found = await look();
   if (!found) return;
   const { from, ...turns } = found;
-  await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox: left.length ? "unreachable" : "destroyed" }, from);
+  await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox: left.length ? "unreachable" : "destroyed",
+    ...(failed ? { ended: { ...await howTurnWasEnded(db, companyId, newest.id), failed } } : {}) }, from);
 }
 
 /** How a turn ends. When only the connection to its Runner broke, this server writes a "turn.failed" itself, in the Runner's name: that is no end. */
 const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"], ONLY_THE_CONNECTION = "notification_transport_failed";
+
+/** The failed turn stays behind: this start has another sandbox, and nobody can save the turn from the one where it is. */
+async function turnLeftInOtherSandbox(db: Db, turn: Parameters<typeof turnFailedInOtherSandbox>[1]): Promise<boolean> {
+  if (!await turnFailedInOtherSandbox(db, turn)) return false;
+  if (await closeFoundNoRunner(db, turn)) return true;
+  const [owner] = await db.select({ bootId: nativeRunFinalizations.controllerBootId }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, turn.companyId), eq(nativeRunFinalizations.runId, turn.runId)));
+  return owner?.bootId !== currentControllerBootId() && !await anotherServerHoldsWarmSession(db, turn.companyId, turn.runId);
+}
 
 /** Another agent can have worked on the task in between. */
 const NEWEST_RUNS_OF_TASK = 10;
 /**
  * Whether nothing says yet that the turn before this start was given up, and it has to be looked at. The start before was stopped before
  * it had chosen a conversation, for example while it waited for the files of an ended turn: it did nothing, so the message after it counts
- * as an ordinary one. Or the turn before failed and could not be saved, and its sandbox was stopped: the server has settled that run.
- * Every start of a task with a conversation asks this, so it reads only the newest few, by the index on company, task and time.
+ * as an ordinary one. Or the turn before failed and could not be saved, and its sandbox was stopped, or this start has another: the server has settled that run.
+ * Every start of a task with a conversation asks this, so it reads only the newest few, by the index on company, task and time. When
+ * the newest one failed, one more question says which of them are only starts that fell, and at most one turn is looked at further.
  */
 export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId, runId, providerLeaseId }: { companyId: string; agentId: string; issueId: string; runId: string;
   providerLeaseId: string | null }): Promise<boolean> {
   const newest = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))).orderBy(desc(heartbeatRuns.createdAt)).limit(NEWEST_RUNS_OF_TASK);
-  const before = newest.find(run => run.agentId === agentId && run.id !== runId);
-  if (before?.status === "failed") return turnFailedUnsavedAndItsSandboxStopped(db, { companyId, issueId, runId: before.id, providerLeaseId });
-  return before?.status === "cancelled" && before.sessionId === null;
+  const own = newest.filter(run => run.agentId === agentId && run.id !== runId), before = own[0];
+  if (before?.status === "cancelled") return before.sessionId === null;
+  if (before?.status !== "failed") return false;
+  // Starts that fell before their turn can stand between: the first one can come before the server has settled the run of that turn.
+  const answered = own.findIndex(run => run.status !== "failed"), fell = (answered < 0 ? own : own.slice(0, answered)).map(run => run.id);
+  const turns = await db.select({ id: heartbeatRuns.id, last: lastTurnEvent(companyId, sql`heartbeat_runs.id`) }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, fell)));
+  const failed = fell.find(id => turns.find(run => run.id === id)?.last === "turn.failed");
+  if (!failed) return false;
+  const turn = { companyId, issueId, runId: failed, providerLeaseId };
+  return await turnFailedUnsavedAndItsSandboxStopped(db, turn) || await turnLeftInOtherSandbox(db, turn);
 }
 
 /**
@@ -235,6 +263,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   if (!cut || cut.driver !== "pi_rpc") return null;
   const tries = await triesBehind(db, { companyId, agentId, issueId, turnRunId: cut.id });
   const stopped = { companyId, issueId, runId: cut.id, providerLeaseId: lease.providerLeaseId };
+  // The failed turn stays in a sandbox that this start didn't get. With a saved turn before it the start goes on from there, once it
+  // chooses the run it follows (goBackToLastSavedTurn). Without one nobody waits for that sandbox.
+  if (kept && !tries.length && cut.turn === "turn.failed" && await turnLeftInOtherSandbox(db, stopped)) {
+    return await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, failed: true }) ? null : "given_up";
+  }
   const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }) || await onlyItsFilesCameLate(db, { ...stopped, sessionId });
   // Nor is a turn that failed, when its Runner has left nothing that a start can open.
   const failed = !saved && cut.turn === "turn.failed" && await turnFailedUnsavedAndItsSandboxStopped(db, stopped) && await runnerLeftOpen(input.target, sessionId);

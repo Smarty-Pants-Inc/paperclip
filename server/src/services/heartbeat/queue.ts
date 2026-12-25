@@ -5,6 +5,7 @@ import { freshAfterUnfinishedRun, freshAskedFor } from "../native-runtime/last-s
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
+import { failedTurnStaysUnsaved } from "../native-runtime/ended-turn-unsaved.fork.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
 import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
@@ -2628,7 +2629,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // failed or in flight hold this run as they hold any other.
         const continuesFinishedTurn = previousRunId !== executionOwnerId && previous?.status === "succeeded";
         if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId,
-          { ignoreHeldReusableLease: continuesFinishedTurn })) {
+          { ignoreHeldReusableLease: continuesFinishedTurn,
+            // Fork: a failed turn that no close can save. This run gets another sandbox while the stop isn't confirmed, like any message.
+            ignoreUnconfirmedStop: await failedTurnStaysUnsaved(tx, { companyId: run.companyId, issueId, heartbeatRunId: previousRunId }) })) {
           return declined("predecessor_cleanup_pending", previousRunId);
         }
         if (

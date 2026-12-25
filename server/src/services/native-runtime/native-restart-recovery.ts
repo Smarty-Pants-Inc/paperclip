@@ -254,9 +254,17 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * the run has ended, only an event its Runner sent proves one. A run that fell while Pi opened the conversation has such events
  * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
  * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
- * that held the closed session is looked at again as well, once it was claimed anew after that close.
+ * that held the closed session is looked at again as well, once it was claimed anew after that close. Nor does a run wait that goes on
+ * without the newest turn in another sandbox, because that turn failed and nobody can save it any more.
  */
-export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: Parameters<typeof warmConversationHolder>[1]): ReturnType<typeof warmConversationHolder> {
+  const held = await warmConversationHolder(db, input);
+  if (!held) return null;
+  const { goesOnWithoutHeldSession } = await import("./last-saved-turn-pin.fork.js");
+  return await goesOnWithoutHeldSession(db, { companyId: input.owner.companyId, runId: input.waitingRunId }) ? null : held;
+}
+
+async function warmConversationHolder(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
   finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
