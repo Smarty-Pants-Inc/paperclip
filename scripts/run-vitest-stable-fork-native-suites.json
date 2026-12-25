@@ -149,6 +149,7 @@
   "server/src/services/native-runtime/expired-is-not-gone.fork.integration.test.ts",
   "server/src/services/native-runtime/woken-box-is-put-down.fork.integration.test.ts",
   "server/src/services/native-runtime/retired-sandbox-retry.fork.integration.test.ts",
+  "server/src/services/native-runtime/only-copy-stands.fork.integration.test.ts",
   "server/src/services/native-runtime/given-up-sandbox-one-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/idle-save-tried-again.fork.integration.test.ts",
   "server/src/services/native-runtime/idle-chat-saved.fork.integration.test.ts",
