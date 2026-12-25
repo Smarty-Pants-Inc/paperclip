@@ -672,6 +672,40 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect({ turns: turns.length, status: await f.status() }).toEqual({ turns: 1, status: parked });
   }, 120_000);
 
+  it("answer now on one waiting message: that one alone is answered, the others keep their place and go out together afterwards", async () => {
+    const f = await chat();
+    const working = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+    script = async turn => {
+      if (turn.number === 1) { working.resolve(); await turn.read(); return; }
+      if (turn.number === 2) { await turn.tool("look"); await second.promise; await turn.tool("look-again"); }
+      if (turn.number === 3) await turn.read();
+      await turn.final(`Answer ${turn.number}.`);
+    };
+    await f.send("Plan the garden.");
+    await working.promise;
+    const [running] = await db.select({ runId: issues.executionRunId }).from(issues).where(eq(issues.id, f.issueId));
+    const waits: string[] = [];
+    for (const body of ["What about the beans?", "And the peas?", "And the water?"]) waits.push(await f.send(body, { mode: "queue", runId: running!.runId, revision: randomUUID(), state: "pending" }));
+    const queue = (await person().get(`/api/issues/${f.issueId}/queued-comments`)).body;
+    const chosen = queue.entries.find((entry: { comment: { id: string } }) => entry.comment.id === waits[0]).comment;
+    // The routes have a service of their own, without the stand-in session: ours starts the run.
+    closeProcessRunAdmission();
+    const pressed = await person().post(`/api/issues/${f.issueId}/queued-comments/interrupt`).send({ queueId: queue.queueId, revision: queue.revision, targetRunId: running!.runId,
+      target: { commentId: chosen.id, revision: chosen.chatDeliveryIntent.revision, targetRunId: running!.runId } });
+    expect(pressed.status, JSON.stringify(pressed.body)).toBe(200);
+    resetProcessRunAdmissionForTests();
+    await heartbeat.resumeQueuedRuns();
+    await waitForCondition("the reply to the chosen message", () => turns.length > 1, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
+    // The queue's worker looks at what still waits, as it does after every step of a turn.
+    await waitForCondition("the turn to take messages", async () => (await getNativeSessionSteeringState(turns[1]!.runId)).disposition === "available", 30_000);
+    await reconsiderQueuedCommentSteering(db, f);
+    second.resolve();
+    await f.reply("Answer 3.");
+    const asked = (opening: string) => ["the beans?", "the peas?", "the water?"].filter(words => opening.includes(words));
+    expect({ openings: turns.slice(1).map(turn => asked(turn.opening)), read: turns.slice(1).map(turn => turn.read), replies: await f.replies(), waiting: await f.waiting() }).toEqual({
+      openings: [["the beans?"], ["the peas?"]], read: [[], [waits[2]]], replies: ["Answer 2.", "Answer 3."], waiting: 0 });
+  }, 120_000);
+
   it("on a task a question still stops the turn at once", async () => {
     const f = await chat(false);
     let after = false, instruction: string | undefined;
