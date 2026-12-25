@@ -232,7 +232,8 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     const urgent = [await critical(40), await critical(30)], person = [await asked(2), await asked(1)];
     const waits = [await f.run(idle.id, { createdAt: minutesAgo(50) }), await f.run(idle.id, { createdAt: minutesAgo(45) }), await f.run(idle.id, { createdAt: minutesAgo(44) })];
     await f.drain();
-    expect(await f.statuses(...person, ...urgent, ...waits)).toEqual(["running", "running", "queued", "queued", "running", "running", "queued"]);
+    // The second place of the line is the critical agent's own: it has nothing at work, and the other one has.
+    expect(await f.statuses(...person, ...urgent, ...waits)).toEqual(["running", "running", "running", "queued", "running", "queued", "queued"]);
   }, 60_000);
 
   // Such a run goes before the line only when it can start. Until then it is the last one in the line, and not forgotten.
@@ -344,6 +345,44 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     await f.end(beside.id); await f.drain();
     expect(await f.statuses(bad, urgent)).toEqual(["running", "running"]);
   }, 60_000);
+
+  // The provider had no computer: the server tries again as a new run (retries.ts). That one carries the age of its chain's first run, and who asked for that.
+  const nextTry = async (f: Awaited<ReturnType<typeof server>>, agentId: string, { age = 7, since, comment = false, handed = true }: { age?: number; since?: number; comment?: boolean; handed?: boolean } = {}) => {
+    const [wake] = comment ? await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId, source: "on_demand", status: "failed", requestedByActorType: "user", requestedByActorId: "person" }).returning() : [];
+    const on = await f.task(agentId), fell = await f.run(agentId, { status: "failed", errorCode: "environment_provider_unavailable", createdAt: minutesAgo(since ?? age), finishedAt: minutesAgo(age), wakeupRequestId: wake?.id }, on);
+    return f.run(agentId, { createdAt: minutesAgo(age), retryOfRunId: fell.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "transient_failure_retry",
+      ...(since === undefined ? {} : { placeInLine: { since: minutesAgo(since).toISOString(), after: handed ? fell.id : wake?.id ?? on.id, first: fell.id, wake: wake?.id ?? null, reason: comment ? "issue_commented" : "issue_assigned" } }) } }, on);
+  };
+
+  it("before the line go a person's runs, then the critical ones, then the next tries, each the oldest first", async () => {
+    const f = await server(), crew = await Promise.all(Array.from({ length: 8 }, (_, n) => f.agent(`Agent ${n}`)));
+    const tries = [await nextTry(f, crew[0]!.id, { age: 90 }), await nextTry(f, crew[1]!.id, { age: 80 }), await nextTry(f, crew[2]!.id, { age: 7, since: 280 }), await nextTry(f, crew[3]!.id, { age: 6, since: 300, handed: false })];
+    const critical = [await f.run(crew[4]!.id, { createdAt: minutesAgo(5) }, await f.task(crew[4]!.id, { priority: "critical" })), await f.run(crew[5]!.id, { createdAt: minutesAgo(4) }, await f.task(crew[5]!.id, { priority: "critical" }))];
+    const persons = [await nextTry(f, crew[6]!.id, { age: 3, since: 30, comment: true }), await nextTry(f, crew[7]!.id, { age: 2, since: 2, comment: true })];
+    const order: string[] = [], names = new Map([...tries.map((run, n) => [run.id, `try ${n}`] as const), ...critical.map((run, n) => [run.id, `critical ${n}`] as const), ...persons.map((run, n) => [run.id, `person ${n}`] as const)]);
+    for (let place = 0; place < 8; place++) { await f.drain(); const [now] = await atWork(); order.push(names.get(now!.id)!); await f.end(now!.id); }
+    // Every other place is the ordinary one. Here every agent has nothing else to start, so that one goes by age alone.
+    expect(order).toEqual(["person 0", "try 2", "person 1", "try 0", "critical 0", "try 1", "critical 1", "try 3"]);
+  }, 120_000);
+
+  it("an agent with nothing but a critical run and nothing at work has its place in the line as well", async () => {
+    const f = await server({ limit: 5, free: 4 }), busy = await f.agent("Older line"), one = await f.agent("One"), two = await f.agent("Two");
+    const line = [await f.run(busy.id, { createdAt: minutesAgo(90) }), await f.run(busy.id, { createdAt: minutesAgo(80) }), await f.run(busy.id, { createdAt: minutesAgo(70) })];
+    const critical = [await f.run(one.id, { createdAt: minutesAgo(9) }, await f.task(one.id, { priority: "critical" })), await f.run(one.id, { createdAt: minutesAgo(8) }, await f.task(one.id, { priority: "critical" })),
+      await f.run(two.id, { createdAt: minutesAgo(7) }, await f.task(two.id, { priority: "critical" }))];
+    await f.drain();
+    expect(await f.statuses(...critical, ...line)).toEqual(["running", "running", "running", "running", "queued", "queued"]);
+  }, 60_000);
+
+  it.each([["one server", false], ["several servers share the line", true]])("every critical run that can start begins within a hundred places, behind 55 older next tries: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 3, free: 1 }), crew = await longQueues(f), critical: string[] = [], at: number[] = [];
+    for (let n = 0; n < 55; n++) await nextTry(f, crew[(n * 7) % 50]!.id, { age: 400 - n });
+    for (let n = 0; n < 20; n++) critical.push((await f.run(crew[(n * 3) % 50]!.id, { createdAt: minutesAgo(30 - n) }, await f.task(crew[(n * 3) % 50]!.id, { priority: "critical" }))).id);
+    for (let place = 1; place <= 100 && at.length < 20; place++) { await f.drain(); const [now] = await atWork(); if (critical.includes(now!.id)) at.push(place); await f.end(now!.id); }
+    process.stdout.write(`CRITICAL ${shared} began at the places ${JSON.stringify(at)}
+`);
+    expect(at).toHaveLength(20);
+  }, 240_000);
 
   it("with places free for everybody a new run starts at once, also while an older one waits for its task", async () => {
     const f = await server({ limit: 10, free: 5 }), asks = await f.agent("Asks"), others = await f.agent("Others");
