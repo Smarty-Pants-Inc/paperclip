@@ -19266,6 +19266,21 @@ async function executePaperclipNativeSessionAttempt(
       eq(nativeRunFinalizations.controllerBootId, controller.bootId), eq(nativeRunFinalizations.controllerPid, controller.pid),
       eq(nativeRunFinalizations.controllerProcessStartedAt, controller.processStartedAt),
     );
+    // Fork: the event consumer has finished. Record the server's decision with the release of this exact claim, only
+    // if the Runner never reported the turn's end. A server note is not a provider terminal or a resumable checkpoint.
+    const recordStoppedTurnEnd = async (tx: Db) => {
+      const [cancelled] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(boundFailureRun, eq(heartbeatRuns.status, "cancelled"))).for("no key update");
+      if (!cancelled) return;
+      const turnId = await readActiveNativeTurn(tx, companyId, runId);
+      if (!turnId) return;
+      const eventType = "native.turn.ended_by_stop";
+      const [recorded] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, eventType),
+        sql`${heartbeatRunEvents.payload}->>'turnId' = ${turnId}`)).limit(1);
+      if (!recorded) await appendHeartbeatRunEvent(tx, { companyId, agentId, runId, eventType, stream: "system", level: "info",
+        message: "The server ended the stopped turn without confirmation from the provider.", payload: { turnId, providerTerminalObserved: false } });
+    };
     const noFailureSettlement = new Error("native failure settlement skipped");
     // A refused settlement on a still-running run must not fall through to
     // heartbeat's ordinary provider-failure handler and terminalize it there.
@@ -19373,17 +19388,19 @@ async function executePaperclipNativeSessionAttempt(
           || hasAcknowledgedNativeGitHubSupersessionStopIntent(stoppedRun)
           || (stoppedRun.status === "cancelled" && hasAcknowledgedNativeRunStopReceipt(stoppedRun))
           || (error instanceof NativeCancellationPendingRecoveryError && hasAcknowledgedNativeRunStopReceipt(stoppedRun)))) {
-          const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
-            phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
-            leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null,
-            updatedAt: new Date(),
-          }).where(and(
-            eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-            eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-            eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-            eq(nativeRunFinalizations.attempt, attempt),
-            isNull(nativeRunFinalizations.resultId),
-          )).returning({ runId: nativeRunFinalizations.runId }), { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
+          const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], async tx => {
+            const released = await tx.update(nativeRunFinalizations).set({
+              phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
+              leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null,
+              updatedAt: new Date(),
+            }).where(and(
+              eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
+              eq(nativeRunFinalizations.leaseOwner, leaseOwner), eq(nativeRunFinalizations.attempt, attempt),
+              isNull(nativeRunFinalizations.resultId),
+            )).returning({ runId: nativeRunFinalizations.runId });
+            if (released.length) await recordStoppedTurnEnd(tx);
+            return released;
+          }, { companyId, runId });
           if (settled) {
             await stoppedLeaseRenewal;
             if (warmSessionId !== null && lifecyclePolicy.mode === "warm") {
@@ -20326,9 +20343,13 @@ async function executePaperclipNativeSessionAttempt(
           // Fork: this executor is done with its cancelled run. Its claim would only run out by itself, much later, and until
           // then the run's sandbox is not given back and the task's next message waits for that.
           if (failure === noFailureSettlement && !ownershipUnverified && !nativeRunsDetachingForRestart.has(runId)) await boundedExecutionCleanup(async () => {
-            await writeEnvironmentCleanup(input.db, tx => tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
-              .where(and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId),
-                sql`exists (select 1 from ${heartbeatRuns} where ${boundFailureRun} and ${heartbeatRuns.status} = 'cancelled')`)), { companyId, runId });
+            await writeEnvironmentCleanup(input.db, async tx => {
+              const [released] = await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+                .where(and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId),
+                  sql`exists (select 1 from ${heartbeatRuns} where ${boundFailureRun} and ${heartbeatRuns.status} = 'cancelled')`))
+                .returning({ runId: nativeRunFinalizations.runId });
+              if (released) await recordStoppedTurnEnd(tx);
+            }, { companyId, runId });
           });
           throw failure === noFailureSettlement ? error : failure;
         }

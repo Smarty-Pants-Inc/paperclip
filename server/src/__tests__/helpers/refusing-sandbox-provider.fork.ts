@@ -57,6 +57,9 @@ async function sealPack(root: string, shared: string, previous?: string) {
     return { path, sha256: sha(text) };
   };
   const nodeCommand = await artifact("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`);
+  // The same protocol peer behind the Codex command that the server stages separately.
+  await artifact("codex", `#!/bin/sh\n[ "$1" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }\n`
+    + `exec '${process.execPath}' '${join(root, "dist/cli/pi-app-server-proxy.cjs")}'\n`);
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
@@ -66,13 +69,16 @@ const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFi
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
+const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model";
+const transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 // The next provider process holds its turn open until it is interrupted: the file holds the fake's further options. It ends as Pi's does,
 // as completed with a short last reply. A turn that was cut off with its process is over: only the transcript lives on.
-const holdFile = shared + "/hold-turn-of-next-provider", holds = existsSync(holdFile) ? JSON.parse(readFileSync(holdFile, "utf8")) : null;
+const holdFile = shared + "/hold-turn-of-next-provider", hold = existsSync(holdFile) ? JSON.parse(readFileSync(holdFile, "utf8")) : null;
+const holds = hold?.options;
+let sending = false;
 if (holds) renameSync(holdFile, shared + "/holds-turn");
 const saved = existsSync(home + "/provider.json") ? JSON.parse(readFileSync(home + "/provider.json", "utf8")) : null;
 if (saved?.activeTurnId) writeFileSync(home + "/provider.json", JSON.stringify({ ...saved, activeTurnId: null }));
@@ -93,6 +99,29 @@ createInterface({ input: child.stdout }).on("line", line => {
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  // A live peer can keep sending text without ever replying to the interrupt. A late peer waits for the test to release it.
+  if (method === "turn/interrupt" && hold?.onStop && !existsSync(shared + "/answer-stop")) {
+    appendFileSync(shared + "/interrupts", Date.now() + "\\n");
+    if (hold.onStop === "writing" && !sending) {
+      sending = true;
+      let seq = 0;
+      setInterval(() => {
+        const delta = "still-writing-" + (++seq) + " ";
+        process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: {
+          threadId: thread, turnId: params.turnId, itemId: "progress", delta } }) + "\\n", () => appendFileSync(shared + "/deltas", Date.now() + "\\n"));
+      }, 1000);
+    }
+    if (hold.onStop === "late") {
+      const reply = () => {
+        if (!existsSync(shared + "/answer-stop")) return;
+        watcher.close();
+        child.stdin.write(line.replaceAll(thread, "codex-thread-1") + "\\n");
+      };
+      const watcher = require("node:fs").watch(shared, reply);
+      reply();
+    }
+    return;
+  }
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -245,7 +274,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -264,6 +293,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "controller"));
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", pack);
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", options.codex ? join(pack, "codex") : "");
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
   let made = 0;
@@ -411,7 +441,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeFile(join(agentFiles, "AGENTS.md"), "Check the ledger.\n");
   }
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 600_000,
+    adapterConfig: { ...(options.codex ? { provider: "codex", model: "test-model" } : { provider: "pi_rpc", model: "example/first" }), lifecycleMode: "warm", idleTimeoutMs: 600_000,
       ...(options.agentFiles ? { instructionsBundleMode: "managed", instructionsRootPath: agentFiles, instructionsEntryFile: "AGENTS.md" } : {}) },
     runtimeConfig: {}, permissions: {}, defaultEnvironmentId: environmentId });
   if (options.agentFiles) {
@@ -491,7 +521,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** The next provider process holds its turn open until the turn is interrupted. */
-    holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
+    holdTurnOfNextProvider: (options: string[] = [], onStop?: "writing" | "silent" | "late") =>
+      writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify({ options, onStop })),
+    stopLog: async (name: "interrupts" | "deltas") => existsSync(join(shared, name))
+      ? (await readFile(join(shared, name), "utf8")).trim().split("\n").map(Number) : [],
+    answerStop: () => writeFile(join(shared, "answer-stop"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
