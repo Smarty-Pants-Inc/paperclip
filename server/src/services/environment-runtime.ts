@@ -4184,6 +4184,7 @@ function createSandboxEnvironmentDriver(
     // Fork: outside of the lock below, which every new lease of the sandbox waits for. Null: go on.
     const keptForItsSaves = async (): Promise<{ lease: EnvironmentLease | null } | null> => {
       const answer = await savesOpenedBeforeRemoval(db, input.lease, input.failureReason, input.seenDestroyed || input.operatorDiscard);
+      if (answer === "home") await keepSandboxForHomeLeftOut(db, input.lease, input.ownedCleanupAttemptId);
       if (answer !== "keep") return answer === "go" ? null : { lease: null };
       const attempt = input.lease.metadata?.pendingCleanupAttemptId;
       return { lease: await environmentsSvc.releaseLease(input.lease.id, "pending_cleanup", {
@@ -4224,12 +4225,11 @@ function createSandboxEnvironmentDriver(
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
       return null;
     }
-    // Fork: a sandbox that alone has folders of its agent's home is stopped, for a time.
+    // Under the lock nothing is fetched. A save that came in since is read by the next try.
+    if (input.unused && (await unopenedSavesOfSandbox(db, input.lease)).length) return null;
+    // Fork: a sandbox that alone has folders of its agent's home is stopped, for a time. A save can leave them out, so this comes after it.
     if (await keepSandboxForHomeLeftOut(db, input.lease, input.ownedCleanupAttemptId)) return null;
-    if (input.unused) {
-      // Under the lock nothing is fetched. A save that came in since is read by the next try.
-      if ((await unopenedSavesOfSandbox(db, input.lease)).length) return null;
-    } else {
+    if (!input.unused) {
       const kept = await keptForItsSaves();
       if (kept) return kept.lease;
     }
