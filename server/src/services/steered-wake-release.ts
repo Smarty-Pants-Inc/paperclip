@@ -355,6 +355,21 @@ async function holdOnQuestionAskedAnew(tx: Tx, run: { id: string; companyId: str
 }
 
 /**
+ * The answer to a question of this run that came while its turn went on, and still waits for a turn. The turn fell before its reply: only a reply answers
+ * what the person wrote, so their messages go with that answer.
+ */
+async function answerWaitingAfterFall(tx: Tx, run: { id: string; companyId: string; agentId: string; status: string }) {
+  if (!["failed", "timed_out", "interrupted"].includes(run.status)) return null;
+  const [wake] = await tx.select({ id: agentWakeupRequests.id, userId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
+    .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, agentWakeupRequests.companyId), eq(issueThreadInteractions.sourceRunId, run.id),
+      eq(issueThreadInteractions.createdByAgentId, run.agentId), eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
+      sql`${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${issueThreadInteractions.id}::text`))
+    .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      eq(agentWakeupRequests.requestedByActorType, "user"))).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(1);
+  return wake?.userId ? { id: wake.id, userId: wake.userId } : null;
+}
+
+/**
  * When the messages leave the wake that gave them back after their card was cancelled or withdrawn by another way than a run (a Send now
  * moves them to a new run; a person's Stop gives them back to the person), the card's close that wake carried gets its own wake: shaped and
  * keyed as the serving release's close wake (`interaction:<card>:cancelled`), so it is saved once, requested now by the wake's person, and
@@ -454,7 +469,7 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
 export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date }): Promise<string[]> {
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
-    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
       contextSnapshot: heartbeatRuns.contextSnapshot, personStop: sql<unknown>`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}'` })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
@@ -482,6 +497,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
     let held = false;
+    const answer = await answerWaitingAfterFall(tx, run);
+    if (answer) wakes.set(answer.userId, answer.id);
     // The opening wake was consumed by this run, not cancelled by the steer. Retain its history and
     // create one normal deferred request for the still-owed openings under the same run lock.
     // While the turn's own card still waits (ownCardTakingUpSql), they wait on it instead: no run starts before the person
@@ -496,7 +513,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
           opening: { userId: opening!.userId } };
         held = true;
       // Its card is answered, and the answer goes first. What that reply leaves open comes after it.
-      } else if (await ownCardTakingUp(tx, input.companyId, run.id, commentId)) answered.push(commentId);
+      } else if (!answer && await ownCardTakingUp(tx, input.companyId, run.id, commentId)) answered.push(commentId);
       else returned.push(commentId);
     }
     const steers: Array<{ commentId: string; issueId: string; queueId: string; userId: string }> = [];
@@ -518,8 +535,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // person answers, and it comes back once if the card closes unanswered. A card with no recorded tool call (made before
       // calls were recorded) takes up nothing: the message gets its wake back, as before.
       const card = ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
-      if (card && !card.pending) continue;
-      if (card) {
+      if (card && !card.pending && !answer) continue;
+      if (card?.pending) {
         holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
         held = true;
         continue;
