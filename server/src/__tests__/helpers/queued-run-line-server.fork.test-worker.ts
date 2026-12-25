@@ -8,7 +8,7 @@ import { createRunStartHandover, registerRunStartHandover } from "../../services
 
 const [databaseUrl] = await once(process, "message") as [string];
 const db = createDb(databaseUrl, { maxConnections: 4 });
-const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => { throw error; } });
 const LONG = 3_600_000;
 const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true,
   timing: { ttlMs: LONG, renewMs: LONG, maxMs: LONG, recheckMs: LONG, skipHintMinMs: LONG, clearRetryMs: LONG } });
