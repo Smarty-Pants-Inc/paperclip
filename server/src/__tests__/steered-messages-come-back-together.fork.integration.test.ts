@@ -297,6 +297,19 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     expect(await t.givenBack()).toEqual([]);
   }, 60_000);
 
+  it.each([["until it ends", "succeeded"], ["until it is ended, when that server is gone", "failed"]] as const)("an answer waits behind the turn that another server works on, %s; its card is about a message that was answered", async (_until, status) => {
+    const c = await chat(), one = await c.comment("one"), t = await c.turn(one);
+    const card = await t.card();
+    await t.replies([one.id]);
+    // This process has no such run of its own: another server works on it.
+    await c.answer(card);
+    expect(await c.next()).toEqual({ runs: [], waiting: [[]] });
+    await t.ends(status);
+    const next = await c.next();
+    expect(next.runs.map(run => run.card)).toEqual([card]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
   it("come back when the last of many questions in a row is put away", async () => {
     const c = await chat(), labels = ["one", "two"];
     let t = await c.turn(await c.comment("one"));
