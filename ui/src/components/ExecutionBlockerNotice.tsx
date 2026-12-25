@@ -1,5 +1,7 @@
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { HOLD_OFF_WORDS } from "@/lib/hold-off-words.fork";
+import { stopCard17 } from "@/lib/stop-card-17.fork";
+import { StopCard17 } from "./StopCard17.fork";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
@@ -238,7 +240,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, brokeOffTwice = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ taskStatus, heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, brokeOffTwice = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -256,6 +258,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   nothingHeld?: boolean;
   /** Fork, build 17 only: the task's turn broke off twice, so a message goes on where a Retry begins anew. */
   brokeOffTwice?: boolean;
+  /** Fork, build 17 only: the task's own status tells a restart that is still coming from one that has been given up. */
+  taskStatus?: string;
   observedResultJson?: Record<string, unknown> | null;
   observedErrorCode?: string | null;
   /** The caller reads the observed run's record, and its copy does not yet show the ending the verdict names. */
@@ -402,6 +406,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;
   // Recovered files do not prove an unanswered person message is saved.
+  // Fork, build 17 only: the stops whose own sentence is wrong on this build. "Please wait" stands above the message box, not here.
+  const stopCard = optimistic || takingLonger || personStopped ? null : stopCard17({ taskStatus, presentation, errorCode: observedErrorCode, resultJson: observedResultJson });
+  if (stopCard?.kind === "wait") return null;
+  if (stopCard) return statusCopy(stopCard.words, <StopCard17 card={stopCard} compact={compact} className={className} canRetry={canRetry || !!stopCard.notYet} retryDisabled={retryWaiting || observedRunPending} onRetry={onRetry} />);
   const savedPersonInput = heldMessageCount === 1 ? " Your message is saved."
     : heldMessageCount > 1 ? ` Your ${heldMessageCount} messages are saved.` : "";
   // In an hourly back-off Paperclip continues the task by itself, so a hold's next action (written for a person)

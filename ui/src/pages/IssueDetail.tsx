@@ -1,5 +1,7 @@
 import { askBeforeRetry } from "../components/RetryQuestion.fork";
 import { brokeOffTwice } from "../lib/hold-off-words.fork";
+import { stopCard17 } from "@/lib/stop-card-17.fork";
+import { StopCardOfTask17 } from "@/components/StopCard17.fork";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
@@ -4862,10 +4864,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
     ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
   const observedRunRefused = isObservedRunRefused(issue?.interruption, interruptionRun, issue?.assigneeAgentId);
+  // Fork, build 17 only: such a card always stands on the page, and is the one place that says whether there is a Retry.
+  const ownStopCard = stopCard17({ taskStatus: issue?.status, presentation: issue?.interruption, errorCode: interruptionRun?.errorCode, resultJson: interruptionRun?.resultJson });
+  const stopCardOfTask17 = useMemo(() => ({ taskId: issue?.id ?? "", kind: ownStopCard?.kind ?? null }), [issue?.id, ownStopCard?.kind]);
   const rejectedChatModel = issue?.interruption?.canRetryWithModel ? issue.interruption.rejectedModel : undefined;
   const modelRetryRunId = rejectedChatModel && !classicTaskInterfaceEnabled && pageCanRetry && !observedRunRefused &&
     verifiedRetry.state !== "removed" ? verifiedRetry.runId : null;
-  const inlineRetryRunId = !rejectedChatModel && verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
+  const inlineRetryRunId = !ownStopCard && !rejectedChatModel && verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
     !observedRunRefused && verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
   // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
   const inlineRetryPending = taskRetry.optimistic && !taskRetry.takingLonger;
@@ -9961,14 +9966,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <ContinuationHoldNotice hold={continuationHold} className={shellSectionClass}
               canResolve={canBoardResolveRecoveryAction(issue.companyId, boardAccess) && chatViewer === "owner"}
               onRecorded={() => { invalidateIssueDetail(); invalidateIssueCollections(); }} />
-          ) : resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
+          ) : resolvedDetailTab === "chat" && (ownStopCard || !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
             failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
-              isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
+              isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson)))) && (
             <Suspense fallback={null}>
               <TaskStatusBoundary>
                 <PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
-                <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
+                <LazyExecutionBlockerNotice taskStatus={issue.status} className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
                   queuedMessageWait={queuedMessageWait}
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
@@ -10330,6 +10335,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onDockToSidePanel={handleDockPluginPanelToSidePanel}
                   onReturnToChatFromSidePanel={handleReturnPluginPanelToChat}
                 >
+                <StopCardOfTask17.Provider value={stopCardOfTask17}>
                 <IssueDetailChatTab
                   onFailureNoticeChange={setFailureNoticeRunId}
                   taskRetryControl={taskRetryControl}
@@ -10680,6 +10686,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       : undefined
                   }
                 />
+                </StopCardOfTask17.Provider>
                 </PluginChatEmbedProvider>
                 </DispositionRecoveryProvider>
                 </WorkspaceBaseRefRecoveryProvider>
