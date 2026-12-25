@@ -1,67 +1,165 @@
-import { createHash } from "node:crypto";
-import { posix } from "node:path";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { posix, join } from "node:path";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { createReadStream } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { isUuidLike } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
-import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { startEndedByStop } from "./stopped-start-proof.fork.js";
+import { ENDING_ORDERS, fellOpeningConversation } from "./fallen-start.fork.js";
+import { sandboxRunRunnerGone } from "./sandbox-runner-port-holders.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
-const keyOf = (identity: DurableRecoveryIdentity) => sha(JSON.stringify(identity)).slice(0, 24);
+export const authorityArchiveKey = (identity: DurableRecoveryIdentity) => sha(JSON.stringify(identity)).slice(0, 24);
 const fields = ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"] as const;
 const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdentity) =>
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
-type Run = { db: Db; execution: NativeExecutionInput };
+/** A conversation file as the current save has it, named as in the Runner's state directory. */
+type SavedFile = { path: string; bytes: number; sha256: string };
+type Run = { db: Db; execution: NativeExecutionInput; savedHistories?: () => Promise<SavedFile[]> };
+/** What names a start, also before its input is written. */
+type RunName = { db: Db; execution: { binding: Pick<NativeExecutionInput["binding"], "companyId" | "agentId" | "issueId" | "runId">;
+  provider: Pick<NativeExecutionInput["provider"], "kind">; session: Pick<NativeExecutionInput["session"], "normalizedSessionId"> } };
 
-/** The delivered crash decision chooses B, never a filename or an incoming wake. The saved
- * provider session predates B; its presence isn't an accepted turn. Require B's own failed
- * attach and settled maintenance commands, on the same Runner, lease and session as A. */
-async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
-  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId) return null;
-  const kept = await readKeptPiCrash(db, execution.binding);
-  if (!kept || kept.nativeSessionId !== prior.normalizedSessionId || kept.sourceRunId === prior.runId ||
-      kept.sourceRunId === kept.runId || live.runId !== kept.sourceRunId) return null;
-  const { companyId, issueId, agentId, sourceRunId: runId } = kept;
-  const [failed] = await db.select({ detail: nativeRunFinalizations.failureDetail }).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
-      eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
-      eq(nativeRunFinalizations.failureCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), isNull(nativeRunFinalizations.resultId),
-      isNull(nativeRunFinalizations.leaseOwner)))
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.nativeSessionId, kept.nativeSessionId), eq(heartbeatRuns.runnerInstanceId, prior.runnerInstanceId),
-      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
-      eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
-  const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
-  if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return null;
-  // Includes both acceptance events and every progress event, in this company only.
-  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
-  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
-    eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
-  if (event || result) return null;
+/** Fork: the conversation files in this session's save, or none when the save is not of this session. */
+export async function savedConversationFiles(backup: string, sessionId: string | undefined): Promise<SavedFile[]> {
+  const missing = (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; };
+  const manifest = await readFile(join(backup, "manifest.json"), "utf8").catch(missing);
+  if (manifest === null || JSON.parse(manifest).normalizedSessionId !== sessionId) return [];
+  const names = await readdir(join(backup, "runner", "pi-sessions")).catch(missing) ?? [];
+  const files: SavedFile[] = [];
+  for (const name of names) {
+    const path = posix.join("pi-sessions", name, "session.jsonl"), saved = join(backup, "runner", path);
+    if (!(await stat(saved).catch(missing))?.isFile()) continue;
+    const hash = createHash("sha256");
+    let bytes = 0;
+    for await (const chunk of createReadStream(saved) as AsyncIterable<Buffer>) { hash.update(chunk); bytes += chunk.length; }
+    files.push({ path, bytes, sha256: hash.digest("hex") });
+  }
+  return files;
+}
+
+/** The entries of a conversation file, one after the other: each by its own id, or whole when it has none. */
+async function* entriesOf(file: string) {
+  for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
+    let entry: { type?: unknown; id?: unknown } | null = null;
+    try { entry = JSON.parse(line); } catch { /* A line cut short is no entry. */ }
+    if (entry) yield { id: typeof entry.id === "string" ? entry.id : line, begins: entry.type === "session" };
+  }
+}
+
+/** Fork: what a new copy of this session is beside the current save. Null: it holds the whole conversation of the save, or
+ * another conversation. `older`: it lacks entries and has none that the save doesn't know. A sandbox that was just woken can
+ * show such a version for a while. `parted`: a turn was answered on an older version, so each has entries that the other
+ * lacks, and no later copy can hold them all. The file only grows; a newer Pi may write it anew, with the same entries. */
+export async function besideTheSave(saved: string, copy: string, sessionId: string | undefined): Promise<"older" | "parted" | null> {
+  for (const { path, bytes, sha256 } of await savedConversationFiles(saved, sessionId)) {
+    if (!bytes) continue;
+    const file = join(copy, "runner", path), hash = createHash("sha256");
+    if (!(await stat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; }))?.isFile()) return "older";
+    for await (const chunk of createReadStream(file, { end: bytes - 1 }) as AsyncIterable<Buffer>) hash.update(chunk);
+    if (hash.digest("hex") === sha256) continue;
+    const known: { id: string; begins: boolean }[] = [];
+    for await (const entry of entriesOf(join(saved, "runner", path))) known.push(entry);
+    const ids = new Set(known.map(entry => entry.id));
+    let held = 0, another = false, own = false;
+    for await (const entry of entriesOf(file)) {
+      if (held === 0 && entry.begins && known[0]?.begins && entry.id !== known[0].id) { another = true; break; }
+      if (entry.id === known[held]?.id) held++;
+      else if (!ids.has(entry.id)) own = true;
+    }
+    if (!another && held < known.length) return own ? "parted" : "older";
+  }
+  return null;
+}
+
+/** Every state a Runner writes for itself. */
+const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
+
+async function isRunning(db: Db, { binding }: NativeExecutionInput, prior: DurableRecoveryIdentity) {
+  const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId), eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.status, "running")));
+  return !!current;
+}
+/** The failed start's own identity, when it is the one in the live state and on the same Runner, workspace and session as A. */
+function sameRunner(header: string | null | undefined, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+  const identity = inspectDurablePrpCheckpointHeader(header ?? "");
+  return identity && matches(live, identity) && identity.runnerInstanceId === prior.runnerInstanceId &&
+    identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
+}
+
+/** What a Runner says after it opened the saved conversation, when no turn is under way in it. */
+const openedWithoutTurn = (result: unknown) => (result as { status?: unknown } | undefined)?.status === "resumed"
+  && (result as { activeProviderTurnId?: unknown }).activeProviderTurnId === null;
+
+/** A start that failed before any turn gives way to the next start of the same saved conversation, whoever begins it:
+ * the server's own repeat, a Retry or a person's message. The live state only names the failed run B. B's own rows and
+ * journal prove the failed attach, on the same Runner, workspace and session as A. A Runner that ended in order shows it
+ * in its state; of any other the box must say that its process is gone (`gone`). */
+async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>,
+  gone: (runId: string) => Promise<boolean>) {
+  const { companyId, issueId, agentId, runId: currentRunId } = execution.binding, runId = live.runId;
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
+      typeof runId !== "string" || runId === prior.runId || runId === currentRunId) return null;
+  if (!await isRunning(db, execution, prior) || !await fellOpeningConversation(db, { companyId, issueId, agentId, runId, normalizedSessionId: prior.normalizedSessionId,
+    runnerInstanceId: prior.runnerInstanceId })) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor || journal.workCommandIds.length !== 1) return null;
-  if ([...journal.records.keys()].filter(key => key.startsWith("command:")).length !== 3) return null;
-  const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
-  if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId ||
-      identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== kept.nativeSessionId) return null;
-  const commands = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
-  if (!commands || live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null ||
-      live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length !== 0 ||
-      live.lastControllerCommandSeq !== 3 || Object.keys(commands).length !== 3) return null;
-  for (const [index, type] of ["run.attach", "runner.drain", "runner.suspend"].entries()) {
-    const seq = index + 1;
-    const command = JSON.parse(journal.records.get(`command:${seq}`) ?? "null");
-    const receipt = commands[command?.commandId];
-    if (!receipt || command.type !== type || command.status !== (index === 0 ? "failed" : "completed") ||
-        receipt.commandId !== command.commandId || receipt.commandType !== type || receipt.controllerSeq !== seq || receipt.status !== command.status) return null;
+  const identity = sameRunner(journal.records.get("header"), prior, live);
+  if (!identity || identity.runId !== runId) return null;
+  const receipts = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
+  if (!receipts || live.compactedThroughControllerSeq !== 0 || live.warmTransition != null || !Array.isArray(live.outbox)) return null;
+  // The journal holds every command before it is sent. After the attach only the orders to end may follow. The attach failed, or
+  // the Runner fell silent after it (fellSilentAfterAttach).
+  const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).length;
+  const commands = Array.from({ length: sent }, (_, index) => JSON.parse(journal.records.get(`command:${index + 1}`) ?? "null"));
+  const seen = Object.keys(receipts).length;
+  if (seen < 1 || seen > sent || live.lastControllerCommandSeq !== seen) return null;
+  for (const [index, command] of commands.entries()) {
+    const receipt = receipts[command?.commandId], first = index === 0;
+    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" && !(command.status === "completed" && openedWithoutTurn(command.result?.result))
+      : !ENDING_ORDERS.includes(command.type))) return null;
+    if (!receipt ? index < seen : receipt.commandId !== command.commandId || receipt.commandType !== command.type ||
+        receipt.controllerSeq !== index + 1 || (first && (receipt.status !== command.status || receipt.status === "completed" && !openedWithoutTurn(receipt.result)))) return null;
   }
-  return identity;
+  const ended = live.lifecycle === "suspended" && sent === 3 && seen === 3 && live.outbox.length === 0 &&
+    live.pendingTerminalDelivery == null && live.pendingProviderCleanup == null && commands.every((command, index) =>
+      command.type === ["run.attach", ...ENDING_ORDERS][index] && command.status === (index ? "completed" : "failed") &&
+      receipts[command.commandId]!.status === command.status);
+  if (ended) return identity;
+  // Cut off while it ended: what it could not deliver or finish may only belong to those orders, never to a turn.
+  const open = [live.pendingTerminalDelivery, live.pendingProviderCleanup].filter(value => value != null) as Record<string, unknown>[];
+  if (open.some(value => !commands.some((command, index) => index > 0 && command.commandId === value.commandId)) ||
+      live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType))) return null;
+  return await gone(runId) ? identity : null;
+}
+
+/** Fork: B's Runner wrote its first state and ended before it listened, because its port was taken. No order and no
+ * connection ever reached it. B's own rows prove that; the box must say that no process of it is left. */
+async function neverListenedIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>,
+  gone: (runId: string) => Promise<boolean>) {
+  const { companyId, issueId, agentId, runId: currentRunId } = execution.binding, runId = live.runId;
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
+      typeof runId !== "string" || !isUuidLike(runId) || runId === prior.runId || runId === currentRunId ||
+      live.lastConnectionProtocolVersion != null || live.ackedSourceSeq !== 0 || live.compactedThroughControllerSeq !== 0 ||
+      live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null || live.warmTransition != null ||
+      !Array.isArray(live.outbox) || live.outbox.some(entry => entry?.eventType !== "runner.reconciled") ||
+      !live.processedCommands || Object.keys(live.processedCommands).length || !await isRunning(db, execution, prior)) return null;
+  const binding = { companyId, agentId, issueId, runId };
+  const { preTurnFailure } = await import("./pre-turn-session.js");
+  if ((await preTurnFailure(db, binding))?.detail?.runnerExitedBeforeSessionOpen !== true) return null;
+  const identity = sameRunner(await loadNativeRunnerCheckpointHeader(db, binding), prior, live);
+  return identity && await gone(runId) ? identity : null;
 }
 
 // Fork: unlike the suspended crash above, this Runner was stopped while
@@ -104,12 +202,117 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
+/** Fork: a person's Stop ended the start of the run before this one, before there was a session. Its Runner stopped in order: it was told
+ * to open the conversation, to drain and to suspend, and nothing else. The conversation is as the run before it left it. Require that very
+ * run, directly before this one, on the same Runner, lease and session, without a turn, an event of work or a result. */
+async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId || typeof live.runId !== "string") return null;
+  const { companyId, agentId, issueId } = execution.binding, runId = live.runId;
+  const [before] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
+      ne(heartbeatRuns.id, execution.binding.runId))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (before?.id !== runId) return null;
+  const stopped = await startEndedByStop(db, { companyId, agentId, issueId, normalizedSessionId: prior.normalizedSessionId, runId });
+  if (!stopped || stopped.runnerInstanceId !== prior.runnerInstanceId) return null;
+  const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
+  if (!journal || journal.predecessor) return null;
+  const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
+  if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId
+    || identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== prior.normalizedSessionId) return null;
+  const commands = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
+  const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).map(key => JSON.parse(journal.records.get(key)!) as Record<string, unknown>)
+    .sort((a, b) => Number(a.controllerSeq) - Number(b.controllerSeq));
+  if (!commands || live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null
+    || live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length !== 0
+    || live.lastControllerCommandSeq !== sent.length || Object.keys(commands).length !== sent.length) return null;
+  // A close that was asked for twice drains twice.
+  if (sent.length < 3 || !sent.every((command, index) => {
+    const receipt = commands[String(command.commandId)], type = index === 0 ? "run.attach" : index === sent.length - 1 ? "runner.suspend" : "runner.drain";
+    // The Runner can also have opened the saved conversation before it was told to end. It then says so, and that no turn is under way in it.
+    const opened = receipt?.result as { status?: unknown; activeProviderTurnId?: unknown } | undefined;
+    const over = index > 0 ? command.status === "completed" : command.status === "failed"
+      || command.status === "completed" && opened?.status === "resumed" && opened.activeProviderTurnId === null;
+    return over && command.type === type && Number(command.controllerSeq) === index + 1
+      && receipt?.commandType === type && receipt.controllerSeq === index + 1 && receipt.status === command.status;
+  })) return null;
+  return identity;
+}
+
+type StoppedStartLook = { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string;
+  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: RunName };
+
+const priorOf = ({ prior }: Pick<StoppedStartLook, "prior">) => Object.fromEntries(fields.map(key => [key, prior[key]])) as Record<(typeof fields)[number], string>;
+const asidePath = (input: Pick<StoppedStartLook, "stateDirectory" | "prior">) =>
+  posix.join(posix.dirname(input.stateDirectory), "authority-epochs", `epoch-${authorityArchiveKey(priorOf(input))}`, "runner-state.json");
+
+/** Fork: the state of `prior` that a later start has put aside in the sandbox. False: nothing lies there, or something else. Null: no answer. */
+async function stateSetAside(input: Pick<StoppedStartLook, "runner" | "stateDirectory" | "prior">): Promise<{ state: Record<string, unknown>; sha256: string } | false | null> {
+  const prior = priorOf(input);
+  const result = await input.runner.execute({ command: "node", args: ["-e", `
+const fs = require('node:fs'), stat = fs.lstatSync(process.argv[1], { throwIfNoEntry: false });
+process.stdout.write(!stat || !stat.isFile() || stat.size === 0 || stat.size > 16777216 ? 'none'
+  : fs.readFileSync(process.argv[1], { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }).toString('base64'));
+`, asidePath(input)], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  if (!result || result.exitCode !== 0 || result.timedOut) return null;
+  try {
+    const bytes = Buffer.from(result.stdout, "base64"), state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
+    return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "suspended" && matches(state, prior) ? { state, sha256: sha(bytes) } : false;
+  } catch { return false; }
+}
+
+/** Fork: another server than the one that ran the conversation's last turn asks the sandbox how that turn's Runner ended. Since then a start that
+ * a person's Stop ended has put its own state there, and the asked one lies in its archive. Returns that archived state, or null. */
+export async function stateBeforeStoppedStart(input: StoppedStartLook): Promise<Record<string, unknown> | null> {
+  return await provedStoppedStart(input) && (await stateSetAside(input) || null)?.state || null;
+}
+
+const provedStoppedStart = async ({ live, prior, current }: StoppedStartLook) =>
+  live.runId !== prior.runId && live.lifecycle === "suspended" && await stoppedStartIdentity(current, prior, live) !== null;
+
+/** Fork: the same as a question, before the start chooses its conversation. Null: the sandbox gave no answer. */
+export async function conversationBehindStoppedStart(input: StoppedStartLook): Promise<boolean | null> {
+  if (!await provedStoppedStart(input)) return false;
+  const aside = await stateSetAside(input);
+  return aside && true;
+}
+
+/** Fork: a start puts the old Runner state aside, and only then its Runner writes a new one. A Stop between the two leaves the place empty.
+ * Put a copy of that state in the place; the one aside stays as it is, and the next start's own move settles two equal ones. The caller has
+ * proved that this start did nothing, and `prior` names the state. The copy is written whole under a name of its own and then linked, so that a
+ * file that lies in the place by now is never replaced: "taken". False: nothing whole of `prior` lies aside, or a Runner works on this folder,
+ * or the sandbox couldn't tell. Null: no answer. The copy may lie in the place then, and a second call says "taken". */
+export async function putBackStateSetAside(input: Omit<StoppedStartLook, "live" | "current">): Promise<"back" | "taken" | false | null> {
+  const aside = await stateSetAside(input);
+  if (!aside) return aside;
+  const result = await input.runner.execute({ command: "node", args: ["-e", `
+const fs = require('node:fs'), [aside, folder, sha256, name] = process.argv.slice(1), copy = folder + '/' + name;
+for (const id of fs.readdirSync('/proc').filter(entry => Number(entry))) {
+  let args = [];
+  try { args = fs.readFileSync('/proc/' + id + '/cmdline', 'utf8').split(String.fromCharCode(0)); }
+  catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error; }
+  if ((args[0] || '').split('/').pop() === 'paperclip-runnerd' && args.includes(folder)) process.exit(1);
+}
+const bytes = fs.readFileSync(aside, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+if (require('node:crypto').createHash('sha256').update(bytes).digest('hex') !== sha256) process.exit(1);
+let answer = 'back';
+try {
+  fs.writeFileSync(copy, bytes, { flag: 'wx', mode: 0o600, flush: true });
+  try { fs.linkSync(copy, folder + '/runner-state.json'); } catch (error) { if (error.code !== 'EEXIST') throw error; answer = 'taken'; }
+} finally { fs.rmSync(copy, { force: true }); }
+process.stdout.write(answer);
+`, asidePath(input), input.stateDirectory, aside.sha256, `runner-state.put-back-${randomUUID()}`], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  // The script itself ends with 0 or 1. Anything else ended it from outside.
+  if (!result || result.timedOut || result.exitCode !== 0 && result.exitCode !== 1) return null;
+  return result.exitCode === 0 && (result.stdout === "back" || result.stdout === "taken") ? result.stdout : false;
+}
+
 // Only after the stock script refuses two different regular copies. Use the same box and
 // filesystem. No state bytes in argv; check the source again after the decision. A link
 // that survived a lost reply is safe to finish only if it still names the same file.
 const files = `
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const [live, archived, liveHash, archiveHash, destination] = process.argv.slice(1);
+const [live, archived, liveHash, archiveHash, destination, start] = process.argv.slice(1);
 function check(ok) { if (!ok) process.exit(1); }
 function directory(p) { check(fs.lstatSync(p).isDirectory()); }
 function read(p) {
@@ -130,8 +333,10 @@ function linked(p, file) {
   const stat = fs.lstatSync(p, { bigint: true });
   return stat.isFile() && stat.dev === file.dev && stat.ino === file.ino;
 }
+const dir = path.dirname(destination), note = path.join(dir, 'moved-for');
+const done = () => process.stdout.write('archived:' + liveHash + ':' + archiveHash);
+function move() {
 verify(live, liveHash); verify(archived, archiveHash);
-const dir = path.dirname(destination);
 try { fs.mkdirSync(dir, {mode: 0o700}); } catch (e) { if (e.code !== 'EEXIST') throw e; }
 directory(dir);
 try { fs.linkSync(live, destination); } catch (e) { if (e.code !== 'EEXIST') throw e; }
@@ -154,15 +359,62 @@ fs.rmdirSync(capture);
 verify(archived, archiveHash);
 verify(destination, liveHash);
 check(!fs.lstatSync(live, { throwIfNoEntry: false }));
-process.stdout.write('archived:' + liveHash + ':' + archiveHash);
+fs.writeFileSync(note, start, { mode: 0o600 });
+done();
+}
+// A sandbox can run one command twice and hand back the second answer. Only the start that made the move hears
+// "done" again; to any other start an empty place is no answer.
+if (fs.lstatSync(live, { throwIfNoEntry: false })) move();
+else { check(read(note).toString() === start); verify(archived, archiveHash); verify(destination, liveHash); done(); }
 `;
+
+/** The conversation in the box is not, or not yet, all that was saved, or the save can't be fetched. Nothing was moved: a
+ * later start asks again. */
+export class SavedHistoryOutOfSightError extends Error {
+  constructor(cause?: unknown) { super("runner_saved_history_out_of_sight", { cause }); }
+}
+
+// A box that was just woken can show an older version of a file. The conversation in it must begin with all that the
+// current save holds, or the next save would put the older one in the place of the newer.
+const beginsWithSave = `
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+for (const saved of JSON.parse(process.argv[2])) {
+  const file = fs.openSync(path.join(process.argv[1], saved.path), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const stat = fs.fstatSync(file), hash = crypto.createHash('sha256'), part = Buffer.alloc(1048576);
+  if (!stat.isFile() || stat.size < saved.bytes) process.exit(1);
+  for (let at = 0; at < saved.bytes;) {
+    const read = fs.readSync(file, part, 0, Math.min(part.length, saved.bytes - at), at);
+    if (!read) process.exit(1);
+    hash.update(part.subarray(0, read)); at += read;
+  }
+  if (hash.digest('hex') !== saved.sha256) process.exit(1);
+}
+process.stdout.write('whole');
+`;
+
+/** Fork: before a start takes the place of a fallen one, the conversation in the sandbox must begin with the current save.
+ * Asked for ten seconds. No answer, from the storage or from the sandbox, says as little as an older version. */
+export async function conversationHoldsSave({ runner, runnerDirectory, savedHistories }: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">; runnerDirectory: string; savedHistories?: () => Promise<SavedFile[]>;
+}): Promise<void> {
+  const histories = await savedHistories?.().catch(cause => { throw new SavedHistoryOutOfSightError(cause); }) ?? [];
+  const whole = async () => {
+    const seen = await runner.execute({ command: "node", args: ["-e", beginsWithSave, runnerDirectory, JSON.stringify(histories)],
+      bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
+    return seen?.exitCode === 0 && !seen.timedOut && seen.stdout === "whole";
+  };
+  for (const deadline = Date.now() + 10_000; histories.length && !await whole();) {
+    if (Date.now() >= deadline) throw new SavedHistoryOutOfSightError();
+    await new Promise(done => setTimeout(done, 500));
+  }
+}
 
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
   archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
 }): Promise<Record<string, unknown> | null> {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
-  if (keyOf(prior) !== input.archiveKey) return null;
+  if (authorityArchiveKey(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
       bypassSession: true, timeoutMs: 10_000 });
@@ -175,7 +427,7 @@ export async function resolveRunnerAuthorityCollision(input: {
     const bytes = Buffer.from(line, "base64");
     const state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
     if (bytes.toString("base64") !== line || state.schema !== "paperclip.runner.durable.state.v1" ||
-        (state.lifecycle !== "suspended" && state.lifecycle !== "connecting") ||
+        !LIFECYCLES.includes(String(state.lifecycle)) ||
         !Number.isSafeInteger(state.lastControllerCommandSeq) || Number(state.lastControllerCommandSeq) < 0) {
       throw new Error("runner_remote_authority_archive_failed");
     }
@@ -183,10 +435,25 @@ export async function resolveRunnerAuthorityCollision(input: {
   });
   if (!live || !archived || archived.state.lifecycle !== "suspended" || !matches(archived.state, prior) ||
       live.state.runId === prior.runId || !input.current) return null;
-  const failed = live.state.lifecycle === "connecting" ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state);
+  // Fork: a Runner that lost its server is connecting again too. Only one that never got a command was stopped at sign-in.
+  const session = posix.dirname(posix.dirname(sourcePath));
+  const gone = (runId: string) => sandboxRunRunnerGone({ runner, runId, runnerInstanceId: prior.runnerInstanceId,
+    runtimeRoot: posix.dirname(posix.dirname(session)), sessionDirectory: posix.basename(session) });
+  const failed = live.state.lifecycle === "connecting" && live.state.lastControllerCommandSeq === 0
+    ? await stoppedSignInIdentity(input.current, prior, live.state) ?? await neverListenedIdentity(input.current, prior, live.state, gone)
+    : await failedAttachIdentity(input.current, prior, live.state, gone) ?? await stoppedStartIdentity(input.current, prior, live.state);
   if (!failed) return null;
-  const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
-  const answer = await execute(movePair, live.hash, archived.hash, destination);
+  await conversationHoldsSave({ runner, runnerDirectory: posix.dirname(sourcePath), savedHistories: input.current.savedHistories });
+  const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${authorityArchiveKey(failed)}`, "runner-state.json");
+  const answer = await execute(movePair, live.hash, archived.hash, destination, input.current.execution.binding.runId);
   return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
+}
+
+/** Fork: the good state lies in its archive, and its live place is empty: a server that has not put it aside itself reads it
+ * there. The archive stays; the ordinary step takes the copy away again when it finds the two alike. */
+export async function showArchivedState(runner: Pick<CommandManagedRuntimeRunner, "execute">, live: string, archived: string): Promise<void> {
+  const shown = await runner.execute({ command: "sh", args: ["-c",
+    'set -eu; umask 077; test -f "$2" && test ! -L "$2" && test ! -e "$1" && test ! -L "$1"; cp -- "$2" "$1.shown"; ln -- "$1.shown" "$1"; rm -f -- "$1.shown"',
+    "paperclip-runner-archived-state-show", live, archived], bypassSession: true, timeoutMs: 10_000 });
+  if (shown.exitCode !== 0 || shown.timedOut) throw new Error("runner_remote_authority_archive_failed");
 }

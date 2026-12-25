@@ -471,9 +471,16 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           expect(turns).toHaveLength(2);
           const texts = turns[1]!.filter(item => item.type === "text").map(item => item.text ?? "");
           expect(texts).toHaveLength(1);
-          const prompt = (JSON.parse(texts[0]!) as { task?: { prompt?: string } }).task?.prompt ?? "";
-          const latest = /Latest request from the user, message ([0-9a-f-]+):\n```text\n([\s\S]*?)\n```/.exec(prompt);
-          expect(latest?.slice(1)).toEqual([followUp.id, "Read the note."]);
+          const opening = JSON.parse(texts[0]!) as { schema?: string; events?: string; task?: { prompt?: string } };
+          if (opening.schema === "paperclip.native-continuation.v1") {
+            // A resumed conversation receives its new messages as events, not a second opening prompt.
+            const { messages } = JSON.parse(opening.events!) as { messages: Array<{ id: string; authorType: string; body: string }> };
+            expect(messages.filter(message => message.id === followUp.id)).toHaveLength(1);
+            expect(messages.at(-1)).toMatchObject({ id: followUp.id, authorType: "user", body: "Read the note." });
+          } else {
+            const latest = /Latest request from the user, message ([0-9a-f-]+):\n```text\n([\s\S]*?)\n```/.exec(opening.task?.prompt ?? "");
+            expect(latest?.slice(1)).toEqual([followUp.id, "Read the note."]);
+          }
           const saves = await db.$client`select id from workspace_operations where heartbeat_run_id = ${first!.id}
             and phase = 'remote_workspace_snapshot' and status = 'succeeded' and metadata->>'boundary' = 'final'`;
           expect(saves).toHaveLength(1);
