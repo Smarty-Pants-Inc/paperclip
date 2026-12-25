@@ -225,3 +225,23 @@ fn a_silent_exit_and_another_providers_words_have_no_name() {
     let exit = exit_after("codex", format!("{BACKLOG}\n{MARK}\n").as_bytes());
     assert_eq!(exit["lastWords"], last_words("other", 2), "{exit}");
 }
+
+#[test]
+fn an_uncaught_error_is_named_by_the_fixed_head_of_its_line() {
+    // The driver writes the error, its stack and Pi's own last lines as one line, without a break at its end; what its shutdown
+    // still says lands on the same line.
+    let line = |sentence: &str| {
+        format!(
+            "[pi] fatal proxy error: Error: {sentence} Error: {sentence}     at push (/pack/{MARK}.cjs:1:1) [pi] pi stderr tail (1 lines): {MARK} [pi] output drain failed\n"
+        )
+    };
+    let exit = exit_after("pi_rpc", line(BACKLOG).as_bytes());
+    assert_eq!(exit["lastWords"], last_words("event_backlog", 1), "{exit}");
+    let exit = exit_after("pi_rpc", line(FRAME).trim_end().as_bytes());
+    assert_eq!(exit["lastWords"], last_words("frame_limit", 1), "{exit}");
+    // A longer sentence, or one that isn't in the list, is an uncaught error without a name.
+    let exit = exit_after("pi_rpc", line(&format!("{BACKLOG} {MARK}")).as_bytes());
+    assert_eq!(exit["lastWords"], last_words("other", 1), "{exit}");
+    let exit = exit_after("codex", line(BACKLOG).as_bytes());
+    assert_eq!(exit["lastWords"], last_words("other", 1), "{exit}");
+}

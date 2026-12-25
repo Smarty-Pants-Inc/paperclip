@@ -53,10 +53,22 @@ impl LastWords {
     }
 }
 
+/// An error that nothing caught leaves the driver as one line: this, the sentence, the sentence once more (the first line of the
+/// error's stack) and the stack. Pi's own last lines stand behind that: nothing after the head is looked at.
+const UNCAUGHT: &str = "[pi] fatal proxy error: Error: ";
+
 fn ending(line: &str) -> Option<&'static str> {
+    let uncaught = line.strip_prefix(UNCAUGHT);
     ENDINGS
         .iter()
-        .find(|(sentence, _)| line == sentence)
+        .find(|(sentence, _)| match uncaught {
+            Some(rest) => rest
+                .strip_prefix(sentence.as_str())
+                .and_then(|rest| rest.strip_prefix(" Error: "))
+                .and_then(|rest| rest.strip_prefix(sentence.as_str()))
+                .is_some_and(|rest| rest.starts_with("     at ")),
+            None => line == sentence,
+        })
         .map(|(_, name)| *name)
 }
 
@@ -103,6 +115,39 @@ mod tests {
             let line = format!("Pi exited unexpectedly ({how})");
             assert_eq!(said(&[&line]), (OTHER, 1), "{line:?}");
         }
+    }
+
+    #[test]
+    fn the_fixed_head_of_an_uncaught_error_names_its_sentence() {
+        for (sentence, name) in ENDINGS.iter() {
+            let head =
+                format!("[pi] fatal proxy error: Error: {sentence} Error: {sentence}     at ");
+            for line in [
+                head.clone(),
+                format!("{head}key"),
+                format!("{head}x [pi] shutdown failed"),
+            ] {
+                assert_eq!(said(&[&line]), (*name, 1), "{line:?}");
+            }
+            for line in [
+                format!("key{head}"),
+                format!(" {head}"),
+                format!("{head}key").replacen("Error: ", "Error: key ", 1),
+                format!("[pi] fatal proxy error: Error: {sentence} Error: key     at "),
+                format!("[pi] fatal proxy error: Error: {sentence} key Error: {sentence}     at "),
+                format!("[pi] fatal proxy error: Error: {sentence} Error: {sentence} key     at "),
+                format!("[pi] fatal proxy error: Error: {sentence} Error: {sentence}"),
+                format!(
+                    "[pi] fatal proxy error: TypeError: {sentence} TypeError: {sentence}     at "
+                ),
+                format!("[pi] fatal proxy error: Error: key {sentence}"),
+            ] {
+                assert_eq!(said(&[&line]), (OTHER, 1), "{line:?}");
+            }
+        }
+        // Two different endings in one head are no ending.
+        let line = "[pi] fatal proxy error: Error: Pi event backlog exceeded 4 MiB Error: Pi RPC record exceeds 8 MiB     at ";
+        assert_eq!(said(&[line]), (OTHER, 1));
     }
 
     #[test]
