@@ -375,6 +375,42 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       turns: [false, false], replies: ["Beans go in the north bed.", "Blue it is."], cards: ["answered"], waiting: 0 });
   }, 120_000);
 
+  // The usual case once a question no longer stops the turn: the person answers the card while that turn still works, and goes on writing.
+  // On a busy server the answer is posted some seconds after the run has ended. What looks for unanswered messages in between must not find any.
+  it.each([["a script", "at once"], ["the card tool", "at once"], ["a script", "three seconds late"], ["the card tool", "three seconds late"]] as const)(
+    "the person answers a card (%s) while its turn works, messages go in before and after, and the turn ends well (its answer posted %s): one answer for all, then one turn for the card", async (by, posted) => {
+    how = by;
+    const f = await chat();
+    if (posted !== "at once") await db.execute(sql.raw(`create or replace function late_post() returns trigger language plpgsql as $$begin
+      if new.issue_id = '${f.issueId}' and new.author_agent_id is not null then perform pg_sleep(3); end if; return new; end$$;
+      create or replace trigger late_post before insert on issue_comments for each row execute function late_post()`));
+    const asked = Promise.withResolvers<void>(), answered = Promise.withResolvers<void>(), openings: string[] = [];
+    script = async turn => {
+      openings.push(turn.opening);
+      if (turn.number > 1) { await turn.final("Blue it is."); return; }
+      asked.resolve();
+      try {
+        await turn.read();
+        await f.answer((await turn.card("questions", "Which colour?")).id);
+      } finally { answered.resolve(); }
+      await turn.read();
+      await turn.final("Beans north, peas south, water at seven.");
+    };
+    const first = await f.send("Where do the beans go?");
+    await asked.promise;
+    const second = await f.sendInto("And the peas?");
+    await answered.promise;
+    const third = await f.sendInto("And when do I water?");
+    await f.settled();
+    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turns[0]!.runId));
+    expect({ turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: (await f.cards()).map(card => card.status), waiting: await f.waiting(),
+      givenBack: Object.keys((run!.result?.steeredWakeReleases ?? {}) as object).length, unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second, third]) }).toEqual({
+      turns: [false, false], replies: ["Beans north, peas south, water at seven.", "Blue it is."], cards: ["answered"], waiting: 0, givenBack: 0, unanswered: [] });
+    // The second turn is there for the card's answer alone.
+    expect(openings[1]).toContain("Blue");
+    for (const words of ["Where do the beans go?", "And the peas?", "And when do I water?"]) expect(openings[1], words).not.toContain(words);
+  }, 120_000);
+
   it.each(["confirmation", "checkbox", "item_verdicts", "suggest_tasks"])("a card that is no question (%s) stops the turn at once, and what was written before it is posted", async kind => {
     const f = await chat();
     let after = false, instruction: string | undefined;

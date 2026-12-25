@@ -54,6 +54,7 @@ import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
+import { chatReplyDueUntil } from "../steered-wake-release.js";
 import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
@@ -3960,6 +3961,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       if (!latest || !latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
       if (latest.runtimeMode !== "legacy" && latest.runtimeMode !== "native") continue;
+      // Fork: a chat's turn has ended, and its reply is being written down. Its own end releases what waits, once it is known what that reply answers.
+      const replyDue = latest.runtimeMode === "native" && !wake.idempotencyKey?.startsWith("chat-inbound:") ? await chatReplyDueUntil(db, latest) : null;
+      if (replyDue) { scope.onDeferredDeadline?.(replyDue); continue; }
       if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
         await resumeDeferredChatWake(db, { ...chatScope, agentId: wake.agentId, recoverySweep: true })

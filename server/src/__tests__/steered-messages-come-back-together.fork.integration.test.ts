@@ -126,6 +126,20 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
           return made.body.id as string;
         },
         withdraw: async (cardId: string) => expect((await own.post(`/api/issues/${issueId}/interactions/${cardId}/withdraw`).send({})).status).toBeLessThan(300),
+        givenBack: async () => Object.keys((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(sourceRun))[0]!.result?.steeredWakeReleases as object ?? {}).map(name),
+        /** The run has ended, and its reply isn't written down yet. */
+        async finishes() {
+          await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(sourceRun);
+          await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
+          await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+        },
+        /** The final that names the messages it answers, as the run's end saves it. */
+        async replies(answers: string[]) {
+          const sourceEventId = await event("item.completed", `${turnId}:final`, "agentMessage", { channel: "final", answers }), commentId = randomUUID();
+          await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "All answered.", createdAt: new Date() });
+          await mergeResult({ presentationDecision: { chosenSource: "final_agent_message", commentAction: "create", commentId, sourceEventId },
+            continuousReplies: { final: { commentId, questionCommentIds: answers, sourceEventId } } });
+        },
         async ends(status: "succeeded" | "failed" = "succeeded") {
           await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(sourceRun);
           await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
@@ -149,6 +163,8 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
       },
       waits: async () => (await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(wake => (wake.payload?.executionWait ?? {}) as { reason?: string; message?: string }),
+      /** Another worker's look at what waits. */
+      look: () => heartbeatService(db).resumeDeferredExecutionReceipts({ companyId }),
       putAway: (cardId: string) => person.post(`/api/issues/${issueId}/interactions/${cardId}/dismiss`).send({}).expect(200),
       async answer(cardId: string) {
         await person.post(`/api/issues/${issueId}/interactions/${cardId}/respond`).send({ answers: [{ questionId: "bed", optionIds: ["north"] }] }).expect(200);
@@ -260,6 +276,23 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     await c.putAway(card);
     const next = await c.next();
     expect([...next.runs.map(run => run.messages), ...next.waiting]).toEqual([["one", "two", "three", "four"]]);
+  }, 60_000);
+
+  it("stay with a reply that is only being written down when another worker looks at the chat", async () => {
+    const c = await chat(), one = await c.comment("one"), t = await c.turn(one);
+    const two = await t.steer("two"), card = await t.card();
+    await c.answer(card);
+    const three = await t.steer("three");
+    await t.finishes();
+    await c.look();
+    // The answer's request alone, which names the message that its question was asked for.
+    expect(await c.next()).toEqual({ runs: [], waiting: [["one"]] });
+    await t.replies([one.id, two.id, three.id]);
+    await t.ends();
+    const next = await c.next();
+    expect(next.runs.map(run => run.card)).toEqual([card]);
+    expect(next.waiting).toEqual([]);
+    expect(await t.givenBack()).toEqual([]);
   }, 60_000);
 
   it("come back with the later ones when the agent only withdraws its question", async () => {
