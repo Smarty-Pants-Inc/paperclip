@@ -1,4 +1,4 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
@@ -23,7 +23,7 @@ type Source = { companyId: string; issueId: string; runId: string; actionId: str
  * protection. Returns the lease IDs returned to reuse.
  */
 export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source,
-  unchanged?: { leaseId: string; providerLeaseId: string; snapshotId: string }): Promise<string[]> {
+  unchanged?: { leaseId: string; providerLeaseId: string; snapshotId: string }, lateStop = false): Promise<string[]> {
   const [run] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   if (!run) return [];
@@ -37,7 +37,7 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
   // its own workspace_finalize receipt.
   const [action] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    eq(issueRecoveryActions.id, input.actionId), completedWorkspaceRecoveryCondition(run.id))).limit(1);
+    eq(issueRecoveryActions.id, input.actionId), lateStop ? savedBeforeItsStop(run.id) : completedWorkspaceRecoveryCondition(run.id))).limit(1);
   const operationIds = (action?.evidence.systemRecovery as { preservationOperationIds?: unknown } | undefined)?.preservationOperationIds;
   // Fork: a proved unchanged release in this transaction kept the committed
   // snapshot, so there is no export operation. Only the stopped sign-in
@@ -112,6 +112,37 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     if (updated) restored.push(updated.id);
   }
   return restored;
+}
+
+/** Fork: the files are saved, and nothing completes this recovery with its last stop any more: it is complete without it (stop-owed-after-save.fork.ts),
+ * or the task went on in the meantime, and then it can never say so. Its operations are checked one by one, as for a completed one. */
+function savedBeforeItsStop(runId: string) {
+  return or(completedWorkspaceRecoveryCondition(runId), and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,sourceRunId}' = ${runId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationSettlement,sourceRunId}' = ${runId}`));
+}
+
+/**
+ * Fork: the stop of a held sandbox can be confirmed after its files counted as saved (every wait is bounded, the provider's answer is not). So
+ * whoever comes last lifts the hold: the receipt of the stop, or the decision to go on. Both hold this lease row while they look. The next start,
+ * which waits for that stop a little, then gets this sandbox back. When one has already taken another sandbox, the task stays there, and this one
+ * stays held.
+ */
+export async function settleRestoreHoldsAfterLateStop(db: Db, input: { companyId: string; runId: string }): Promise<string[]> {
+  const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.leasePolicy, "retain_on_failure"))).for("update");
+  if (!leases.some(lease => lease.status === "released" && isRecord(lease.metadata?.[LEGACY_WORKSPACE_RECOVERY_KEY]))) return [];
+  for (const lease of leases) {
+    if (!lease.providerLeaseId) return [];
+    const [other] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, lease.companyId),
+      lease.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, lease.executionWorkspaceId) : eq(environmentLeases.issueId, lease.issueId!),
+      gt(environmentLeases.createdAt, lease.createdAt), ne(environmentLeases.providerLeaseId, lease.providerLeaseId))).limit(1);
+    if (other) return [];
+  }
+  const [action] = await db.select({ id: issueRecoveryActions.id, issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.fingerprint, `native-workspace:${input.runId}`),
+    savedBeforeItsStop(input.runId))).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
+  return action ? settleRecoveredWorkspaceRestoreHolds(db, { ...input, issueId: action.issueId, actionId: action.id }, undefined, true) : [];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
