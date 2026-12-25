@@ -520,6 +520,12 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect.soft(firstRead!.content).toContain(marker);
     expect(firstRead!.content).toEqual((await t.heartbeat.readLog(second.id, { offset: 0 })).content);
     expect(atPublication).toEqual(["observed"]);
+    // A later case drains this database too. Finish the waiting run while its own model is installed.
+    beforePut = undefined;
+    await startsAgain(second.id);
+    await t.heartbeat.drainActiveRunExecutions();
+    await expect.poll(async () => (await row(second.id)).status, { timeout: 60_000 }).toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
   }, 200_000);
 
   boxIt("keeps the server's own lines when the store refuses the final attempt", async () => {
@@ -586,6 +592,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(first!.status).toBe("succeeded");
     const skill = await companySkillService(t.db).createLocalSkill(t.companyId, { name: `Ledger ${randomUUID().slice(0, 8)}`, markdown: "# Ledger" });
     await t.db.update(issues).set({ description: `Use [/skill](${buildSkillMentionHref(skill.id, skill.slug)}).` }).where(eq(issues.id, t.issueId));
+    const words = `${WORDS} Use invoice ${randomUUID()}.`;
     const probe = await refuseDiagnosticEvents(failFirstRow);
     const refused: RefusedLine[] = [];
     beforePut = async (_path, bytes) => {
@@ -598,7 +605,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       process.env.PAPERCLIP_EPHEMERAL_SERVER = "true";
       await t.db.transaction(async tx => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`agent-directory:${t.companyId}:${t.agentId}`}, 0))`);
-        await t.say(WORDS);
+        await t.say(words);
         await t.heartbeat.resumeQueuedRuns();
         // Release the files as soon as preparation has met the lock, before the old session needs to save them.
         await expect.poll(probe.tried,
@@ -613,14 +620,14 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const [, busy, retry] = await t.runs();
     expect(busy).toMatchObject({ status: "cancelled", errorCode: "agent_directory_busy" });
     expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: busy!.id });
-    expect(await t.heard(WORDS)).toBe(0);
+    expect(await t.heard(words)).toBe(0);
     expect(refused).toHaveLength(1);
     await expectSavedLine(busy!.id, refused[0]!);
     if (failFirstRow) expect(await probe.writes()).toBe(2);
     await startWorkers();
     await t.heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1));
     await expect.poll(async () => (await t.runs()).slice(2).map(run => run.status), { timeout: 90_000 }).toEqual(["succeeded"]);
-    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.heard(words)).toBe(1);
     await expectSavedLine(busy!.id, refused[0]!);
   }, 200_000);
 
