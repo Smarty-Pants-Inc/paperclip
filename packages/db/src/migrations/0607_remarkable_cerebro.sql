@@ -1,1 +1,0 @@
-ALTER TABLE "company_skill_versions" ADD COLUMN "runtime_receipt" jsonb;

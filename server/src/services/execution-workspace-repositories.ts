@@ -1,7 +1,5 @@
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { prepareRemoteWorkspaceRepository, saveRemoteWorkspace, readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
-import { currentMissingSave } from "./remote-workspace-missing-save.fork.js";
-import { isRemoteWorkspaceCloneRefusedError } from "./remote-workspace-transport.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { beginRunPhase, measureRunPhase } from "./execution-preparation-timing.js";
@@ -466,7 +464,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
             repository: { id: row.id, relativePath: row.relativePath, repoUrl: row.repoUrl,
               ref: row.requestedRef === "HEAD" ? null : row.requestedRef,
               ...(row.pinnedCommit ? { pinnedCommit: row.pinnedCommit } : {}) },
-            assertOwned: verify, verifyOnly: acquisitionRestricted, deferSave: true, pushedBranch: row.branchName,
+            assertOwned: verify, verifyOnly: acquisitionRestricted, deferSave: true,
             resolveGitAuth: source.catalogRepositoryId ? resolveAuth : async () => anonymous,
           });
           await verify();
@@ -476,8 +474,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
         } catch (error) {
           await db.update(executionWorkspaceRepositories).set({ state: "needs_repair", failureCode: "repository_preparation_failed", updatedAt: new Date() })
             .where(and(eq(executionWorkspaceRepositories.id, row.id), eq(executionWorkspaceRepositories.companyId, input.companyId)));
-          // Fork: a folder whose save was missing goes on without a repository whose remote refuses. The next start asks again.
-          if (!currentMissingSave(workspace.metadata) || !isRemoteWorkspaceCloneRefusedError(error)) throw error;
+          throw error;
         }
       }
       for (const verify of verifications) await verify();

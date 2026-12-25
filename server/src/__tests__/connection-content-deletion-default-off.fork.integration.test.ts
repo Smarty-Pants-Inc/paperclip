@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync, randomBytes, randomUUID, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,7 +16,6 @@ import {
   toolConnections, toolInvocations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
 
 // Deletion of what agents read through a connection is off unless it is switched on. These tests start the real
 // server as its own process, with the switch not set at all, and act on it only through its HTTP API. With the switch
@@ -252,8 +251,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await new Promise<void>((resolve) => provider.close(() => resolve()));
     await new Promise<void>((resolve) => connector.close(() => resolve()));
     await database?.cleanup();
-    // The fixture home now contains sealed runtime skill directories.
-    if (home) await removeNativeHarnessBackup(home);
+    if (home) await rm(home, { recursive: true, force: true });
   }, 60_000);
 
   async function company(caseAgentId: string = caseAgentIds[nextCaseAgent++]!) {

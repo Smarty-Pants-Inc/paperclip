@@ -34,15 +34,6 @@ export async function deliverExecutionStatuses(
       startedAt: heartbeatRuns.startedAt,
       finishedAt: heartbeatRuns.finishedAt,
       executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
-      // The gate only refuses due retries without a Stop claim. Keep Stop
-      // notices even if a person caught the retry just after promotion.
-      scheduledRetrySuppressed: sql<boolean>`(
-        ${heartbeatRuns.status} = 'cancelled'
-        and ${heartbeatRuns.startedAt} is null
-        and ${heartbeatRuns.scheduledRetryAt} <= ${heartbeatRuns.finishedAt}
-        and ${heartbeatRuns.resultJson} -> 'startupCancellation' is null
-        and ${heartbeatRuns.resultJson} ->> 'cancelledByActorType' is null
-      )`,
       autoRetryScheduled: sql<boolean>`(
         ${heartbeatRuns.status} in ('failed', 'timed_out') and (
           ${heartbeatRuns.nativePhase} = 'retryable_failure'
@@ -94,7 +85,6 @@ export async function deliverExecutionStatuses(
           finishedAt: run.finishedAt?.toISOString() ?? null,
           deliveryId: run.executionStatusDeliveryId,
           ...(run.autoRetryScheduled ? { autoRetryScheduled: true } : {}),
-          ...(run.scheduledRetrySuppressed ? { scheduledRetrySuppressed: true } : {}),
         },
       });
       options.failpoint?.("published");

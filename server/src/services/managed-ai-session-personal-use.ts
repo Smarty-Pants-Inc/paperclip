@@ -5,6 +5,7 @@ import {
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "./ai-connection-session.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 
 /**
  * Session-params key. A conversation on an organization AI grant (the company's own account) may continue for another
@@ -183,9 +184,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
-  "finishedCalls", // Fork: names of the calls that this task's own refused turns had finished (native-provider-failure-evidence.ts).
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
-  "savedFolderNotice", // Fork: which of the task's own repositories its new folder has (remote-workspace-missing-save.fork.ts).
   "questionResponse",
 ]);
 
@@ -353,7 +352,14 @@ const recordOf = (value: unknown): Record<string, unknown> => value && typeof va
  */
 export async function nativeSessionLineage(db: Db, input: { companyId: string; agentId: string; nativeSessionId: string })
   : Promise<{ clean: boolean; runIds: Set<string>; persons: string[]; runs: LineageRun[] }> {
-  const rows = await db.select().from(heartbeatRuns)
+  // Fork: every start asks this about every run the conversation ever had, so a run's context, result and profile are not
+  // loaded. The database opens a context only for a run whose own columns name no task: opening all of them is slow too.
+  const rows = await db.select({
+    id: heartbeatRuns.id, issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, createdAt: heartbeatRuns.createdAt,
+    responsibleUserId: heartbeatRuns.responsibleUserId, activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+    contextSnapshot: sql`case when ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null
+      then ${heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId"])} end`.mapWith(heartbeatRuns.contextSnapshot),
+  }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
   const runIds = new Set(rows.map(run => run.id));
@@ -368,7 +374,7 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
     cause: runIdentityContexts.cause, status: runIdentityContexts.status, revision: runIdentityContexts.revision }).from(runIdentityContexts)
     .where(and(eq(runIdentityContexts.companyId, input.companyId), inArray(runIdentityContexts.runId, ids)));
   const isPerson = (person: unknown): person is string => typeof person === "string" && person.length > 0;
-  const task = (run: typeof heartbeatRuns.$inferSelect) => [run.nativeIssueId, run.issueId, recordOf(run.contextSnapshot).issueId]
+  const task = (run: typeof rows[number]) => [run.nativeIssueId, run.issueId, recordOf(run.contextSnapshot).issueId]
     .find((id): id is string => typeof id === "string" && isUuidLike(id)) ?? null;
   const runs: LineageRun[] = rows.map(run => {
     const own = contexts.filter(context => context.runId === run.id);
@@ -519,11 +525,6 @@ export function readsAreCounted(adapterType: string): boolean {
  *   accepted, and every turn after it acted for them alone (steeredInAndAloneSince). Only their own credential history is
  *   then set aside; every other condition above still holds, for everyone else the conversation was for too.
  */
-/** Fork: the saved conversation belongs to an account that the server moved it away from, for the same person. */
-export function movedByServer(stored: unknown, movedFromGrants: readonly string[] | undefined, person: string | null) {
-  return typeof stored === "string" && (movedFromGrants ?? []).some(grantId => stored.startsWith(`${grantId}:${person ?? "shared"}:`));
-}
-
 export async function managedAiTaskSessionCompatible(db: Db, input: {
   companyId: string;
   responsibleUserId: string | null;
@@ -539,16 +540,13 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
    * adapter reads Paperclip and other sources its own way, so its conversation continues only for its writer.
    */
   readsCounted: boolean;
-  /** Fork: the server moved this conversation to another connection after a refusal; the grants it ran on before (model-after-refusal.fork.ts). */
-  movedFromGrants?: readonly string[];
   /** The agent and the native session the row resumes (its session id), whose every run is checked. */
   agentId?: string;
   nativeSessionId?: string | null;
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
-  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)
-    || movedByServer(stored, input.movedFromGrants, input.responsibleUserId)) {
+  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) {
     return { compatible: await writerMayResume(db, input), sharedGrantMigration: false };
   }
   if (!runtime.sharedIdentity || input.explicitResume || !input.responsibleUserId || input.portableTask !== false

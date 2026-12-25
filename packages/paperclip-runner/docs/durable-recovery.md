@@ -885,14 +885,8 @@ A result command retains a SHA-256 `inputDigest` instead of duplicating the
 full input alongside the full result. The canonical input event retains the
 arguments. Settlement validates the digest and all run, event, call, operation,
 and correlation identities. Legacy result commands carrying the full input
-remain supported.
-
-A large result still has to fit the command transport limit, 522,240 bytes with
-its envelope. The controller measures it before sending. A result above the
-limit is not sent; its call is settled at once with the error
-`semantic_tool_result_too_large`, which names the size and the limit. The effect
-is never retried. Results of assigned app tools do not get that far: above
-500,000 bytes (24,000 for Claude's own harness) they are saved as a file first.
+remain supported. Large results still have to fit the command transport limit;
+exceeding it leaves the outcome unsettled rather than retrying an effect.
 
 ### Deterministic fault coverage
 

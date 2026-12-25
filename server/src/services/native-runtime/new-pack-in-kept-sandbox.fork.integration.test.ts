@@ -46,12 +46,9 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
 
   /** The first look after the new pack is the one that prepares the run. */
   const isFirstLook = (command: string) => isLook(command) && limits(isUnpacking).length > 0 && limits(isLook).length === 1;
-  /** The first read of all: how the Runner of the last run left its state. */
-  const isFirstStateRead = (command: string) => isStateRead(command) && limits(isStateRead).length === 1;
-  /** The first one behind the pack. Later ones watch the new Runner. */
+  /** The first one behind the pack. Before the pack the same read looks for the Runner of the last run, and later ones watch the new Runner. */
   const isStateReadBehindThePack = (command: string) => isStateRead(command) && limits(isUnpacking).length > 0 && limits(isStateRead).length === 2;
   boxIt.each([
-    ["the first read of the last Runner's state needs 30 seconds", isFirstStateRead, 30],
     ["the delete of the old pack needs 180 seconds", isDelete, 180],
     ["the unpacking of the new one needs 200", isUnpacking, 200],
     ["a check of the pack needs 90", isCheck, 90],
@@ -79,14 +76,14 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     await t.say(WORDS, {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
-    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000, 60_000], [60_000]]);
-    // The next message in the same sandbox finds its pack there. Only the check of it and the very first read keep the longer limit.
+    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000], [60_000]]);
+    // The next message in the same sandbox finds its pack there. Only the check of it keeps the longer limit.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
-    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [10_000]]);
+    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [10_000], [10_000]]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {

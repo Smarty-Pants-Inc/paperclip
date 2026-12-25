@@ -13,7 +13,6 @@ import {
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
   isPrivateToolCallHttpRequest,
-  isPrivateChatMessageHttpRequest,
   shouldSilenceHttpSuccessLog,
   isPrivatePersonTextHttpRequest,
   isPrivateWorkHttpRequest,
@@ -310,7 +309,6 @@ export function createHttpLogger(baseLogger: Logger) {
       if (
         isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
         || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
-        || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))
         || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
@@ -331,9 +329,6 @@ export function createHttpLogger(baseLogger: Logger) {
       if (isPrivateMuseHttpRequest(requestClassificationUrl(req)))return {...value,err:{type:"Error",message:"External agent request failed"}};
       if (isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
-      }
-      if (isPrivateChatMessageHttpRequest(requestClassificationUrl(req))) {
-        return { ...value, err: { type: "Error", message: "Chat message request failed" } };
       }
       if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
         || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) {
@@ -357,8 +352,7 @@ export function createHttpLogger(baseLogger: Logger) {
         }
         if (isPrivateWebhook(req) || isPrivateMuseHttpRequest(requestClassificationUrl(req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))
           || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
-          || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
-          || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))) {
+          || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
           // Omit, rather than recursively redact, the entire provider payload.
           // This applies equally before/after parsing and with/without context.
           return {

@@ -170,9 +170,6 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   let actionPromise: Promise<T> | undefined;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
-    // Fork: read only, for this transaction only keeps the advisory lock and writes nothing. Inside a live run's own server
-    // call the request fence locks that run's lease row in every transaction that could write, until its commit; here
-    // that is the whole save, and the calling run's lease could not be renewed. Every write below has its own transaction.
     return await withDedicatedDbConnection(input.db, (dedicated) => dedicated.transaction(async (lock) => {
       const rows = await lock.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${nativeWorkspaceFinalizationLockKey(input.companyId, input.runId)}, 0)) as acquired,
         (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
@@ -446,7 +443,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         await ownership.assertHeld();
         return { acquired: true, value } as const;
       });
-    }, { accessMode: "read only" }));
+    }));
   } catch (error) {
     finishAcquisition(true);
     throw error;

@@ -20,7 +20,6 @@ import { agentHarnessType, agentRunner, isUuidLike } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { hasHireModelChoice } from "../adapters/adapter-hire-model-selection.js";
 import { agentService } from "./agents.js";
-import { withSavedReservedRuns } from "../lib/agent-records.js";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { approvalService } from "./approvals.js";
 import { logActivity } from "./activity-log.js";
@@ -113,7 +112,7 @@ function selectPreferredAdapterType(
   return selected?.adapterType ?? fallback;
 }
 
-function declarationPatch(declaration: PluginManagedAgentDeclaration, input: { adapterType?: string; savedRuntimeConfig?: unknown } = {}) {
+function declarationPatch(declaration: PluginManagedAgentDeclaration, input: { adapterType?: string } = {}) {
   return {
     name: declaration.displayName,
     role: declaration.role ?? "general",
@@ -122,7 +121,7 @@ function declarationPatch(declaration: PluginManagedAgentDeclaration, input: { a
     capabilities: declaration.capabilities ?? null,
     adapterType: input.adapterType ?? fallbackAdapterType(declaration),
     adapterConfig: declaration.adapterConfig ?? {},
-    runtimeConfig: withSavedReservedRuns(declaration.runtimeConfig ?? {}, input.savedRuntimeConfig), // Fork
+    runtimeConfig: declaration.runtimeConfig ?? {},
     permissions: declaration.permissions ?? {},
     budgetMonthlyCents: declaration.budgetMonthlyCents ?? 0,
   };
@@ -653,7 +652,7 @@ export function pluginManagedAgentService(
         ? reconciled.agent.metadata
         : {};
       const adapterType = await resolveManagedAdapterType(companyId, declaration);
-      const defaults = declarationPatch(declaration, { adapterType, savedRuntimeConfig: reconciled.agent.runtimeConfig });
+      const defaults = declarationPatch(declaration, { adapterType });
       const sameCodexHarness = adapterType === "codex_local" && agentHarnessType(reconciled.agent.adapterType, reconciled.agent.adapterConfig) === adapterType;
       const retainedNative = sameCodexHarness && reconciled.agent.adapterType === "paperclip_runner";
       const resetAdapterConfig = { ...defaults.adapterConfig };
