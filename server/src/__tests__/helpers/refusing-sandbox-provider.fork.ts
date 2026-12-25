@@ -551,6 +551,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     });
     return {
       child,
+      /** This server's own clean-up pass over the boxes. */
+      sweep: () => asks({}),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => asks({ wake }),
       /** A person presses Steer on a page of this server. */

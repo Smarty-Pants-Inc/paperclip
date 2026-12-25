@@ -10,7 +10,7 @@ import { registerNativeCommandTopics } from "../../services/native-runtime/nativ
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
 
 export async function joinSplitServers(db: Db, directDatabaseUrl: string) {
-  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) });
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(error) });
   await provisionProcessWorkClaims(db);
   registerControllerInstanceDb(db);
   registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined });

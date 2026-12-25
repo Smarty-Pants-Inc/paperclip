@@ -3,7 +3,7 @@ import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
-import { SANDBOX_OPEN_IN_DOUBT_KEY, sandboxStillInDoubt } from "./sandbox-open-in-doubt.fork.js";
+import { readSandboxOpenInDoubt, SANDBOX_OPEN_IN_DOUBT_KEY, sandboxStillInDoubt } from "./sandbox-open-in-doubt.fork.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
@@ -36,7 +36,7 @@ export function hasConfirmedSandboxStopAndRetain(lease: typeof environmentLeases
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const receipt = value as Record<string, unknown>;
   const termination = lease.metadata?.remoteExecutionTermination as Record<string, unknown> | undefined;
-  if (lease.status !== "released" || !hasRemoteTerminationReceipt(lease)
+  if (lease.status !== "released" || !hasRemoteTerminationReceipt(lease) || readSandboxOpenInDoubt(lease.metadata)
     || termination?.state !== "stopped" || hasStopOnlyCleanup(lease)
     || lease.metadata?.pendingCleanupInFlight === true
     || receipt.schema !== "paperclip.sandbox-stop-and-retain-receipt.v1"
