@@ -5,7 +5,7 @@
 // provider and the model are stand-ins.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, eq, like } from "drizzle-orm";
+import { and, asc, eq, like } from "drizzle-orm";
 import { afterEach, describe, expect, vi } from "vitest";
 import { agents, environmentLeases, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -34,12 +34,15 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", undefined);
     }, 120_000);
 
-    const box = () => [...t.boxes.values()].at(-1)!;
+    /** This task's sandboxes, the oldest first. The provider can have others: a server that shares the work takes up what an earlier case left open. */
+    const sandboxes = async () => (await t.db.select({ id: environmentLeases.providerLeaseId }).from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId))
+      .orderBy(asc(environmentLeases.createdAt))).flatMap(lease => lease.id ?? []);
+    const box = async () => t.boxes.get((await sandboxes()).at(-1) ?? "");
     const closes = async (runId: string) => (await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
       eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed")))).map(row => row.payload?.failureCode);
     const saves = async () => (await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")))).map(row => row.runId);
     const seen = async () => JSON.stringify({ runs: (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} ${run.nativeSessionId?.slice(0, 6)} ${run.error?.slice(0, 200) ?? ""}`),
-      opens: await t.opens(), before: (await t.turns()).map(turn => turn.before), runners: box().runners(), holds: (await t.holds()).map(hold => `${hold.cause} ${hold.status} ${hold.outcome}`),
+      opens: await t.opens(), before: (await t.turns()).map(turn => turn.before), runners: (await box())?.runners(), holds: (await t.holds()).map(hold => `${hold.cause} ${hold.status} ${hold.outcome}`),
       sandboxes: (await t.runs()).map(run => [run.id, (run.runnerProfileJson?.lastSavedTurn as { sandbox?: string } | undefined)?.sandbox]),
       leases: (await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId))).map(lease => `${lease.heartbeatRunId} ${lease.providerLeaseId} ${lease.status} ${lease.cleanupStatus}`) }, null, 1);
 
@@ -64,11 +67,12 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       const begun = () => { try { return readFileSync(log, "utf8").split("\n").filter(line => line.includes('"event":"turn"')).length > turns; } catch { return false; } };
       t.provider.cutOff = () => !mended && (deaf ||= stops === 0 && begun());
       t.provider.before = async (method, id) => {
-        const held = t.boxes.get(id ?? "") as (ReturnType<typeof box> & { counted?: true }) | undefined;
+        const held = t.boxes.get(id ?? "") as (NonNullable<Awaited<ReturnType<typeof box>>> & { counted?: true }) | undefined;
         if (!held || held.counted) return;
+        // Only the sandbox of that turn is like this. Until its lease is written nobody knows whose it is.
+        const [first] = await sandboxes();
+        if (first !== id || held.counted) return;
         held.counted = true;
-        // Only the sandbox of that turn is like this.
-        if ([...t.boxes.values()][0] !== held) return;
         const halt = held.halt;
         held.halt = () => {
           deaf = false;
@@ -124,7 +128,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       process.stdout.write(`SEEN after ${seconds} s ${await seen()}\n`);
       expect.soft(await t.heard(WORDS), await seen()).toBe(1);
       expect.soft(seconds, "seconds").toBeLessThan(within);
-      expect.soft(box().runners(), "one Runner in the sandbox").toBeLessThanOrEqual(1);
+      expect.soft((await box())?.runners(), "one Runner in the sandbox").toBeLessThanOrEqual(1);
     }
     /** The run whose turn failed is one of them. */
     const fell = async () => (await t.runs()).filter(run => run.status === "failed").length;
@@ -145,7 +149,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       expect.soft(await notices(), "the person is told").toHaveLength(1);
       // A start that comes before the stop is confirmed has another sandbox.
       const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, failed.id));
-      if (t.boxes.size === 1) expect.soft(lease!.metadata?.remoteExecutionTermination, "its sandbox was stopped").toMatchObject({ state: "stopped" });
+      if (new Set(await sandboxes()).size === 1) expect.soft(lease!.metadata?.remoteExecutionTermination, "its sandbox was stopped").toMatchObject({ state: "stopped" });
     }, 500_000);
 
     boxIt("does the same when the server that held the session is gone", async () => {
@@ -216,7 +220,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       void t.say(WORDS, {}, where === "another server" ? undefined : other.wakeup).catch(() => undefined);
       await answered(60);
       const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, (await t.runs()).at(-1)!.id));
-      expect.soft(lease!.providerLeaseId, "another sandbox").not.toBe([...t.boxes.keys()][0]);
+      expect.soft(lease!.providerLeaseId, "another sandbox").not.toBe((await sandboxes())[0]);
       expect.soft(await fell(), "no start fell").toBe(1);
       expect.soft((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
       const last = (await t.turns()).at(-1)!;
