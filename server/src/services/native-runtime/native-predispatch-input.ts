@@ -78,20 +78,31 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   const delivered = person ? await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
     .from(heartbeatRuns).innerJoin(issueComments, and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
-      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
     )).where(and(
-      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-      eq(heartbeatRuns.responsibleUserId, person), isNotNull(heartbeatRuns.finishedAt),
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), isNotNull(heartbeatRuns.finishedAt),
       // Fork: see above, for each message by its own time.
       sql`${heartbeatRuns.id} = any(${sql.param(ended)}::uuid[])`, sql`${heartbeatRuns.finishedAt} >= ${issueComments.createdAt} - ${RUN_END_CLOCK_DIFFERENCE}`,
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
-      sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
-        or ${readAndCitedCommentSql(heartbeatRuns)})`,
+      or(
+        and(eq(issueComments.authorUserId, person), eq(heartbeatRuns.responsibleUserId, person),
+          sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
+            or ${readAndCitedCommentSql(heartbeatRuns)})`),
+        // Fork: a colleague's Retry can finish before the automatic steer. Settle its actual objective
+        // before releasing the other writer's input, not a message merely quoted in the task history.
+        !issue.conversationAgentId && issue.originKind !== "chat_channel" ? and(
+          eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "succeeded"), ne(issueComments.authorUserId, person),
+          sql`${heartbeatRuns.contextSnapshot}#>>'{executionContinuation,objectiveSource,kind}' = 'comment'`,
+          sql`${heartbeatRuns.contextSnapshot}#>>'{executionContinuation,objectiveSource,id}' = ${issueComments.id}::text`,
+          sql`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'->>(${issueComments.id}::text) =
+            to_char(${issueComments.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+        ) : undefined,
+      ),
     )).orderBy(issueComments.id, heartbeatRuns.id) : [];
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
   const steered = await steeredInputDeliveryRecords(tx, { companyId: run.companyId, issueId: issue.id,
