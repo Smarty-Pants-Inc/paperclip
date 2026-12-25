@@ -1004,7 +1004,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
             context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];
             await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
-              carriedQuestionCommentIds: context.carriedQuestionCommentIds })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+              carriedQuestionCommentIds: context.carriedQuestionCommentIds })}::jsonb` }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, run.id)));
           }
           return materializeNativeInteractionResponses({
             db,

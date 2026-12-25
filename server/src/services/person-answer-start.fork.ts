@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { activityLog, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -16,7 +16,7 @@ function answeredCardId(context: Record<string, unknown>): string | null {
 export type StartsLikeMessage = { status: string; statusVersion: number };
 
 /** Whoever edits a state through the page or the API writes its row in the activity log right after it. */
-const ROW_DUE_MS = 5_000, LOOK_AGAIN_MS = 250;
+const ROW_DUE_MS = 5_000, LOOK_AGAIN_MS = 250, LOOKS = 20;
 
 /**
  * A run that carries a person's words may start wherever their plain message may, whatever put the task there: a turn that fell, a Stop, the server.
@@ -24,14 +24,15 @@ const ROW_DUE_MS = 5_000, LOOK_AGAIN_MS = 250;
  * log says who set the state and when. In the moment between an edit and its row nobody knows; then it looks again until the row is there.
  */
 export async function startsLikeMessage(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }): Promise<StartsLikeMessage | null> {
-  for (;;) {
-    const seen = await lookOnce(db, input);
+  for (let look = 1; ; look++) {
+    // Never more looks than that, whatever the clocks say.
+    const seen = await lookOnce(db, input, look < LOOKS);
     if (seen !== "row due") return seen;
     await new Promise(resolve => setTimeout(resolve, LOOK_AGAIN_MS));
   }
 }
 
-async function lookOnce(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }): Promise<StartsLikeMessage | null | "row due"> {
+async function lookOnce(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }, looksAgain: boolean): Promise<StartsLikeMessage | null | "row due"> {
   const interactionId = answeredCardId(input.context), carried = input.context.carriedQuestionCommentIds;
   const commentIds = [...queuedCommentIdsFromRunContext(input.context), ...(Array.isArray(carried) ? carried.filter((id): id is string => typeof id === "string") : [])];
   const [task] = await db.select({ status: issues.status, statusVersion: issues.statusVersion, blockedAt: issues.blockedTransitionAt, updatedAt: issues.updatedAt }).from(issues)
@@ -45,18 +46,17 @@ async function lookOnce(db: Pick<Db, "select">, input: { companyId: string; issu
     .orderBy(desc(issueComments.createdAt)).limit(1) : [];
   if (!message && (!answer?.at || CLOSED.includes(task.status))) return null;
   const said = Math.max(answer?.at?.getTime() ?? 0, message?.at.getTime() ?? 0);
-  // An edit names its state, the decision at a turn's end names where it goes to. A rescue of the task's files moves the task without naming a state.
-  const rescue = sql`${activityLog.action} like 'issue.%workspace%'`;
-  const to = sql<string>`coalesce(case when ${rescue} then ${task.status}::text end, ${activityLog.details}->>'status', ${activityLog.details}->>'toStatus')`;
+  // An edit names its state, the decision at a turn's end names where it goes to.
+  const to = sql<string>`coalesce(${activityLog.details}->>'status', ${activityLog.details}->>'toStatus')`;
   const [set] = await db.select({ status: to, by: activityLog.actorType, at: activityLog.createdAt, reason: sql<string | null>`${activityLog.details}->>'reason'` })
     .from(activityLog).where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.issueId),
-      or(inArray(activityLog.action, ["issue.created", "issue.updated"]), rescue), sql`${to} is not null`)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+      inArray(activityLog.action, ["issue.created", "issue.updated"]), sql`${to} is not null`)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   if (set?.status !== task.status) {
-    // Nobody parks a task on todo without a row: a message that opens it again writes none, and a Stop writes its own with it.
+    // Nobody parks a task on todo without a row: a message that opens it again and a rescue of its files write none that names it, and a Stop writes its own with it.
     if (task.status === "todo") { if (!set && !message) return null; }
     else {
       if (!message) return null;
-      if (Date.now() - (task.status === "blocked" && task.blockedAt || task.updatedAt).getTime() < ROW_DUE_MS) return "row due";
+      if (looksAgain && Date.now() - (task.status === "blocked" && task.blockedAt || task.updatedAt).getTime() < ROW_DUE_MS) return "row due";
       // The server has set it, long ago. A closed task stays closed.
       if (CLOSED.includes(task.status)) return null;
     }

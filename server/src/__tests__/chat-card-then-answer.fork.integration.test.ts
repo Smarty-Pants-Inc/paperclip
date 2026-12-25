@@ -707,6 +707,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     ["a Stop, then the answer", true], ["Blocked, then the answer", true], ["Backlog, then the answer", true],
     ["Backlog, then a message", true], ["Backlog, then the answer, and the task's state moves twice as it starts", true],
     ["the answer, then Blocked", false], ["the answer, then Backlog", false], ["the answer, then Done just as its turn starts", false],
+    ["the answer, then Blocked, then the server looks after the task's files", false], ["the answer, then Backlog, then the server looks after the task's files", false],
   ] as const)("on a task: %s", async (order, starts) => {
     const f = await chat(false);
     script = async turn => {
@@ -732,8 +733,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       expect((await person().post(`/api/issues/${f.issueId}/comments`).send({ body: "Blue, please." })).status).toBe(201);
       await waitForCondition("the message's run", async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")))).length > 0, 30_000);
     } else await f.answer(card!.id);
-    if (order === "the answer, then Blocked") await set("blocked");
-    if (order === "the answer, then Backlog") await set("backlog");
+    if (order.startsWith("the answer, then Blocked")) await set("blocked");
+    if (order.startsWith("the answer, then Backlog")) await set("backlog");
+    // The server's word about a workspace says nothing about the state.
+    if (order.includes("files")) await db.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "system", action: "issue.workspace_owner_stop_verified", entityType: "issue", entityId: f.issueId, details: {} });
     const parked = order.includes("Done") ? "done" : await f.status();
     let moves = order.includes("moves twice") ? 2 : 0;
     // Not inside the gate's transaction, which holds the task.
