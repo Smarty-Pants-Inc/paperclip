@@ -113,7 +113,7 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -647,6 +647,13 @@ function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision
   return { ...decision, chosenSource: "existing_issue_comment", sourceEventId: null, commentAction: "reuse", commentId };
 }
 
+/** Fork: the run's stored result decides over this one wherever it changed since it was read. */
+function keepStoredSinceRead(read: Run["resultJson"] | undefined, result: SQL) {
+  return sql`coalesce(nullif(${result}, 'null'::jsonb), '{}'::jsonb) || coalesce((select jsonb_object_agg(stored.key, stored.value)
+    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else '{}'::jsonb end) stored
+    where stored.value is distinct from ${JSON.stringify(read ?? {})}::jsonb -> stored.key), '{}'::jsonb)`;
+}
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -1071,9 +1078,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: runEndResultSql(status, preserveWorkspaceRestoreRecoveryMetadataSql(
+            // Fork: this result was built from a read of the run before another path closed it. What was stored since then stays, such as the
+            // receipts that say which messages the turn's replies answered.
+            resultJson: runEndResultSql(status, keepStoredSinceRead(latestRun?.resultJson, preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            )),
+            ))),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
