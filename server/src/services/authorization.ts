@@ -162,6 +162,10 @@ export type AuthorizationResource =
       status?: string | null;
     };
 
+/** Only task creation and reassignment supply this, never a caller's permission scope. */
+export type TaskHandoff = "new" | Pick<typeof issues.$inferSelect,
+  "companyId" | "responsibleUserId" | "originKind" | "conversationAgentId">;
+
 export type AuthorizationDecision = {
   allowed: boolean;
   action: AuthorizationAction;
@@ -230,6 +234,7 @@ function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
     case "issue:mutate": return "change this task";
     case "issue:comment": return "comment on this task";
     case "issue:read": return "view this task";
+    case "agent:wake": return "wake this agent";
     case "agent_config:read": return "view this agent's settings";
     case "agent_config:update": return "change this agent's settings";
     case "agent_instructions:update": return "change this agent's instructions";
@@ -261,7 +266,7 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_issue_private: (subject) => `${subject} cannot see this private task.`,
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
   deny_project_private: (subject) => `${subject} cannot see this private project.`,
-  deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: only its owner or an instance admin can change, wake or assign work to another person's primary agent.`,
+  deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: the target is another person's main agent.`,
   deny_primary_agent_choice: (subject) => `${subject} cannot choose this primary agent: a person picks only an agent they created, and only while they have none; after that only an instance admin sets one.`,
   deny_primary_agent_assignment: (subject) => `${subject} cannot set another person's primary agent: only an instance admin can.`,
   inbox_target_user_unresolved: () => "Paperclip could not tell whose inbox this is.",
@@ -1909,8 +1914,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * Primary agents may communicate and assign work to peers. Changing a primary agent needs
-   * an owner's primary agent. Ordinary permissions and interaction policy still apply.
+   * Only an explicit handover lets a worker assign one-time work to another person's main agent.
+   * Ordinary permissions and interaction policy still apply.
    */
   async function decidePrimaryAgentControl(input: {
     actor: AuthorizationActor;
@@ -1918,25 +1923,36 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     companyId: string;
     agentId: string;
     recurringAssignment?: true;
+    taskHandoff?: TaskHandoff;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
+    const task = input.actor.type === "agent" && input.action === "tasks:assign" && !input.recurringAssignment
+      ? input.taskHandoff : undefined;
     const person = primaryAgentRulePerson(input.actor);
-    if (input.actor.type === "agent" && !person) return null;
+    if (!task && input.actor.type === "agent" && !person) return null;
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
     // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
-    // Managing a peer agent never grants edits to a person's conversation with it.
-    if (input.actor.type === "agent" && input.action !== "issue:mutate") {
+    // A main agent may contact its peers. A task handover needs a person.
+    if (input.actor.type === "agent" && input.action !== "issue:mutate" && (!task || person)) {
       const contact = input.action === "agent:wake" || input.action === "issue:comment"
         || (input.action === "tasks:assign" && !input.recurringAssignment);
       if (await agentPeerAccess(db, input.actor, input.companyId, contact ? "contact" : "manage")) return null;
     }
+    if (task && person && input.actor.companyId === input.companyId) {
+      const eligible = task === "new" || (
+        task.companyId === input.companyId && task.responsibleUserId === person
+        && !task.conversationAgentId && task.originKind !== "routine_execution"
+      );
+      if (eligible && await getActiveMembership(input.companyId, "user", person)) return null;
+    }
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
-      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
+      explanation: `This is ${primaryAgentOwnerPossessive(owners)} main agent. You cannot ${plainAuthorizationActionPhrase(input.action)}.`
+        + (task ? " A worker may hand over a new one-time task or a task belonging to the active member it acts for." : ""),
     });
   }
 
@@ -2936,6 +2952,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
     primaryPeerIntent?: "resume";
+    taskHandoff?: TaskHandoff;
   }, primaryRuleActor = input.actor, readActor?: AgentAuthorizationRow | null): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
@@ -3200,7 +3217,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         const actor = input.action === "agent_config:update" || input.action === "agent_instructions:update"
           || (primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake")
           ? input.actor : primaryRuleActor;
-        const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
+        const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId, taskHandoff: input.taskHandoff });
         if (denial) return denial;
       }
       if (input.action === "attention:route") {
@@ -4013,6 +4030,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function applyResponsibleUserIntersection(
     input: {
+      taskHandoff?: TaskHandoff;
       actor: AuthorizationActor;
       action: AuthorizationAction;
       resource: AuthorizationResource;
@@ -4021,6 +4039,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     agentDecision: AuthorizationDecision,
   ): Promise<AuthorizationDecision> {
     const responsibleUserId = input.actor.onBehalfOfUserId?.trim();
+    const handoffTarget = input.taskHandoff && input.action === "tasks:assign" && input.resource.type === "issue"
+      ? input.resource.assigneeAgentId : null;
+    // Runs without a person use the agent's grants, subject to the main-agent handover rule.
+    if (handoffTarget && input.actor.type === "agent" && !responsibleUserId && agentDecision.allowed) {
+      return await decidePrimaryAgentControl({ actor: input.actor, action: input.action, companyId: input.resource.companyId,
+        agentId: handoffTarget, taskHandoff: input.taskHandoff }) ?? agentDecision;
+    }
     if (input.actor.type === "agent" && isConnectionManagementAction(input.action) && !responsibleUserId) {
       return deny({ action: input.action, reason: "deny_missing_membership", code: "RESPONSIBLE_USER_UNAVAILABLE",
         explanation: "Connection management requires an authenticated responsible user." });
@@ -4119,7 +4144,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
     // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
     const alwaysEnforced = input.action === "agent_instructions:update" || isConnectionManagementAction(input.action)
-      || userDecision.reason === "deny_primary_agent_owner";
+      || userDecision.reason === "deny_primary_agent_owner"
+      || (handoffTarget && responsibleUserAuthzShadowMode() && await decidePrimaryAgentControl({ actor: input.actor,
+        action: input.action, companyId, agentId: handoffTarget, taskHandoff: input.taskHandoff }) !== null);
     return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }
 
@@ -4168,6 +4195,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     scope?: Record<string, unknown> | null;
     /** Internal to the resume handler. Never part of the caller's permission scope. */
     primaryPeerIntent?: "resume";
+    taskHandoff?: TaskHandoff;
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
     // Read the current primary binding in the same statement as the actor. Share the
     // result only within this batch, not across requests or with a delegated user.
