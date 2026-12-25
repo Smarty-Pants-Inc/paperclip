@@ -24,19 +24,26 @@ Code:
    rows only; a caller that needs superseded rows must ask for them.
 2. Read the backup's run in the same company. Its agent must equal the operator's
    mapping.
-3. Check the object reference (`paperclip.native-harness-object.v1`, canonical
-   key, size bound). Its byte size must equal the operator's pinned size.
+3. Check the object reference (canonical key, size bound). Its byte size must
+   equal the operator's pinned size. The schema is
+   `paperclip.native-harness-object.v1`, or `.v2` for an archive compressed with
+   zstd before encryption. A v2 reference also names its size once decompressed.
+   This server reads v2 but writes only v1.
 4. Unwrap the per-object key with the server's master key, used in place.
 5. GET the operator's pinned S3 version into a private file. The request carries
    `VersionId`, on resume as well, and the response must report that version.
    The ciphertext size and SHA-256 must equal the reference.
 6. Pass 1: decipher the held ciphertext into a hash only. The GCM tag and the
-   recorded plaintext size and SHA-256 must pass. No plaintext is written.
+   recorded plaintext size and SHA-256 must pass. No plaintext is written. For
+   v2, this pass checks the ciphertext and the tag only: decompressing would act
+   on bytes that are not checked yet.
 7. Pass 2: decipher the same, unchanged file again. Every tar header gets
    restore's rules. The manifest is read in memory and must hash to the row's
    manifest. Only `runner/pi-sessions/<sha256(normalizedSessionId)>/session.jsonl`
    is written, to a private staging file, at most 64 MiB. Every other member
    is drained unread. The pass repeats the ciphertext, tag and plaintext checks.
+   For v2 it decompresses here, stops at the recorded size, and checks the
+   decompressed size and SHA-256 before anything is published.
 8. Bind the session. The header must be the external importer's: fatal UTF-8 JSON
    `{"type":"session","id":<Pi id>}` ending in the first 64 KiB. Its ID must equal the
    manifest's `providerSessionIdentity.providerSessionId`, and the backend ID

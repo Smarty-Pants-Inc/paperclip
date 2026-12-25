@@ -158,7 +158,8 @@ start, the same run starts again and gets its own sandbox back.
   follow-up does. Without it, the Runner would start an empty session.
 - If the local disk has no verified backup, the run loads it from remote storage. The
   load ends after 60 seconds without progress or 13 minutes in total. The server log
-  line `Native harness backup downloaded` has the size and the time of each step.
+  line `Native harness backup downloaded` has the downloaded bytes (`byteSize`), the
+  size of the archive in them (`archiveBytes`) and the time of each step.
 - If the session cannot be restored, the run ends with
   `runner_harness_state_mismatch` and a new run continues the task.
 
