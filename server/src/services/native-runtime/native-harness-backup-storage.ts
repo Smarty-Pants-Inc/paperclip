@@ -303,6 +303,8 @@ export const NATIVE_HARNESS_PERSIST_MAX_MS = 30 * 60_000;
 export const NATIVE_HARNESS_DOWNLOAD_STALLED = "native_harness_storage_download_stalled";
 export const NATIVE_HARNESS_UPLOAD_STALLED = "native_harness_storage_upload_stalled";
 export const NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED = "native_harness_storage_restore_deadline_exceeded";
+/** Fork: how often one restore starts over because a newer save landed while it was downloading. */
+const NATIVE_HARNESS_RESTORE_TRIES = 3;
 export const NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED = "native_harness_storage_persist_deadline_exceeded";
 
 async function withDownloadProgressDeadline<T>(
@@ -415,10 +417,11 @@ export async function restoreDurableNativeHarnessBackup(input: {
     return await withDownloadProgressDeadline(input, async (storage, signal) => {
       if (signal?.aborted) atAbort = { ...progress };
       else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
-      for (;;) {
+      for (let tries = 1; ; tries++) {
         const restored = await restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
         if (restored !== "superseded") return restored;
         // Fork: only another save that landed meanwhile leads here, and the one deadline covers every try.
+        if (tries === NATIVE_HARNESS_RESTORE_TRIES) fail("restore_overtaken");
         logger.warn({ companyId: input.companyId, scopeDigest: input.scopeDigest, receivedBytes: progress.receivedBytes },
           "A newer save of this session landed while an older one was downloading; restoring the newer one");
         Object.assign(progress, { phase: "lookup", receivedBytes: 0, byteSize: null } satisfies NativeHarnessRestoreProgress);
@@ -428,6 +431,28 @@ export async function restoreDurableNativeHarnessBackup(input: {
     attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
     throw error;
   }
+}
+
+/**
+ * Fork: runs `work` under the lock under which a save of this session becomes current. The wait for the lock can't be
+ * interrupted, so a Stop or a deadline ends the restore without it: `work` then never runs, not even once the lock is free.
+ */
+async function underPublicationLock<T>(input: { db: Db; companyId: string; scopeDigest: string; signal?: AbortSignal },
+  work: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>): Promise<T> {
+  const { signal } = input;
+  signal?.throwIfAborted();
+  let stop: (() => void) | undefined;
+  const stopped = new Promise<never>((_resolve, reject) => { stop = () => reject(signal!.reason); });
+  signal?.addEventListener("abort", stop!, { once: true });
+  const done = input.db.transaction(async tx => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${input.companyId}:${input.scopeDigest}`}, 0))`);
+    signal?.throwIfAborted();
+    // From here on the work is short and is waited for, so that nobody clears up beside it.
+    signal?.removeEventListener("abort", stop!);
+    return work(tx);
+  });
+  try { return await Promise.race([done, stopped]); }
+  finally { signal?.removeEventListener("abort", stop!); }
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
@@ -497,8 +522,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
       // Fork: the download can take minutes, and a save that landed meanwhile is newer than these files. A save becomes
       // current under this lock and reaches the disk after that, so none can come between this look and the renames.
       const placed = await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
-        backupRoot: input.backupRoot, pendingRoot: pending, place: rename => input.db.transaction(async tx => {
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`);
+        backupRoot: input.backupRoot, pendingRoot: pending, place: rename => underPublicationLock(input, async tx => {
           const [still] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
             .where(and(eq(nativeHarnessBackups.id, row.id), eq(nativeHarnessBackups.status, "current")));
           if (!still) return false;
