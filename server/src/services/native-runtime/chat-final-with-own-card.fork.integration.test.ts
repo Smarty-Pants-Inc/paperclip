@@ -878,6 +878,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       const runs = (await db.select().from(heartbeatRuns).where(chatRuns(settled)))
         .filter(row => (row.contextSnapshot as Record<string, unknown> | null)?.interactionId === settled.cardId && ["queued", "running"].includes(row.status));
       const waitingWake = wake && ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.runId ? 1 : 0;
+      if (runs.length + waitingWake !== 1) console.log("LOST881", JSON.stringify({ key: `question-response:${settled.cardId}`, turn: settled.runId, wakes: await db.select().from(agentWakeupRequests).where(chatWakes(settled)), runs: (await db.select().from(heartbeatRuns).where(chatRuns(settled))).map(r => ({ id: r.id, status: r.status, code: r.errorCode, error: r.error, mode: r.runtimeMode, card: (r.contextSnapshot as Record<string, unknown> | null)?.interactionId, made: r.createdAt, started: r.startedAt, ended: r.finishedAt, result: r.resultJson })), issue: await db.select().from(issues).where(chatIssue(settled)), agent: (await db.select().from(agents).where(chatAgent(settled))).map(a => ({ status: a.status, life: a.lifecycleState, pause: a.pauseReason })) }));
       expect(runs.length + waitingWake).toBe(1);
       const context = (runs[0]?.contextSnapshot ?? ((wake!.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext) as Record<string, unknown>;
       expect(context.interactionId).toBe(settled.cardId);
