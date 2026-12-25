@@ -21,6 +21,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
 import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
+import { savedInputFollowsStops } from "../saved-receipt-authority.js";
 import { STOPPED_RUN_INPUT_WAITS_KEY } from "../stopped-run-input-waits.fork.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
@@ -1241,8 +1242,30 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
-  async function resumeRemoteStopComments(run: NonNullable<Awaited<ReturnType<typeof getRunExecutionWait>>>, requestId?: string) {
-    if (!isHeartbeatRunTerminalStatus(run.status) || adapterExecutionControls.has(run.id)) return;
+  const stoppedInputWaits = sql`(${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence} ? ${STOPPED_RUN_INPUT_WAITS_KEY})`;
+  /** Fork: the task's saved input was looked for. Whoever looked, nobody owes that look any more: a note that stayed would start what a later Stop holds back. */
+  async function endStoppedInputWait(companyId: string, issueId: string, runId: string) {
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - ${STOPPED_RUN_INPUT_WAITS_KEY}::text` }).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), stoppedInputWaits, sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`));
+  }
+
+  async function resumeRemoteStopComments(run: NonNullable<Awaited<ReturnType<typeof getRunExecutionWait>>>, requestId?: string,
+    /** Fork: a look made up for later. The task may have been stopped again since. */ late = false) {
+    const issueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
+    let looked = false;
+    try { looked = await lookForStopComments(run, requestId, late); }
+    catch (err) {
+      looked = err instanceof PersistedExecutionWaitRefusal;
+      throw err;
+    } finally {
+      // Only a look at everything that waits settles the note, and only one that went through: after an error the next pass looks again.
+      if (looked && !requestId && run.status === "cancelled" && issueId && isUuidLike(issueId)) await endStoppedInputWait(run.companyId, issueId, run.id);
+    }
+  }
+
+  /** False when the run may still be at work: then nothing was looked for. */
+  async function lookForStopComments(run: NonNullable<Awaited<ReturnType<typeof getRunExecutionWait>>>, requestId: string | undefined, late: boolean): Promise<boolean> {
+    if (!isHeartbeatRunTerminalStatus(run.status) || adapterExecutionControls.has(run.id)) return false;
     let interruptedPreparation = false;
     if (["interrupted", "failed"].includes(run.status) && run.runtimeMode === "legacy" &&
         !run.runtimeModeResolvedAt && run.executionStage === "preparing") {
@@ -1261,9 +1284,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (run.runtimeMode !== "native" && !cancelledPreparation && !interruptedPreparation &&
         parseObject(run.resultJson?.startupCancellation).beforeNativeSelection !== true &&
         !(await remoteExecutionHasStopped(db, run.companyId, run.id)) &&
-        !(await recordedLocalExecutionStopped(db, run))) return;
+        !(await recordedLocalExecutionStopped(db, run))) return false;
     const issueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
-    if (!issueId) return;
+    if (!issueId) return true;
     // Fork: a files hold that was given up before this proof came is settled into the continuation that already moved on.
     if (run.runtimeMode === "native" && run.status === "cancelled" && !activeRunExecutions.has(run.id))
       await settleStoppedFilesHold(db, { companyId: run.companyId, issueId, runId: run.id });
@@ -1305,7 +1328,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ((cancelledPreparation && isAcknowledgedLegacyUserStop(run)) ||
         hasConversationContinuationPolicy((await getRunExecutionWait(run.companyId, run.id))?.resultJson)) &&
       !(await getExecutionBlocker(db, run.companyId, issueId));
-    if (run.runtimeMode !== "native" && run.runtimeMode !== "legacy") return;
+    if (run.runtimeMode !== "native" && run.runtimeMode !== "legacy") return true;
     const pending = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -1409,6 +1432,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
+        // Fork: a person can have stopped the task again since. Their newest Stop counts, not only the one that this look is for.
+        if (late && !await savedInputFollowsStops(db, { companyId: run.companyId, id: issueId }, run.agentId, comment.createdAt)) continue;
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
@@ -1442,6 +1467,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+    return true;
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored
@@ -1658,7 +1684,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
-    const stoppedInputWaits = sql`(${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence} ? ${STOPPED_RUN_INPUT_WAITS_KEY})`;
     const waits = await db.select({
       id: agentWakeupRequests.id,
       companyId: agentWakeupRequests.companyId,
@@ -1700,18 +1725,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const blocker = await getExecutionBlocker(db, wake.companyId, issueId);
       if (!blocker) {
         // Fork: a stopped run's files were given up, and no server has looked since for the input that waited for that. It is looked for once.
-        for (const hold of await db.select({ id: issueRecoveryActions.id, runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions)
+        for (const hold of await db.select({ runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions)
           .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId), stoppedInputWaits))) {
           const stopped = isUuidLike(hold.runId) ? await getRunExecutionWait(wake.companyId, hold.runId) : null;
-          // Only a look that went through counts: after an error the note stays, and the next pass looks again.
-          const looked = !stopped || await resumeRemoteStopComments(stopped).then(() => true, err => {
-            if (err instanceof PersistedExecutionWaitRefusal) return true;
+          if (!stopped) { await endStoppedInputWait(wake.companyId, issueId, hold.runId); continue; }
+          await resumeRemoteStopComments(stopped, undefined, true).catch(err => {
+            if (err instanceof PersistedExecutionWaitRefusal) return;
             scope.onError?.(err);
             logger.warn({ err, runId: stopped.id }, "failed to resume saved input after a stopped run's files were given up");
-            return false;
           });
-          if (looked) await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - ${STOPPED_RUN_INPUT_WAITS_KEY}::text` })
-            .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.id, hold.id)));
         }
         continue;
       }

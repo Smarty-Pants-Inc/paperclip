@@ -201,7 +201,34 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
         await look();
       }
     };
-    return { f, comments, starts, after, finish, look };
+    /** The run that started works in a sandbox of its own, the person writes on, and presses Stop on it as well. */
+    const stopsAgain = async () => {
+      const [next] = (await starts()).filter(row => row.status === "queued"), leaseId = randomUUID(), providerLeaseId = `bx_${next!.id.slice(0, 8)}`;
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", nativeIssueId: f.issueId, issueId: f.issueId }).where(eq(heartbeatRuns.id, next!.id));
+      await db.update(agentWakeupRequests).set({ status: "claimed" }).where(eq(agentWakeupRequests.runId, next!.id));
+      await db.update(issues).set({ executionRunId: next!.id }).where(eq(issues.id, f.issueId));
+      await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: next!.id, phase: "observed" });
+      await db.insert(environmentLeases).values({ ...lease!, id: leaseId, heartbeatRunId: next!.id, metadata: unproved, providerLeaseId, releasedAt: null });
+      const during = await write("While it works.", "board-user");
+      const again = async () => { const [stoppedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next!.id)); await heartbeat.resumeRemoteStopComments(stoppedRun!); };
+      const at = new Date(Date.now() + 1);
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: at, resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user",
+        personStop: { requestedAt: at.toISOString(), userId: "board-user" },
+        cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board-user" }, reason: "Stopped", recordedAt: at.toISOString() },
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId: next!.id, companyId: f.companyId, issueId: f.issueId, scope: "run", reasonCode: "cancellation_run_only",
+          dispatchState: "acknowledged", dispatched: true, intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() } } }).where(eq(heartbeatRuns.id, next!.id));
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure" }).where(eq(nativeRunFinalizations.runId, next!.id));
+      await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: at }).where(eq(agentWakeupRequests.runId, next!.id));
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+      await again();
+      // Then its sandbox is proved stopped, too.
+      await db.update(environmentLeases).set({ releasedAt: at, metadata: { ...unproved, remoteExecutionTermination: { ...remoteExecutionTermination as object, runId: next!.id, leaseId, providerLeaseId,
+        confirmedAt: at.toISOString() } } }).where(eq(environmentLeases.id, leaseId));
+      await again();
+      return during;
+    };
+    const write1 = (body: string) => write(body, "board-user");
+    return { f, comments, starts, after, finish, look, stopsAgain, write: write1 };
   }
   const ways = ["", "true"].flatMap(shared => [false, true].map(chat => ({ shared, chat, where: chat ? "chat" : "task", how: shared ? "several servers" : "one server" })))
     .flatMap(way => [false, true].map(dies => ({ ...way, dies, then: dies ? "the server ends in between" : "the server goes on" })))
@@ -273,6 +300,23 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     } });
     expect([after.task.status, says(after.hold)]).toEqual(["blocked", "you stopped it"]);
     expect((await starts()).length).toBeLessThanOrEqual(1);
+  }, 60_000);
+
+  // The files of the first run are long given up. What the person wrote before they stopped the next run as well stays quiet, whoever looked first.
+  it.each(["", "true"].flatMap(shared => [false, true].flatMap(chat => (["the run that the message started", "a later run"] as const).flatMap(which =>
+    (["the server goes on", "the server ends in between", "the look is still owed"] as const).map(then => ({ shared, how: shared ? "several servers" : "one server", chat, where: chat ? "chat" : "task", which, then })))))
+  )("keeps quiet what was written before a second Stop, of $which: $where, $how, $then", async ({ shared, chat, which, then }) => {
+    const { f, starts, finish, look, stopsAgain, write } = await stopped({ chat, shared, left: "open", dies: then !== "the server goes on", messages: ["after"] });
+    if (which === "a later run") { await finish(); await write("And this, please."); }
+    // As when the server ended before its look, and the person's next words started the task before the next server looked.
+    if (then === "the look is still owed") await db.update(issueRecoveryActions).set({ evidence: { ...(await readFacts(f)).hold.evidence, stoppedRunInputWaits: true } }).where(eq(issueRecoveryActions.id, f.actionId));
+    const during = await stopsAgain(), before = (await starts()).length;
+    await look();
+    expect((await starts()).map(row => row.status), "nothing starts after the second Stop").toHaveLength(before);
+    expect((await readFacts(f)).hold.evidence, "nobody owes a look any more").not.toHaveProperty("stoppedRunInputWaits");
+    const next = await write("Now go on.");
+    await look();
+    expect((await starts()).slice(before).map(row => [row.status, words(row).includes(next.id) || words(row).includes(during.id)]), "the words after the second Stop start it, once").toEqual([["queued", true]]);
   }, 60_000);
 
   it("looks again when the next server's look fails on an error", async () => {
