@@ -103,6 +103,7 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, recordUnblockAction, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { ownQuestionOnlyRuns } from "./own-question-only.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -4564,6 +4565,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerUserId: string | null;
     systemHeld: boolean;
     fileHold: boolean;
+    ownQuestionHold?: boolean;
     makerHeld: boolean;
     providerRunId: string | null;
   }[];
@@ -5779,6 +5781,7 @@ async function readIssueBlockerAttentionBatch(
   const explicitWaitingIssueIds = new Set<string>();
   const coveredByHoldIssueIds = new Set<string>();
   const savingFilesIssueIds = new Set<string>();
+  const ownQuestionIssueIds = new Set<string>();
 
   const preloaded = options?.preloaded;
   const nodeIdSet = new Set(nodeIds);
@@ -5984,7 +5987,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && (row.fileHold || row.ownQuestionHold))) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5998,6 +6001,7 @@ async function readIssueBlockerAttentionBatch(
             ownerUserId: string | null;
             systemHeld: boolean;
             fileHold: boolean;
+            ownQuestionHold: boolean;
             makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
@@ -6177,6 +6181,11 @@ async function readIssueBlockerAttentionBatch(
     const fileHolds = recoveryActionRows.filter(row => row.fileHold).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
+    }
+    // Fork: the agent's own open question covers its bare task the same way, on what the task shows at this read.
+    const questionRoots = [...new Set(recoveryActionRows.filter(row => row.ownQuestionHold).map(row => row.sourceIssueId))];
+    for (const chunk of chunkList(questionRoots, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+      for (const id of (await ownQuestionOnlyRuns(dbOrTx, companyId, chunk)).keys()) ownQuestionIssueIds.add(id);
     }
     for (const row of recoveryActionRows) {
       if (row.status === "resolved") continue;
@@ -6465,9 +6474,9 @@ async function readIssueBlockerAttentionBatch(
       saveCoversChildren(root.id, topLevelEdges);
     if (topLevelEdges.length === 0) {
       // An empty edge list can also mean the graph ran out of budget. Only the
-      // direct probe or a complete expansion proves the save is the only wait.
+      // direct probe or a complete expansion proves the save, or the question, is the only wait.
       const confirmedBare = bareHeldRoots.has(root.id) || expanded.has(root.id);
-      if (rootCovered || (confirmedBare && savingFilesIssueIds.has(root.id))) {
+      if (rootCovered || (confirmedBare && (savingFilesIssueIds.has(root.id) || ownQuestionIssueIds.has(root.id)))) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),

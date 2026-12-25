@@ -40,6 +40,7 @@ import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-acces
 import { readSetupWait, setupWaitLeftText } from "../setup-wait.fork.js";
 import { isPersonsCard, terminalBlockerRequiresAttention } from "../attention-source-eligibility.js";
 import { issueService } from "../issues.js";
+import { ownQuestionOnlyRuns } from "../own-question-only.fork.js";
 import { isProspectiveBlockedTransition } from "../routable-blocked.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
@@ -319,7 +320,9 @@ async function userCardOf(db: Db, stall: StallRow): Promise<string | null> {
   const owner = task.unblockDescriptor?.owner;
   if (owner && (owner === "board" || "userId" in owner) && isProspectiveBlockedTransition(task)) return task.unblockDescriptor!.action;
   const attention = (await issueService(db).listBlockerAttention(stall.companyId, [task])).get(task.id);
-  if (!terminalBlockerRequiresAttention(attention)) return null;
+  // The task's own open question is the card when that is all it waits for: the feed then shows no other one.
+  if (!terminalBlockerRequiresAttention(attention))
+    return (await ownQuestionOnlyRuns(db, stall.companyId, [task.id])).has(task.id) ? "Needs human attention." : null;
   return attention.state === "needs_attention" ? "Needs human attention." : "Choose the next owner or action.";
 }
 

@@ -9,7 +9,8 @@ import {
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
-  EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
+  EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, requiresExecutionReconciliation,
+  type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity, logActivityAfterCommit } from "./activity-log.js";
@@ -42,6 +43,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { blockingHoldSql, holdsWrittenAt, tasksWithOnlyOwnQuestions, tasksWithSavedPersonWake, type OwnQuestionNote } from "./own-question-only.fork.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -164,7 +166,8 @@ export type FreshContinuationResult =
   | { kind: "already_continued"; recoveryActionId: string }
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
-  | { kind: "person_owned"; reason: string }
+  // Fork: the note stands only beside "question_pending", when the agent's own open question is all that waits (own-question-only.fork.ts).
+  | ({ kind: "person_owned"; reason: string } & (OwnQuestionNote | { [key in keyof OwnQuestionNote]?: undefined }))
   | { kind: "backoff"; retryAt: Date }
   | { kind: "exact_recovery_pending"; reason: string; retryAt: Date; progressAt?: number; savedWorkSignature?: string }
   | { kind: "not_applicable"; reason: string };
@@ -654,7 +657,7 @@ function holdRunId(evidence: Record<string, unknown>): string | null {
 
 /** Task-level waits that belong to a person. Read under the task lock. */
 async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
-  run: typeof heartbeatRuns.$inferSelect }): Promise<string | null> {
+  run: typeof heartbeatRuns.$inferSelect; besideQuestion?: true }): Promise<string | null> {
   const { companyId, issue, run } = input;
   const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
     eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
@@ -664,7 +667,7 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
   const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
     eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
-  if (question) return "question_pending";
+  if (question && !input.besideQuestion) return "question_pending";
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
   if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) || agent.lifecycleState !== "ready")
@@ -672,6 +675,41 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
   const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
   if (company && company.status !== "active") return "company_paused";
   return null;
+}
+
+/**
+ * Fork: a note when the agent's own open question is all that keeps this run from continuing. Asked only by the held pass,
+ * which saves the answer in its check mark, and only where the fallback already answers "question_pending". So it reads
+ * the gates that come after that answer, and it writes nothing. The answer is for the person's view alone
+ * (own-question-only.fork.ts): the reads run in a savepoint, and one that fails leaves the decision and the caller's
+ * transaction as they were.
+ */
+async function onlyOwnQuestionWaits(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
+  run: typeof heartbeatRuns.$inferSelect; holds: Array<typeof issueRecoveryActions.$inferSelect>; now: Date }): Promise<OwnQuestionNote | null> {
+  const { companyId, issue, run, holds, now } = input;
+  if (issue.status !== "blocked" || !(RESTART_CLASS_FAILURE_CODES as readonly string[]).includes(run.errorCode ?? "")
+    || !failureOwnsBlock(holds, issue, run)) return null;
+  try {
+    return await tx.transaction(async savepoint => {
+      const db = savepoint as unknown as Db;
+      // Every hold that blocks the task, not this run's alone. A provider crash is no reconciliation cause, so its gates pass here.
+      const blocking = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issue.id), blockingHoldSql()));
+      if (!blocking.length || !blocking.every(hold => hold.evidence.runId === run.id && requiresExecutionReconciliation(hold.cause)
+        && isOwnedReconciliationHold(hold, run))) return null;
+      if (!(await tasksWithOnlyOwnQuestions(db, companyId, [{ issueId: issue.id, agentId: run.agentId }])).size
+        || await personOwnedTaskWait(db, { companyId, issue, run, besideQuestion: true })
+        || (await tasksWithSavedPersonWake(db, companyId, [issue.id])).size) return null;
+      const readiness = await issueService(db).listDependencyReadiness(companyId, [issue.id], db);
+      if (readiness.get(issue.id)?.isDependencyReady === false) return null;
+      if (await consecutiveFreshContinuationCount(db, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE) >= FRESH_CONTINUATION_MAX_CONSECUTIVE
+        || (await sharedContinuationAttempts(db, companyId, issue.id, now)).length >= FRESH_CONTINUATIONS_PER_HOUR) return null;
+      return { ownQuestionOnly: true, ownQuestionHoldsWrittenAt: holdsWrittenAt(blocking) };
+    });
+  } catch (error) {
+    logger.warn({ err: error, runId: run.id, issueId: issue.id }, "Could not read whether only the agent's own question waits; the check is unchanged");
+    return null;
+  }
 }
 
 /** Actions of the source run that ended with an unknown outcome. */
@@ -1238,7 +1276,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // the agent's question or an approval waits: restoring starts no turn and
   // leaves that wait for the person (R53).
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
-  if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
+  if (taskWait && !restoreBesideWait) {
+    const note = taskWait === "question_pending" && input.trigger === "held_recovery"
+      ? await onlyOwnQuestionWaits(tx, { companyId, issue, run, holds, now }) : null;
+    return note ? { kind: "person_owned", reason: taskWait, ...note } : { kind: "person_owned", reason: taskWait };
+  }
   let ownsBlock = false;
   if (issue.status === "blocked") {
     // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
@@ -1736,6 +1778,8 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
     : typeof prior.waitedUntil === "number" ? prior.waitedUntil : undefined;
   const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
     ...(waitedUntil !== undefined ? { waitedUntil } : {}),
+    ...(result.kind === "person_owned" && result.ownQuestionOnly
+      ? { ownQuestionOnly: true, ownQuestionHoldsWrittenAt: result.ownQuestionHoldsWrittenAt } : {}),
     ...(firstPendingAt !== null ? { firstPendingAt,
       progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
       savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };

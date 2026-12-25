@@ -33,6 +33,7 @@ import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./nati
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
+import { ownQuestionHoldSql } from "./own-question-only.fork.js";
 import {
   confirmedNativePersonStopSql,
   stoppedRunCommittedToolActionSql,
@@ -476,6 +477,8 @@ export type BatchedRecoveryActionRow = {
   reconciledRunId: string | null;
   checkKind: string | null;
   nextCheckAt: string | null;
+  /** Fork: a candidate for ownQuestionOnlyRuns, which decides at the read. */
+  ownQuestionHold: boolean;
   hasOwnerGoneOrExplicit: boolean;
   hasWorkspaceOwnerStop: boolean;
   workspaceOwnerRecoveryState: string | null;
@@ -598,6 +601,7 @@ export async function loadBatchedRecoveryActions(
       reconciledRunId: sql<string | null>`${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
       checkKind: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}'`,
       nextCheckAt: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}'`,
+      ownQuestionHold: sql<boolean>`coalesce(${ownQuestionHoldSql()}, false)`,
       hasOwnerGoneOrExplicit: sql<boolean>`${issueRecoveryActions.evidence} ?| array['ownerGoneAttestation', 'explicitUserContinuation']`,
       hasWorkspaceOwnerStop: sql<boolean>`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is not null`,
       workspaceOwnerRecoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}'`,
