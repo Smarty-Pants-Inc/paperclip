@@ -295,6 +295,26 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     expect(await t.givenBack()).toEqual([]);
   }, 60_000);
 
+  it("come back when the last of many questions in a row is put away", async () => {
+    const c = await chat(), labels = ["one", "two"];
+    let t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    let card = await t.card();
+    await t.ends();
+    for (let n = 0; n < 22; n++) {
+      await c.answer(card);
+      t = await c.turn(null, (await c.next()).runs[0]!.id);
+      labels.push(`later ${n}`);
+      await t.steer(labels.at(-1)!);
+      card = await t.card();
+      await t.ends();
+    }
+    await c.putAway(card);
+    await c.look();
+    const next = await c.next();
+    expect({ runs: next.runs.map(run => run.messages), waiting: next.waiting }).toEqual({ runs: [labels], waiting: [] });
+  }, 120_000);
+
   it("come back with the later ones when the agent only withdraws its question", async () => {
     const c = await chat(), first = await c.turn(await c.comment("one"));
     await first.steer("two");
