@@ -3,13 +3,16 @@
 // stand-in at its plug-in's RPC edge: a test holds or refuses exactly the named transfer, and nothing else.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { chmodSync } from "node:fs";
+import { chmod, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
@@ -217,6 +220,25 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
       await expectKept(first, "Only April, please.", 2);
     }), 240_000);
+
+  // Nobody presses Stop here. The start fails while it is still being prepared: for a moment the server may not read the
+  // agent's own files, so it cannot put the warm session away. The run then still holds the sandbox, and nobody asks for it.
+  boxIt("goes on by itself when the start failed while it was still being prepared", () => onTask(true, async () => {
+    const first = await firstTurn(), agentFolder = dirname(t.agentFiles), { mode } = await stat(agentFolder);
+    letGo = () => chmodSync(agentFolder, mode);
+    await chmod(agentFolder, 0);
+    await t.say("Check April too.");
+    await t.drain();
+    const failed = (await t.runs())[1]!;
+    expect(failed, failed.error ?? "start").toMatchObject({ status: "failed", runtimeMode: "legacy", errorCode: "native_predecessor_retirement_unproven" });
+    const sandbox = async () => (await t.db.select({ status: environmentLeases.status }).from(environmentLeases)
+      .where(eq(environmentLeases.heartbeatRunId, failed.id)))[0]!.status;
+    expect(await sandbox(), "the failed run still holds the sandbox").toBe("active");
+    letGo();
+    await answered("Check April too.");
+    expect.soft(await sandbox(), "the failed run gave the sandbox back").not.toBe("active");
+    await expectKept(first, "Check April too.", 2);
+  }), 240_000);
 
   /** The half-minute pass over what an ended owner left behind, as index.ts runs it. Its report on the unsaved folders. */
   const ownershipPass = async () => (await runOwnershipReconciliationPass(t.db, { state: createOwnershipReportState(), record: true }))
