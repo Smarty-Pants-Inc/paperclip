@@ -14,6 +14,7 @@ import { heartbeatService } from "../heartbeat.js";
 import { returnStoppedWaitingTaskToTodo } from "../heartbeat/stopped-waiting-task.js";
 import { stopQueuedRun } from "../person-stop-before-turn.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { deliverConversationComments } from "../agent-conversations.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -97,15 +98,18 @@ describeEmbeddedPostgres("a crash's further start that was cancelled while it wa
     expect(waits.length, "one waits").toBeGreaterThan(0);
     for (const run of waits) await cancel(t, run, "a person");
   }
+  async function pauseAndResume(t: Awaited<ReturnType<typeof waiting>>["t"]) {
+    await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
+    await t.heartbeat.cancelActiveForAgent(t.agentId);
+    await t.db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, t.agentId));
+  }
   // The person's /new is cancelled before any start has carried it out. It stays their word, whichever way it came in.
   const asked = {
     "after the Stop": async () => { const { t, run } = await waiting(); await cancel(t, run, "a person"); await say(t, "/new"); return t; },
     "while the start waits": async () => { const { t } = await waiting(); await say(t, "/new"); return t; },
     "after a Pause": async () => {
       const { t } = await waiting();
-      await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
-      await t.heartbeat.cancelActiveForAgent(t.agentId);
-      await t.db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, t.agentId));
+      await pauseAndResume(t);
       await say(t, "/new");
       return t;
     },
@@ -132,6 +136,57 @@ describeEmbeddedPostgres("a crash's further start that was cancelled while it wa
     expect(await t.opens(), seen).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
     expect(runs.at(-1), seen).toMatchObject({ status: "succeeded" });
     expect(runs.at(-1)!.nativeSessionId, "a new conversation").not.toBe(t.first.nativeSessionId);
+  }, 180_000);
+
+  // The same in a chat, by the step that its page route takes once the message is saved.
+  realProcessIt.each(["after the Stop", "while the start waits", "before any further start"] as const)(
+    "in a chat, a /new %s is cancelled before it starts, and then a message begins the new conversation", async when => {
+    const t = await task("exit", "chat");
+    await t.settle();
+    t.edits.holdClaim = true;
+    const send = async (body: string) => {
+      await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body, authorType: "user", authorUserId: t.owner, clientRequestId: randomUUID() });
+      const [chat] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+      await deliverConversationComments(t.db, chat!, t.heartbeat.wakeup);
+    };
+    if (when !== "before any further start") await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    if (when === "after the Stop") await cancelAll(t);
+    // As a program can send it: with a line break.
+    await send(when === "after the Stop" ? "/new\n" : "/new");
+    await cancelAll(t);
+    await send(WORDS);
+    await goesOn(t);
+    const runs = await t.runs(), seen = JSON.stringify(runs.map(r => [r.status, r.errorCode, r.contextSnapshot?.wakeReason, r.contextSnapshot?.forceFreshSession, r.nativeSessionId]));
+    const later = (await t.opens()).slice(2);
+    expect(later.length, seen).toBeGreaterThan(0);
+    expect(new Set(later), seen).toEqual(new Set(["thread/start:-"]));
+    expect(runs.at(-1), seen).toMatchObject({ status: "succeeded" });
+    expect(runs.at(-1)!.nativeSessionId, "a new conversation").not.toBe(t.first.nativeSessionId);
+    expect((await t.inputs()).filter(input => input.includes(WORDS)).length, "the message is heard").toBeGreaterThan(0);
+  }, 180_000);
+
+  // The chat's first message waits behind that start and becomes it once the start was cancelled. The second one waits behind the first.
+  realProcessIt.each(["the person stops", "a Pause ends"] as const)("in a chat, %s the waiting start between two messages, and both are heard in the same conversation", async how => {
+    const t = await task("exit", "chat"), LATER = "And May, please.";
+    await t.settle();
+    t.edits.holdClaim = true;
+    const send = async (body: string) => {
+      await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body, authorType: "user", authorUserId: t.owner, clientRequestId: randomUUID() });
+      const [chat] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+      await deliverConversationComments(t.db, chat!, t.heartbeat.wakeup);
+    };
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await send(WORDS);
+    if (how === "the person stops") await cancelAll(t);
+    else await pauseAndResume(t);
+    await send(LATER);
+    await goesOn(t);
+    const runs = await t.runs(), seen = JSON.stringify(runs.map(r => [r.status, r.errorCode, r.contextSnapshot?.wakeReason, r.contextSnapshot?.requireSameSession, r.nativeSessionId]));
+    const heard = (await t.inputs()).slice(1).map(input => [WORDS, LATER].filter(words => input.includes(words)));
+    expect(heard.flat().sort(), seen).toEqual([LATER, WORDS].sort());
+    expect(runs.slice(2).filter(run => run.status === "failed"), seen).toEqual([]);
+    expect(new Set((await t.opens()).slice(1)), seen).toEqual(new Set([t.resume]));
+    expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.status, seen).not.toBe("blocked");
   }, 180_000);
 
   realProcessIt("a person stops the next start too, and their message goes on in the same conversation", async () => {

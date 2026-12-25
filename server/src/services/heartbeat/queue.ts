@@ -6400,6 +6400,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
+          const ownContext = { ...enrichedContextSnapshot };
           if (continuationToDeliver) {
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
@@ -7692,6 +7693,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (oldestPersonWake) {
               continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
+              // Fork: the older message becomes the start after the crash and takes the conversation further. This one is not that start, and
+              // does not say so when its turn comes.
+              if (continuationToDeliver) {
+                for (const key of Object.keys(enrichedContextSnapshot)) delete enrichedContextSnapshot[key];
+                Object.assign(enrichedContextSnapshot, ownContext);
+              }
               return deferBlockedExecution(continuationHold());
             }
           }
