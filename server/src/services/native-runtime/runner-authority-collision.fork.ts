@@ -159,7 +159,13 @@ async function neverListenedIdentity({ db, execution }: Run, prior: DurableRecov
   const { preTurnFailure } = await import("./pre-turn-session.js");
   if ((await preTurnFailure(db, binding))?.detail?.runnerExitedBeforeSessionOpen !== true) return null;
   const identity = sameRunner(await loadNativeRunnerCheckpointHeader(db, binding), prior, live);
-  return identity && await gone(runId) ? identity : null;
+  if (!identity) return null;
+  const [shared] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId),
+    eq(environmentLeases.heartbeatRunId, currentRunId), eq(environmentLeases.status, "active"),
+    sql`exists (select 1 from ${environmentLeases} other where other.company_id <> ${companyId} and other.status = 'active'
+      and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId})`)).limit(1);
+  return !shared && await gone(runId) ? identity : null;
 }
 
 // Fork: unlike the suspended crash above, this Runner was stopped while
