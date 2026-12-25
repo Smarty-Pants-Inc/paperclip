@@ -26790,12 +26790,16 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     const exitedBeforeSessionOpen = input.restartRecovery?.kind === "reattach_remote_runner"
       && input.restartRecovery.exitedBeforeSessionOpen === true;
+    const ownEarlierTry = input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.runId === input.execution.binding.runId
+      && input.execution.provider.kind === "pi_rpc";
     return runnerStateRequestsFreshBootstrap(runnerState)
       || ((runnerdStateProvesNoRemoteTurnCommand(root) || (runnerControlPlane && input.execution.provider.kind === "pi_rpc"
           && input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.runId === input.execution.binding.runId
           && await registeredPendingPiAttach(runnerControlPlane, input.controllerPersistence?.bootId, input.restartRecovery, runnerState)))
         && runnerStateMatchesSettledExitPolicy(runnerState, "settled_pre_turn"))
-      || (exitedBeforeSessionOpen && remoteRunnerStateNeverReachedByController(runnerState));
+      // Fork: or this run's own try before this one launched the Runner, and its server stood still until that gave up. The Runner's
+      // own state says that nobody ever reached it, and it is known to be gone. The conversation's state lies aside, untouched.
+      || ((exitedBeforeSessionOpen || ownEarlierTry) && remoteRunnerStateNeverReachedByController(runnerState));
   };
 
   const claimUntouchedRemoteSession = async (): Promise<boolean> => {
