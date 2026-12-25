@@ -1,5 +1,5 @@
-import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, statusDecisions,
   type Db } from "@paperclipai/db";
 import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
@@ -7,6 +7,8 @@ import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./sys
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
   recoveryRunSql } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { noProviderTurnWork } from "./execution-blocker.js";
+import { FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE } from "./native-runtime/failed-before-provider-turn.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -158,12 +160,140 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
   return { recent, personAsked };
 }
 
+// Fork: the end of a dependency can resume only the applied, agent-owned
+// dependency decision. A trip through Backlog leaves the old id but changes
+// the projected version. An edge alone is never authority to clear Blocked.
+export async function dependencyOwnsBlock(tx: Db, issue: typeof issues.$inferSelect) {
+  if (!issue.lastStatusDecisionId || !issue.blockedTransitionAt ||
+      object(issue.unblockDescriptor?.owner).agentId !== issue.assigneeAgentId) return false;
+  const [decision] = await tx.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
+    eq(statusDecisions.companyId, issue.companyId), eq(statusDecisions.issueId, issue.id),
+    eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+    eq(statusDecisions.reasonCode, "durable_dependency_blocker_bound"), eq(statusDecisions.toStatus, "blocked"),
+    sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${String(issue.statusVersion)}`));
+  return Boolean(decision);
+}
+
+// Fork: the indexed listing and the locked decision use the same boundary.
+// A delayed sweep, a stale receipt, or a later edit to a closed blocker is not input.
+function blockerEndedAfterHold() {
+  return sql<boolean>`exists (select 1 from ${issueRelations} edge
+    join ${issues} blocker on blocker.company_id = edge.company_id and blocker.id = edge.issue_id
+    where edge.company_id = ${issues.companyId} and edge.related_issue_id = ${issues.id} and edge.type = 'blocks'
+      and blocker.status = 'done' and blocker.completed_at
+        > greatest(${issueRecoveryActions.resolvedAt}, ${issues.blockedTransitionAt}, edge.created_at)
+      and not exists (select 1 from ${issueRelations} pending join ${issues} other
+        on other.id = pending.issue_id and other.company_id = pending.company_id
+        where pending.company_id = edge.company_id and pending.related_issue_id = edge.related_issue_id
+          and pending.type = 'blocks' and other.status <> 'done'))`;
+}
+
+function savedHoldWake(at: SQL, kind: "comment" | "answer") {
+  const own = isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
+    requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
+    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` });
+  const start = sql`(select coalesce(failed.started_at, failed.created_at) from ${heartbeatRuns} failed
+    where failed.company_id = ${issues.companyId} and failed.id = ${sourceRunKey(heldRunIdSql())})`;
+  return and(eq(agentWakeupRequests.companyId, issues.companyId), eq(agentWakeupRequests.agentId, issues.assigneeAgentId),
+    sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issues.id}::text`,
+    sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${issueRecoveryActions.id}::text`,
+    // Both the person's act and its receipt must be newer than the failed start.
+    // Agent comments and rewritten messages retain the resolution boundary.
+    kind === "answer" ? own : undefined,
+    sql`least(${agentWakeupRequests.requestedAt}, ${at}) >
+      ${kind === "answer" ? start : sql`case when ${own} then ${start} else ${issueRecoveryActions.resolvedAt} end`}`,
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+    sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+    sql`${agentWakeupRequests.payload}->>'preDispatchInputOnly' is distinct from 'true'`,
+    sql`${agentWakeupRequests.reason} = 'issue_commented'`);
+}
+
+function savedHoldComment() {
+  return and(savedHoldWake(sql`${issueComments.createdAt}`, "comment"),
+    sql`(${agentWakeupRequests.requestedByActorType} <> 'agent'
+      or ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery')`,
+    eq(issueComments.companyId, issues.companyId), eq(issueComments.issueId, issues.id),
+    eq(issueComments.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'commentId'`)),
+    isNull(issueComments.deletedAt),
+    sql`((${agentWakeupRequests.requestedByActorType} = 'user' and ${issueComments.authorType} = 'user'
+      and ${issueComments.authorUserId} = ${agentWakeupRequests.requestedByActorId})
+      or (${agentWakeupRequests.requestedByActorType} = 'agent' and ${issueComments.authorType} = 'agent'
+      and ${issueComments.authorAgentId}::text = ${agentWakeupRequests.requestedByActorId}))`)!;
+}
+
+// The durable response and its wake must agree, both here and when pinning a writer.
+export function matchesSavedAnswer() {
+  return and(eq(issueThreadInteractions.resolvedByUserId, agentWakeupRequests.requestedByActorId),
+    or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, agentWakeupRequests.requestedByActorId)),
+    sql`${issueThreadInteractions.id}::text = ${agentWakeupRequests.payload}->>'interactionId'
+      and ${issueThreadInteractions.kind} = ${agentWakeupRequests.payload}->>'interactionKind'
+      and ${issueThreadInteractions.status} = ${agentWakeupRequests.payload}->>'interactionStatus'`);
+}
+
+function savedHoldAnswer() {
+  return and(savedHoldWake(sql`${issueThreadInteractions.resolvedAt}`, "answer"), matchesSavedAnswer(),
+    eq(issueThreadInteractions.companyId, issues.companyId), eq(issueThreadInteractions.issueId, issues.id),
+    eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
+    isNotNull(issueThreadInteractions.resolvedAt),
+    sql`${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${issueThreadInteractions.id}::text`)!;
+}
+
+// Fork: repeat the listing's checks under the issue and action locks.
+export async function readSetupHoldInput(tx: Db, hold: typeof issueRecoveryActions.$inferSelect) {
+  const scope = and(eq(issueRecoveryActions.companyId, hold.companyId), eq(issueRecoveryActions.id, hold.id),
+    eq(issues.id, hold.sourceIssueId), eq(issues.companyId, hold.companyId));
+  const [end] = await tx.select({ ended: blockerEndedAfterHold() }).from(issueRecoveryActions)
+    .innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId)).where(scope);
+  const messages = await tx.select({ wakeId: agentWakeupRequests.id, id: issueComments.id,
+    actor: issueComments.authorType, author: issueComments.authorUserId, createdAt: issueComments.createdAt,
+    payload: agentWakeupRequests.payload })
+    .from(issueRecoveryActions).innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+    .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.companyId, issues.companyId))
+    .innerJoin(issueComments, savedHoldComment()).where(scope)
+    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).for("update", { of: agentWakeupRequests });
+  const answers = await tx.select({ wakeId: agentWakeupRequests.id, at: issueThreadInteractions.resolvedAt })
+    .from(issueRecoveryActions).innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+    .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.companyId, issues.companyId))
+    .innerJoin(issueThreadInteractions, savedHoldAnswer()).where(scope).for("update", { of: agentWakeupRequests });
+  return { messages, answers, blockerEnded: end?.ended === true };
+}
+
+function resolvedSetupHoldSql() {
+  return sql`(${issueRecoveryActions.cause} = 'native_continuation_requires_reconciliation'
+    and ${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.outcome} = 'blocked'
+    and ${issueRecoveryActions.resolvedAt} is not null
+    and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
+    and exists (select 1 from ${heartbeatRuns} source where source.company_id = ${issues.companyId}
+      and source.id = ${sourceRunKey(heldRunIdSql())} and source.runtime_mode = 'native'
+      and (source.error_code = ${NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE}
+        or (source.runner_profile_json#>>'{failedBeforeProviderTurn,schema}' = ${FAILED_BEFORE_PROVIDER_TURN_SCHEMA}
+          and source.runner_profile_json#>>'{failedBeforeProviderTurn,cause}' = ${NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE}
+          and source.runner_profile_json#>>'{failedBeforeProviderTurn,proof,source}' = 'runner_ledger'
+          and source.runner_profile_json#>'{failedBeforeProviderTurn,proof,noProviderTurn}' = 'true'::jsonb
+          and jsonb_typeof(source.runner_profile_json#>'{failedBeforeProviderTurn,proof,provenAt}') = 'string'))
+      and ${noProviderTurnWork(sql`source.company_id`, sql`source.id`)}))`;
+}
+
 /** The backlog pass's eligibility: the one predicate its listing and its deadline query share. */
 export function recentInterruptionSourceSql(now: Date) {
   const { recent, personAsked } = interruptionEligibility({ now, companyId: sql`${issueRecoveryActions.companyId}`,
     issueId: sql`${issueRecoveryActions.sourceIssueId}`,
     sourceRunId: heldRunIdSql(), heldReview: true });
-  return sql`(${recent} or ${personAsked})`;
+  // An explicit Retry still has to follow resolution.
+  return sql`(case when ${resolvedSetupHoldSql()} then (
+    ${blockerEndedAfterHold()}
+    or exists (select 1 from ${agentWakeupRequests}, ${issueThreadInteractions} where ${savedHoldAnswer()})
+    or exists (select 1 from ${agentWakeupRequests}, ${issueComments} where ${savedHoldComment()}
+      and (${issues.status} <> 'blocked' or ${issues.blockedTransitionAt} < ${issueRecoveryActions.resolvedAt}
+        or ${agentWakeupRequests.requestedByActorType} = 'user'))
+    or exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = ${issues.companyId}
+      and retry.agent_id = ${issues.assigneeAgentId} and retry.payload->>'issueId' = ${issues.id}::text
+      and retry.status = 'deferred_issue_execution' and retry.run_id is null and retry.reason = 'task_retry'
+      and retry.requested_by_actor_type = 'user' and retry.requested_at > ${issueRecoveryActions.resolvedAt}
+      and retry.payload#>>'{taskRetry,sourceRunId}' = ${heldRunIdSql()}
+      and retry.payload#>>'{taskRetry,initiatedBy}' is null))
+    else ${recent} or ${personAsked} end)`;
 }
 
 export async function runsAwaitingSystemContinuation(db: Db, companyId: string, issueIds: string[], runIds: string[],
@@ -212,7 +342,7 @@ export function gitStateRetryHoldSql() {
   return and(eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'user_action_required'`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'unsupported_git_setting')`,
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'git_object_missing', 'unsupported_git_setting')`,
     sql`exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = ${issueRecoveryActions.companyId}
       and retry.reason = 'task_retry' and retry.status = 'deferred_issue_execution' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
