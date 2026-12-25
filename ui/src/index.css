@@ -1483,6 +1483,7 @@ html[data-task-viewport][data-viewport-keyboard] #root {
     & > [data-testid="task-chat-composer-takeover-header"] {
       width: min-content;
       margin-bottom: 0;
+      & [data-testid="task-chat-composer-takeover-title-slot"] { @apply sr-only; }
     }
 
     & > [data-testid="task-chat-composer-takeover-body"] {
