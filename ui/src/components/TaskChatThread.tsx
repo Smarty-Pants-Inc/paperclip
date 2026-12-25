@@ -6910,6 +6910,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const nextQueuedId = queuedMessageQueue?.entries[0]?.comment.id;
   const nextQueuedHasFiles = Boolean(nextQueuedId && attachments?.some(attachment => attachment.issueCommentId === nextQueuedId));
   const nextQueuedWithdrawn = queuedInterruptUnavailableReason(queuedMessageQueue?.entries[0]?.comment.chatDeliveryIntent);
+  const replyingRunId = statusLineRun?.id; // the reply the page shows at work
   const ownMessageActions = useMemo(() => {
     if (!offersOwnMessageActions || !queuedMessageQueue?.queueId || !queuedRowActions) return null;
     const { entries, targetRunId } = queuedMessageQueue;
@@ -6926,7 +6927,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
           onSend={() => run(item.id, "interrupt")} />
           // Held out of the running reply, as a message with a file is: say so, or the person believes the agent has it.
-          : entry.automaticHold === "next_run" && targetRunId ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Goes into the next reply</span> : undefined,
+          // Only while that reply is at work: the last look at the queue can be older than the reply's end.
+          : entry.automaticHold === "next_run" && targetRunId && targetRunId === replyingRunId ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Goes into the next reply</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
@@ -6936,7 +6938,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
-    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
+    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId, replyingRunId]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&

@@ -134,9 +134,20 @@ test("a waiting message can be edited and deleted where it stands, and a file st
     await expect(log(page).locator('[data-conversation-message="human"]').filter({ hasText: "Here is the offer." })
       .getByText("Goes into the next reply", { exact: true })).toBeVisible({ timeout: 20_000 });
     await expect(note).toHaveCount(1);
-    // A stopped reply takes nothing more, so the words go with it.
+    // A stopped reply takes nothing more, so the words go with it, also while every look at the queue is one from during that reply.
+    const during = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    expect(during.targetRunId).toBeTruthy();
+    let oldLooks = 0;
+    await page.route(/\/api\/issues\/[^/]+\/queued-comments$/, async route => { await route.fulfill({ json: during }); oldLooks++; });
     await page.getByRole("button", { name: "Stop", exact: true }).click();
-    await expect(note).toHaveCount(0, { timeout: 20_000 });
+    // The Stop is through when the server has no live reply and the message has its buttons again.
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${chat.id}/live-runs`))).length, { timeout: 30_000 }).toBe(0);
+    await expect.poll(() => oldLooks, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, { timeout: 20_000 });
+    await log(page).getByText("Here is the offer.").hover();
+    await expect(log(page).locator('[data-conversation-message="human"]').filter({ hasText: "Here is the offer." })
+      .getByRole("button", { name: "Delete message" })).toBeVisible({ timeout: 20_000 });
+    await expect(note).toHaveCount(0);
   } finally {
     await f.restore();
   }
