@@ -9,17 +9,19 @@
 //
 // The start that finds this out only decides it and ends. The next start, which follows at once, binds it to its own run, on the road
 // that already leads back to a last saved turn (last-saved-turn.fork.ts), with every check that opens a save.
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
 import { and, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
 import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 
 /** What a start decided: the save to go on from, and the newest turn that the conversation does without. */
@@ -98,10 +100,16 @@ export async function findEarlierSave(db: Db, storage: StorageService, start: { 
       }
     } catch (error) {
       if (!isGone(error)) throw error;
-      logger.warn({ err: error, runId, issueId, backupId: save.id }, "an earlier save of a lost conversation does not open either");
-    } finally { await rm(root, { recursive: true, force: true }); }
+      logger.warn({ ...boundedErrorFields(error), runId, issueId, backupId: save.id }, "an earlier save of a lost conversation does not open either");
+    } finally { await clearSaveCheck(root, runId); }
   }
   return null;
+}
+
+/** The archive can contain read-only folders. A cleanup failure must not replace the result of the read. */
+export async function clearSaveCheck(root: string, runId: string): Promise<void> {
+  try { await removeNativeHarnessBackup(root); }
+  catch (error) { logger.warn({ ...boundedErrorFields(error), runId }, "Could not remove the temporary copy of a saved conversation"); }
 }
 
 /** When the first of the missing turns began and the last of them ended. */
