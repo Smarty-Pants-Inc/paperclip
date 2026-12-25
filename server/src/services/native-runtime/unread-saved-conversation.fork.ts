@@ -1,6 +1,7 @@
 // Fork: a start that can't READ the saved conversation says nothing against that conversation. It waits for the file storage and tries
 // again (the storage wait), and the next start opens the same conversation. Only a save that is gone or damaged at a second look, while
-// the storage is shown to be sound, lets the task go on in a new conversation, which says so.
+// the storage is shown to be sound, lets the task go on in a new conversation, which says so. A company that has nothing to show it by gets there
+// at the last of the tries.
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
@@ -90,16 +91,35 @@ async function secondLook(db: Db, run: { companyId: string; runId: string }): Pr
   return !!first?.at && Date.now() - (first.ended ?? first.at).getTime() >= LOST_SAVE.secondLookMs;
 }
 
+/** Whether nothing is tried after this start: it is the last of its tries, or as many starts before it, in one row, found the save gone. A message or a
+ * Retry begins a count of its own, and nobody may have to wait for another day because of having written. */
+async function lastTry(db: Db, run: { companyId: string; runId: string }): Promise<boolean> {
+  const { executionRetryAttemptCount } = await import("../execution-recovery-attempt.js"); // It takes part in the server's import order.
+  const [own] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+  if (!own?.nativeSessionId) return false;
+  if (executionRetryAttemptCount(own, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= MOST_TRIES) return true;
+  const before = await db.select({ mark }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, runOf)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, own.nativeSessionId), lt(heartbeatRuns.createdAt, own.createdAt)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(MOST_TRIES);
+  // A start after one that was given up for good can still open the same conversation (secondLook). Its tries are over as well.
+  return before[0]?.mark === "lost" || before.length === MOST_TRIES && before.every(row => row.mark === "gone");
+}
+
 /** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone.
- * Only a save of the same company: nobody's conversation is opened for the sake of somebody else's. */
+ * Only a save of the same company: nobody's conversation is opened for the sake of somebody else's. And one at least as old as the lost one: a wrong
+ * storage that can be written gives out every save that was made since. A company without such a save has nothing to compare with, now or tomorrow.
+ * There the last try believes that the save is gone, and the person is answered. */
 async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
   const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
       gte(nativeRunFinalizations.updatedAt, new Date(Date.now() - LOST_SAVE.withinMs))));
   if (gone!.others + 1 >= LOST_SAVE.atOnce) return false;
   const others = await db.select({ scopeDigest: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups)
-    .where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId)))
+    .where(and(eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.status, "current"), ne(nativeHarnessBackups.issueId, run.issueId),
+      sql`${nativeHarnessBackups.createdAt} <= (select max(lost.created_at) from native_harness_backups lost
+        where lost.company_id = ${run.companyId} and lost.issue_id = ${run.issueId} and lost.status = 'current')`))
     .orderBy(sql`(${nativeHarnessBackups.reference}->>'byteSize')::bigint`).limit(3);
+  if (!others.length) return lastTry(db, run);
   const { restoreDurableNativeHarnessBackup } = await import("./native-harness-backup-storage.js");
   for (const other of others) {
     const root = await mkdtemp(join(os.tmpdir(), "pc-other-save-"));
