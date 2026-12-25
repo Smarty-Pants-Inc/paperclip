@@ -5678,7 +5678,9 @@ export function environmentRuntimeService(
               const waited = await sandboxOfWaitingRun(db, leaseRow);
               if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId() && (!waited || waited.stillUsedBy)
                 && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) continue;
-              const borrowedClose = borrowed && executor.warmNativeSessionHeldOnSandbox({
+              // A preparation that failed on a borrowed box waits for the owner's save too, and its release is retried
+              // the same way: no native settlement ever looks at a run that failed before runtime selection.
+              const borrowedClose = (borrowed || failedPreparationBorrow) && executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
               });
               const closesElsewhere = !owed && waited?.stillUsedBy;
