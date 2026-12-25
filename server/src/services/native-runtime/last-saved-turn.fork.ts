@@ -20,6 +20,7 @@ import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-marker.js";
 import { sandboxSeenDestroyed } from "../reusable-sandbox-resume-replacement.js";
+import { savedFallenStart } from "./fallen-start.fork.js";
 import { historyStoreStaysAhead } from "./history-step-back.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
@@ -94,7 +95,8 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
  */
 export async function newestAnswerIsOnlyInSandbox(db: Db, lease: Pick<EnvironmentLease, "companyId" | "issueId" | "providerLeaseId">): Promise<boolean> {
   if (!lease.issueId || !lease.providerLeaseId) return false;
-  const [newest] = await db.select({ id: heartbeatRuns.id, profile: heartbeatRuns.runnerProfileJson, save: nativeHarnessBackups.status }).from(environmentLeases)
+  const [newest] = await db.select({ id: heartbeatRuns.id, profile: heartbeatRuns.runnerProfileJson, save: nativeHarnessBackups.status,
+    agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
     .leftJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.runId, heartbeatRuns.id), eq(nativeHarnessBackups.companyId, heartbeatRuns.companyId),
@@ -102,7 +104,12 @@ export async function newestAnswerIsOnlyInSandbox(db: Db, lease: Pick<Environmen
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, lease.issueId), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${nativeRunFinalizations.resultId} is not null`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return newest !== undefined && newest.save === null && !(await copiesOfThisServer(record(newest.profile))).includes(newest.id);
+  if (!newest || newest.save !== null || (await copiesOfThisServer(record(newest.profile))).includes(newest.id)) return false;
+  // A later start can have saved the same answer under its own run id. Require the same proof as controller recovery.
+  if (!newest.sessionId) return true;
+  const saved = await savedFallenStart(db, { companyId: lease.companyId, issueId: lease.issueId, agentId: newest.agentId,
+    normalizedSessionId: newest.sessionId, goodRunId: newest.id, runnerInstanceId: newest.runnerInstanceId }).catch(() => null);
+  return !saved;
 }
 
 /**
