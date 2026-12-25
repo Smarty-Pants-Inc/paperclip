@@ -1,4 +1,4 @@
-import { GITHUB_REVIEW_EVENTS, type GitHubReviewPolicy, type GitHubTaskReview } from "../../packages/shared/src/types/chat-github.js";
+import { GITHUB_AUTOMATIC_REVIEW_EVENTS, type GitHubReviewPolicy, type GitHubTaskReview } from "../../packages/shared/src/types/chat-github.js";
 import type { Matcher } from "./types.js";
 
 export const githubJourneyCheckpoints = ["target", "dependencies", "agent", "app_creation_consent", "app_created", "repository_scope", "identity", "configuration_saved", "configuration_reloaded", "pr_created", "automatic_task", "skill_binding", "review_completed", "github_delivery", "github_inline_delivery", "check_projection", "task_done", "persisted"] as const;
@@ -37,7 +37,7 @@ export function gradeGitHubReviewJourney(evidence: GitHubReviewJourneyEvidence) 
 
 /** Mentions and comment replies are manual intake, separate from automatic PR events. */
 export function hasOnlyOpenedAutomaticReview(policy: Pick<GitHubReviewPolicy, "events" | "issueOpened">) {
-  const automatic = policy.events.filter(event => GITHUB_REVIEW_EVENTS.slice(0, 4).includes(event));
+  const automatic = policy.events.filter(event => GITHUB_AUTOMATIC_REVIEW_EVENTS.some(kind => kind === event));
   return automatic.length === 1 && automatic[0] === "opened" && policy.issueOpened !== true;
 }
 

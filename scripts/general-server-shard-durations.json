@@ -399,6 +399,7 @@
     "server/src/__tests__/chat-channels/github-review-summary-fallback.integration.test.ts": 19681,
     "server/src/__tests__/chat-channels/github-review-superseded-in-line.fork.integration.test.ts": 279782,
     "server/src/__tests__/chat-channels/github-review-sweep.fork.integration.test.ts": 38105,
+    "server/src/__tests__/chat-channels/github-review-workflow.fork-reassessment.integration.test.ts": 147686,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,
     "server/src/__tests__/chat-channels/github-review.fork-admission-refusal.integration.test.ts": 30014,

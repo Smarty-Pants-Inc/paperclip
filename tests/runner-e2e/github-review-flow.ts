@@ -127,6 +127,13 @@ export async function runGitHubReviewFlow(input: {
   const automatic = page.getByRole("switch", { name: "Run automatically", exact: true });
   if (await automatic.getAttribute("aria-checked") !== "true") await automatic.click();
   for (const label of ["New pull request", "Updated commits", "Reopened", "Ready for review"]) await page.getByRole("checkbox", { name: label, exact: true }).setChecked(label === "New pull request");
+  const authorEvents = ["Description edited by author", "Reassessment requested by author"];
+  for (const label of authorEvents) {
+    const control = page.getByRole("checkbox", { name: label, exact: true });
+    await expect(control).not.toBeChecked();
+    await control.check();
+    await control.uncheck();
+  }
   await page.getByRole("checkbox", { name: "New issues", exact: true }).setChecked(false);
   await page.getByLabel("Passing score", { exact: true }).fill("5");
   const savedConfiguration = page.waitForResponse(r => new URL(r.url()).pathname === `/api/chat-endpoints/${endpoint.id}/github/configuration` && r.request().method() === "PUT");
@@ -142,6 +149,7 @@ export async function runGitHubReviewFlow(input: {
   await input.checkpoint("configuration_saved", page);
   await page.reload();
   await expect(editor).toContainText(config.agent.skill);
+  for (const label of authorEvents) await expect(page.getByRole("checkbox", { name: label, exact: true })).not.toBeChecked();
   await input.checkpoint("configuration_reloaded", page);
   await input.checkpoint("skill_binding", page);
   // A branch can persist even if PR submission or navigation later fails.
