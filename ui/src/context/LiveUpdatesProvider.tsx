@@ -1,3 +1,4 @@
+import { withHoldOffWords } from "@/lib/hold-off-words.fork";
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
 import { withLocalOperatorSocketToken } from "../lib/local-operator";
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
@@ -3738,7 +3739,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         if (!raw) return;
 
         try {
-          const parsed = JSON.parse(raw) as LiveEvent;
+          const parsed = withHoldOffWords(JSON.parse(raw) as LiveEvent);
           if (transcripts.receive(parsed, recoverQueries)) {
             return;
           }

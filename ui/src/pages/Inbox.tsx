@@ -1,3 +1,4 @@
+import { askBeforeRetry } from "../components/RetryQuestion.fork";
 import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
@@ -3524,7 +3525,7 @@ function StreamlinedInbox({
                           agentName={agentName(item.run.agentId)}
                           issueLinkState={issueLinkState}
                           onDismiss={() => dismissInboxItem(runKey)}
-                          onRetry={() => retryRunMutation.mutate(item.run)}
+                          onRetry={() => askBeforeRetry(() => retryRunMutation.mutate(item.run))}
                           isRetrying={retryingRunIds.has(item.run.id)}
                           unreadState={nonIssueUnreadState(runKey)}
                           onMarkRead={() => handleMarkNonIssueRead(runKey)}

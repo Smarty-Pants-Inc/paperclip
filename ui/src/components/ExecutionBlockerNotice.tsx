@@ -1,4 +1,5 @@
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { HOLD_OFF_WORDS } from "@/lib/hold-off-words.fork";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
@@ -237,7 +238,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, brokeOffTwice = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -253,6 +254,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   conversationMode?: boolean;
   /** Fork: the task has no execution hold and no open recovery record, wherever the page shows either. */
   nothingHeld?: boolean;
+  /** Fork, build 17 only: the task's turn broke off twice, so a message goes on where a Retry begins anew. */
+  brokeOffTwice?: boolean;
   observedResultJson?: Record<string, unknown> | null;
   observedErrorCode?: string | null;
   /** The caller reads the observed run's record, and its copy does not yet show the ending the verdict names. */
@@ -404,7 +407,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // In an hourly back-off Paperclip continues the task by itself, so a hold's next action (written for a person)
   // is not this state's words: the countdown is.
   const hourlyBackoff = presentation?.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
-  const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
+  const recoveryFailure = brokeOffTwice && recoveryRetryAllowed && blocker?.canContinue !== false ? HOLD_OFF_WORDS
+    : blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
     : messageStartsTurn
       ? attemptFailed ? "The last reply failed. Send a message to continue, or press Retry to try that reply again." : "Send a message to continue."
@@ -468,6 +472,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const countdown = recovering && recoveryInProgress && !retryTime ? stopLine
       : [stopLine, recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : ""].filter(Boolean).join(" ");
     const alternative = (savedWait && hasRetryInstruction(addedReason))
+      || `${failureCopy} ${addedReason}`.includes(HOLD_OFF_WORDS)
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
         : recovering && decisive && (hasOtherContinuation(failureCopy) || hasRetryInstruction(`${failureCopy} ${addedReason}`))
