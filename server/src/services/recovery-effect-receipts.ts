@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gt, sql, ne, or, inArray, notExists } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql, ne, or, inArray, notExists } from "drizzle-orm";
 import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { issueDocumentKeySchema, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { mayContainInventedHostLink } from "@paperclipai/shared/agent-invented-host-links";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { classifyRemoteConnectionError, CONNECT_TIMEOUT_CODE } from "./remote-connection-failure.js";
 
@@ -264,7 +265,10 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     issueId: input.issueId, sourceRunIds: [input.runId] }))
     .map(source => source.id).filter(id => id !== input.runId));
   if (!ancestry.size) return null;
-  const sources = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson, createdAt: heartbeatRuns.createdAt,
+  // Fork: the caller holds the task's, the run's and the agent's row meanwhile, and a task can have hundreds of runs: of what
+  // they saved only the receipts of API calls are read. The oldest run comes first, so of several receipts for this exact
+  // call the newest is the answer.
+  const sources = await db.select({ id: heartbeatRuns.id, result: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["apiToolReceipts"]), createdAt: heartbeatRuns.createdAt,
     finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
@@ -273,7 +277,8 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     // A missing recovery edge (a promoted run has none) does not prove independence: earlier runs on the task
     // still fence, unless their target is proven distinct. Only the ancestry's exact successes are reused.
     or(inArray(heartbeatRuns.id, [...ancestry]),
-      sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs where id = ${input.runId})`)));
+      sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs where id = ${input.runId})`)))
+    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
   let completed: Record<string, unknown> | null = null;
   for (const source of sources) {
     for (const [callKey, value] of Object.entries(record(source.result?.apiToolReceipts))) {
