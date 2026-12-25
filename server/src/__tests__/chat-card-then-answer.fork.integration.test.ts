@@ -62,9 +62,13 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   let script: (turn: Turn) => Promise<void>;
   let turns: Array<{ runId: string; opening: string; read: string[]; steps: string[]; cancelled: boolean }>;
   let how: "a script" | "the card tool" = "a script";
+  /** Starts that are refused, as they are after the server that held the chat's session has died. */
+  let refused = 0;
   const userId = "chat-person";
 
+  const refuse = () => { if (refused > 0) { refused--; throw new Error("runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate"); } };
   const backend = (execution: Parameters<NonNullable<NonNullable<Parameters<typeof heartbeatService>[1]>["nativeSessionBackendFactory"]>>[0]) => {
+    refuse();
     let identity: NativeRunIdentity, sourceInstanceId = "", active: string | null = null;
     let started = Promise.withResolvers<{ turnId: string; text: string }>();
     let inbox: Array<{ id: string; text: string }> = [], arrived = Promise.withResolvers<void>();
@@ -188,7 +192,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   beforeEach(async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", undefined);
-    turns = []; how = "a script";
+    turns = []; how = "a script"; refused = 0;
     const url = environment.current.temporary.connectionString;
     db = createDb(url, { maxConnections: 12 }) as typeof db;
     await provisionProcessWorkClaims(db);
@@ -752,6 +756,33 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect({ openings: turns.slice(1).map(turn => asked(turn.opening)), read: turns.slice(1).map(turn => turn.read), replies: await f.replies(), waiting: await f.waiting() }).toEqual({
       openings: [["the beans?"], ["the peas?"]], read: [[], [waits[2]]], replies: ["Answer 2.", "Answer 3."], waiting: 0 });
   }, 120_000);
+
+  it("the start with the person's answer is refused before the provider begins, and the person writes again: the next turn brings the answer and the message", async () => {
+    const f = await chat();
+    script = async turn => {
+      if (turn.number === 1) { await turn.card("questions", "Which colour?"); await turn.final("Beans go in the north bed."); return; }
+      await turn.final("Blue, and peas south.");
+    };
+    await f.send("Where do the beans go?");
+    await f.settled();
+    const [card] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    await closeIdleWarmNativeSessionsForRestart();
+    refused = 1;
+    await f.answer(card!.id);
+    await waitForCondition("the start to be refused", async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "failed")))).length > 0, 30_000);
+    expect(turns).toHaveLength(1);
+    await f.send("And the peas?");
+    await waitForCondition("the next turn's reply", async () => (await f.replies()).length > 1, 60_000);
+    expect(turns).toHaveLength(2);
+    expect(turns[1]!.opening).toContain("And the peas?");
+    expect(turns[1]!.opening).toContain("Blue");
+    // Once: the turn after that has nothing to bring.
+    await f.send("And the leeks?");
+    await waitForCondition("the third turn's reply", async () => (await f.replies()).length > 2, 60_000);
+    expect(turns.map(turn => turn.opening.includes(`"interactionId":"${card!.id}"`))).toEqual([false, true, false]);
+    expect(await f.waiting()).toBe(0);
+  }, 150_000);
 
   it("on a task a question still stops the turn at once", async () => {
     const f = await chat(false);

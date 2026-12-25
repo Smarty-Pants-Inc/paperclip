@@ -97,6 +97,7 @@ import {
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { answersNotBrought } from "../answers-not-brought.fork.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -994,24 +995,23 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             },
             contextSnapshot: context,
           }))
-        : measureRunPhase("runtime_selection.interactions", () => materializeNativeInteractionResponses({
+        : measureRunPhase("runtime_selection.interactions", async () => materializeNativeInteractionResponses({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
             runId: run.id,
             agentId: agent.id,
-            interactionIds: Array.isArray(context.interactionIds)
-              ? [
-                  ...new Set([
-                    ...(interactionId ? [interactionId] : []),
-                    ...context.interactionIds.filter(
-                      (id): id is string => typeof id === "string",
-                    ),
-                  ]),
-                ]
-              : interactionId
-                ? [interactionId]
-                : [],
+            interactionIds: [
+              ...new Set([
+                ...(interactionId ? [interactionId] : []),
+                ...(Array.isArray(context.interactionIds) ? context.interactionIds.filter(
+                  (id): id is string => typeof id === "string",
+                ) : []),
+                // Ours: and what a failed start didn't bring (answers-not-brought.fork.ts). An outside chat's answer has a delivery of its own.
+                ...(context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? [] : await answersNotBrought(db,
+                  { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id })),
+              ]),
+            ],
           })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
         appTools: nativeReview || issueRef.workMode === "skill_test" ||
