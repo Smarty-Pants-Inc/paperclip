@@ -6,18 +6,18 @@ import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } fr
 /**
  * Date a turn by the Runner's delivery, not when an event arrived here. An interruption can be reported even
  * after another run answered. No closing event is a new delivery. A legacy delivery without a usable Runner
- * time still counts at its receipt. A run with no delivery must still return null.
+ * time uses its receipt, subject to the same bounds. A run with no delivery must still return null.
  */
 export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
-  // A waking sandbox's clock can lag or lead. The database bounds each delivery by the run's claim and
-  // the receipt of that delivery, never by a later closing event. Receipt time is non-null on every row.
+  // A fast Runner's start can reach the server after another run has answered. It cannot have started
+  // after its own run ended. PostgreSQL's least ignores missing times; the receipt is always present.
   const emittedAt = sql`(jsonb_path_query_first(turn.payload,
     'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
     '{}'::jsonb, true) #>> '{}')::timestamptz`;
   // A coordinator restored after the delivery cannot have been its claim. Do not use it as a lower bound.
   const claim = lastClaimAt(run);
   return sql<Date | null>`(select max(greatest(case when ${claim} <= turn.created_at then ${claim} end,
-      least(coalesce(${emittedAt}, turn.created_at), turn.created_at)))
+      least(${emittedAt}, turn.created_at, ${run}.finished_at)))
     from ${heartbeatRunEvents} turn
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
       and turn.event_type in ('turn.accepted', 'turn.started'))`;
