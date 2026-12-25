@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { companies, environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -120,6 +120,27 @@ describeEmbeddedPostgres("a Runner whose port is taken", () => {
     expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
     expect(await t.opens()).toEqual([opened, { event: "resume", thread: opened!.thread }]);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+  }, 400_000);
+
+  boxIt("leaves the saved state alone when the sandbox has another active allocation", async () => {
+    const { first, live } = await startWithoutPort();
+    const state = await readFile(live), companyId = randomUUID();
+    await t.db.insert(companies).values({ id: companyId, name: "Second", issuePrefix: `S${companyId.slice(0, 6)}` });
+    // After admission, just as the new Runner encounters the saved state.
+    let allocated = false;
+    t.provider.beforeArchive = async () => {
+      if (allocated) return;
+      const run = (await t.runs()).at(-1)!;
+      const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, run.id));
+      if (!lease?.providerLeaseId || !lease.provider) throw new Error("missing sandbox");
+      await t.db.insert(environmentLeases).values({ companyId, provider: lease.provider, providerLeaseId: lease.providerLeaseId, status: "active" });
+      allocated = true;
+    };
+    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    expect(allocated).toBe(true);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
+      error: expect.stringContaining("runner_remote_authority_archive_failed") });
+    expect(await readFile(live)).toEqual(state);
   }, 400_000);
 
   boxIt("keeps its place while another Runner of this conversation is alive", async () => {
