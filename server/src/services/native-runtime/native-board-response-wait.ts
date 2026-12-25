@@ -583,7 +583,10 @@ async function readAttempt(db: Db, binding: Binding, runId: string, failedFor?: 
     wakeupRequestId: heartbeatRuns.wakeupRequestId, retryOfRunId: heartbeatRuns.retryOfRunId,
     responsibleUserId: heartbeatRuns.responsibleUserId, nativeSessionId: heartbeatRuns.nativeSessionId,
     contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('previousRunId', ${context}->'previousRunId',
-      'nativeStatusWakeIntentId', ${context}->'nativeStatusWakeIntentId')`,
+      'nativeStatusWakeIntentId', ${context}->'nativeStatusWakeIntentId',
+      'retryNowRequestedByActorType', ${context}->'retryNowRequestedByActorType',
+      'retryNowRequestedByActorId', ${context}->'retryNowRequestedByActorId')`,
+    retryNowRequested: sql<boolean>`${context} ?| array['retryNowRequestedAt','retryNowRequestedByActorType','retryNowRequestedByActorId']`,
     delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'`,
   }).from(heartbeatRuns)
     .innerJoin(issues, and(eq(issues.companyId, binding.companyId), eq(issues.id, binding.issueId), isNull(issues.conversationAgentId)))
@@ -623,7 +626,14 @@ async function continuedRunId(db: Db, { companyId, issueId, agentId }: Binding, 
   }
   if (wake.requestedByActorType !== "system") return null;
   // An automatic attempt that names the failed run, for example after "model at capacity".
-  if (run.retryOfRunId && record(wake.payload).retryOfRunId === run.retryOfRunId) return run.retryOfRunId;
+  const payload = record(wake.payload);
+  if (run.retryOfRunId && payload.retryOfRunId === run.retryOfRunId) {
+    // Retry now keeps the system wake. Check each step: a later click can replace a copied actor.
+    const { retryNowRequestedByActorType, retryNowRequestedByActorId } = run.contextSnapshot;
+    if ((run.retryNowRequested || "retryNowRequestedAt" in payload) &&
+      (retryNowRequestedByActorType !== "user" || retryNowRequestedByActorId !== run.responsibleUserId)) return null;
+    return run.retryOfRunId;
+  }
   // The one automatic attempt after a failed turn: the decision on that turn delivered it.
   if (!await isFailedTurnContinuationRun(db, run, issueId)) return null;
   const [failed] = await db.select({ id: statusDecisions.runId }).from(statusDecisions)

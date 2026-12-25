@@ -645,6 +645,45 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     await quiet();
   }
 
+  async function addColleague() {
+    const id = randomUUID();
+    await db.insert(authUsers).values({ id, name: "Colleague", email: `${id}@example.invalid`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active",
+      membershipRole: "owner" });
+    return id;
+  }
+
+  it.each([
+    { clicks: ["nobody", "nobody"], expected: answered },
+    { clicks: ["author"], expected: answered },
+    { clicks: ["colleague"], expected: quietly },
+    { clicks: ["colleague", "nobody"], expected: quietly },
+    // The author's later click replaces the copied actor, not the click on the previous attempt.
+    { clicks: ["colleague", "author"], expected: quietly },
+  ])("checks who pressed Retry now after each capacity failure: $clicks", async ({ clicks, expected }) => {
+    const issueId = await task();
+    failures = clicks.map(() => "capacity");
+    await wake(issueId, await write(issueId));
+    await quiet();
+    for (const click of clicks) {
+      const scheduled = await latestRun(issueId);
+      expect(scheduled.status).toBe("scheduled_retry");
+      if (click === "nobody") {
+        await plannedAttempt();
+      } else {
+        const actorId = click === "author" ? userId : await addColleague();
+        expect(await heartbeat.retryScheduledRetryNow({ issueId, actor: { actorType: "user", actorId } }))
+          .toMatchObject({ outcome: "promoted", scheduledRetry: { runId: scheduled.id } });
+        await heartbeat.resumeQueuedRuns();
+        await quiet();
+      }
+    }
+    const { id } = await latestRun(issueId);
+    expect(await openingOf(id)).toEqual([]);
+    expect(await outcome(id)).toEqual(expected);
+  }, 60_000);
+
   // The turn that got the message fails, and so do later attempts. `then`: the person presses Retry, a planned attempt
   // comes due, or the person presses Retry while the agent has no model, so that attempt cannot start.
   type Next = "Retry" | "planned" | "Retry that cannot start";
@@ -737,11 +776,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         await issueService(db).tombstoneComment(commentId, { actorType: "user", userId });
         await retry(issueId, (await latestRun(issueId)).id);
       } else if (reason === "another person's Retry") {
-        const colleague = randomUUID();
-        await db.insert(authUsers).values({ id: colleague, name: "Colleague", email: `${colleague}@example.invalid`,
-          createdAt: new Date(), updatedAt: new Date() });
-        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: colleague, status: "active",
-          membershipRole: "owner" });
+        const colleague = await addColleague();
         failures = ["error", "error"];
         await wake(issueId, await write(issueId));
         await quiet();
