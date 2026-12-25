@@ -1,0 +1,164 @@
+name: Count sign
+
+# Judges a pull request's full run ("Count start" on the lines) when it has ended, and signs the result on its head.
+# It runs ci-count.mjs and its list as they stand on fix-line, and reads the finished run's logs. It never checks out or
+# runs a file of the pull request, so one that changes the script, its list or a workflow is counted like any other.
+# If the first look leaves something to read, or a job was cut off, the parts that hold it run once more, and the end of
+# that attempt starts this workflow again.
+#
+# A signature belongs to the commit, so it also shows in any other pull request with the same head. That is why it signs only
+# if the pull request is open, still has the head that was counted, and goes to the line that the run was merged with.
+# Otherwise it signs nothing, and the log says why.
+#
+# There are two ways to sign. The repository variable CI_COUNT_SIGNER chooses:
+#   not set   a commit status, with GitHub's own token
+#   app       a check run of the App whose client ID is in CI_COUNT_APP_CLIENT_ID. Its token does the reading too. No key is
+#             stored: a policy of the App has to trust this file on `master`, for the event `workflow_run`.
+#             https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps
+on:
+  workflow_run:
+    workflows: [Count start]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  # One head at a time, in order.
+  group: count-sign-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    name: Judge the run and sign the result
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.display_title, 'Count #')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write # run the red parts once more
+      contents: read
+      id-token: write # says who this workflow is; it opens nothing until an App's policy trusts it
+      pull-requests: read
+      statuses: write
+    env:
+      # The one place that says who signs, and under which name.
+      SIGN_BY: ${{ vars.CI_COUNT_SIGNER == 'app' && 'app' || 'status' }}
+      SIGN_CONTEXT: ${{ vars.CI_COUNT_CONTEXT || 'ci-count-trial' }}
+      REPO: repos/${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      ENDED: ${{ github.event.workflow_run.conclusion }}
+      TITLE: ${{ github.event.workflow_run.display_title }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # If the App can't sign in, the job ends here and nothing is signed: never with the other token instead.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: env.SIGN_BY == 'app'
+        id: app
+        with:
+          client-id: ${{ vars.CI_COUNT_APP_CLIENT_ID }}
+          permission-checks: write # for this repository only; what is read here is public
+
+      - name: See whether there is something to judge
+        id: look
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          pr="${TITLE#Count #}"
+          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "Not a count: $TITLE"; exit 0; }
+          none() { echo "Nothing is signed: $1"; exit 0; }
+          gh api "$REPO/pulls/$pr" --jq '[.state, .head.sha, .base.ref] | @tsv' > pull
+          read -r open head line < pull
+          [[ "$open" == open ]] || none "#$pr is closed."
+          [[ "$head" == "$HEAD_SHA" ]] || none "the head of #$pr moved to ${head:0:8}."
+          [[ "$line" == fix-line || "$line" == future-line ]] || none "#$pr goes to $line, which is neither fix-line nor future-line."
+          # What the run stood on: GitHub's merge of the line's commit (first parent) and the head (second).
+          merge="$(gh api "$REPO/actions/runs/$RUN" --jq 'first(.referenced_workflows[] | select(.path | contains("/fix-line-ci.yml@")) | .sha)')"
+          [[ -n "$merge" ]] || none "run $RUN doesn't name the merge it stood on."
+          gh api "$REPO/git/commits/$merge" --jq '[.parents[].sha] | @tsv' > parents
+          read -r tip merged more < parents
+          [[ "$merged" == "$HEAD_SHA" && -z "$more" ]] || none "run $RUN stood on ${merge:0:8}, which is no merge of this head."
+          where="$(gh api "$REPO/compare/$line...$tip?per_page=1" --jq .status)"
+          [[ "$where" == identical || "$where" == behind ]] || none "run $RUN was merged with ${tip:0:8}, which is not on $line."
+          { echo "pr=$pr"; echo "line=$line"; } >> "$GITHUB_OUTPUT"
+          suite="$(gh api "$REPO/actions/runs/$RUN/jobs?per_page=100" --jq '[.jobs[] | select((.name | startswith("suite / ")) and .conclusion != "skipped")] | length')"
+          if [[ "$suite" == 0 ]]; then echo 'This head had its run before; nothing ran here.'; exit 0; fi
+          # A run that starts again joins its pull request's group and would stop a newer one there.
+          newer="$(gh api -X GET "$REPO/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 \
+            --jq '[.workflow_runs[] | select(.id > (env.RUN | tonumber) and .display_title == env.TITLE)] | length')"
+          if [[ "$newer" != 0 && "$ENDED" == cancelled ]]; then echo 'A newer run took its place.'; exit 0; fi
+          { echo 'todo=judge'; echo "newer=$newer"; } >> "$GITHUB_OUTPUT"
+
+      # The line's script, never the pull request's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.look.outputs.todo == 'judge'
+        with:
+          ref: fix-line
+          path: line
+          persist-credentials: false
+      # What the runs of the lines show. Only a workflow on `master` can write a cache that is read here.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.look.outputs.todo == 'judge'
+        with:
+          path: line-reds
+          key: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-${{ github.run_id }}
+          restore-keys: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-
+      - name: Judge the run
+        if: steps.look.outputs.todo == 'judge'
+        id: judge
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          RERUN_TOKEN: ${{ github.token }}
+          PR: ${{ steps.look.outputs.pr }}
+          LINE: ${{ steps.look.outputs.line }}
+          NEWER: ${{ steps.look.outputs.newer }}
+        run: |
+          mkdir -p line-reds; before="$(ls line-reds)"
+          node line/scripts/ci/ci-count.mjs --run "$RUN" --pr "$PR" --line "$LINE" --root line --store line-reds --out verdict.json > report.md
+          cat report.md
+          gh api rate_limit --jq '.resources.core | "Requests this hour with this token: \(.used) of \(.limit)"' || true
+          if [[ "$(ls line-reds)" != "$before" ]]; then echo 'keep=yes' >> "$GITHUB_OUTPUT"; fi
+          state="$(jq -r .state verdict.json)"; text="$(jq -r .line verdict.json)"
+          mapfile -t again < <(jq -r '.again[]' verdict.json)
+          if [[ "$ATTEMPT" == 1 && "$NEWER" == 0 && "${#again[@]}" != 0 ]]; then
+            # GitHub starts either one job again, or all red and cut-off ones.
+            if [[ "${#again[@]}" == 1 ]]; then what="jobs/${again[0]}/rerun"; else what="runs/$RUN/rerun-failed-jobs"; fi
+            if GH_TOKEN="$RERUN_TOKEN" gh api -X POST "$REPO/actions/$what" --silent; then state=pending; text="${text/: /: looking again, }"; fi
+          fi
+          { echo "state=$state"; echo "text=$text"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.judge.outputs.keep == 'yes'
+        with:
+          path: line-reds
+          key: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-${{ github.run_id }}
+
+      - name: Sign
+        if: steps.look.outputs.todo == 'judge'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          APP: ${{ steps.app.outputs.app-slug }}
+          STATE: ${{ steps.judge.outputs.state }}
+          TEXT: ${{ steps.judge.outputs.text }}
+          URL: ${{ github.event.workflow_run.html_url }}
+          PR: ${{ steps.look.outputs.pr }}
+          LINE: ${{ steps.look.outputs.line }}
+        run: |
+          echo "$STATE: $TEXT"
+          # Judging takes minutes: is it still the same pull request?
+          now="$(gh api "$REPO/pulls/$PR" --jq '[.state, .head.sha, .base.ref] | join(" ")')"
+          if [[ "$now" != "open $HEAD_SHA $LINE" ]]; then echo "Nothing is signed: #$PR is now $now."; exit 0; fi
+          if [[ "$SIGN_BY" != app ]]; then
+            gh api -X POST "$REPO/statuses/$HEAD_SHA" -f state="$STATE" -f context="$SIGN_CONTEXT" -f description="${TEXT:0:139}" -f target_url="$URL" --silent
+            exit 0
+          fi
+          # The title is the status's text. Without a verdict the check stays in progress, so it is never green.
+          head -c 65000 report.md | jq -Rs --arg title "${TEXT:0:139}" '{name: env.SIGN_CONTEXT, head_sha: env.HEAD_SHA, details_url: env.URL, output: {title: $title, summary: .}}
+            + if env.STATE == "pending" then {status: "in_progress"} else {status: "completed", conclusion: env.STATE} end' > check.json
+          # One check for each head: a later count resets the one that is there. If GitHub doesn't, a new one takes its place.
+          shown=''
+          check="$(gh api -X GET "$REPO/commits/$HEAD_SHA/check-runs" -f check_name="$SIGN_CONTEXT" --jq 'first(.check_runs[] | select(.app.slug == env.APP) | .id)')"
+          if [[ -n "$check" ]]; then shown="$(gh api -X PATCH "$REPO/check-runs/$check" --input check.json --jq '.conclusion // "pending"')"; fi
+          if [[ "$shown" != "$STATE" ]]; then shown="$(gh api -X POST "$REPO/check-runs" --input check.json --jq '.conclusion // "pending"')"; fi
+          [[ "$shown" == "$STATE" ]] || { echo "::error::GitHub shows $shown, not $STATE."; exit 1; }
