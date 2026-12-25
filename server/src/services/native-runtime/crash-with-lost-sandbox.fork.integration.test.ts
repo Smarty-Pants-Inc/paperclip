@@ -26,7 +26,13 @@ describeEmbeddedPostgres("a crash at the opening of a conversation, and then its
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  afterEach(async () => { await t?.close(); });
+  /** Sandboxes that the provider doesn't have any more. Closing the task ends only those that it still has. */
+  const lost = new Set<{ stop: () => Promise<unknown> }>();
+  afterEach(async () => {
+    for (const box of lost) await box.stop();
+    lost.clear();
+    await t?.close();
+  });
 
   const saves = async (runId: string) => t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, runId));
   const holds = async () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
@@ -64,9 +70,9 @@ describeEmbeddedPostgres("a crash at the opening of a conversation, and then its
     const good = await last();
     await expect.poll(async () => (await saves(good.id)).some(save => save.status === "current"), { timeout: 60_000 }).toBe(true);
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
-    const [box] = t.boxes.keys();
-    t.boxes.get(box!)!.halt();
-    return { good, box: box!, gone: () => { t.boxes.get(box!)?.halt(); t.boxes.delete(box!); t.running.delete(box!); } };
+    const [[box, sandbox]] = [...t.boxes];
+    sandbox.halt();
+    return { good, box, gone: () => { sandbox.halt(); lost.add(sandbox); t.boxes.delete(box); t.running.delete(box); } };
   }
   const askedForConversation = () => existsSync(join(t.controller, "..", "model", "held"));
 
