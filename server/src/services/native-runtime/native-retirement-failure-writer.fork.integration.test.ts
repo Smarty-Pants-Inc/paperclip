@@ -93,8 +93,8 @@ describeEmbeddedPostgres("retirement failure at the heartbeat boundary", () => {
       await chmod(journal, 0o500);
       await db.update(issues).set({ status: "todo", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
       const failed = await wake(true);
-      expect(failed, failed.error ?? "retirement").toMatchObject({ status: "failed", runtimeMode: "native",
-        errorCode: "native_predecessor_retirement_unproven", resultJson: { executionRecovery: { providerWorkStarted: false } } });
+      expect(failed, failed.error ?? "retirement").toMatchObject({ status: "failed", runtimeMode: "native", errorCode: "adapter_failed",
+        resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
       if (work === "untouched") {
         const saved = await pointer();
         expect.soft(saved?.lastRunId).toBe(prior.id);

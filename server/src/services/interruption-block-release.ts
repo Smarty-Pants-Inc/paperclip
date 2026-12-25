@@ -15,19 +15,6 @@ export function blockedStatusDetailsSql(details: SQLWrapper) {
     or ${details}->'changes'->'status'->>'to' = 'blocked')`;
 }
 
-/**
- * Fork: the entries that say who put the task on Blocked, without those that only repeat it. When a hold blocks a
- * task, the server assesses the task's earlier finished runs again and records that the status stays: that entry
- * names Blocked too, but decides nothing. An agent's bare repeat (nothing changed, no comment, no unblock owner, no
- * dependency) decides nothing either. A person's word always counts.
- */
-export function blockDecisionSql(entry: { action: SQLWrapper; actorType: SQLWrapper; details: SQLWrapper }) {
-  return sql`(${blockedStatusDetailsSql(entry.details)} and ${entry.action} <> 'issue.status_decision_recorded'
-    and not (${entry.actorType} = 'agent' and ${entry.details} ? 'changes' and not ${entry.details}->'changes' ? 'status'
-      and ${entry.details}->>'source' is distinct from 'comment'
-      and not ${entry.details} ?| array['unblockDescriptor', 'blockedByIssueIds']))`;
-}
-
 export function attributeBlock(entry: BlockEntry | undefined,
   assigneeAgentId: string | null): "user" | "assignee" | "system" | "unknown" {
   if (!entry) return "unknown";

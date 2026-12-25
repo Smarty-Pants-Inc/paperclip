@@ -1,5 +1,5 @@
 import { and, eq, ne, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
@@ -54,11 +54,7 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
   // retired so the next box can take the verified publication instead.
   if (!unchanged && run.driverKind === "pi_rpc" && (run.errorCode === "native_continuation_requires_reconciliation" ||
     run.errorCode === "runner_ingress_startup_failed")) {
-    const { missedRunnerSignIns, preTurnFailure, preTurnRetrySession, repeatedSignInMiss } = await import("./native-runtime/pre-turn-session.js");
-    // A new conversation makes both starts in one run. That box stayed silent twice as well.
-    const [own] = await db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (missedRunnerSignIns(own?.history) > 1) return [];
+    const { preTurnFailure, preTurnRetrySession, repeatedSignInMiss } = await import("./native-runtime/pre-turn-session.js");
     const source = { ...input, agentId: run.agentId };
     const proof = await preTurnFailure(db, source);
     if (proof && "retiredLeases" in proof && proof.journal) {

@@ -68,8 +68,8 @@ export async function pinNativeReviewSubmission(tx: Db, input: { companyId: stri
 //    since the pin, or a report of the worker's own); or the card is no longer
 //    bound (the task left review and came back, or an earlier decision moved
 //    past it) and this run asks for the review again. The new round asks every
-//    reviewer still in the old round and everyone the new report asks for,
-//    subject to the person checks in native-review-person. Every pending card of the old
+//    reviewer still in the old round (a person's card included) and everyone
+//    the new report asks for, with the new report only, one card per reviewer. Every pending card of the old
 //    round is retired, and old verdicts close nothing. A reviewer whose card a
 //    person dismissed or anyone withdrew has left and is never asked again; a
 //    person's stop of a review run ends that run only.
@@ -77,7 +77,6 @@ export async function pinNativeReviewSubmission(tx: Db, input: { companyId: stri
 export async function prepareNativeReviewRenewal(tx: Db, input: {
   companyId: string; issueId: string; runId: string; agentId: string | null; assessmentId: string;
   issueStatus: string; issueStatusVersion: number; issueLastStatusDecisionId: string | null; assigneeAgentId: string | null;
-  responsibleUserId: string | null;
   decision: NativeStatusDecision;
 }) {
   const effect = input.decision.effects.find(effect => effect.kind === "create_interaction" && effect.gate?.kind === "interaction");
@@ -100,7 +99,7 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
       eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.agentId, input.agentId),
     ));
   if (!source) return null;
-  const rows = await tx.select({ interaction: issueThreadInteractions, binding: statusDecisionEffects.payload }).from(issueThreadInteractions)
+  const rows = await tx.select({ interaction: issueThreadInteractions }).from(issueThreadInteractions)
     .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.decisionId, source.id),
       eq(statusDecisionEffects.companyId, input.companyId), eq(statusDecisionEffects.issueId, input.issueId),
       eq(statusDecisionEffects.effectKind, "bind_reviewer"), eq(statusDecisionEffects.targetType, "issue_thread_interaction"),
@@ -112,8 +111,7 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
     .orderBy(asc(issueThreadInteractions.id)).for("update", { of: issueThreadInteractions });
   if (!rows.some(row => row.interaction.id === gate.id)) return null;
   const [assessed] = await tx.select({ assessment: workAssessments.assessmentJson }).from(workAssessments).where(and(
-    eq(workAssessments.id, input.assessmentId), eq(workAssessments.companyId, input.companyId), eq(workAssessments.issueId, input.issueId),
-    eq(workAssessments.runId, input.runId)));
+    eq(workAssessments.id, input.assessmentId), eq(workAssessments.companyId, input.companyId), eq(workAssessments.issueId, input.issueId)));
   const assessment = record(assessed?.assessment);
   const report = typeof assessment.summary === "string" && assessment.summary.trim() ? assessment.summary.trim() : null;
   // Still bound: the task never left review and the card's decision is its last one, at the version that decision projected.
@@ -150,13 +148,12 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   // The new round: every reviewer still in the old round (a reviewer a person dismissed, or anyone withdrew, has left it), plus
   // every reviewer the new report asks for, a person included. A reviewer that left any round of this task is dropped again
   // where the committer binds reviewers. Old verdicts close nothing; every pending card of the old round is retired.
-  const asked = rows.filter(({ interaction }) => !interaction.dismissedAt &&
+  const asked = rows.map(row => row.interaction).filter(interaction => !interaction.dismissedAt &&
     (interaction.status === "accepted" || interaction.status === "rejected" || interaction.status === "pending"));
   // "renew" re-asks the same submission and inherits its spent repair; "resubmit" is a new submission.
   const kind = recorded || newReport ? "resubmit" : "renew";
-  // Group new questions on the existing card recipient. Only the contained-worker
-  // check can replace a routed person with the task's responsible user.
-  const asksPerson = requests.some(request => request.ownerClass === "human");
+  // One card per reviewer: every question the new report asks a reviewer goes on that reviewer's one card, and every
+  // request for a person goes on the round's one person card (which keeps its addressee).
   const questions = new Map<string, { index: number; texts: string[] }>();
   requests.forEach((request, index) => {
     if (request.ownerClass === "agent" && target(request.targetAgentId) === "person") return;
@@ -168,34 +165,27 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   // into the card's body in order, ahead of the report, within the body's 20,000-character cap.
   // The card shows these to people, so they are masked as the run's events are, and sized after masking: masking can
   // lengthen text, and the card's limits apply to what it stores (boundMaskedText keeps markers whole).
-  const bind = (key: string, requestKey: string, ownerAgentId: string | null, ownerUserId: string | null,
-    routedByPerson = false): NativeStatusEffect => {
+  const bind = (key: string, requestKey: string, ownerAgentId: string | null, ownerUserId: string | null): NativeStatusEffect => {
     const texts = (questions.get(key)?.texts ?? []).map(text => redactNativeReplyText(text));
     const single = texts.length === 1 && texts[0]!.length <= REVIEW_PROMPT_MAX_CHARS;
-    return { kind: "bind_reviewer", requestKey, ownerAgentId, ownerUserId, ...(routedByPerson ? { routedByPerson: true } : {}),
+    return { kind: "bind_reviewer", requestKey, ownerAgentId, ownerUserId,
       prompt: single ? texts[0]! : texts.length ? "Answer each question in the details, then review the latest submitted work on this task."
         : "Review the latest submitted work on this task.",
       detailsMarkdown: boundMaskedText([...(single ? [] : texts), ...(report ? [report] : [])].join("\n\n"), 20_000) || null };
   };
   const carried = new Set<string>();
-  const reviewers: NativeStatusEffect[] = asked.flatMap(({ interaction, binding }) => {
+  const reviewers: NativeStatusEffect[] = asked.flatMap(interaction => {
     const key = target(interaction.addresseeAgentId);
     if (carried.has(key)) return [];
     carried.add(key);
-    // Claim and Transfer change the locked card, not its original binding receipt.
-    // Retain that distinction on the replacement even if the recipient is also the creator.
-    const userId = interaction.addresseeUserId;
-    const routedByPerson = Boolean(userId && (binding.routedByPerson === true ||
-      (Object.hasOwn(binding, "ownerUserId") && binding.ownerUserId !== userId)));
-    return [bind(key, `${kind}:${interaction.id}`, interaction.addresseeAgentId,
-      key === "person" ? userId ?? (asksPerson ? input.responsibleUserId : null) : null, routedByPerson)];
+    return [bind(key, `${kind}:${interaction.id}`, interaction.addresseeAgentId ?? null,
+      interaction.addresseeAgentId ? null : interaction.addresseeUserId ?? null)];
   });
   for (const [key, { index }] of questions) {
-    if (!carried.has(key)) reviewers.push(bind(key, `${kind}:ask-${index}`, key.startsWith("agent:") ? key.slice(6) : null,
-      key === "person" && asksPerson ? input.responsibleUserId : null));
+    if (!carried.has(key)) reviewers.push(bind(key, `${kind}:ask-${index}`, key.startsWith("agent:") ? key.slice(6) : null, null));
   }
-  return { interactions: rows.map(row => row.interaction), asksPerson, carryingPerson: kind === "resubmit" && !asksPerson,
-    decision: { ...input.decision, effects: effects.flatMap(candidate => candidate === effect ? reviewers : [candidate]) } };
+  return { interactions: rows.map(row => row.interaction), decision: { ...input.decision,
+    effects: effects.flatMap(candidate => candidate === effect ? reviewers : [candidate]) } };
 }
 
 export async function retireRenewedNativeReviews(tx: Db, input: {

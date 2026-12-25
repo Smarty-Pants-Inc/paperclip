@@ -1,4 +1,3 @@
-import { ENDED_ANSWER_STATES, SENDABLE_ANSWER_STATES } from "./answer-delivery-states.fork.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -552,7 +551,7 @@ export function questionResponseDeliveryService(
         .then((rows) => rows[0] ?? null);
       if (
         !current ||
-        !SENDABLE_ANSWER_STATES.includes(current.status)
+        ["delivered", "fallback_queued", "failed"].includes(current.status)
       )
         return null;
       if (
@@ -589,7 +588,7 @@ export function questionResponseDeliveryService(
       .then((rows) => rows[0] ?? null);
     if (
       !row ||
-      !ENDED_ANSWER_STATES.includes(row.status)
+      !["delivered", "fallback_queued", "failed"].includes(row.status)
     )
       return null;
     return {

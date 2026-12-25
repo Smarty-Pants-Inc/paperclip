@@ -40,7 +40,6 @@ import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.
 import {
   isRetryablePluginTaskCleanupReason,
   PluginRunnerTaskCleanupPendingError,
-  pluginRunnerTaskCleanupError,
 } from "./plugin-runner-task-cleanup-pending-error.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
@@ -2380,8 +2379,7 @@ function createSandboxEnvironmentDriver(
                 pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
               }
               if (!pinnedSnapshotId) {
-                throw Object.assign(new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`),
-                  { code: "sandbox_snapshot_qualification_required" });
+                throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
               }
             }
           }
@@ -4547,11 +4545,14 @@ function createPluginEnvironmentDriver(
           reason: pendingCleanup[0]!.failureReason ?? "pending_cleanup",
         }) as Record<string, unknown>;
         const reason = typeof diagnostic.reason === "string" ? diagnostic.reason : "pending_cleanup";
-        throw pluginRunnerTaskCleanupError({
-          message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
-          reason,
-          cleanupDiagnostic: diagnostic,
-        });
+        const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
+        if (isRetryablePluginTaskCleanupReason(reason)) {
+          throw new PluginRunnerTaskCleanupPendingError({
+            message,
+            cleanupDiagnostic: diagnostic,
+          });
+        }
+        throw Object.assign(new Error(message), { cleanupDiagnostic: diagnostic });
       }
       const candidates = warm || perTurnHarness
         ? rawCandidates.filter((lease) => lease.status === "retained" && lease.metadata?.pluginId === plugin.id)

@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
 import type { RunToolBinding, ToolGatewayService } from "../tool-gateway.js";
-import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, isPullRequestRead, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
+import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
@@ -159,7 +159,7 @@ export function createLiveAssignedMcpTools(input: {
       const ref = wrapped?.ref ?? direct?.ref;
       if (!ref) throw new Error("assigned_mcp_tool_unknown");
       const { sessionToken } = await catalog.authenticate();
-      let review = false, pullRequestRead = false;
+      let review = false;
       return executeAssignedAction(() => gateway.executeTool({
         sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
@@ -167,10 +167,9 @@ export function createLiveAssignedMcpTools(input: {
           ...binding, ref, deliveredInstructions, preparedDirect: wrapped ? undefined : direct,
           onResolved(tool) {
             review = tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "submit_review";
-            pullRequestRead = isPullRequestRead(tool); // Fork
           },
         },
-      }), onDemand, () => review, () => pullRequestRead);
+      }), onDemand, () => review);
     },
     close: catalog.close,
   };

@@ -396,12 +396,7 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(multiBundle.rootPath, "notes", "context.md"), "utf8")).toBe("Connector reference notes.\n");
   });
 
-  it.each([
-    { mode: "local", deferUntilStaged: false, remoteLaunch: false, archives: false },
-    { mode: "resume", deferUntilStaged: true, remoteLaunch: false, archives: false },
-    { mode: "remote directory", deferUntilStaged: false, remoteLaunch: true, archives: false },
-    { mode: "remote archive", deferUntilStaged: false, remoteLaunch: true, archives: true },
-  ])("repairs partial pinned instructions for $mode staging", async ({ deferUntilStaged, remoteLaunch, archives }) => {
+  it("rehydrates pinned instruction assets via prepareRuntimeContextSource before staging and repairs partial bundle dirs", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Staging rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "StagingAgent" });
@@ -433,9 +428,8 @@ describe("admitted unversioned runtime skill preservation", () => {
     await removeRuntimeAssetTree(bundle.rootPath);
     await fs.mkdir(bundle.rootPath, { recursive: true });
 
-    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged, remoteLaunch });
-    expect(await fs.readdir(bundle.rootPath)).toEqual(deferUntilStaged || remoteLaunch ? [] : ["AGENTS.md"]);
-    const staged = await prepared.forStaging(archives ? new Map() : undefined);
+    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged: true });
+    const staged = await prepared.forStaging();
     expect(staged.instructions.bundle).toEqual(bundle);
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Staged instruction bundle\n");
   });

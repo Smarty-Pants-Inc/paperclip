@@ -1,9 +1,8 @@
-import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { ApiError, apiErrorFromResponse } from "./api-error";
-import { errorCopy, isTransientError } from "./errors";
+import { errorCopy } from "./errors";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 export { ApiError, apiErrorFromResponse, type ApiErrorOptions } from "./api-error";
 import { readApiJson } from "./response";
@@ -98,12 +97,7 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
     if (outage.kind === "network") throw new TypeError("Failed to fetch");
     return simulatedOutageResponse(outage);
   }
-  try {
-    return await fetch(input, init);
-  } catch (err) {
-    if (isTransientError(err)) markApiFetchNetworkFailure(err);
-    throw err;
-  }
+  return fetch(input, init);
 }
 
 export interface RequestOptions {

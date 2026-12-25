@@ -94,15 +94,12 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   unblock: "assignee_declared_block",
 };
 
-export const CONTINUATION_REFUSAL_EXHAUSTED_CAUSE = "automatic_continuation_refused";
-
 /** Active recovery-action causes that name a person's move. Every other cause
  * (stranded work, interrupted sessions, unknown codes) is a recovery outcome. */
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
   ownership_owner_unprovable: "board_confirmation",
   fresh_continuation_limit_reached: "board_confirmation",
-  [CONTINUATION_REFUSAL_EXHAUSTED_CAUSE]: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
@@ -294,18 +291,6 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
     return { kind: "violation", reason: "retry_offered", stale: false };
   }
   return { kind: "violation", reason: "no_pending_path", stale: false };
-}
-
-/**
- * Fork: whether the sweep goes on with this held task, now or once a run or wake that is already there has ended. The verdict is the sweep's
- * own. A run that just ended is judged as at the end of its settling time, so that no card comes and goes meanwhile.
- */
-export function goesOnByItself(facts: AssignedWorkFacts, now: Date = new Date()): boolean {
-  if (!facts.activeRecoveryAction?.continuedBySweep) return false;
-  const verdict = evaluateAssignedWork(facts, now);
-  if (verdict.kind === "settling") return goesOnByItself(facts, verdict.recheckAt);
-  if (verdict.kind === "ok") return verdict.clause !== "waiting" && !waitingReason(facts, now);
-  return verdict.kind === "violation" && !verdict.stale;
 }
 
 /** The waits that name a pause. */

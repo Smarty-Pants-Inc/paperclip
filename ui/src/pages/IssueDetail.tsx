@@ -1,3 +1,7 @@
+import { askBeforeRetry } from "../components/RetryQuestion.fork";
+import { brokeOffTwice } from "../lib/hold-off-words.fork";
+import { stopCard17 } from "@/lib/stop-card-17.fork";
+import { StopCardOfTask17 } from "@/components/StopCard17.fork";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
@@ -1541,7 +1545,6 @@ type IssueDetailChatTabProps = {
   composerPause?: TaskComposerPause | null;
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
-  composerAvailabilityPending?: boolean;
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1708,7 +1711,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerPause,
   composerPausePending = false,
   composerAvailability,
-  composerAvailabilityPending = false,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -2093,28 +2095,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return discarded;
   }, [localDiscards, resolvedActivity, companyId, issueId]);
   const resolvedLinkedRuns = linkedRuns ?? [];
-  // A visible reply need not wait for request-comment metadata, even if its
-  // run is still live. An unanswered message needs that read for its status row.
-  const newestRequestCommentHasVisibleReply = useMemo(() => {
-    if (!conversationMode || historyExpanded || requestCommentIds.length === 0) return false;
-    const newestPersonComment = comments.reduce<IssueDetailComment | null>((latest, comment) => {
-      if (comment.authorType !== "user" || comment.deletedAt || !isUuidLike(comment.id)) return latest;
-      const at = new Date(comment.createdAt).getTime();
-      const latestAt = latest ? new Date(latest.createdAt).getTime() : Number.NaN;
-      return !latest || at > latestAt || (at === latestAt && comment.id > latest.id) ? comment : latest;
-    }, null);
-    if (!newestPersonComment) return false;
-    // Only a run that this message started answers it. A late answer of the previous turn is newer than a
-    // message that still waits its turn; there, as for a run not read yet, the runs read decides.
-    const answeringRuns = new Map(resolvedLinkedRuns.filter(run => [
-      ...(run.wakeCommentIds ?? []), run.wakeCommentId, run.contextCommentId, ...(run.firstTurnCommentIds ?? []),
-    ].includes(newestPersonComment.id)).map(run => [run.runId, run]));
-    return comments.some(comment => {
-      if (comment.authorType !== "agent" || comment.deletedAt || comment.presentation?.kind === "system_notice") return false;
-      const runId = comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId;
-      return !!runId && answeringRuns.has(runId) && hasVisibleRunAnswer([comment], runId, answeringRuns.get(runId)?.resultJson);
-    });
-  }, [comments, conversationMode, historyExpanded, requestCommentIds.length, resolvedLinkedRuns]);
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
   }, [issueId, issueQueryRef, activityPending, linkedRunsPending, runtimeSelectionKnown]);
@@ -2826,13 +2806,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
-    // Fork: a run has taken the request that this look at the queue names. A message that was queued again after its run has a new one.
-    const queueId = authoritativeQueuedCommentQueue?.queueId;
-    const olderLook = conversationMode && !classicTaskInterfaceEnabled && Boolean(queueId) &&
-      resolvedLinkedRuns.some(run => run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId!));
-    // The page can still wait to hear of that run. A message that was taken after the start of the run this look waits behind shows the same.
-    const lookedBehind = conversationMode && !classicTaskInterfaceEnabled && queueId
-      ? resolvedLinkedRuns.find(run => run.runId === authoritativeQueuedCommentQueue?.targetRunId) : undefined;
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2889,12 +2862,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
-      // Fork: an older look at the queue can still name a message that a run has taken since. It stands in the log, and waits for nothing.
-      const takenBy = resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId);
-      const takenAt = new Date(takenBy?.createdAt ?? comment.conversationAnchorAt ?? NaN).getTime();
-      const taken = Boolean(comment.consumedByRunId) && (!takenBy || ["queued", "running", "succeeded"].includes(takenBy.status)) && (olderLook ||
-        Boolean(lookedBehind && comment.consumedByRunId !== lookedBehind.runId && takenAt > new Date(lookedBehind.createdAt).getTime()));
-      if (inThread || pendingPlacement || heldForResume || waitsInLog || taken) hiddenQueuedCommentIds.add(comment.id);
+      if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
@@ -3395,11 +3363,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (includeCommentRuns && !conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
-              // An answered turn can skip the runs read, but its dock still needs
-              // the initial send-permission result or it moves the reply after paint.
-              (conversationMode && requestCommentIds.length > 0 && (newestRequestCommentHasVisibleReply
-                ? canReadConversationDetails && composerAvailabilityPending
-                : requestRuns.isPending)) ||
+              (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
@@ -3452,7 +3416,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
             // The task chat offers only the task's own Retry (R-23124); the classic thread keeps stock's run Retry.
             onRetryFailedRun={classicTaskInterfaceEnabled && canReadConversationDetails ? (runId: string) =>
-              retryFailedRun.mutateAsync(runId).then(() => undefined) : undefined}
+              new Promise<void>((done, failed) => askBeforeRetry(() => { retryFailedRun.mutateAsync(runId).then(() => done(), failed); }, done)) : undefined}
             retryFailedRunId={
               retryFailedRun.isPending ? retryFailedRun.variables : null
             }
@@ -4900,10 +4864,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
     ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
   const observedRunRefused = isObservedRunRefused(issue?.interruption, interruptionRun, issue?.assigneeAgentId);
+  // Fork, build 17 only: such a card always stands on the page, and is the one place that says whether there is a Retry.
+  const ownStopCard = stopCard17({ taskStatus: issue?.status, presentation: issue?.interruption, errorCode: interruptionRun?.errorCode, resultJson: interruptionRun?.resultJson });
+  const stopCardOfTask17 = useMemo(() => ({ taskId: issue?.id ?? "", kind: ownStopCard?.kind ?? null }), [issue?.id, ownStopCard?.kind]);
   const rejectedChatModel = issue?.interruption?.canRetryWithModel ? issue.interruption.rejectedModel : undefined;
   const modelRetryRunId = rejectedChatModel && !classicTaskInterfaceEnabled && pageCanRetry && !observedRunRefused &&
     verifiedRetry.state !== "removed" ? verifiedRetry.runId : null;
-  const inlineRetryRunId = !rejectedChatModel && verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
+  const inlineRetryRunId = !ownStopCard && !rejectedChatModel && verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
     !observedRunRefused && verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
   // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
   const inlineRetryPending = taskRetry.optimistic && !taskRetry.takingLonger;
@@ -9999,22 +9966,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <ContinuationHoldNotice hold={continuationHold} className={shellSectionClass}
               canResolve={canBoardResolveRecoveryAction(issue.companyId, boardAccess) && chatViewer === "owner"}
               onRecorded={() => { invalidateIssueDetail(); invalidateIssueCollections(); }} />
-          ) : resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
+          ) : resolvedDetailTab === "chat" && (ownStopCard || !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
             failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
-              isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
+              isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson)))) && (
             <Suspense fallback={null}>
               <TaskStatusBoundary>
                 <PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
-                <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
+                <LazyExecutionBlockerNotice taskStatus={issue.status} className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
                   queuedMessageWait={queuedMessageWait}
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
-                  blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
+                  blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction} brokeOffTwice={brokeOffTwice(issue)}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
-                  canChangeEnvironment={canConfirmOwnerStop}
                   agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
                   preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
                   canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
@@ -10369,6 +10335,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onDockToSidePanel={handleDockPluginPanelToSidePanel}
                   onReturnToChatFromSidePanel={handleReturnPluginPanelToChat}
                 >
+                <StopCardOfTask17.Provider value={stopCardOfTask17}>
                 <IssueDetailChatTab
                   onFailureNoticeChange={setFailureNoticeRunId}
                   taskRetryControl={taskRetryControl}
@@ -10607,7 +10574,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
-                  composerAvailabilityPending={availability.isLoading && !availability.failureCount && !availability.errorUpdateCount}
                   composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
@@ -10720,6 +10686,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       : undefined
                   }
                 />
+                </StopCardOfTask17.Provider>
                 </PluginChatEmbedProvider>
                 </DispositionRecoveryProvider>
                 </WorkspaceBaseRefRecoveryProvider>

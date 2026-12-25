@@ -4,12 +4,13 @@ import { assertNoInitialAgentInteractionPermissions, preserveAgentInteractionPer
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
+import { notifySkillVersionRetention, notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { agents, toolConnections, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../errors.js";
-import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent, withSavedReservedRuns,
+import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
@@ -84,6 +85,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     childAdapterConfig: adapterConfig, claudeLogin: options?.claudeLogin,
     decision: assertClaudeOAuthBindingInvariant({ adapterType, nextConfig: adapterConfig }),
   });
+  if (options?.setupAgentId) await notifySkillVersionRetention(db, companyId);
   return { ...data, name: uniqueName,
     appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
     role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
@@ -132,8 +134,6 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
-  // Fork: any member can file and approve a proposal for a waiting agent, so its reserved places stay as they are.
-  if (patch.runtimeConfig) patch.runtimeConfig = withSavedReservedRuns(patch.runtimeConfig, existing.runtimeConfig);
   // The approved hire becomes a live report: serialize with a manager's retirement and refuse a retired manager.
   const managerId = patch.reportsTo !== undefined ? patch.reportsTo
     : (await txDb.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, existing.id)))[0]?.reportsTo;
@@ -172,6 +172,7 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
         nextConfig: patch.adapterConfig, priorConfig: existing.adapterConfig }),
     });
   }
+  if (patch.adapterConfig !== undefined) await notifySkillVersionPinChange(txDb, existing.companyId, existing.adapterConfig ?? {}, patch.adapterConfig);
   assertEphemeralAgentInstructions({ ...existing, ...patch, name: "" });
   return patch;
 }

@@ -211,7 +211,6 @@ describeEmbeddedPostgres("streamed text on the native controller", () => {
         for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         await db.$client.end();
       }
-    // The first case also starts the database and the Runner for the whole file.
-    }, 120_000);
+    }, 45_000);
   }
 });

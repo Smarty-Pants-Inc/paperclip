@@ -153,10 +153,6 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       const stopped = await read();
       expect(stopped).toMatchObject({ status: "cancelled", executionStage: "preparing", controllerBootId: legacyControllerBootId,
         resultJson: { executionCancellation: { state: "requested" } } });
-      // A responsible member who is no longer an active company member is not a routing target,
-      // so an unaddressed card falls through to the company decision owner.
-      if (escalation) await h.db.update(companyMemberships).set({ status: "suspended" })
-        .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId)));
       // Exercise the real watcher's next renewal. In the hung case, move the
       // Stop and its lease into the last minute of the live owner's grace.
       const limit = new Date(Date.now() + 40_000);

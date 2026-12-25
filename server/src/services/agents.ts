@@ -200,7 +200,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     rollbackConfigRevision: async (
       id: string,
       revisionId: string,
-      actor: { agentId?: string | null; userId?: string | null; maySetReservedRuns?: boolean },
+      actor: { agentId?: string | null; userId?: string | null },
     ) => {
       const revision = await db
         .select()
@@ -214,7 +214,6 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
 
       const patch = configPatchFromSnapshot(revision.afterConfig);
       return updateAgent(id, patch, {
-        maySetReservedRuns: actor.maySetReservedRuns, // Fork
         recordRevision: {
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,

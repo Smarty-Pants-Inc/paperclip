@@ -62,9 +62,7 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
         const newRoot = runId !== previousRunId && (refused || road === "environment_runs_per_turn");
         const options = fixture.transportOptions({ ...first, runId, native: ids }, join(root, newRoot ? runId : "session"));
         const runner = createRunnerdCodexTransport({ ...options, provider: "pi_rpc", piProxyPath: proxy, piRpcModel: "example/model",
-          lifecyclePolicy: execution.session.lifecyclePolicy,
-          // Only the frozen Runner has to run out of time. The others stop within the product's own bound, also on a busy machine.
-          ...(refused ? { closeGraceMs: 1000 } : {}),
+          lifecyclePolicy: execution.session.lifecyclePolicy, closeGraceMs: 1000,
           onCloseTimings: timings => diagnostics.closeTimings(timings),
           controlPlaneRegistration: async authority => {
             const registration = await options.controlPlaneRegistration(authority);
@@ -93,21 +91,7 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
         const result = await executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: ids.runnerInstanceId,
           preparationSpans, refreshTools: runId !== previousRunId, turnTimeoutMs: 15_000,
           instructionWorkingCopy: runId === previousRunId ? { runId, root, checkpointWarm: unchanged, hasChanges: async () => !await unchanged(),
-            // The run log omits retirements under 50 ms. For pre-admission stops, collect new entries
-            // across 16 notes, measuring after each copy because a fixed file count can finish too fast.
-            collectStopped: async () => {
-              if (preAdmission) {
-                const startedAt = Date.now();
-                let entry = 0;
-                do {
-                  const note = join(root, `note-${entry % 16}.md`);
-                  await writeFile(note, `Entry ${entry}\n`, { flag: "a" });
-                  await copyFile(note, `${note}.collected`);
-                  entry++;
-                } while (Date.now() - startedAt < 50);
-              }
-              await copyFile(working, join(root, "collected"));
-            } } : undefined,
+            collectStopped: () => copyFile(working, join(root, "collected")) } : undefined,
           onSpanEvent: async event => { await appendHeartbeatRunEvent(db, { ...event, companyId, agentId, runId }); },
         });
         expect(result.exitCode).toBe(0);

@@ -20,7 +20,7 @@ import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "..
 import type { NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
 import { handOffInterruptedSshStop } from "./stopped-ssh-workspace.js";
-import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-workspace-finalization-state.js";
@@ -28,10 +28,8 @@ import { pinFailedObservedWorkspace } from "./native-observed-workspace-preserva
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
-import { workerStillSavesRunFiles } from "../workspace-recovery-source.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
-import { nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
 import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
@@ -167,10 +165,6 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!source || source.issueId !== issueId || source.metadata?.remoteCwd !== currentReference.remoteCwd
       || (source.executionWorkspaceId && source.executionWorkspaceId !== currentReference.workspaceId)) return;
     if (exhaustedAcceptedCopyback) {
-      // Fork: the hold which the failed save left already rescues these files. A second one for the same files would outlive
-      // that rescue: nothing settles it once the run has succeeded, and a person's message would wait on it for good.
-      if (!supersededExport && await workerStillSavesRunFiles(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id,
-        cause: "native_workspace_sync_out_retry_exhausted" })) return;
       const remote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
       if (run.status !== "failed" || !run.finishedAt || !run.completionContractId
         || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > Date.now()
@@ -184,11 +178,6 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       )).limit(1);
       if (!accepted) return;
     }
-    // Fork: a person's Stop ended this start before it asked for a Runner, and its row is not closed yet. Nothing is recorded
-    // for an open row: the teardown under the closed one comes right after, and hands the folder on by the proof below, or
-    // records the save there.
-    if (options.allowPreterminal && !claim && !coordinator.resultId && run.status === "running" && hasRecordedUserStopRequest(run)
-      && await nativeRunAskedForNoRunner(tx, { companyId: run.companyId, runId: run.id })) return;
     // A run that ended without changing its files has nothing to keep: its
     // workspace is handed on at the saved version it started from. A warm
     // follow-up whose turn the controller refused unsent first records that proof,
@@ -233,13 +222,9 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (retainFiles && !alreadyRetained) await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source,
       // An exhausted copy-back really did not put the files back. Any other stopped run only has them retained.
-      // A failed run's files are saved by the system, so its hold is the system's from the start. The heartbeat's
-      // failure path records that save before it writes the failed status, so a preterminal save of a still-running
-      // non-cancelled run is the same failed run's save. A Stop's hold stays the board's: the board's repair proof
-      // (native-reconstruction-intervening-executions.ts) needs it.
-      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved,
-        ownedBySystem: !exhaustedAcceptedCopyback && !options.requireCancelledStop
-          && (run.status === "failed" || (options.allowPreterminal && run.status === "running")) });
+      // A failed run's files are saved by the system, so its hold is the system's from the start. A Stop's hold
+      // stays the board's: the board's repair proof (native-reconstruction-intervening-executions.ts) needs it.
+      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved, ownedBySystem: !exhaustedAcceptedCopyback && run.status === "failed" });
     if (!retained || retainFiles && !hasRequiredWorkspaceRecovery(retained.resultJson)) return;
     if (options.allowPreterminal && coordinator.phase === "observed") {
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });

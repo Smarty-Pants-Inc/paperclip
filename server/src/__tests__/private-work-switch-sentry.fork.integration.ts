@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,7 +11,6 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import {
   freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, withFailures, type ServerProcess,
 } from "./helpers/private-work-switch.js";
-import { removeTestHome } from "./remove-test-home.js";
 
 // The Sentry contract job installs the exact optional peer. Only the loopback receiver sees these envelopes.
 describe("private work in a crash report", () => {
@@ -64,7 +63,7 @@ describe("private work in a crash report", () => {
     await server?.stop();
     crashes.close();
     await database?.cleanup();
-    if (home) removeTestHome(home); // Skill folders in it are sealed read-only.
+    if (home) await rm(home, { recursive: true, force: true });
   }, 60_000);
 
   it("N17 sends only diagnostics to a loopback crash receiver", async () => {

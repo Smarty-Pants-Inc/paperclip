@@ -1,5 +1,6 @@
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, eq, sql, type SQL } from "drizzle-orm";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 /** Seam 0233/0260: a turn-only Stop's outcome. Each press holds a claim in `pending` until it settles. A mark with no
  * `pending` is a confirmed Stop (or a bare mark written before claims existed): the person's move. An empty `pending`
@@ -22,26 +23,12 @@ export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; c
   return personStopOutcome(ended?.resultJson) === "confirmed";
 }
 
-/** What only a person's Stop writes on a run: the mark, a held press, the routed presses and attempts, the messages it
- * admitted again, and the Stop of a failed Retry. */
-const personStopKeys = sql.raw(`array['personStop', 'personStopHeld', 'personStopPresses', 'personStopAttempts',
-  'personStopReadmitted', 'retirementRetryStop']`);
-const startupKey = sql.raw("'startupCancellation'");
-/** A stored result can also be a JSON null; only an object has keys to merge. */
-const objectSql = (value: SQL) => sql`(select case when jsonb_typeof(result.value) = 'object' then result.value else '{}'::jsonb end
-  from (select ${value} as value) result)`;
-
-/** A run's end builds its result from an earlier read of the run. A Stop can be stored, or a missed press taken back,
- * between that read and the write. Merge at UPDATE time: the stored row alone decides whether these keys are there.
- * The startup fence is stored the same way, but the end of a cancelled run can complete it (a delivered budget Stop). */
-export function preservePersonStopResultSql(status: string, incoming: SQL) {
-  const stored = objectSql(sql`${heartbeatRuns.resultJson}`), cancelled = status === "cancelled" || status === "interrupted";
-  const keys = cancelled ? personStopKeys : sql`(${personStopKeys} || ${startupKey}::text)`;
-  const fence = cancelled ? sql`case when ${stored} ? ${startupKey}
-    then jsonb_build_object(${startupKey}, ${stored}->${startupKey}) else '{}'::jsonb end || ` : sql``;
-  return sql`(${fence}(${objectSql(incoming)} - ${keys}) || (
+/** A failure may have read the run before Stop committed. Merge at UPDATE time;
+ * the durable return receipt and startup fence belong to Stop, not that snapshot. */
+export function preservePersonStopResultSql(incoming: SQL) {
+  return sql`(coalesce(${incoming}, '{}'::jsonb) || (
     select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
-    from jsonb_each(${stored}) as stop_field(key, value)
-    where stop_field.key = any(${keys})
+    from jsonb_each(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)) as stop_field(key, value)
+    where stop_field.key in ('personStop', 'startupCancellation'${crossProcessWorkEnabled() ? sql.raw(", 'personStopPresses', 'personStopAttempts'") : sql``})
   ))`;
 }

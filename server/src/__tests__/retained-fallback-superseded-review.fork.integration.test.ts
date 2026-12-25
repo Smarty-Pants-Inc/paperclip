@@ -162,19 +162,6 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
       "no stale route once the message run has the task").toEqual({ status: "in_progress", unblockDescriptor: null, executionRunId: queued[0]!.id });
   }, 60_000);
 
-  it.each([
-    ["names its own way on", { unblockDescriptor: { owner: "board", action: "Answer the security question first." } }],
-    ["was set by a person later", { blockedTransitionAt: new Date(Date.now() - 3_600_000) }],
-  ])("keeps a block as it is that %s", async (_name, block) => {
-    const f = await seed();
-    await db.update(issues).set(block as Partial<typeof issues.$inferInsert>).where(eq(issues.id, f.issueId));
-    const [before] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(await settle(f), "the hold is settled").toBe(true);
-    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect({ status: task!.status, version: task!.statusVersion, route: task!.unblockDescriptor })
-      .toEqual({ status: "blocked", version: before!.statusVersion, route: before!.unblockDescriptor });
-  }, 60_000);
-
   it("guard: an ordinary failed run still continues from the last save", async () => {
     const f = await seed("failed");
     expect(await settle(f), "the hold is settled").toBe(true);

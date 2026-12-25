@@ -59,7 +59,6 @@ export type SecretSensitiveRouteFamily =
   | "mcp_oauth"
   | "api_mcp"
   | "chat_endpoint_setup"
-  | "environment_write"
   | "local_ai_login_code";
 
 const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteFamily, RegExp]> = [
@@ -67,10 +66,6 @@ const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteF
   ["mcp_oauth", /^\/mcp\/(?:oauth|paperclip)(?:\/|$)/],
   ["api_mcp", /^\/api\/mcp(?:\/|$)/],
   ["chat_endpoint_setup", /^\/api\/chat-endpoints\/[^/]+\/setup(?:-secret)?(?:\/|$)/],
-  // An environment's variables are plain values under caller-chosen names, bound into JSONB: a database error's message
-  // and fields repeat them, and so can a provider's. Named-field redaction cannot cover those, so the route's failure
-  // logs carry generic error metadata (the error handler wraps the error pino-http serializes as `res.err`).
-  ["environment_write", /^\/api\/(?:companies\/[^/]+\/)?environments(?:\/|$)/],
 ];
 const SECRET_SENSITIVE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH"]);
 
@@ -145,23 +140,6 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
   if (!url) return false;
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
   return TOOL_CALL_HTTP_PATHS.some((pattern) => pattern.test(pathname));
-}
-
-const CHAT_MESSAGE_HTTP_PATHS = [
-  /^\/api\/agents\/me\/chat\/messages\/?$/i,
-  /^\/api\/board\/chat\/stream\/?$/i,
-];
-
-/**
- * A chat message is private until it is posted, and a failed send posted
- * nothing. Its failed-request log line keeps the route and status only: not
- * the body, and not an error text, which can quote it (a failed query's text
- * carries its parameters).
- */
-export function isPrivateChatMessageHttpRequest(url: string | undefined): boolean {
-  if (!url) return false;
-  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
-  return CHAT_MESSAGE_HTTP_PATHS.some((pattern) => pattern.test(pathname));
 }
 
 /**

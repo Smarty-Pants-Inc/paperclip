@@ -340,8 +340,6 @@ export async function openAntigravityAcpRuntime(
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: "paperclip-runner", version: "1" },
     }, requestTimeoutMs);
-    // The native process answered, so it started: the launcher did not refuse it.
-    options.onProviderStarted?.();
     options.signal?.throwIfAborted();
     const info = jsonRecord(initialized.agentInfo);
     if (info.name !== ANTIGRAVITY_CLI_AGENT_NAME || info.version !== version) {

@@ -456,11 +456,8 @@ FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
 # Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# Debian security updates advance weekly). Without it the cached layer would
-# freeze them until an unrelated cache bust.
-# Fork: the CLI tools have fixed versions. Two builds of one commit then hold the
-# same programs; raise a version here, on purpose. The Debian packages move, so
-# the image lists them in /usr/local/share/paperclip-image-packages.txt.
+# the @latest CLI tools and Debian security updates advance weekly). Without
+# it the cached layer would freeze them until an unrelated cache bust.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
@@ -468,12 +465,11 @@ WORKDIR /app
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.353 @openai/codex@0.179.0 opencode-ai@1.19.6 @google/gemini-cli@0.74.1 @moonshot-ai/kimi-code@2.10.1 \
+  && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
   && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
-  && dpkg-query -W > /usr/local/share/paperclip-image-packages.txt \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
 

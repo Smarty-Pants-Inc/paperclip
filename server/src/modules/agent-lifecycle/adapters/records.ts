@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, notInArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, type Db } from "@paperclipai/db";
 import { conflict, notFound } from "../../../errors.js";
-import { agentRecordQueries, isPlainRecord, withSavedReservedRuns, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
+import { agentRecordQueries, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
 import { isAgentSetupDraft, canConfigureAgentConnection } from "../domain/policy.js";
 
 export function agentRecords(db: Db, effects: LifecycleEffects) {
@@ -61,10 +61,6 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           // never read as "standard" (it would lift a trust restriction the draft was saved with).
           ...(setup ? { permissions: data.permissions === undefined ? setup.permissions
             : preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
-          // Fork: nor does it take away the reserved places that an admin of the server gave the draft. Only such an admin
-          // brings another number.
-          ...(setup && !(options?.maySetReservedRuns && isPlainRecord(data.runtimeConfig?.heartbeat) && data.runtimeConfig.heartbeat.reservedRuns !== undefined)
-            ? { runtimeConfig: withSavedReservedRuns(prepared.runtimeConfig ?? {}, setup.runtimeConfig) } : {}),
           createdByUserId: setup?.createdByUserId ?? options?.createdByUserId ?? null,
           lifecycleState,
           lifecycleVersion: !setup ? 1 : joinsPreparation ? setup.lifecycleVersion : setup.lifecycleVersion + 1,

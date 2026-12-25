@@ -8,7 +8,7 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, environmentLeases, nativeRunFinalizations, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
@@ -255,28 +255,9 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     return stops;
   }
 
-  /** The save of the ended run's folder starts only after the waiting message's run was withheld for it. Under load the two
-   * come in this order by themselves. */
-  async function saveFolderAfterTheGate() {
-    const later = 8_640_000_000_000, withheld = `exists (select 1 from heartbeat_runs r where r.error_code = 'execution_reconciliation_required'`;
-    await t.db.execute(sql.raw(`create function folder_waits() returns trigger language plpgsql as $f$ begin
-      if new.evidence#>>'{systemRecovery,state}' = 'scheduled' and not ${withheld} and r.company_id = new.company_id)
-      then new.evidence := jsonb_set(new.evidence, '{systemRecovery,nextAttemptAt}', '${later}'::jsonb); end if; return new; end $f$`));
-    await t.db.execute(sql.raw("create trigger folder_waits before insert or update on issue_recovery_actions for each row execute function folder_waits()"));
-    return {
-      goOn: () => t.db.execute(sql.raw(`update issue_recovery_actions a set evidence = jsonb_set(evidence, '{systemRecovery,nextAttemptAt}', '0'::jsonb)
-        where evidence#>>'{systemRecovery,nextAttemptAt}' = '${later}' and ${withheld} and r.company_id = a.company_id)`)),
-      over: () => t.db.execute(sql.raw("drop trigger folder_waits on issue_recovery_actions; drop function folder_waits()")),
-    };
-  }
-
-  // With cross-process work the message's first run is not withheld here: withheld-message-permission has that case.
-  boxIt.each([[false, false], [true, false], [false, true]])("lets the server's stop of the box through at its first try, and the waiting message starts (its first run withheld: %s, cross-process work: %s)", async (withheld, crossProcess) => {
+  boxIt("lets the server's stop of the box through at its first try, and the waiting message starts", async () => {
     await begin();
-    const folder = withheld ? await saveFolderAfterTheGate() : null;
     await firstTurn();
-    // A server that begins in this mode waits for the plug-in's own worker process, which the stand-in does not have.
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(crossProcess));
     const stops = watchStops();
     const run = await silentWork("Check April too.");
     await t.heartbeat.cancelRun(run.id, "A newer change replaced this run");
@@ -290,14 +271,11 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     expect(stops).toEqual([true]);
     expect((await lease()).metadata?.remoteExecutionTermination, "the stop's receipt").toMatchObject({ state: "stopped", runId: run.id });
     await expect.poll(async () => {
-      await folder?.goOn();
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await t.heartbeat.resumeQueuedRuns();
       return [(await last()).status, await t.heard("Check May.")];
     },
-      { timeout: 120_000, interval: 500 }).toEqual(["succeeded", 1]).finally(() => folder?.over());
+      { timeout: 120_000, interval: 500 }).toEqual(["succeeded", 1]);
     expect(stops).not.toContain(false);
-    if (withheld) expect((await t.runs()).map(({ status, errorCode }) => errorCode ?? status))
-      .toEqual(["succeeded", "cancelled", "execution_reconciliation_required", "succeeded"]);
   }, 300_000);
 });

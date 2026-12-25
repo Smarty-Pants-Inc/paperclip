@@ -19,6 +19,8 @@ import { PanelProvider } from "./context/PanelContext";
 import { SidebarProvider } from "./context/SidebarContext";
 import { DialogProvider } from "./context/DialogContext";
 import { TaskCancellationProvider } from "./context/TaskCancellationContext";
+import { RetryQuestion } from "./components/RetryQuestion.fork";
+import { holdOffInEarlyAnswers } from "./lib/hold-off-words.fork";
 import { EditorAutocompleteProvider } from "./context/EditorAutocompleteContext";
 import { applyLiveEventFreeQueryDefaults } from "./lib/live-reconcile";
 import { applyRootShellQueryDefaults } from "./lib/root-shell-query-defaults";
@@ -59,6 +61,7 @@ const ReplayWorkContentVisibility = lazy(() =>
   })),
 );
 
+holdOffInEarlyAnswers();
 captureLocalOperatorToken();
 installLocalOperatorFetch();
 installLocalOperatorWebSocket();
@@ -186,6 +189,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
                             <PluginLauncherProvider>
                               <DialogProvider>
                                 <TaskCancellationProvider>
+                                <RetryQuestion />
                                 <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews>
                                   <PinnedNavigationProvider>
                                     <FinishedReasoningDefault.Provider value="inline"><App /></FinishedReasoningDefault.Provider>

@@ -74,7 +74,7 @@ export function matchesReleasedUnchangedRemoteWorkspace(
 export async function isReleasedUnchangedRemoteWorkspace(db: Db, run: Run): Promise<boolean> {
   if (run.runnerProfileJson?.nativeWorkspaceSync != null) return false;
   const parsed = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
-  if (!parsed.success || parsed.data.state !== "saved") return false;
+  if (!parsed.success || parsed.data.state !== "saved" || !parsed.data.snapshotId) return false;
   const reference = parsed.data;
   const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.workspaceId)));

@@ -215,8 +215,6 @@ pub struct NativeProviderCommandExecutor {
     credentials: CredentialObserver,
     attachments: AttachmentDownloads,
     attachment_result: Option<PolledEvent>,
-    /// Fork: for the next command, see `watch_for_stop`.
-    stop_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl NativeProviderCommandExecutor {
@@ -226,7 +224,6 @@ impl NativeProviderCommandExecutor {
         Self {
             attachments: AttachmentDownloads::new(&state_dir),
             attachment_result: None,
-            stop_signal: None,
             state_dir,
             config: config.clone(),
             selected: None,
@@ -420,10 +417,6 @@ impl NativeProviderCommandExecutor {
 }
 
 impl CommandExecutor for NativeProviderCommandExecutor {
-    fn watch_for_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        self.stop_signal = Some(stop); // Fork: handed on once the executor is known.
-    }
-
     fn host_park_ready(&mut self) -> Result<bool, DurableRunnerError> {
         // Observe credentials without selecting or restoring a provider.
         self.credentials.poll(true)?;
@@ -556,12 +549,6 @@ impl CommandExecutor for NativeProviderCommandExecutor {
                 | "run.cancel"
         ) {
             let _ = self.credentials.poll(true);
-        }
-        // Fork: the first command selects the executor, so it gets the signal here.
-        if let (Some(stop), Some(SelectedExecutor::LocalFacade(executor))) =
-            (self.stop_signal.take(), self.selected.as_mut())
-        {
-            executor.watch_for_stop(stop);
         }
         let mut result = self
             .selected

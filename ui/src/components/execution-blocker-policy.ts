@@ -1,10 +1,5 @@
 import type { TaskInterruptionPresentation } from "@paperclipai/shared";
 
-/** A completion can be superseded after startup, but before provider dispatch. */
-export function isSupersededChatCompletion(status?: string, errorCode?: string | null) {
-  return status === "cancelled" && errorCode === "chat_completion_superseded";
-}
-
 /** A startup cancellation fence alone also covers budget stops, not just person Stop. */
 export function isPersonStoppedRun(run: { errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined) {
   const cancellation = run?.resultJson?.cancellation as { source?: string; initiator?: { type?: string } } | undefined;

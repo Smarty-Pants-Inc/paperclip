@@ -858,7 +858,7 @@ export async function createAssignedMcpTools(input: {
             tool: descriptor.name,
             parameters,
           }),
-          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name), () => isPullRequestRead(descriptor));
+          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name));
       },
       async rebindForRun(next: {
         gatewayPublicId: string;
@@ -903,20 +903,11 @@ export async function createAssignedMcpTools(input: {
   return assigned;
 }
 
-/**
- * Fork: a Runner's agent reads `data`, so what the GitHub App's read_file and read_pull_request return there is not sent
- * a second time as the JSON text in `content`. Clients of the gateway's own MCP route may read only that text: theirs is unchanged.
- */
-export function isPullRequestRead(tool: { name: string }): boolean {
-  return /^github-bot\.[0-9a-f-]{36}:read_(file|pull_request)$/.test(tool.name); // the name githubBotToolsForSession gives it
-}
-
 /** Both discovery contracts use the same refusal handling and trusted receipt marker. */
 export async function executeAssignedAction(
   execute: () => ReturnType<ToolGatewayService["executeTool"]>,
   onDemand: boolean,
   retainReceipt: () => boolean,
-  pullRequestRead: () => boolean = () => false,
 ) {
   let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
   try {
@@ -938,12 +929,6 @@ export async function executeAssignedAction(
   // provider response from being reported as successful through PRP.
   if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
     throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
-  }
-  if (pullRequestRead()) {
-    const read = result.result as { data?: unknown } | null;
-    if (read?.data && typeof read.data === "object") {
-      return { ...read, content: "content" in read.data ? "The file is in data.content." : "The answer is in data." };
-    }
   }
   if (onDemand && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
     const response = result.result as Record<string, unknown>;

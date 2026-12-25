@@ -11,7 +11,6 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { deleteCompany } from "./company-deletion.js";
-import { recordUnsetGoogleSignInCreditsOff } from "./ai-billing-policy.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -435,7 +434,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         }
 
         const renamedPrefix = await resolveRenamedIssuePrefix(tx, id, companyPatch);
-        if (companyPatch.aiBillingPolicy === "subscription_only") await recordUnsetGoogleSignInCreditsOff(tx, id);
 
         if (companyPatch.status !== undefined && companyPatch.status !== existing.status) {
           if(willReactivate)await notifyMuseContactVerification(tx,{companyId:id});

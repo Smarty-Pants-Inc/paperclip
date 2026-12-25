@@ -1,8 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
-import { buildNativeContinuationPrompt, fitsShortTurn, leftOutMessagesNote, newestInShortTurn } from "./native-continuation.js";
-import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
+import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
   NativeAcpxAgent,
@@ -62,10 +61,8 @@ export interface BuildNativeExecutionInput {
    * Receives the task prompt, the continuation messages the turn delivers whole,
    * and those the bootstrap prompt delivers whole. The runner can still replace
    * a failed resume with the bootstrap envelope after this point.
-   * Fork: and what each of the two did with the messages it did not deliver whole (opening-history-receipt.ts).
    */
-  onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>,
-    history: OpeningHistoryReceipt) => void;
+  onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>) => void;
   onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
   companyId: string;
   runId: string;
@@ -76,8 +73,6 @@ export interface BuildNativeExecutionInput {
     description: string | null;
     workMode: string;
     conversationAgentId?: string | null;
-    /** The task notice (task-notice.ts) for a short turn; the task prompt already carries it. */
-    notice?: string | null;
   };
   taskPrompt: string;
   resumeAcceptedTurn?: boolean;
@@ -265,11 +260,6 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
           - runnerCommandBytes(interactionResponses)),
       onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
-      // Fork: only the whole history leaves out messages that no later turn brings.
-      leftOutNote: (bounded: ExecutionContinuationEnvelope): string | null => {
-        const source = bounded.coverage?.omitted?.messages ? normalizePaperclipWakePayload(wakePayload)?.executionContinuation : null;
-        return source ? leftOutMessagesNote(source, bounded.messages) : null;
-      },
     },
   };
   const externalChatContract = isPaperclipExternalChatContractTurn(wakePayload);
@@ -303,7 +293,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   ]
     .filter((section) => section.length > 0)
     .join("\n\n");
-  let taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
+  const taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
   let resumedTaskPrompt: string | undefined;
   let resumedContinuation: ExecutionContinuationEnvelope | null = null;
   const githubReaderResume = input.resumedSession && input.previousTurn && !input.conversationMode &&
@@ -320,27 +310,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       boundContinuationForRunnerTurn: {
         ...promptOptions.boundContinuationForRunnerTurn,
         onBound: (value) => { resumedContinuation = value; },
-        leftOutNote: undefined,
-        keptConversation: true,
       },
     }));
     if (runnerCommandBytes(compactPrompt) < runnerCommandBytes(taskPrompt)) {
       resumedTaskPrompt = compactPrompt;
     }
-  }
-  // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
-  // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
-  const continuationPrompt = input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan"
-    ? buildNativeContinuationPrompt({
-        wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
-        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
-        allowExternalChat: true, issue: input.issue,
-      }) : undefined;
-  // Fork: without a form of its own, the kept conversation gets the bootstrap: it says what the conversation saw before.
-  const seenBefore = normalizePaperclipWakePayload(wakePayload)?.executionContinuation?.resumeDelta;
-  if (input.resumedSession === true && !continuationPrompt && !resumedTaskPrompt && (seenBefore?.shownCut || seenBefore?.cutTurnMessageIds)) {
-    taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, { ...promptOptions,
-      boundContinuationForRunnerTurn: { ...promptOptions.boundContinuationForRunnerTurn, keptConversation: true } }));
   }
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
@@ -360,7 +334,15 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...((input.initialCommunicationGuidance || input.freshSessionHandoff) ? {
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
-    ...(continuationPrompt !== undefined ? { continuationPrompt } : {}),
+    // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
+    // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
+    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan" ? {
+      continuationPrompt: buildNativeContinuationPrompt({
+        wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
+        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        allowExternalChat: true, issue: input.issue,
+      }),
+    } : {}),
     ...(resumedTaskPrompt ? { resumedTaskPrompt } : {}),
     executionMode,
     planningContext: input.planningContext ?? null,
@@ -484,35 +466,20 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;
     const bootstrapDelivered = renderedContinuation
       ? continuationMessageRevisions((renderedContinuation as ExecutionContinuationEnvelope).messages ?? []) : {};
-    // Fork: the messages each form was rendered from, and what it did with those it did not carry whole.
-    const source = normalizePaperclipWakePayload(wakePayload)?.executionContinuation;
-    const historyOf = (of: OpeningHistory["of"], shown: ExecutionContinuationEnvelope["messages"] | undefined, noted: number) => {
-      const messages = of === "snapshot" ? source?.messages : source?.resumeDelta?.messages;
-      return source && Array.isArray(messages) && Array.isArray(shown)
-        ? openingHistory({ of, source: messages, shown, noted, continuation: source, fitsShortTurn, newestInShortTurn }) : null;
-    };
-    const boundedHistory = (of: OpeningHistory["of"], bounded: ExecutionContinuationEnvelope | null) =>
-      historyOf(of, bounded?.messages, bounded?.coverage?.omitted?.messages ?? 0);
-    const bootstrapHistory = boundedHistory("snapshot", renderedContinuation);
-    let history: OpeningHistory | null = null;
     let delivered: Record<string, string> = {};
     if (typeof resumePrompt === "string" && resumePrompt) {
       try {
         const events = JSON.parse(resumePrompt) as { messages?: unknown };
         delivered = Array.isArray(events.messages) ? continuationMessageRevisions(events.messages) : {};
-        history = historyOf("delta", events.messages as ExecutionContinuationEnvelope["messages"] | undefined, 0);
       } catch {
         delivered = {};
       }
     } else if (resumedTaskPrompt && resumedContinuation) {
       delivered = continuationMessageRevisions((resumedContinuation as ExecutionContinuationEnvelope).messages);
-      history = boundedHistory("delta", resumedContinuation);
     } else {
       delivered = bootstrapDelivered;
-      history = bootstrapHistory;
     }
-    input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered,
-      openingHistoryReceipt(history, bootstrapHistory));
+    input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered);
   }
   if (input.onOpeningHumanResponses) {
     const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;

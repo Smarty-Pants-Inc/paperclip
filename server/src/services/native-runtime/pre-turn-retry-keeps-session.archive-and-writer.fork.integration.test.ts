@@ -96,7 +96,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       await refuseRetirement(t, execution.binding.runId);
     };
     const [, failed] = await t.wake();
-    expect(failed, failed?.error ?? "retirement").toMatchObject({ status: "failed", errorCode: "native_predecessor_retirement_unproven",
+    expect(failed, failed?.error ?? "retirement").toMatchObject({ status: "failed", errorCode: "adapter_failed",
       resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
     expect(failed!.error).toContain("runner_port_holder_owner_not_settled");
     expect(await t.opens()).toEqual(["thread/start:-"]);

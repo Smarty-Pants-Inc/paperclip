@@ -540,10 +540,10 @@ export async function prepareManagedAiRuntime(
       const antigravityHome = path.join(providerHome, "antigravity-acp");
       await mkdir(antigravityHome, { mode: 0o700 });
       const aiMetadata = selection.connection.config?.ai as { usePaidCredits?: boolean } | undefined;
-      const usePaidCredits = aiMetadata?.usePaidCredits === true;
+      const usePaidCredits = aiMetadata?.usePaidCredits !== false;
       await writeFile(path.join(antigravityHome, "settings.json"), JSON.stringify({
         auth: { type: antigravitySubscription ? "oauth-personal" : "gemini-api-key" },
-        ...(antigravitySubscription ? { usePaidCredits } : {}),
+        ...(antigravitySubscription && !usePaidCredits ? { usePaidCredits: false } : {}),
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }

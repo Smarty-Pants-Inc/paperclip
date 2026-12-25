@@ -9,7 +9,7 @@ import { attentionService } from "../services/attention.js";
 import { executionControlSchedule } from "../services/execution-control-work.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
-import { NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS, NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
+import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/continuation-ledger.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
@@ -52,21 +52,17 @@ describeAttentionEmbeddedPostgres("a failed native replacement while fresh conti
     }
   });
 
-  it("hands an unsettled replacement to the board once the system's own check cannot continue it, not while backing off", async () => {
+  it("hands an unsettled replacement to the board at the bound, not while backing off", async () => {
     const { companyId, issueId, hold, cards } = await seed("in_progress", "notification_transport_failed");
-    await h.db.insert(activityLog).values(Array.from({ length: 12 }, (_, index) => ({ companyId, actorType: "system",
+    await h.db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId, actorType: "system",
       actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: issueId,
-      details: { outcome: "queued" }, createdAt: new Date(Date.now() + (index < 6 ? -5 : 50) * 60_000) })));
+      details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
     await settleUnrecoverableExecutions(h.db);
     const pending = await hold();
     expect(pending.evidence).toMatchObject({ freshContinuationCheck: { kind: "backoff" } });
-    // The bound ends first; the check that the back-off set still comes after it, so nobody is asked before that.
-    const { nextCheckAt } = pending.evidence.freshContinuationCheck as { nextCheckAt: number };
-    expect.soft(await executionControlSchedule(h.db).disposition()).toBe(nextCheckAt);
-    const due = nextCheckAt + NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS;
-    await settleUnrecoverableExecutions(h.db, new Date(pending.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS));
-    expect.soft(await cards()).toEqual([]);
-    await settleUnrecoverableExecutions(h.db, new Date(nextCheckAt - 1));
+    const due = pending.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS;
+    expect.soft(await executionControlSchedule(h.db).disposition()).toBe(due);
+    await settleUnrecoverableExecutions(h.db, new Date(due - 1));
     expect.soft(await cards()).toEqual([]);
     await settleUnrecoverableExecutions(h.db, new Date(due));
     expect(await hold()).toMatchObject({ id: pending.id, status: "active", ownerType: "board", updatedAt: new Date(due) });

@@ -8,8 +8,7 @@ import { heartbeatRuns } from "@paperclipai/db";
 // columns matter too: decoding the ~90 other columns (timestamps, smaller
 // jsonb) costs about three times what a dozen named columns cost.
 
-type JsonObjectColumn = typeof heartbeatRuns.resultJson | typeof heartbeatRuns.contextSnapshot | typeof heartbeatRuns.usageJson
-  | typeof heartbeatRuns.runnerProfileJson;
+type JsonObjectColumn = typeof heartbeatRuns.resultJson | typeof heartbeatRuns.contextSnapshot | typeof heartbeatRuns.usageJson;
 
 /**
  * Only the named top-level keys of a jsonb object column, so a caller that

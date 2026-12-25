@@ -44,7 +44,7 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
-import { refreshRecordRequirementCaches } from "./evaluation.js";
+import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
 
@@ -54,10 +54,7 @@ export async function inspectWorkFrontier(
   query: InspectWorkFrontierQueryInput,
   actor?: RecordServiceActor,
 ): Promise<InspectWorkFrontierResponse> {
-  // Fork: three transactions instead of one. This one finds the requirements, the refresh evaluates and saves them, the
-  // last one reads the rest. Only the short save can write: a run's own call would otherwise lock the row of its lease
-  // while every open requirement is evaluated, and the lease could not be renewed.
-  const scope = await db.transaction(async (rawTx) => {
+  return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
 
     let resolvedDbId: string | null = null;
@@ -184,16 +181,32 @@ export async function inspectWorkFrontier(
 
     const isTruncated = fetchedPairs.length > 500;
     const rawPairs = isTruncated ? fetchedPairs.slice(0, 500) : fetchedPairs;
-    return { resolvedDbId, resolvedDbPath, rrClauses, isTruncated, rawPairs };
-  }, { accessMode: "read only" });
-  const { resolvedDbId, resolvedDbPath, rrClauses, isTruncated, rawPairs } = scope;
 
-  // Live-refresh outcomes so dynamic predicates and stale reviews are exact
-  const refreshed = await refreshRecordRequirementCaches(db, { companyId, pairs: rawPairs });
-  const evaluatedRows = rawPairs.map((row, index) => ({ ...row, rr: refreshed[index]! }));
+    // Live-refresh outcomes so dynamic predicates and stale reviews are exact
+    const evaluatedRows: Array<{
+      rr: typeof recordRequirements.$inferSelect;
+      req: typeof requirements.$inferSelect;
+      recId: string;
+      recKey: string | null;
+      recTitle: string;
+      recDocId: string | null;
+      dbId: string;
+      dbPath: string;
+    }> = [];
 
-  return db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
+    for (const pair of rawPairs) {
+      const refreshed = await refreshRecordRequirementCacheInTx({
+        tx,
+        companyId,
+        recordRequirement: pair.rr,
+        requirement: pair.req,
+      });
+      evaluatedRows.push({
+        ...pair,
+        rr: refreshed.updatedRow,
+      });
+    }
+
     const rrIds = evaluatedRows.map((r) => r.rr.id);
     const rrById = new Map(evaluatedRows.map((r) => [r.rr.id, r]));
 
@@ -645,7 +658,7 @@ export async function inspectWorkFrontier(
       isTruncated,
       isConverged,
     };
-  }, { accessMode: "read only" });
+  });
 }
 
 export async function createCoordinatedTasks(

@@ -1,11 +1,10 @@
 import { createServer, request } from "node:http";
-import { access, chmod, mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMaintenanceArtifacts, maintenanceDatabaseSupport } from "./helpers/maintenance/environment.js";
 import { startMaintenanceServer, withMaintenanceProvider } from "./helpers/maintenance/server-harness.js";
-import { removeTestHome } from "./remove-test-home.js";
 
 const embeddedSupport = vi.hoisted(() => vi.fn());
 vi.mock("./helpers/embedded-postgres.js", () => ({ getEmbeddedPostgresTestSupport: embeddedSupport }));
@@ -14,7 +13,7 @@ let root: string | undefined;
 beforeEach(() => { vi.clearAllMocks(); vi.stubEnv("PAPERCLIP_MAINTENANCE_KEEP_ARTIFACTS", ""); });
 afterEach(async () => {
   vi.unstubAllEnvs(); vi.restoreAllMocks();
-  if (root) removeTestHome(root);
+  if (root) await rm(root, { recursive: true, force: true });
   root = undefined;
 });
 async function ownedRoot() {
@@ -72,17 +71,6 @@ describe("owned maintenance artifacts", () => {
     const [name] = await readdir(parent);
     expect(name).toMatch(/^paperclip-maintenance-/);
     expect(print).toHaveBeenCalledExactlyOnceWith(`[maintenance-test] retained artifacts: ${path.join(parent, name!)}\n`);
-  });
-  it("removes read-only runtime-context bundles materialized inside the artifact directory", async () => {
-    const parent = await ownedRoot();
-    const artifacts = await createMaintenanceArtifacts(parent);
-    const bundle = path.join(artifacts.directory, "instances", "maintenance-test", "runtime-context-assets", "bundles", "digest");
-    await mkdir(bundle, { recursive: true });
-    await writeFile(path.join(bundle, "SKILL.md"), "# skill\n", { mode: 0o444 });
-    await chmod(bundle, 0o555);
-    await artifacts.dispose();
-    await expect(access(artifacts.directory)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await readdir(parent)).toEqual([]);
   });
 });
 

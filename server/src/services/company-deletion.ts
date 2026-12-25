@@ -240,7 +240,6 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         await chatCompanyDeletion.deleteCompanyData(tx, id);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, id);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
           await notifyStatusCardEvaluation(tx, id);

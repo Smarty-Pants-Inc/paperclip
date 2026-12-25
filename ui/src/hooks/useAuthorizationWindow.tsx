@@ -28,11 +28,7 @@ export function useAuthorizationWindow() {
       const destination = popup.current;
       if (target.kind === "reauthentication" && request.handoff) {
         if (!destination || destination.closed) throw new Error("Allow a sign-in window and try again to refresh your account.");
-        const pending =
-          request.handoff.handoffPath !== undefined || request.handoff.reauthPath !== undefined
-            ? request.handoff
-            : request.handoff.session;
-        savePendingCloudHandoff(pending, destination.sessionStorage);
+        savePendingCloudHandoff(request.handoff.session, destination.sessionStorage);
       }
       // Reauthentication requires the session already stored in this window.
       setFallbackUrl(target.kind === "authorization" ? target.url : null);

@@ -51,16 +51,12 @@ export function buildDuplicateAgentPayload(
     delete adapterConfig[key];
   }
 
-  const runtimeConfig = cloneRecord(agent.runtimeConfig);
-  // Fork: reserved places belong to this one agent; a copy starts without any.
-  if (runtimeConfig.heartbeat && typeof runtimeConfig.heartbeat === "object") delete (runtimeConfig.heartbeat as Record<string, unknown>).reservedRuns;
-
   const payload: Record<string, unknown> = {
     name: duplicateAgentName(agent.name),
     role: agent.role,
     adapterType: agent.adapterType,
     adapterConfig,
-    runtimeConfig,
+    runtimeConfig: cloneRecord(agent.runtimeConfig),
     defaultEnvironmentId: agent.defaultEnvironmentId ?? null,
     budgetMonthlyCents: agent.budgetMonthlyCents ?? 0,
     permissions: {

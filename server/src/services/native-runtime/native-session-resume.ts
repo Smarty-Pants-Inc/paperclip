@@ -21,7 +21,6 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
-import { sameModelRoute } from "../heartbeat/model-route.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
@@ -945,25 +944,6 @@ export function matchesNativeSessionProviderLevelVariant(
   // Some digest encoders distinguish an absent key from an own key set to undefined.
   return (Object.hasOwn(provider, "piRpcThinkingLevel") && matches(withoutLevel)) ||
     PI_SESSION_THINKING_LEVELS.some(level => level !== provider.piRpcThinkingLevel && matches({ ...withoutLevel, piRpcThinkingLevel: level }));
-}
-
-/**
- * Whether a digest made from a whole provider names one that the resume accepts from an earlier run. A digest cannot be read back, so the
- * models that this conversation's runs recorded are tried in the current provider's place. A match proves that all the rest is the same.
- * Another route is another account (conversation-keep-rule.fork.ts, reason 3). It never opens such a save, also when that rule is off.
- */
-export function matchesSavedNativeSessionProvider(
-  provider: SessionProvider,
-  earlierModels: readonly string[],
-  matches: (saved: SessionProvider) => boolean,
-): boolean {
-  if (matches(provider) || matchesNativeSessionProviderLevelVariant(provider, matches)) return true;
-  if (provider.kind !== "pi_rpc") return false;
-  return earlierModels.some(model => {
-    const saved: SessionProvider = { ...provider, model };
-    return sameModelRoute(model, provider.model ?? null) && nativeSessionProvidersMatchAcrossPiSelections(saved, provider) &&
-      (matches(saved) || matchesNativeSessionProviderLevelVariant(saved, matches));
-  });
 }
 
 function nativeCheckpointWorkspaceScope(

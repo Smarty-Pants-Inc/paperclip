@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
@@ -163,20 +163,12 @@ async function liveUserWakeComments(db: Pick<Db, "select">, companyId: string, i
   return { primaryLive: typeof commentId === "string" && present.has(commentId), ids: ids.filter(id => present.has(id)) };
 }
 
-/** Fork: an agent's comment with a run on record. A start takes it in for the task's own person, whoever that run worked for. */
-export async function agentWroteInRun(db: Pick<Db, "select">, companyId: string, issueId: string, commentId: string): Promise<boolean> {
-  const [comment] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`,
-    eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)));
-  return comment !== undefined;
-}
-
 /** A comment can win the issue lock before the restart Retry is requested or
  * dispatched. Look at exactly the attempt that admission will supersede, not
  * the latest failure in history. This transfers input, never Retry authority. */
 export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, input: {
-  companyId: string; issueId: string; agentId: string; userId: string; byAgent?: boolean;
-}): Promise<{ ids: string[]; agentIds?: string[]; heldRunId: string | null } | null> {
+  companyId: string; issueId: string; agentId: string; userId: string;
+}) {
   const { companyId, issueId, agentId, userId } = input;
   const latest = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
   if (!latest) return null;
@@ -211,17 +203,10 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   if (!isReattachmentLoss(source.error)) {
     const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js");
     if (source.person !== userId || !await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })) return null;
-    const named = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, source.payload?.commentId])]
-      .filter((id): id is string => typeof id === "string" && !!id);
-    const comments = named.length ? await db.select({ id: issueComments.id, author: issueComments.authorType }).from(issueComments).where(and(
-      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(sql<string>`${issueComments.id}::text`, named),
-      isNull(issueComments.deletedAt), or(
-        and(eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId), isNull(issueComments.createdByRunId)),
-        and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId))))) : [];
-    const authors = new Map(comments.map(comment => [comment.id, comment.author])), ids = named.filter(id => authors.has(id));
-    return ids.length ? { ids, agentIds: ids.filter(id => authors.get(id) === "agent"), heldRunId: null } : null;
+    const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
+    return ids.length ? { ids, heldRunId: null } : null;
   }
-  if (!source.asked || input.byAgent) return null;
+  if (!source.asked) return null;
   const reason = typeof context.wakeReason === "string" ? context.wakeReason : source.reason;
   if (!isUserCommentContinuationReason(reason) || reason === "issue_assigned") return null;
   const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);

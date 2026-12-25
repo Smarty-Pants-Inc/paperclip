@@ -357,21 +357,6 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   return { first: attempts[end - 1]!.id, earlierSignInMiss };
 }
 
-/** Fork: only silence speaks against a box: no connection, or nothing heard on it until the time was over. A 502 or 504 is
- * silence too: the provider's edge found nothing listening in the box. Any other status, 429 for one, is the edge's own
- * refusal, and a Runner that said hello or hung up is there. */
-export function silentRunnerSignIn(signInProgress: unknown): boolean {
-  const { outcome, stage, httpStatus, closeCode } = record(signInProgress);
-  return outcome === "deadline" && (stage === null || stage === "endpoint_dialed") && closeCode === undefined
-    && (httpStatus === undefined || httpStatus === 502 || httpStatus === 504);
-}
-
-/** Fork: how often this run's own Runner was started in its box and nothing was heard from it. */
-export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | null | undefined): number {
-  return (recoveryHistory ?? []).filter(entry => record(entry).reason === "runner_ingress_startup_failed" &&
-    silentRunnerSignIn(record(entry).runnerIngressSignIn)).length;
-}
-
 // Fork: one stopped opening can be a brief outage. A second run that
 // could not connect to this very conversation must not return that box
 // to service. A person's message is not progress; a new writer is.

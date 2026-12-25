@@ -47,16 +47,6 @@ export function returnedWakeCardClose(payloadValue: unknown): Record<string, unk
     ...(payload.interactionKind === "ask_user_questions" ? { mutation: "interaction" } : {}) };
 }
 
-/**
- * Fork: whether what this wake brings needs a turn of its own, and so is never given to the turn that runs. That is one
- * mark, and whether the turn opens a new conversation (`forceFreshSession`) is another: a native Pi task works on its
- * approved plan in the conversation that made it, but the turn that made it may only plan, so it can't start the work.
- */
-export function wakeNeedsOwnTurn(contextValue: unknown): boolean {
-  const context = parseObject(contextValue);
-  return context.forceFreshSession === true || context.workspaceRefreshReason === "accepted_plan_confirmation";
-}
-
 export function queuedCommentIdsFromRunContext(contextValue: unknown): string[] {
   return uniqueIds(parseObject(contextValue)[WAKE_COMMENT_IDS_KEY]);
 }

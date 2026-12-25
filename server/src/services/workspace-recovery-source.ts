@@ -5,7 +5,7 @@ import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
-import { readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
+import { readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
@@ -81,27 +81,6 @@ export function workspaceRecoverySourceEligible(includeCompleted = false) {
   );
 }
 
-/** Fork: a hold whose files the file worker saves: it can start the save now, or once the next try is due. */
-export function workspaceSaveOwed() {
-  return and(workspaceRecoverySourceEligible(),
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`)!;
-}
-
-/** Fork: whether the file worker still saves this run's files under a hold with this cause. The worker's own questions decide, so nobody
- * leaves files to a hold which the worker passes over: it must be able to adopt the hold, or to read its record and take a try from it. */
-export async function workerStillSavesRunFiles(db: Db, source: Omit<WorkspaceRecoverySourceIdentity, "actionId"> & { cause: string }) {
-  const holds = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, source.runId)))
-    .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.sourceIssueId, source.issueId),
-      eq(issueRecoveryActions.cause, source.cause), sql`${issueRecoveryActions.evidence}->>'runId' = ${source.runId}`,
-      or(workspaceSaveOwed(), awaitingWorkspaceAdoption("restore_or_export"))));
-  return holds.some(({ evidence }) => {
-    if (!("systemRecovery" in evidence)) return true;
-    const recovery = readSystemRecovery(evidence);
-    return recovery !== null && reserveSystemRecoveryAttempt(recovery, Math.max(Date.now(), recovery.nextAttemptAt ?? 0)) !== null;
-  });
-}
-
 /** The preservation owner may reopen only its exact stop-only allocation.
  * This does not release the source's ordinary execution or destruction fence. */
 export async function ownedWorkspaceRecoveryLease(db: Db, input: WorkspaceRecoverySourceIdentity & {
@@ -124,7 +103,7 @@ export async function ownedWorkspaceRecoveryLease(db: Db, input: WorkspaceRecove
 /** Resolve only the immutable source recorded by the failed run. Never discover
  * a candidate by recency, mutable adapter configuration, or a provider search. */
 export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRecoverySourceIdentity,
-  options: { maximumSources?: number; prepareNativeRetention?: boolean; savedInThisPass?: boolean } = {}) {
+  options: { maximumSources?: number; prepareNativeRetention?: boolean } = {}) {
   const invalid = workspaceSourceBindingFailure;
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const [action] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
@@ -136,7 +115,7 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
   // recovery receipt completes (see getExecutionBlocker).
   const restoreRecovery = action.evidence.workspaceRestoreRecovery as { schema?: unknown } | undefined;
   const automaticRecovery = action.evidence.automaticRecovery as { replay?: unknown } | undefined;
-  const restoreHoldGatesTaskDispatch = restoreRecovery?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
+  const holdGatesTaskDispatch = restoreRecovery?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
     && action.evidence.workspaceRestoreFailure !== "restore_unsafe_archive"
     && (EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(action.cause)
     && (["active", "escalated"].includes(action.status) || automaticRecovery?.replay === "blocked");
@@ -150,17 +129,6 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
   const remoteReference = parsedRemote.success ? parsedRemote.data : null;
   if ((rawRemoteReference != null && !remoteReference) || (reference && remoteReference)) throw invalid("native_reference_invalid");
   const recoveryReference = reference ?? remoteReference;
-  // So does a finished turn's failed save, until its files are saved: the same
-  // terms as unreconciledNativeExportPredicate. The pass that saved them reads
-  // its own source back before a start that waited can have begun.
-  const reconciliation = action.evidence.executionReconciliation as { workspaceReconstruction?: unknown } | undefined;
-  const saveHoldGatesTaskDispatch = workspaceExportCauses.includes(action.cause)
-    && run.runtimeMode === "native" && run.status === "failed" && run.nativeIssueId === input.issueId
-    && (recoveryReference?.state === "prepared" || options.savedInThisPass === true)
-    && reconciliation?.workspaceReconstruction == null
-    && (["active", "escalated"].includes(action.status)
-      || (action.status === "resolved" && action.resolutionNote === "new_source_execution_path"));
-  const holdGatesTaskDispatch = restoreHoldGatesTaskDispatch || saveHoldGatesTaskDispatch;
   const [remoteWorkspace] = remoteReference ? await db.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, remoteReference.workspaceId),
   )) : [];
@@ -285,13 +253,10 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
           and a.evidence#>>'{explicitUserContinuation,readiness,mode}' = 'fresh_isolated_workspace')`,
         // A never-started queued turn for this task cannot write: this hold
         // gates its dispatch until recovery completes. Counting it as a writer
-        // would leave both waiting for each other. A claim in progress holds the
-        // run's row until it commits the start, so a locked row still counts.
+        // would leave both waiting for each other.
         holdGatesTaskDispatch ? sql`not coalesce(${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null
           and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
-          and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}
-          and exists (select 1 from ${heartbeatRuns} unclaimed where unclaimed.id = ${heartbeatRuns.id}
-            and unclaimed.status = 'queued' for share of unclaimed skip locked), false)` : undefined,
+          and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}, false)` : undefined,
         or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
           sql`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${descriptor.workspaceId}`))).limit(1);

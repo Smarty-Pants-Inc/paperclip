@@ -1,3 +1,4 @@
+import { withHoldOffWords } from "@/lib/hold-off-words.fork";
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
 import { withLocalOperatorSocketToken } from "../lib/local-operator";
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
@@ -2089,7 +2090,7 @@ function buildRunStatusToast(
   // Interrupt is an intentional conversation control. Its caller gives
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
-  if (status === "cancelled" && (errorCode === "provider_limit_wait" || payload.scheduledRetrySuppressed === true)) return null;
+  if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
   if (
     errorCode === "workspace_busy" ||
     errorCode === "agent_directory_busy" ||
@@ -2318,18 +2319,6 @@ function invalidateHeartbeatQueries(
   const runId = readString(payload.runId);
   if (runId) {
     queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
-    if (runStatus === "cancelled" || runStatus === "interrupted") {
-      // The list refresh above cannot supersede a hydrated terminal detail.
-      // Re-read only runs that named this successor: another may take its place.
-      queryClient.invalidateQueries({
-        queryKey: ["heartbeat-run"],
-        predicate: ({ queryKey, state }) => {
-          if (queryKey.length !== 2) return false;
-          const run = state.data as HeartbeatRun | undefined;
-          return run?.companyId === companyId && run.execution?.successorRunId === runId;
-        },
-      });
-    }
   }
 }
 
@@ -3751,7 +3740,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         if (!raw) return;
 
         try {
-          const parsed = JSON.parse(raw) as LiveEvent;
+          const parsed = withHoldOffWords(JSON.parse(raw) as LiveEvent);
           if (transcripts.receive(parsed, recoverQueries)) {
             return;
           }

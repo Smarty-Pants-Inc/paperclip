@@ -125,8 +125,10 @@ function isWin32ReservedPathSegment(segment: string): boolean {
   );
 }
 
-// Keep self-contained: remote Codex homes use this exact formatter in the
-// managed Node command, without loading provider packages on the server.
+function yamlNameValue(name: string): string {
+  return /^[A-Za-z0-9._-]+$/u.test(name) ? name : JSON.stringify(name);
+}
+
 function alignSkillRuntimeNameContent(
   markdown: string,
   runtimeName: string,
@@ -152,8 +154,7 @@ function alignSkillRuntimeNameContent(
     nameEnd = index + 1;
   }
   const eol = lines[nameIndex]!.endsWith("\r\n") ? "\r\n" : "\n";
-  const name = /^[A-Za-z0-9._-]+$/u.test(runtimeName) ? runtimeName : JSON.stringify(runtimeName);
-  lines.splice(nameIndex, nameEnd - nameIndex, `${indent}name: ${name}${eol}`);
+  lines.splice(nameIndex, nameEnd - nameIndex, `${indent}name: ${yamlNameValue(runtimeName)}${eol}`);
   return opening[0] + lines.join("") + rest.slice(closing.index);
 }
 
@@ -382,30 +383,6 @@ export async function releaseMaterializedNativeRuntimeSkills(
   );
 }
 
-export function remoteSkillNameFormatter(context: NativeRuntimeContextSnapshot, skillsHome: string): string {
-  validateSkillNames(context, skillsHome);
-  return alignSkillRuntimeNameContent.toString();
-}
-
-function validateSkillNames(context: NativeRuntimeContextSnapshot | null, skillsHome: string) {
-  if (!context) return;
-  const names = new Set<string>();
-  for (const skill of context.skills) {
-    safeMaterializationTarget(skillsHome, skill.runtimeName);
-    const name = portableRuntimeNameKey(skill.runtimeName);
-    if (names.has(name)) throw new Error("runtime context skill names must not overlap");
-    names.add(name);
-  }
-  for (const name of names) {
-    const segments = name.split("/");
-    for (let length = 1; length < segments.length; length += 1) {
-      if (names.has(segments.slice(0, length).join("/"))) {
-        throw new Error("runtime context skill names must not overlap");
-      }
-    }
-  }
-}
-
 export async function materializeNativeRuntimeSkills(
   context: NativeRuntimeContextSnapshot | null,
   skillsHome: string,
@@ -422,7 +399,25 @@ export async function materializeNativeRuntimeSkills(
     dependencies.removeTree ??
     ((path: string) => rm(path, { recursive: true, force: true }));
   const renameTree = dependencies.renameTree ?? rename;
-  validateSkillNames(context, skillsHome);
+  if (context) {
+    const runtimeNames = new Set<string>();
+    for (const skill of context.skills) {
+      safeMaterializationTarget(skillsHome, skill.runtimeName);
+      const runtimeName = portableRuntimeNameKey(skill.runtimeName);
+      if (runtimeNames.has(runtimeName)) {
+        throw new Error("runtime context skill names must not overlap");
+      }
+      runtimeNames.add(runtimeName);
+    }
+    for (const runtimeName of runtimeNames) {
+      const segments = runtimeName.split("/");
+      for (let length = 1; length < segments.length; length += 1) {
+        if (runtimeNames.has(segments.slice(0, length).join("/"))) {
+          throw new Error("runtime context skill names must not overlap");
+        }
+      }
+    }
+  }
 
   const skillsHomeExists = await lstat(skillsHome).then(
     () => true,
@@ -728,7 +723,6 @@ async function managedCodexProviderConfig(sourceHome?: string | null): Promise<s
 export async function prepareIsolatedCodexHome(input: {
   observability?: import("./agent-observability.js").ProviderObservabilityLaunch;
   context: NativeRuntimeContextSnapshot | null;
-  deferSkills?: boolean;
   codexHome: string;
   sourceCodexHome?: string | null;
   apiKey?: string | null;
@@ -736,19 +730,20 @@ export async function prepareIsolatedCodexHome(input: {
   skillsOwner?: NativeRuntimeSkillsOwner;
   onStaleSkillsMovedAside?: (stalePath: string) => void;
 }): Promise<void> {
-  if (!input.deferSkills) {
-    const skillsHome = join(input.codexHome, "skills");
-    await withSkillsHome(skillsHome, async () => {
-      if (input.skillsOwner) {
-        const stale = await moveAsideOrphanedSkills(skillsHome);
-        if (stale) input.onStaleSkillsMovedAside?.(stale);
-      }
-      await materializeNativeRuntimeSkills(input.context, skillsHome, {
-        beforePublish: () => recordSkillsOwner(input.codexHome, input.skillsOwner),
-      });
+  const skillsHome = join(input.codexHome, "skills");
+  await withSkillsHome(skillsHome, async () => {
+    if (input.skillsOwner) {
+      const stale = await moveAsideOrphanedSkills(skillsHome);
+      if (stale) input.onStaleSkillsMovedAside?.(stale);
+    }
+    await materializeNativeRuntimeSkills(input.context, skillsHome, {
+      beforePublish: () => recordSkillsOwner(input.codexHome, input.skillsOwner),
     });
-  }
-  await prepareIsolatedCodexRecoveryHome(input);
+  });
+
+  const providerConfig = await managedCodexProviderConfig(input.sourceCodexHome);
+  await writeIsolatedCodexConfig(input, providerConfig);
+  await writeIsolatedCodexAuth(input, providerConfig);
 }
 
 async function writeIsolatedCodexConfig(input: CodexAuthInput, providerConfig: string): Promise<void> {

@@ -1355,14 +1355,10 @@ export interface ToolAppConnectionActionSummary {
 export type ToolOAuthClientRegistrationSource =
   "preconfigured" | "cimd" | "dcr" | "manual";
 
-/** Opaque same-origin OAuth handoff; clients never treat the session as a URL. */
+/** Opaque managed-Cloud exchange; clients never treat the session as a URL. */
 export interface ToolOAuthHandoff {
   kind: "paperclip_cloud";
   session: string;
-  /** Optional server-provided same-origin POST path for exchanging the handoff session. */
-  handoffPath?: string;
-  /** Optional server-provided same-origin path for reauthentication redirects. */
-  reauthPath?: string;
 }
 
 /**

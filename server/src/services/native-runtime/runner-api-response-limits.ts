@@ -34,8 +34,6 @@ export const RUNNER_COMPLETED_RESULT_LIMITS = {
   // Twice a company's share, for the same reason.
   processBytes: 48 * 1024 * 1024,
 };
-/** Fork: how long the upload of such a result may take. Together with the wait it stays below a provider's own limit for one call. */
-export const RUNNER_COMPLETED_RESULT_UPLOAD_MS = 60_000;
 
 const PROCESS_CAPTURE_SLOTS = 4;
 const COMPANY_CAPTURE_SLOTS = 2;

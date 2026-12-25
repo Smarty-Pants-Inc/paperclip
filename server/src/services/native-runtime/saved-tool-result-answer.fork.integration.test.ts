@@ -17,7 +17,7 @@ import { buildPaperclipRuntimeMcpServers } from "../heartbeat/run-preparation.js
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_LIMITS } from "./runner-api-response-limits.js";
-import { RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
+import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
 // The package does not export this function, and its source is outside the server's type check: so it is loaded by its address.
 const { createRunnerdNativeSessionBackend } = await import(new URL("../../../../packages/paperclip-runner/src/backends/codex-native-backend.ts", import.meta.url).href) as {
@@ -33,9 +33,6 @@ const { createRunnerdNativeSessionBackend } = await import(new URL("../../../../
 // store, the session driver and the Runner are the real ones, and the tools come from an MCP server over HTTP. Only the
 // provider process is scripted: it sends a batch of calls at once, waits for all their answers, and writes them down.
 const ANSWER_DEADLINE_MS = 20_000;
-/** For the bursts: the longest wait for a state, not a time it should take. With one processor a burst has settled after about 20 s.
- * The results that wait then stay for 30 s (RUNNER_COMPLETED_RESULT_LIMITS). */
-const BURST_DEADLINE_MS = 45_000;
 
 interface FileCall { bytes: number; n: number }
 interface Answer { success: boolean; text: string }
@@ -172,8 +169,7 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
   }
 
   /** One turn in which the provider sends `calls` at once. Fails with the calls that got no answer by the deadline, or two. */
-  async function turn(run: Awaited<ReturnType<typeof task>>, calls: Array<{ tool: string } & FileCall>, deadlineMs = ANSWER_DEADLINE_MS,
-    execute: (call: { tool: string; callId: string; arguments: unknown }) => Promise<unknown> = (call) => run.authority.execute(call)): Promise<Answer[]> {
+  async function turn(run: Awaited<ReturnType<typeof task>>, calls: Array<{ tool: string } & FileCall>): Promise<Answer[]> {
     const id = randomUUID().slice(0, 8);
     const provider = join(server.root, `provider-${id}.mjs`), answersFile = join(server.root, `answers-${id}.jsonl`);
     await writeFile(answersFile, "");
@@ -222,7 +218,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       interactionResponses: [], credentialBindings: [],
     };
     const backend = createRunnerdNativeSessionBackend(input, { runnerInstanceId: `runner-${id}`, transportFactory: () => bundle.transport,
-      dynamicTools: run.authority.definitions(), dynamicToolHandler: execute });
+      dynamicTools: run.authority.definitions(), dynamicToolHandler: (call) => run.authority.execute(call) });
     const lines = async () => (await readFile(answersFile, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line) as Answer & { id: string });
     const answers = async () => new Map((await lines()).map((answer) => [answer.id, answer]));
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -234,7 +230,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         return "the session's events ended";
       })();
       await session.startTurn({ message: { role: "user", text: "Read the files." } } as never);
-      ended = await Promise.race([turnEnd, new Promise<string>((resolve) => { deadline = setTimeout(resolve, deadlineMs, "the turn is still waiting"); })]);
+      ended = await Promise.race([turnEnd, new Promise<string>((resolve) => { deadline = setTimeout(resolve, ANSWER_DEADLINE_MS, "the turn is still waiting"); })]);
     } finally {
       clearTimeout(deadline);
       given = await answers();
@@ -313,56 +309,6 @@ for await (const line of createInterface({ input: process.stdin })) {
     } finally { for (const release of held) release(); }
   }, 90_000);
 
-  it("answers a call whose upload hangs when the run is stopped", async () => {
-    // A store that takes the upload and never finishes it. Like the real ones, it gives up when it is told to.
-    const uploads: string[] = [];
-    const storage = createStorageService({ ...createLocalDiskStorageProvider(join(server.root, "hanging")),
-      putObject: ({ objectKey, signal }) => new Promise((_, reject) => {
-        uploads.push(objectKey);
-        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-      }) });
-    const run = await task({ storage });
-    const answers = turn(run, [{ tool: run.write, bytes: 314_000, n: 0 }]);
-    await vi.waitFor(() => expect(uploads).toHaveLength(1), { timeout: ANSWER_DEADLINE_MS });
-    await server.db.update(heartbeatRuns).set({ resultJson: { cancelledByUserId: "a-person" } }).where(eq(heartbeatRuns.id, run.fixture.runId));
-    const [answer] = await answers;
-    expect(JSON.parse(answer!.text)).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
-    expect(ran).toHaveLength(1);
-  }, 90_000);
-
-  it("keeps waiting for the file store when one look at the run fails", async () => {
-    // The looks at the run while a result waits are its only reads then. The first one meets a database that is away.
-    let waiting = false, looks = 0;
-    const db = new Proxy(server.db, { get: (target, key) => {
-      const value = Reflect.get(target, key) as unknown;
-      if (key === "select" && waiting) {
-        looks += 1;
-        if (looks === 1) return () => { throw Object.assign(new Error("connection terminated"), { code: "57P01" }); };
-      }
-      return typeof value === "function" ? value.bind(target) : value;
-    } });
-    const run = await task({ db });
-    const held = [acquireRunnerApiResponseSlot(run.fixture.companyId), acquireRunnerApiResponseSlot(run.fixture.companyId)];
-    try {
-      const answers = turn(run, [{ tool: run.read, bytes: 314_000, n: 0 }]);
-      await vi.waitFor(() => expect(ran).toHaveLength(1), { timeout: ANSWER_DEADLINE_MS });
-      waiting = true;
-      await vi.waitFor(() => expect(looks).toBeGreaterThanOrEqual(2), { timeout: ANSWER_DEADLINE_MS });
-      waiting = false;
-      for (const release of held.splice(0)) release();
-      expect(JSON.parse((await answers)[0]!.text)).toMatchObject({ artifact: { artifactId: expect.any(String) } });
-    } finally { for (const release of held) release(); }
-  }, 90_000);
-
-  it("does not say that an action has been carried out when the tool itself answered with an error", () => {
-    const lost = new Error("not saved");
-    const text = "x".repeat(RUNNER_TOOL_RESULT_MAX_BYTES);
-    for (const result of [{ content: text, error: "The file is locked" }, { content: text, data: { isError: true } }]) {
-      expect(unsavedRunnerToolResult(lost, result, { readOnly: false }).guidance).toMatch(/^The tool answered with an error\. .*Inspect the current state before you try again\.$/);
-    }
-    expect(unsavedRunnerToolResult(lost, { content: text, data: { isError: false } }, { readOnly: false }).guidance).toMatch(/^The action has been carried out/);
-  });
-
   it("leaves a result just under the limit as it is, also beside large ones", async () => {
     const run = await task();
     const small = { bytes: 187_440, n: 9 };
@@ -372,14 +318,6 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(Buffer.byteLength(answers[0]!.text)).toBeGreaterThan(RUNNER_TOOL_RESULT_MAX_BYTES - 100);
     const result = JSON.parse(answers[0]!.text) as { content: string; data: { content: Array<{ text: string }> } };
     expect(result.content === fileText(small) && result.data.content[0]!.text === fileText(small)).toBe(true);
-  }, 90_000);
-
-  it("names the size and the limit when a tool that does not use the store returns more than one message to the Runner can carry", async () => {
-    const run = await task();
-    const [answer] = await turn(run, [{ tool: run.read, bytes: 1, n: 0 }], undefined, async () => ({ text: "x".repeat(600_000) }));
-    expect(answer!.success).toBe(false);
-    expect(JSON.parse(answer!.text)).toMatchObject({ error: { code: "semantic_tool_result_too_large", retryable: false,
-      message: expect.stringMatching(/completed, but its result is larger than one tool result can carry \(600011 bytes; the limit is 522240 bytes with its envelope\)\. Do not repeat it/) } });
   }, 90_000);
 
   /** Several runs of one company, each with its own share of the calls: the Runner passes on at most ten open calls of a session. */
@@ -392,7 +330,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       return { tool: n % 2 ? run.write : run.read, bytes, n };
     }));
     return { calls: calls.flat(), held: () => count - tasks.reduce((sum, run) => sum + run.ended.length, 0),
-      start: () => Promise.all(tasks.map((run, part) => turn(run, calls[part]!, 2 * BURST_DEADLINE_MS))).then((answers) => answers.flat()) };
+      start: () => Promise.all(tasks.map((run, part) => turn(run, calls[part]!))).then((answers) => answers.flat()) };
   }
 
   // A result of a 314,000 byte file has 837,489 bytes, one of a 740,000 byte file 1,973,489: near the most the gateway lets through.
@@ -403,9 +341,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const store = lateStore();
     const { calls, held, start } = await burst(count, runs, bytes, store.storage);
     const answers = await store.during(start(), async () => {
-      await vi.waitFor(() => expect(ran).toHaveLength(count), { timeout: BURST_DEADLINE_MS });
+      await vi.waitFor(() => expect(ran).toHaveLength(count), { timeout: 10_000 });
       // Two are being saved, the others wait.
-      await vi.waitFor(() => expect({ held: held(), uploads: store.uploads.length }).toEqual({ held: 2 + waiting, uploads: 2 }), { timeout: BURST_DEADLINE_MS });
+      await vi.waitFor(() => expect({ held: held(), uploads: store.uploads.length }).toEqual({ held: 2 + waiting, uploads: 2 }), { timeout: 5_000 });
     });
     const saved = answers.filter((answer) => JSON.parse(answer.text).artifact);
     expect({ saved: saved.length, uploads: store.uploads.length }).toEqual({ saved: 2 + waiting, uploads: 2 + waiting });
@@ -417,22 +355,21 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     // Every call ran once.
     expect(ran.map((call) => call.n).sort((a, b) => a - b)).toEqual(calls.map((call) => call.n));
-  }, 4 * BURST_DEADLINE_MS);
+  }, 90_000);
 
   it("saves the results of one company while another company's burst fills its own share", async () => {
     const store = lateStore();
     const { held, start } = await burst(40, 4, 314_000, store.storage), other = await task({ storage: store.storage });
     let otherAnswers: Answer[] = [];
     await store.during(start(), async () => {
-      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: BURST_DEADLINE_MS });
-      const answers = turn(other, files314(other.read, 3), BURST_DEADLINE_MS);
+      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: 12_000 });
+      const answers = turn(other, files314(other.read, 3));
       otherAnswers = await store.during(answers, async () => {
-        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 4 }), { timeout: BURST_DEADLINE_MS });
-        expect(held(), "the burst has kept its share meanwhile").toBe(18);
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 4 }), { timeout: 5_000 });
       });
     });
     expect(otherAnswers.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true]);
-  }, 4 * BURST_DEADLINE_MS);
+  }, 90_000);
 
   it("looks at all runs whose results wait with one query a second", async () => {
     const store = lateStore();
@@ -496,8 +433,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally { if (how !== "stopped by a person") await moveTo(companyId); }
     });
     const unsaved = answers!.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
-    // The three that waited, and the two whose uploads were under way: those end with the run too.
-    expect(unsaved).toHaveLength(5);
+    expect(unsaved).toHaveLength(3);
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
     expect(otherAnswers!.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true, true, true]);
     expect(store.uploads).toHaveLength(7);
