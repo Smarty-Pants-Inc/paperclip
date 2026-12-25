@@ -134,6 +134,7 @@ export type EnvironmentErrorCode =
 export class EnvironmentRunError extends Error {
   code: EnvironmentErrorCode;
   environmentId?: string;
+  environmentName?: string; // Fork: names the provider that a waiting task waits for.
   driver?: string;
   provider?: string;
   cause?: unknown;
@@ -143,6 +144,7 @@ export class EnvironmentRunError extends Error {
     message: string,
     details?: {
       environmentId?: string;
+      environmentName?: string;
       driver?: string;
       provider?: string;
       cause?: unknown;
@@ -152,6 +154,7 @@ export class EnvironmentRunError extends Error {
     this.name = "EnvironmentRunError";
     this.code = code;
     this.environmentId = details?.environmentId;
+    this.environmentName = details?.environmentName;
     this.driver = details?.driver;
     this.provider = details?.provider;
     this.cause = details?.cause;
@@ -455,6 +458,7 @@ export function environmentRunOrchestrator(
         `Failed to acquire lease for environment "${input.environment.name}" (${input.environment.driver}): ${err instanceof Error ? err.message : String(err)}`,
         {
           environmentId: input.environment.id,
+          environmentName: input.environment.name,
           driver: input.environment.driver,
           cause: transient
             ? new EnvironmentProviderUnavailableError({ environmentId: input.environment.id, environmentName: input.environment.name,

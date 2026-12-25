@@ -8,7 +8,7 @@ import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, pr
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { managedAiTaskSessionCompatible, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
+import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -76,6 +76,8 @@ export interface HeartbeatSessionPreparationInput {
     routineEnvContext: { env: unknown };
     /** Connections whose guidance this run's identity cannot use (resolveConnectionInstructionsForRun). */
     connectionInstructionOmissions?: ReadonlyArray<ConnectionInstructionOmission>;
+    /** Fork: the server moved this conversation to another connection after a refusal; the grants it ran on before. */
+    movedFromGrants?: readonly string[];
   };
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
@@ -133,6 +135,12 @@ async function readProjectPrimaryWorkspaceId(db: Db, companyId: string, projectI
   return readNonEmptyString(workspace?.id);
 }
 
+/** Fork: the same inputs with the switch "only managed sandboxes" the other way round. */
+function switchBefore<Input extends SessionMetadataInput>(candidate: Input): Input {
+  const environment = parseObjectValue(candidate.environment), policy = parseObjectValue(environment.executionPolicy);
+  return { ...candidate, environment: { ...environment, executionPolicy: { ...policy, managedSandboxOnly: policy.managedSandboxOnly !== true } } };
+}
+
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
 export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPreparationInput) {
   const { run, agent, getLatestAgentConfigRevision } = input;
@@ -148,7 +156,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
     sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
     portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
-    readsCounted: readsAreCounted(agent.adapterType),
+    readsCounted: readsAreCounted(agent.adapterType), movedFromGrants: input.config.movedFromGrants,
     // Every run that ran the session this row resumes is checked, not only the row's record (nativeSessionLineage).
     agentId: agent.id, nativeSessionId: readNonEmptyString(taskSessionDecodedParams?.sessionId),
   }) : null;
@@ -201,7 +209,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   ]);
   const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
   const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
-  const sessionConfigMetadataInput = {
+  let sessionConfigMetadataInput = {
       retainPiModel: !piModelSelection,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
@@ -278,11 +286,27 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   };
   // Fork: older servers compare the complete catalog. Keep their exact writer;
   // list-free fingerprints are read candidates only.
-  const primary = sessionConfigMetadataInput;
-  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
+  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
-  const settingsDiffer = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  // Fork: the switch "only managed sandboxes" decides where an agent may run, before its environment is chosen. The chosen one
+  // is compared by its own id, driver and settings, so a turned switch alone ends no conversation: when the saved environment
+  // is this one with the switch as it stood before, everything below is compared with that. What is saved keeps its form, so a
+  // server from before this change and this one read each other's sessions.
+  const environmentSaved = storedConfig && storedConfig.version === sessionConfigMetadata.version ? storedConfig.categoryFingerprints.environment : undefined;
+  let comparedMetadata = sessionConfigMetadata;
+  if (environmentSaved && environmentSaved !== sessionConfigMetadata.categoryFingerprints.environment) {
+    const before = switchBefore(sessionConfigMetadataInput), poolKeys = { retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION };
+    // Also as each earlier writer saved the environment.
+    const turned = await Promise.all([{}, { retainPiEnvironmentLifecycle: true }, poolKeys, { ...poolKeys, retainPiEnvironmentLifecycle: true }, { legacyComposition: true }]
+      .map(writer => buildEffectiveRunSessionConfigMetadata({ ...before, ...writer })));
+    if (turned.some(candidate => candidate.categoryFingerprints.environment === environmentSaved)) {
+      sessionConfigMetadataInput = before;
+      comparedMetadata = turned[0]!;
+    }
+  }
+  const primary = sessionConfigMetadataInput;
+  const settingsDiffer = Boolean(taskSession) && storedConfig?.fingerprint !== comparedMetadata.fingerprint;
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
@@ -318,9 +342,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     credentialCompatible: taskSessionCredentialCompatible,
     savedIdentity: taskSession.sessionParamsJson?.[SESSION_CONVERSATION_IDENTITY_KEY],
     storedManagedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity != null,
+    movedByServer: movedByServer(taskSession.sessionParamsJson?.paperclipAiCredentialIdentity, input.config.movedFromGrants, input.config.responsibleUserId ?? null),
     current: sessionConfigMetadata.conversationIdentity!, ...account, agentEnv: parseObjectValue(agent.adapterConfig).env,
   }) : null;
-  const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, sessionConfigMetadata) : [];
+  const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, comparedMetadata) : [];
   const keptByRule = settingsDiffer && keepRule !== null && conversationKeepRuleIsOn() && changedSettings !== null && changedSettings.length > 0
     && changedSettings.every(category => (keepRule.keptCategories as readonly string[]).includes(category));
   const differsFromPrimary = settingsDiffer && !keptByRule;
@@ -435,6 +460,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
+  // Fork: a session saved without a fingerprint for each category does not say whether the switch was turned: try both.
+  if (storedFingerprintDiffers && !environmentSaved) compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(switchBefore));
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
@@ -459,6 +486,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
   compatibleCandidateInputs.push(...expandedWriters);
   compatibleConfigMetadata.push(...expandedMetadata);
+  if (comparedMetadata !== sessionConfigMetadata) {
+    compatibleCandidateInputs.push(primary);
+    compatibleConfigMetadata.push(comparedMetadata);
+  }
   if (alternate && priorRouting) {
     const replays = compatibleInputs.map(withoutCatalog);
     compatibleCandidateInputs.push(alternate, ...replays);

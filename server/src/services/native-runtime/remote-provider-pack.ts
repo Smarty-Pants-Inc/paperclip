@@ -244,8 +244,32 @@ export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label:
   }
 }
 
+/** The check of a pack ended itself before its command's time was over, still reading a slow disk. */
+export class ProviderPackReadUnfinishedError extends Error {
+  constructor(seconds: number) {
+    super(`the pack was still being read after ${seconds} s`);
+    this.name = "ProviderPackReadUnfinishedError";
+  }
+}
+
+/** The answer, or the reason of a Stop as soon as there is one: a slow read must not hold a Stop. */
+async function untilStopped<T>(answer: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return answer;
+  answer.catch(() => undefined);
+  signal.throwIfAborted();
+  let stop = () => {};
+  try {
+    return await Promise.race([answer, new Promise<never>((_resolve, reject) => {
+      stop = () => reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+    })]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
 /** Retry only these read-only probes, never provider work or artifact mutations.
- * Each transport call enforces its own 30s timeout; two attempts is the hard cap.
+ * Each transport call enforces its own timeout; two attempts is the hard cap.
  * A completed, failing verifier is incompatible. An interrupted probe proves no
  * incompatibility. Exhaustion holds the original run: reattachment does not
  * spend a new provider attempt, so scheduling another attach could loop.
@@ -254,18 +278,20 @@ export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label:
  * {@link RemoteProviderCommandUnconfirmedError}.
  */
 export async function runRemoteProviderVerification(
-  execute: () => Promise<VerificationCommandResult>,
+  execute: (attempt: number) => Promise<VerificationCommandResult>,
   label: string,
+  signal?: AbortSignal,
 ): Promise<VerificationCommandResult> {
   let diagnostic = "command unavailable";
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     if (attempt > 1) await new Promise<void>(resolve => setTimeout(resolve, 1_000));
+    signal?.throwIfAborted();
     let result: VerificationCommandResult;
     try {
-      result = await execute();
+      result = await untilStopped(execute(attempt), signal);
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") throw error;
-      const evidence = boatCommandUnconfirmedEvidence(error);
+      if (signal?.aborted || error instanceof Error && error.name === "AbortError") throw error;
+      const evidence = error instanceof ProviderPackReadUnfinishedError ? "ran" : boatCommandUnconfirmedEvidence(error);
       if (evidence !== null && attempt >= 2) {
         throw new RemoteProviderCommandUnconfirmedError(label, evidence, error);
       }
@@ -285,6 +311,7 @@ export async function runRemoteProviderVerification(
 /** Reuse only a pack that passes the same full verification as a new upload. */
 export async function prepareVerifiedRemoteProviderPack(input: {
   trace?: NativeRunTrace;
+  signal?: AbortSignal;
   verifyStaged: () => Promise<void>;
   usePreinstalled: (onRejected: (check: string) => void) => Promise<boolean>;
   stageAndVerify: () => Promise<void>;
@@ -298,10 +325,12 @@ export async function prepareVerifiedRemoteProviderPack(input: {
       return "staged" as const;
     } catch (error) {
       // Unconfirmed is no verdict on the staged pack: fail the run, write nothing.
-      if (isRemoteProviderCommandUnconfirmed(error)) throw error;
+      // Neither is a Stop: nothing more is searched or written.
+      if (isRemoteProviderCommandUnconfirmed(error) || input.signal?.aborted) throw error;
     }
     let rejected = false;
     if (await input.usePreinstalled(check => { if (!rejected) preinstalledCheck = check; rejected = true; })) return "preinstalled" as const;
+    input.signal?.throwIfAborted();
     await input.stageAndVerify();
     return "uploaded" as const;
   };
@@ -322,6 +351,7 @@ export async function prepareVerifiedRemoteProviderPack(input: {
 export async function useVerifiedPreinstalledRemoteProviderPack(input: {
   candidates: readonly string[];
   verifyAndLink: (root: string) => Promise<void>;
+  signal?: AbortSignal;
   onRejected?: (check: string) => void;
 }): Promise<boolean> {
   for (const candidate of input.candidates) {
@@ -329,7 +359,7 @@ export async function useVerifiedPreinstalledRemoteProviderPack(input: {
       await input.verifyAndLink(candidate);
       return true;
     } catch (error) {
-      if (isRemoteProviderCommandUnconfirmed(error)) throw error;
+      if (isRemoteProviderCommandUnconfirmed(error) || input.signal?.aborted) throw error;
       input.onRejected?.(nativeRunFailureCheck(error) ?? "verification_failed");
     }
   }
