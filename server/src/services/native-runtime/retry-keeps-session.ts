@@ -2,7 +2,6 @@ import { and, eq, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
-import { readHistoryCutStop } from "./native-history-cut.fork.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
 
@@ -80,10 +79,7 @@ export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   const sessionId = source?.nativeSessionId;
-  // Fork: the history guard's cuts say nothing against the conversation; only its saving was slow. A person's Retry goes on in it,
-  // also when the last cut ended 'cancelled' (saved whole) and after an earlier Retry (native-history-cut.fork.ts).
-  const historyCut = readHistoryCutStop(record(source?.resultJson).historyCutStop) !== null;
-  if (!source || !sessionId || (source.status !== "failed" && !(historyCut && source.status === "cancelled")) || source.driverKind !== "pi_rpc"
+  if (!source || !sessionId || source.status !== "failed" || source.driverKind !== "pi_rpc"
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
       || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
       // An exact resume of this session was already refused; `error` then holds a composite text, the refusal is kept apart.
@@ -100,8 +96,8 @@ export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<
   // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
-  if (!historyCut && keptSessionOnRetry(source.contextSnapshot)) return false;
-  if (!historyCut && await isFailedTurnContinuationRun(tx, source, input.issueId)
+  if (keptSessionOnRetry(source.contextSnapshot)) return false;
+  if (await isFailedTurnContinuationRun(tx, source, input.issueId)
       && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
   // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
   // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.

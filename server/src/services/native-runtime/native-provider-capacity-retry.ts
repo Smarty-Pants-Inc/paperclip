@@ -12,9 +12,6 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_HINT, NATIV
   NATIVE_ENVIRONMENT_BLOCKER_RETRY_DELAY_MS } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATION_DELAY_MS, NATIVE_AGENT_BLOCKER_HINT,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
-import { NATIVE_HISTORY_CUT_ACTIVITY, NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_HINT, NATIVE_HISTORY_CUT_MAX_CONTINUATIONS,
-  NATIVE_HISTORY_CUT_MESSAGE, nativeHistoryCutDelayMs } from "./native-history-cut.fork.js";
-import { logActivityAfterCommit } from "../activity-log.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
@@ -29,8 +26,6 @@ type NativeRetryTarget = {
   issueId: string;
   runId: string;
   agentId: string;
-  /** Fork: which attempt this is, where the caller counts it itself. */
-  attempt?: number;
 };
 
 type NativeRetryLane = {
@@ -95,34 +90,6 @@ export async function materializeNativeToolCallLimitContinuation(input: NativeRe
       livenessContinuationInstruction: NATIVE_TOOL_CALL_LIMIT_HINT,
     }),
   });
-}
-
-/** Fork: the Pi driver's history guard ended the turn. The task continues on the same task session, and says so once. */
-export async function materializeNativeHistoryCutContinuation(input: NativeRetryTarget) {
-  const retryId = await materializeNativeFreshSessionRetry(input, {
-    reason: NATIVE_HISTORY_CUT_CODE,
-    maxRetries: NATIVE_HISTORY_CUT_MAX_CONTINUATIONS,
-    delayMs: nativeHistoryCutDelayMs,
-    message: NATIVE_HISTORY_CUT_MESSAGE,
-    idempotencyPrefix: "native-history-cut",
-    exhaustedError: "native_history_cut_continuation_exhausted",
-    refuseStopped: true,
-    keepTaskSession: true,
-    context: run => ({
-      livenessContinuationSourceRunId: run.id,
-      livenessContinuationReason: NATIVE_HISTORY_CUT_CODE,
-      livenessContinuationInstruction: NATIVE_HISTORY_CUT_HINT,
-    }),
-  });
-  if (!retryId) return retryId;
-  const [retry] = await input.tx.select({ attempt: heartbeatRuns.scheduledRetryAttempt, at: heartbeatRuns.scheduledRetryAt })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, retryId)));
-  await logActivityAfterCommit(input.tx, { companyId: input.companyId, actorType: "system", actorId: "native-status-committer",
-    action: NATIVE_HISTORY_CUT_ACTIVITY, entityType: "issue", entityId: input.issueId, runId: input.runId,
-    // The first one goes on at once; a later one waits, and its line says until when.
-    details: { message: NATIVE_HISTORY_CUT_MESSAGE, continuationRunId: retryId, attempt: retry?.attempt ?? 1,
-      ...((retry?.attempt ?? 1) > 1 && retry?.at ? { waitsUntil: retry.at.toISOString() } : {}) } });
-  return retryId;
 }
 
 export async function materializeNativeEnvironmentBlockerRetry(input: NativeRetryTarget) {
@@ -211,7 +178,7 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.retryOfRunId, run.id),
   )).limit(1);
   if (existing) return existing.id;
-  const attempt = input.attempt ?? executionRetryAttemptCount(run, lane.reason) + 1;
+  const attempt = executionRetryAttemptCount(run, lane.reason) + 1;
   if (attempt > lane.maxRetries) throw new Error(lane.exhaustedError);
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
