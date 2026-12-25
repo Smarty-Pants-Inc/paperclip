@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
+import { and, desc, eq, gt, sql, ne, or, inArray, notExists } from "drizzle-orm";
 import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { issueDocumentKeySchema, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { mayContainInventedHostLink } from "@paperclipai/shared/agent-invented-host-links";
@@ -56,12 +56,13 @@ const NOTHING_UNDER_WAY_MS = 24 * 60 * 60 * 1000;
 
 /** The calls whose effect the database shows: a row that names the run. */
 const COMMENT_CALL = "POST /api/issues/{id}/comments";
+const UPDATE_ISSUE_CALL = "PATCH /api/issues/{id}";
 const DOCUMENT_CALL = "PUT /api/issues/{id}/documents/{key}";
 
 /** A digest of the words of a call's comment, for its receipt: a comment that a run writes twice in the same words is one row.
  * The digest is of the words as they are stored. None for a link that the server may rewrite: such a call can't be compared. */
 export function commentWordsDigest(operationId: string, body: unknown): string | undefined {
-  const sent = operationId === COMMENT_CALL ? record(body).body : record(body).comment;
+  const sent = operationId === COMMENT_CALL ? record(body).body : operationId === UPDATE_ISSUE_CALL ? record(body).comment : undefined;
   if (typeof sent !== "string") return undefined;
   const words = redactCurrentUserText(normalizeEscapedLineBreaks(sent));
   return mayContainInventedHostLink(words) ? undefined : createHash("sha256").update(words).digest("hex");
@@ -87,34 +88,51 @@ async function hadNoEffectOnTarget(db: Db, input: { companyId: string; operation
   if (earlier && earlier !== input.target.digest) return true;
   if (!source.finishedAt || Date.now() - source.finishedAt.getTime() < NOTHING_UNDER_WAY_MS) return false;
   const { id: issueId, key } = input.target.params;
-  let written: Array<{ id: string }>;
+  const history = and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId!));
+  let written: Array<{ id: string | null }>;
   if (input.operationId === COMMENT_CALL) {
     // The run's final answer, which the server posts itself, is none of its calls. Once it is changed, or was
     // joined with a comment in the same words, it counts.
     written = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
       eq(issueComments.issueId, issueId!), eq(issueComments.createdByRunId, source.id),
       sql`(${issueComments.metadata}->>'authorizationReason' = 'allow_chat_run_presentation' and ${issueComments.updatedAt} = ${issueComments.createdAt}) is not true`));
+    // Discarding a queued comment removes its row entirely. Its history entry still names the comment.
+    const removed = await db.select({ id: sql<string | null>`${activityLog.details}->>'commentId'` }).from(activityLog).where(and(
+      history, eq(activityLog.runId, source.id), eq(activityLog.action, "issue.comment_added"),
+      notExists(db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+        eq(issueComments.issueId, issueId!), sql`${issueComments.id}::text = ${activityLog.details}->>'commentId'`)))));
+    written.push(...removed);
   } else if (input.operationId === DOCUMENT_CALL) {
-    const [deleted] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, input.companyId),
-      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId!), eq(activityLog.action, "issue.document_deleted"),
-      gt(activityLog.createdAt, source.createdAt))).limit(1);
-    if (deleted) return false;
     // A save over a locked document goes to a new key: this one, cut to make room, and a number. A longer key may count too.
-    written = await db.select({ id: documentRevisions.id }).from(documentRevisions)
+    const revisions = await db.select({ id: documentRevisions.id, documentId: documentRevisions.documentId, number: documentRevisions.revisionNumber }).from(documentRevisions)
       .innerJoin(issueDocuments, eq(issueDocuments.documentId, documentRevisions.documentId)).where(and(
         eq(issueDocuments.companyId, input.companyId), eq(issueDocuments.issueId, issueId!), eq(documentRevisions.createdByRunId, source.id),
         sql`starts_with(${issueDocuments.key}, ${key!.slice(0, 60).replace(/[-_]+$/, "")})`));
+    // Deletion can commit before its history entry. Match each recorded save to the exact revision read above;
+    // an earlier revision that the run got an answer for is not proof that the lost call wrote nothing.
+    const entries = await db.select({ action: activityLog.action, documentId: sql<string>`${activityLog.details}->>'documentId'`,
+      number: sql<string>`${activityLog.details}->>'revisionNumber'` }).from(activityLog).where(and(history, or(
+        and(eq(activityLog.action, "issue.document_deleted"), gt(activityLog.createdAt, source.createdAt)),
+        and(eq(activityLog.runId, source.id), inArray(activityLog.action, ["issue.document_created", "issue.document_updated"]),
+          sql`(${activityLog.details}->>'key' = ${key} or ${activityLog.details}#>>'{redirectedFromLockedDocument,key}' = ${key})`),
+      )));
+    const present = new Set(revisions.map(row => `${row.documentId}:${row.number}`));
+    if (entries.some(entry => entry.action === "issue.document_deleted" || !present.has(`${entry.documentId}:${entry.number}`))) return false;
+    written = revisions;
   } else return false;
   // What the run got an answer for is not the call without one. But a call that repeats the words of the lost comment is answered with
   // the row that the lost one wrote. So a comment counts as another call's only when the words of the two calls are known to differ.
-  const answered = new Set(Object.values(record(source.result?.apiToolReceipts)).map(record)
-    .filter(call => input.operationId !== COMMENT_CALL || typeof call.wordsDigest === "string" && typeof receipt.wordsDigest === "string"
-      && call.wordsDigest !== receipt.wordsDigest)
-    .map(call => record(call.result)).filter(result => result.ok === true).flatMap(result => {
-      const data = record(result.data);
-      return [data.id, record(data.comment).id, data.latestRevisionId];
-    }));
-  return written.every(row => answered.has(row.id));
+  const answered = new Set(Object.values(record(source.result?.apiToolReceipts)).map(record).flatMap(call => {
+    const result = record(call.result);
+    if (result.ok !== true) return [];
+    const data = record(result.data);
+    if (input.operationId === DOCUMENT_CALL) return [data.latestRevisionId];
+    if (typeof call.wordsDigest !== "string" || typeof receipt.wordsDigest !== "string" || call.wordsDigest === receipt.wordsDigest) return [];
+    // A DELETE also returns the comment, but it did not write it.
+    if (call.operationId === COMMENT_CALL) return [data.id];
+    return call.operationId === UPDATE_ISSUE_CALL ? [record(data.comment).id] : [];
+  }));
+  return written.every(row => row.id !== null && answered.has(row.id));
 }
 
 async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issueId: string },
