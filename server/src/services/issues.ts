@@ -9587,12 +9587,23 @@ export function issueService(db: Db) {
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
       );
       const actorRun = await tx
-        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
+        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId, issueId: boundRunIssueIdSql() })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.actorRunId))
         .then((rows) => rows[0] ?? null);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
+
+      // Fork: a run takes a free task's lock only for its own task. A run that works on another task may write here, as
+      // before, but holding this task would keep the task's own runs waiting for it, and the task's idle session could
+      // not be saved when it closes. Both rows are locked, so the task is still free and still this agent's.
+      if (actorRun.issueId && actorRun.issueId !== input.issueId) {
+        const [free] = await tx.select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId }).from(issues)
+          .where(and(eq(issues.id, input.issueId), eq(issues.status, "in_progress"),
+            eq(issues.assigneeAgentId, input.actorAgentId), isNull(issues.checkoutRunId), isNull(issues.executionRunId)));
+        if (free) return free;
+      }
 
       await notifyStatusCardIssueChange(tx, actorRun.companyId);
       const now = new Date();
@@ -9627,13 +9638,6 @@ export function issueService(db: Db) {
 
       return adopted;
     });
-  }
-
-  /** Whether this live run is bound to a task other than the given one. A run without a task of its own is not. */
-  async function liveRunOfAnotherTask(runId: string, issueId: string): Promise<boolean> {
-    const [run] = await db.select({ status: heartbeatRuns.status, issueId: boundRunIssueIdSql() }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId));
-    return Boolean(run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status) && run.issueId && run.issueId !== issueId);
   }
 
   async function clearExecutionRunIfTerminal(
@@ -15624,12 +15628,6 @@ export function issueService(db: Db) {
           return { ownership: sameRunOwnership, latest: null };
 
         if (canAdoptUnownedCheckout(candidate)) {
-          // Fork: a run takes a free task's lock only for its own task. A run that works on another task may write
-          // here, as before, but holding this task would keep the task's own runs waiting for it, and the task's
-          // idle session could not be saved when it closes.
-          if (candidate.executionRunId == null && await liveRunOfAnotherTask(actorRunId!, id)) {
-            return { ownership: { ...candidate, adoptedFromRunId: null as string | null }, latest: null };
-          }
           const adopted = await adoptUnownedCheckoutRun({
             issueId: id,
             actorAgentId,
