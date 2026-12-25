@@ -20,7 +20,8 @@ import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PAR
 import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { noteRunWaitsForComputer } from "./run-startup-stage.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -476,6 +477,11 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
  * opened in another sandbox: the conversation has gone on there.
  */
 export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
+  // The handoff comes after the wake. Claim the wake itself here, until the run gives it up or ends.
+  const free = sql`(${reusableSandboxTriedBySql()} is null or ${reusableSandboxTriedBySql()} = ${runId} or exists (
+    select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${lease.companyId}
+      and ${heartbeatRuns.id} = (${reusableSandboxTriedBySql()})::uuid
+      and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')))`;
   const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
     metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
@@ -484,13 +490,19 @@ export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease,
       - 'pendingCleanupRetryCapWarned')`,
   }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
     reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
+    free,
     sql`(coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
       or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
         then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
     sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
     sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${SUPERSEDED_REUSABLE_SANDBOX_KEY}::text])`,
     sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
-  return back ? { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata } : null;
+  if (back) return { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata };
+  // Another start can already have completed its handoff. Wait through the normal resume retry, never create a second box.
+  const [taken] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(predecessor(lease, lease.companyId),
+    sql`(not ${free} or ${environmentLeases.metadata} ? 'reusableLeaseSuccessor')`));
+  if (taken) throw new ReusableSandboxResumeError({ provider: lease.provider!, providerLeaseId: lease.providerLeaseId! });
+  return null;
 }
 
 /** Fork: name the new lease on a predecessor that was marked before anybody asked for one. Only an absent name is filled in. */
