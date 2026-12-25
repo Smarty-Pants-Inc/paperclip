@@ -865,6 +865,9 @@ export interface WakeupOptions {
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
+  /** Asked again under the task's lock, before a saved request changes. If it
+   * no longer holds, nothing is written and the request stays saved. */
+  stillAdmissible?: (tx: Db) => Promise<boolean>;
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;

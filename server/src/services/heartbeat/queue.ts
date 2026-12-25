@@ -212,6 +212,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { savedMessageAwaitsEnvironment, startupStopHasLateWork } from "../native-runtime/startup-stop-release.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
 import { checkPreTurnOpening, preTurnRetrySession, replacementRetryPin, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
@@ -3481,7 +3482,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const needsExecutionWaitComments = !scopedProbe
       || scopedProbe.reason === "task_retry"
-      || (scopedProbe.hasExecutionWait && !scopedProbe.hasQueuedCommentInterrupt && scopedProbe.requestedByActorType === "user");
+      // Fork: also a person's message without a wait on it. An empty startup Stop can leave one that no other pass starts.
+      || (!scopedProbe.hasQueuedCommentInterrupt && scopedProbe.requestedByActorType === "user");
     if (needsExecutionWaitComments) {
       await resumeExecutionWaitComments(scope);
     }
@@ -5641,6 +5643,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   : eq(agentWakeupRequests.requestedByActorId, opts.requestedByActorId ?? ""),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             ));
+            // Fork: ask before anything below changes the receipt. A refusal must leave it as it was.
+            if (pending && opts.stillAdmissible && !await opts.stillAdmissible(tx as unknown as Db)) return { kind: "deferred" as const };
+            if (pending && lockedIssue && pending.requestedByActorType === "user" && !durableRequest && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+                && await savedMessageAwaitsEnvironment(tx as unknown as Db, agent.companyId, issueId, agentId)) return { kind: "deferred" as const };
             // The issue lock serializes cleanup callbacks and periodic workers.
             // An adopted, discarded, or edited receipt is no longer authority.
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
@@ -7699,6 +7705,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
+          if (!explicitContinuation && agent.adapterType === "paperclip_runner" && wakeCommentId &&
+              opts.requestedByActorType === "user" &&
+              await startupStopHasLateWork(tx as unknown as Db, issue.companyId, issue.id, agentId)) {
+            enrichedContextSnapshot.forceFreshSession = true;
+          }
           if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
           let differentCommenter = false;
           if (explicitContinuation) {

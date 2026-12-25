@@ -12,6 +12,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { emptyStartupStopMayResume, resumableStartupStop } from "../native-runtime/startup-stop-release.fork.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { settleSupersededReviewHold } from "../superseded-review-stop.js";
 import { settleStoppedFilesHold } from "../fresh-continuation-fallback.js";
@@ -1298,7 +1299,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
       (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
     if (stoppedNativeExecution) await observeStoppedWorkspaceRecovery(db, { companyId: run.companyId, issueId, runId: run.id });
-    const stoppedNativeContinuation = stoppedNativeExecution && !(await getExecutionBlocker(db, run.companyId, issueId));
+    // An empty startup Stop leaves no hold for its start. The run's files or the
+    // task can still be held. While the task is open and nothing else holds it,
+    // a message saved after the Stop re-enters ordinary admission below with its
+    // own author and context. Admission asks this again under the task's lock.
+    const releasedStartup = currentRun && coordinator && !coordinator.leaseOwner && !coordinator.resultId &&
+      !activeRunExecutions.has(run.id) && await emptyStartupStopMayResume(db, run, issueId);
+    const stoppedNativeContinuation = (stoppedNativeExecution || releasedStartup) &&
+      !(await getExecutionBlocker(db, run.companyId, issueId));
     // A confirmed Stop of a cancelled preparation left no provider work to reconcile.
     const legacyContinuation = run.runtimeMode === "legacy" &&
       ((cancelledPreparation && isAcknowledgedLegacyUserStop(run)) ||
@@ -1438,6 +1446,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         reason, payload, contextSnapshot: context,
         requestedByActorType: fromAgent ? "agent" : "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
+        ...(releasedStartup ? { stillAdmissible: (tx: Db) => emptyStartupStopMayResume(tx, run, issueId) } : {}),
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
@@ -1657,6 +1666,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
+    // Fork: the live worker asks for one request. It sets a later time only for one with a wait on it, so one without is looked at
+    // now, however young it is. The pass over all requests keeps the pace for both.
+    const lookedAtLongEnoughAgo = () => {
+      const paced = lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000));
+      return scope.requestId ? or(paced, sql`${agentWakeupRequests.payload}->'executionWait' is null`) : paced;
+    };
     const waits = await db.select({
       id: agentWakeupRequests.id,
       companyId: agentWakeupRequests.companyId,
@@ -1670,14 +1685,24 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        or(and(sql`${agentWakeupRequests.payload}->'executionWait' is not null`, exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         executionBlockerPredicate(),
-      ))), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+      )))),
+        // Fork: an empty startup Stop leaves no hold. A message kept back after it (the task was blocked, or the environment was
+        // not settled) has only this pass, also without a wait on it: a refusal under the task's lock writes none. The loop below
+        // checks the exact record.
+        and(inArray(issues.status, ["todo", "in_progress", "in_review"]), sql`(${agentWakeupRequests.payload}->'executionWait' is not null
+          or (coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
+            and coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb))`, exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.nativeIssueId, issues.id),
+          eq(heartbeatRuns.agentId, agentWakeupRequests.agentId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
+          sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user'`,
+          sql`${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatched}' = 'false'`))))),
+        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        lookedAtLongEnoughAgo(),
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const seen = new Set<string>();
@@ -1690,15 +1715,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const [claimed] = await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(
         eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        lookedAtLongEnoughAgo(),
       )).returning({ id: agentWakeupRequests.id });
       if (!claimed) continue;
       // Match normal admission's deterministic current blocker selection. An
       // arbitrary historical action must not choose the retry's source run.
       const blocker = await getExecutionBlocker(db, wake.companyId, issueId);
-      const sourceId = blocker?.runId;
+      const stoppedStart = blocker ? null : await resumableStartupStop(db, wake.companyId, issueId, wake.agentId);
+      const sourceId = blocker?.runId ?? stoppedStart;
       if (!sourceId || !isUuidLike(sourceId)) continue;
-      const run = await getRunExecutionWait(wake.companyId, sourceId);
+      // The time of the Stop is only in the whole record. It decides which messages came after it.
+      const run = stoppedStart ? await getRun(stoppedStart) : await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
