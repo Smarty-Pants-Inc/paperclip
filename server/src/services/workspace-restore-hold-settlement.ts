@@ -95,7 +95,9 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
       sql`${workspaceOperations.metadata}->>'providerLeaseId' = ${lease.providerLeaseId}`)).limit(1);
     if (!unchanged && !saved) continue;
     // No unsaved writer or pending native export may remain on the allocation.
-    if (await nativeWorkspaceExportPendingForLease(db, lease)) continue;
+    // Fork: a folder of this task that was given up there earlier only keeps the sandbox from being destroyed. Nothing is destroyed here:
+    // the sandbox goes back to the use it had before this hold, and whoever would destroy it asks again.
+    if (await nativeWorkspaceExportPendingForLease(db, lease, { destructive: false })) continue;
     // A single verified owner chain: any other live owner keeps the hold.
     const history = await db.select().from(environmentLeases).where(and(ne(environmentLeases.id, lease.id),
       eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
