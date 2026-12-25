@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { continuationPromptOmissionNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { PaperclipRunnerSemanticAuthority } from "../services/native-runtime/runner-semantic-authority.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -64,6 +65,20 @@ describeEmbeddedPostgres("native task reads use the registered-value projection"
     expect(stored!.body === f.text).toBe(true);
     expect(await taskHistoryReadsForRun(ctx.db, f)).toMatchObject([{ commentId: f.comment.id, revision: f.comment.updatedAt }]);
     expect(f.check(history, history.comments[0]!.body)).toEqual({ tool: false, output: false, surrounding: true });
+  }, 60_000);
+
+  it("returns as many messages of the task history as an opening's omission note says it can", async () => {
+    const f = await seed("tool");
+    const at = Date.now();
+    await ctx.db.insert(issueComments).values(Array.from({ length: 230 }, (_, index) => ({ companyId: f.companyId, issueId: f.issueId,
+      body: `Message ${index}`, authorType: "user" as const, authorUserId: f.comment.authorUserId, createdAt: new Date(at + (index + 1) * 1_000) })));
+    const note = continuationPromptOmissionNote({ messages: 31, clippedMessages: 0, oldestIncludedMessageId: null,
+      completedActions: 0, completedActionResults: 0 });
+    const said = Number(/get_task_history \(\D*(\d+)/.exec(note)?.[1]);
+    const history = await f.read("get_task_history", { limit: 200 }) as { comments: Array<{ body: string }> };
+    expect(history.comments.map(comment => comment.body)).toEqual(Array.from({ length: said }, (_, index) => `Message ${230 - said + index}`));
+    // An older message is read on its own.
+    expect(note).toContain(`"GET /api/issues/{id}/comments/{commentId}"`);
   }, 60_000);
 
   it.each(readers)("masks the description before the overview and full snapshot (%s)", async reader => {

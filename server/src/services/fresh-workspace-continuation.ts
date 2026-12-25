@@ -1,4 +1,5 @@
 import { NATIVE_TURN_START_REFUSED } from "./native-runtime/native-turn-start-refusal.js";
+import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
 import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -464,8 +465,9 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
     )).limit(1);
     if (!source) throw new Error("Fresh retry source changed");
     // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart: the task goes on in its own
-    // workspace, chosen as for a person's message.
-    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" && source.errorCode === NATIVE_TURN_START_REFUSED) {
+    // workspace, chosen as for a person's message. So does a start that ended because its saved folder was missing.
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed"
+      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error))) {
       await db.update(agentWakeupRequests).set({
         payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
       }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),

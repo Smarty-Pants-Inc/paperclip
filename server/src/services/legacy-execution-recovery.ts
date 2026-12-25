@@ -281,13 +281,14 @@ export async function terminalizeLegacyExecution(input: {
     if (issueId) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: current.companyId, issueId });
     await notifyInstructionCollection(tx, { companyId: current.companyId, runId: current.id });
     await notifyExecutionRunWork(tx, { companyId: current.companyId, runId: current.id });
+    const updatedStatus = input.recordRestoreFailureOnly ? current.status : status;
     let [updated] = await tx
       .update(heartbeatRuns)
       .set({
-        status: input.recordRestoreFailureOnly ? current.status : status,
+        status: updatedStatus,
         ...patch,
-        ...(status === "failed" && patch?.resultJson !== undefined ? {
-          resultJson: preservePersonStopResultSql(sql`${JSON.stringify(patch.resultJson)}::jsonb`),
+        ...(patch?.resultJson !== undefined ? {
+          resultJson: preservePersonStopResultSql(updatedStatus, sql`${JSON.stringify(patch.resultJson)}::jsonb`),
         } : {}),
         executionStatusDeliveryId: input.recordRestoreFailureOnly || current.status !== status || Object.keys(patch ?? {}).length > 0
           ? randomUUID() : current.executionStatusDeliveryId,

@@ -1,3 +1,4 @@
+import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -33,6 +34,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
+import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
@@ -41,6 +43,7 @@ import { executionFailureRetryCount, executionRetryAttemptCount } from "../execu
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { readRefusedTurn, refusalRuleCovers } from "./model-after-refusal.fork.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
@@ -84,6 +87,7 @@ import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/
 import {
   arbitrateNativeStatus,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
+  NATIVE_RUN_FAILED_CONTINUED_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   nativeFinishRefusedContinuationKey,
   supersedeHandedOffDecision,
@@ -690,6 +694,8 @@ async function recordRetryableFailure(input: {
       && input.failureScope !== "workspace" && Boolean(input.coordinator.resultId)
       && acceptedRunTerminalState === "succeeded" && input.run.status !== "cancelled"
       && !preservedResultHasStop(input.run.resultJson)
+      // Fork: nor after any Stop of a person, also one that came after the answer.
+      && record(input.run.resultJson?.personStop).requestedAt === undefined
       && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)
       ? NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[automaticBackoffsUsed] ?? null
       : null;
@@ -1315,6 +1321,8 @@ async function recoverCommittedNativeChatResponseInScope(
         record(run.contextSnapshot).skipIssueComment === true
       )
         return false;
+      // Asked only where an answer that isn't in the thread yet is about to be posted.
+      const tooLateToPost = async () => !input.steeredRepliesOnly && await leavesOldReopenedAnswer(tx, run);
       if (input.onlyWhenDue) {
         if (coordinator.nextAttemptAt && coordinator.nextAttemptAt.getTime() > Date.now()) return false;
         const [pendingEffect] = await tx.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
@@ -1377,7 +1385,7 @@ async function recoverCommittedNativeChatResponseInScope(
           !await hasChatRunOwnedProviderInteraction(tx, input)) {
         const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx, input);
         const resolved = resolveHeartbeatRunResponse({ resultJson: monitorResult });
-        if (!resolved.text) return false;
+        if (!resolved.text || await tooLateToPost()) return false;
         await notifyChatRunMilestones(tx, input);
         // The masked response goes through addComment, which reuses a note of this run with the same text and queues
         // its chat delivery. A note holding the summary as written with a secret is not reused: its text would be
@@ -1533,6 +1541,7 @@ async function recoverCommittedNativeChatResponseInScope(
             terminalSourceEventId: resolved.decision.sourceEventId, finals: rows, proposedItemIds, responseInput,
           });
           if (replies) {
+            if (replies.some(reply => !comments.some(c => c.authorAgentId === run.agentId && c.clientRequestId === reply.key)) && await tooLateToPost()) return false;
             await notifyChatRunMilestones(tx, input);
             const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
             let commentId: string | null = null;
@@ -1602,7 +1611,7 @@ async function recoverCommittedNativeChatResponseInScope(
           settledWithoutReply = true;
           return false;
         }
-        if (!resolved.text || resolved.decision.commentAction !== "create") return false;
+        if (!resolved.text || resolved.decision.commentAction !== "create" || await tooLateToPost()) return false;
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
@@ -1649,6 +1658,7 @@ async function recoverCommittedNativeChatResponseInScope(
         CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
       )
         return false;
+      if (await tooLateToPost()) return false;
       await authorizeCommittedChatResponse(db, tx, {
         ...input,
         agentId: run.agentId,
@@ -2085,7 +2095,7 @@ export async function finalizeNativeRun(input: {
         ? readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
         : Promise.resolve(null),
       acceptedOutcome
-        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false })
+        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false, piRefusal: null })
         : readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState),
       !reviewContext
         ? hasPendingNativeChildCompletion(input.db, childCompletionRecipient)
@@ -2121,7 +2131,7 @@ export async function finalizeNativeRun(input: {
         (!planWait || nativeSha256(planWait.result) !== nativeSha256(result))) {
       throw new Error("native_plan_wait_authority_lost");
     }
-    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal } = unwrapSettled(failureEvidenceSettled);
+    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal, piRefusal } = unwrapSettled(failureEvidenceSettled);
     const policyRefusal = initialPiRefusal && !reviewContext && !isConversation(authoritativeIssue);
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
@@ -2202,6 +2212,9 @@ export async function finalizeNativeRun(input: {
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
+    // Fork: a refused turn, before or after some work (model-after-refusal.fork.ts).
+    const refusedTurn = piRefusal && !reviewContext && !stopRequested && ownsProviderFailureDecision && terminalState === "failed" && refusalRuleCovers(authoritativeIssue)
+      ? await readRefusedTurn(input.db, { run, issue: authoritativeIssue, failure: providerExplanation, refusal: piRefusal }) : null;
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
       executionStageApprovedByRun: executionStageApproved,
@@ -2219,6 +2232,7 @@ export async function finalizeNativeRun(input: {
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerPolicyRefused: policyRefusal,
+      refusedTurn,
       providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,
@@ -2267,10 +2281,7 @@ export async function finalizeNativeRun(input: {
       isConversation: isConversation(authoritativeIssue),
       hasActivePauseHold: pauseHold !== null,
       contextCompactionRun: isContextCompactionRun(run.contextSnapshot),
-      reviewOwnerUserId:
-        authoritativeIssue.responsibleUserId ??
-        authoritativeIssue.createdByUserId ??
-        null,
+      reviewOwnerUserId: authoritativeIssue.responsibleUserId,
       agentId: run.agentId,
       priorIssueStatus: authoritativeStatus(authoritativeIssue.status),
     };
@@ -2489,6 +2500,8 @@ export async function finalizeNativeRun(input: {
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === PROVIDER_POLICY_REFUSAL
+          // Fork: a refused turn that goes on, on the same model or another, takes the same locked owner check as the refusal.
+          || (refusedTurn !== null && decision.reasonCode === NATIVE_RUN_FAILED_CONTINUED_REASON)
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
@@ -2523,6 +2536,7 @@ export async function finalizeNativeRun(input: {
               }
             : undefined,
         externalChatResponseTurn: externalChatResponseWaitAuthorization !== "not_applicable",
+        refusedRunsBefore: refusedTurn?.before,
         failpoint: input.failpoint,
         ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
           stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),
@@ -2545,6 +2559,7 @@ export async function finalizeNativeRun(input: {
           effects: decision.effects.map(effect => effect.kind === "enqueue_continuation" ? { kind: "release_checkout" } : effect) };
         return commitDecision();
       });
+      decision = committed.appliedDecision;
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();
       const finalizationFailed = decision.effects.some(
@@ -2692,6 +2707,9 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
+      // Fork: a person pressed Stop after the decision above, on the run they still saw.
+      if (updatedRun && nativeRunTurnStopRequested(updatedRun.resultJson))
+        await withdrawContinuationOfStoppedRun(input.db, updatedRun, coordinator.issueId);
       // A run that left running wakes its workspace-busy waiters after the
       // commit, never under this transaction's run lock.
       if (input.projectRunStatus && projection?.before.status === "running")

@@ -184,14 +184,16 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
         if (scenario === "cap done") expect(current!.status).toBe("done");
         if (scenario === "cap block") expect(current!.unblockDescriptor?.action).toBe("Wait for approval.");
         if (["cap question", "cap approval", "cap child"].includes(scenario)) {
-          expect(current).toMatchObject({ status: "blocked", executionRunId: runId, checkoutRunId: runId,
-            unblockDescriptor: { owner: "board", action: "Continue the work." } });
+          // A report's own run goes on with the task, so it waits for nobody. A question and an approval are a person's.
+          const handedOver = scenario === "cap child", status = handedOver ? "in_progress" : "blocked";
+          expect(current).toMatchObject({ status, executionRunId: runId, checkoutRunId: runId,
+            unblockDescriptor: handedOver ? null : { owner: "board", action: "Continue the work." } });
           await heartbeatService(db).cancelRun(runId, "Recovered durable native run cancellation", {
             nativeStopRecovery: { exitedBeforeDispatch: false },
           });
           const [released] = await db.select().from(issues).where(eq(issues.id, issueId));
-          expect(released).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null });
-          expect(await taskInterruptionPresentation(db, released!)).toMatchObject({ canRetry: true });
+          expect(released).toMatchObject({ status, executionRunId: null, checkoutRunId: null });
+          if (!handedOver) expect(await taskInterruptionPresentation(db, released!)).toMatchObject({ canRetry: true });
         }
       }
       if (denied) {

@@ -186,7 +186,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/resume:thread-${f.prior.nativeSessionId}`]);
   }, 60_000);
 
-  realProcessIt("an agent comment on the interrupted source retains the source policy", async () => {
+  realProcessIt("an agent comment on the interrupted source keeps its conversation, also when the agent worked for somebody else", async () => {
     const { db, companyId, agentId, owner, heartbeat } = box.current();
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Keep the original opening", status: "in_progress",
@@ -209,9 +209,10 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await drain();
     const next = (await runs(issueId)).at(-1)!;
-    expect(next).toMatchObject({ status: "succeeded", contextSnapshot: { wakeCommentIds: [id], forceFreshSession: true } });
-    expect(next.nativeSessionId).not.toBe(first!.nativeSessionId);
-    expect(await opens()).toEqual([`thread/start:thread-${first!.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
+    expect(next).toMatchObject({ status: "succeeded", responsibleUserId: owner, contextSnapshot: { wakeCommentIds: [id] } });
+    expect(next.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect(next.nativeSessionId).toBe(first!.nativeSessionId);
+    expect(await opens()).toEqual([`thread/start:thread-${first!.nativeSessionId}`, `thread/resume:thread-${first!.nativeSessionId}`]);
   },60_000);
 
   realProcessIt.each(["same person", "second person"])(

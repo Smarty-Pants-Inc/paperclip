@@ -5,7 +5,9 @@
 // independently maintained copy in either file could silently drift out of
 // sync with the other and change only one of the two gates that read it.
 
+import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../../../lib/agent-directory-busy-reason.fork.js";
 import { readWakeChatConversationId, WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
+export { AGENT_DIRECTORY_BUSY_RETRY_REASON };
 export { CHAT_CONVERSATION_ID_KEY, readWakeChatConversationId, WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 
 function parseObject(value: unknown): Record<string, unknown> {
@@ -29,7 +31,6 @@ export const RUNNER_REVISION_WAIT_RETRY_REASON = "runner_revision_wait";
 export const STORAGE_UNAVAILABLE_WAIT_RETRY_REASON = "storage_unavailable_wait";
 /** Waits for an agent computer that refused new workspaces while it updates. */
 export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
-export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
   RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
 ]);

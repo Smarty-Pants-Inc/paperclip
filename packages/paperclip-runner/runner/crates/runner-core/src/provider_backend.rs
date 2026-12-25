@@ -23,7 +23,8 @@ use crate::durable::{
     validate_semantic_tool_input, verify_private_directory, Command, CommandExecution,
     CommandExecutor, CursorCloudLaunchProfile, DurableRunnerConfig, DurableRunnerError,
     EventPriority, OpenCodeLaunchProfile, PolledEvent, TerminalDeliveryReconciliation,
-    PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE,
+    PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_START_NO_ANSWER,
+    PROVIDER_START_STOPPED, PROVIDER_STATE_INCOMPATIBLE,
 };
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
@@ -515,6 +516,41 @@ fn restart_lost_turn_is_continuable(provider: &str) -> bool {
 /// the kill reached can stay visible until its parent collects it.
 const FAILED_STARTUP_GONE_PROOF_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Fork: the part of the controller's wait kept for what follows a silent start: stopping the provider (2 s of grace, up
+/// to 7 s for the processes it started), proving it gone (2 s) and sending the result.
+const PROVIDER_START_RESERVE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Fork: the caller's own phrase around a failed start keeps the start's typed failure and its class.
+fn keep_start_class(wrapped: DurableRunnerError, start: &DurableRunnerError) -> DurableRunnerError {
+    let wrapped = wrapped.with_provider_failure(start.provider_failure());
+    match start.classification() {
+        Some(classification) => wrapped.with_classification(classification),
+        None => wrapped,
+    }
+}
+
+/// Fork: the controller's wait for this command. `providerStartRestoringWaitMs` is the longer one, sent besides the ordinary
+/// one while the machine's disk is still coming back. Only a Runner that ends a start on a stop may read it: an older one
+/// ignores it, so a controller waits that long only for a Runner that names `startStopVersion`.
+fn provider_start_wait_ms(payload: &Value) -> Option<u64> {
+    let wait = |field: &str, bounds: std::ops::RangeInclusive<u64>| {
+        payload
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|wait| bounds.contains(wait))
+    };
+    wait("providerStartRestoringWaitMs", 60_000..=600_000)
+        .or_else(|| wait("providerStartWaitMs", 1..=600_000))
+}
+
+/// Fork: when a provider start inside this command must end. The controller says how long it waits for the command, and it
+/// waits from the Runner's sign-in, so from about now. Only commands that can start a provider carry the field; a command
+/// without it changes nothing. A short wait keeps at most half of itself back.
+fn provider_start_deadline(command: &Command) -> Option<std::time::Instant> {
+    let wait = std::time::Duration::from_millis(provider_start_wait_ms(&command.payload)?);
+    std::time::Instant::now().checked_add(wait - PROVIDER_START_RESERVE.min(wait / 2))
+}
+
 /// True only when signal 0 reports that no such process (or process group)
 /// exists. A live process, a permission error, or an invalid id is not proof.
 #[cfg(unix)]
@@ -760,7 +796,12 @@ fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
         _ => return None,
     };
     let id = params.get("compactionId")?.as_str()?;
-    let suffix = id.strip_prefix("cmp_")?;
+    // Fork: OpenAI names a compaction `cmp_…`, Anthropic by its message `msg_…`. A manual one is still confirmed by `cmp_` only.
+    let suffix = id.strip_prefix("cmp_").or_else(|| {
+        (reason == "context_window")
+            .then(|| id.strip_prefix("msg_"))
+            .flatten()
+    })?;
     let before = params.get("preTokens")?.as_u64()?;
     if suffix.is_empty()
         || id.len() > 128
@@ -778,6 +819,27 @@ fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
         payload: json!({"schema":"paperclip.context.compacted.v1", "reason":reason,
             "compactionId":id, "sameSession":true, "preTokens":before, "postTokens":null}),
     })
+}
+
+/// Fork: a compaction has one id and gets one event, however often Pi tells of it. A manual one always passes: whoever asked
+/// for it looks for exactly one receipt, and a second must stay visible there.
+fn first_automatic_notice(
+    recorded: &mut VecDeque<String>,
+    event: &NormalizedProviderEvent,
+) -> bool {
+    const KEPT: usize = 256;
+    let id = event.payload["compactionId"].as_str().unwrap_or_default();
+    if event.payload["reason"] == "manual" {
+        return true;
+    }
+    if recorded.iter().any(|known| known == id) {
+        return false;
+    }
+    if recorded.len() == KEPT {
+        recorded.pop_front();
+    }
+    recorded.push_back(id.to_owned());
+    true
 }
 
 fn normalize_provider_notification(
@@ -928,7 +990,10 @@ fn normalize_provider_notification(
                 .is_some_and(|id| params["turnId"] == *id);
         if provider == "pi_rpc" && method == "thread/compacted" {
             return Ok(if bound_pi_turn {
-                pi_compaction(params).into_iter().collect()
+                pi_compaction(params)
+                    .filter(|event| first_automatic_notice(&mut state.recorded_compactions, event))
+                    .into_iter()
+                    .collect()
             } else {
                 vec![]
             });
@@ -1549,6 +1614,9 @@ struct CodexProviderState {
     descendant_child_turn_owners: std::collections::BTreeMap<(String, String), String>,
     #[serde(skip)]
     codex_subagents: std::collections::BTreeMap<String, CodexSubagentMetadata>,
+    /// Fork: Pi's automatic compactions that have their event, the newest last. Not saved: a provider ends with its Runner.
+    #[serde(skip)]
+    recorded_compactions: VecDeque<String>,
     #[serde(default)]
     settled_provider_turn_filter: DurableReplayFilter,
     #[serde(default)]
@@ -1567,6 +1635,11 @@ struct CodexProviderState {
     active_provider_result_disposition: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting_run_attach: bool,
+    /// Fork: the end of the turn an earlier program left open is told, and this conversation is not opened again, see
+    /// `settle_turn_left_open`. The lifecycle stays `reconciliation_required`, also after a stop, because a Runner that does not
+    /// know this field refuses the conversation by that alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fresh_session_required: bool,
     #[serde(default)]
     active_terminal_tool_rejected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1631,6 +1704,7 @@ impl CodexProviderState {
             (config.provider == "codex").then(|| CodexRunUsage::new(thread_id.is_some()));
         Self {
             awaiting_run_attach: false,
+            fresh_session_required: false,
             schema: PROVIDER_STATE_SCHEMA.to_owned(),
             lifecycle: "prepared".to_owned(),
             config,
@@ -1661,6 +1735,7 @@ impl CodexProviderState {
             descendant_owner_turns: std::collections::BTreeMap::new(),
             descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
+            recorded_compactions: VecDeque::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,
@@ -2219,6 +2294,10 @@ impl CodexProviderState {
         };
     }
 
+    fn needs_fresh_session(&self) -> bool {
+        self.fresh_session_required || self.lifecycle == "reconciliation_required"
+    }
+
     fn settle_active_provider_turn_identity(&mut self) -> Result<(), DurableRunnerError> {
         let provider_turn_id = self.active_provider_turn_id.clone().ok_or_else(|| {
             DurableRunnerError::invalid("Codex terminal omitted its active provider turn identity")
@@ -2371,6 +2450,10 @@ pub struct CodexCommandExecutor {
     opencode_launch_profile: Option<OpenCodeLaunchProfile>,
     cursor_cloud_launch_profile: Option<CursorCloudLaunchProfile>,
     startup_command: Option<ProviderStartupCommand>,
+    /// Fork: when a provider start inside the running command must end (see `provider_start_deadline`).
+    provider_start_deadline: Option<std::time::Instant>,
+    /// Fork: raised when the controller asks for a stop while the running command starts a provider.
+    stop_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     startup_terminal_result_ids: Option<(String, String)>,
     startup_evidence_error: Option<DurableRunnerError>,
     /// This runner process retired the fence of a provider launch that failed
@@ -2389,6 +2472,8 @@ pub struct CodexCommandExecutor {
     reasoning_owners: CodexReasoningOwners,
     /// The delta hold in ms (RUN_EVENT_COALESCE_ENV); 0 is off.
     delta_coalesce_hold_ms: u64,
+    /// Fork: the saved states this executor read or wrote last. Another one can write the file too.
+    owned_states: std::cell::RefCell<crate::atomic_replace::LastContents>,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2405,6 +2490,8 @@ impl CodexCommandExecutor {
             opencode_launch_profile: None,
             cursor_cloud_launch_profile: None,
             startup_command: None,
+            provider_start_deadline: None,
+            stop_signal: None,
             startup_terminal_result_ids: None,
             startup_evidence_error: None,
             failed_startup_retired: false,
@@ -2415,6 +2502,7 @@ impl CodexCommandExecutor {
             unsaved_trace_interpretations: Vec::new(),
             reasoning_owners: CodexReasoningOwners::default(),
             delta_coalesce_hold_ms: 0,
+            owned_states: std::cell::RefCell::default(),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2431,7 +2519,10 @@ impl CodexCommandExecutor {
     }
 
     pub fn await_new_run_attach(&self) -> Result<(), DurableRunnerError> {
-        let Ok(mut file) = open_private_regular_file(&self.state_path()) else {
+        let path = self.state_path();
+        let Ok(mut file) =
+            crate::atomic_replace::read_on_its_disk(&path, || open_private_regular_file(&path))
+        else {
             return Ok(());
         };
         let mut input = Vec::new();
@@ -2442,6 +2533,9 @@ impl CodexCommandExecutor {
         {
             return Ok(());
         }
+        self.owned_states
+            .borrow_mut()
+            .add_read(crate::atomic_replace::state_digest(&input), &file);
         let Ok(mut state) = serde_json::from_slice::<Value>(&input) else {
             return Ok(());
         };
@@ -2727,7 +2821,8 @@ impl CodexCommandExecutor {
             );
         }
         self.begin_startup(trigger, generation)?;
-        let launched = CodexProvider::start_with_tools_observed(
+        let start_deadline = self.provider_start_deadline;
+        let launched = CodexProvider::start_with_tools_until(
             &state.config,
             state.tool_bridge.authorized_tools().cloned(),
             state.thread_id.as_deref(),
@@ -2740,12 +2835,26 @@ impl CodexCommandExecutor {
                     contract.criterion_ids.as_slice(),
                 )
             }),
+            start_deadline,
+            self.stop_signal.clone(),
             &mut |observation| {
                 self.observe_startup(observation).map_err(|error| {
                     crate::local_runner::LocalRunnerError::invalid(error.to_string())
                 })
             },
         );
+        let stop_asked = self
+            .stop_signal
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed));
+        // Fork: read before the fence below is retired with its facts.
+        let no_answer = (start_deadline.is_some() || stop_asked)
+            && launched.is_err()
+            && self
+                .state
+                .as_ref()
+                .and_then(|state| state.startup_attempt.as_ref())
+                .is_some_and(|attempt| attempt.no_reply);
         if launched.is_err() {
             // The launch itself failed. When this runner stopped the provider
             // and saw it gone, the fence has nothing left to guard. A failed
@@ -2779,11 +2888,19 @@ impl CodexCommandExecutor {
             Ok(provider)
         })
         .map_err(|error| {
-            DurableRunnerError::invalid(format!(
+            let failure = DurableRunnerError::invalid(format!(
                 "failed to start {} provider: {error}",
                 state.config.provider
             ))
-            .with_provider_failure(error.provider_failure())
+            .with_provider_failure(error.provider_failure());
+            // Fork: a start that a stop ended says so.
+            if no_answer && stop_asked {
+                failure.with_classification(PROVIDER_START_STOPPED)
+            } else if no_answer {
+                failure.with_classification(PROVIDER_START_NO_ANSWER)
+            } else {
+                failure
+            }
         })
     }
 
@@ -2843,7 +2960,106 @@ impl CodexCommandExecutor {
             &|pid| local_process_definitely_gone(pid, false),
             &|group| local_process_definitely_gone(group, true),
         )?;
+        self.settle_turn_left_open()?; // Fork: see there.
         self.restore_provider_if_needed()
+    }
+
+    /// Fork: an earlier program could end itself between a turn's completion and writing it down, when that turn's accounts
+    /// did not get quiet. It left the turn open in `reconciliation_required`, where nothing restores a provider and nothing
+    /// is reported, so the controller waited without end. The process that loads this state tells that turn's end once: with an
+    /// accepted result as completed, without one as lost. It does not open the conversation again: that program left the same
+    /// mark when only the accounts kept coming, and when the provider had started a turn of its own, asked for something, broken
+    /// its protocol or ended. The mark names no cause, so it stays, and the next run gets a new conversation: `fresh_session_required`
+    /// says that the end is told. This program writes no such mark for late accounts (`retain_completed_accounting_tail`). The rest is the
+    /// state `turn.stop` leaves: no process, no turn.
+    /// A new run's Runner has no stream for the old run's end, and a remote provider's end is not ours to state.
+    fn settle_turn_left_open(&mut self) -> Result<(), DurableRunnerError> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        let Some(turn_id) = state.active_provider_turn_id.clone().filter(|_| {
+            state.lifecycle == "reconciliation_required"
+                && state.config.provider != "cursor_cloud"
+                && self.provider.is_none()
+                && !self.awaiting_new_run_attach
+        }) else {
+            return Ok(());
+        };
+        let mut next = state.clone();
+        let completed = next.active_provider_result_fingerprint.is_some();
+        next.push_terminal_event(NormalizedProviderEvent {
+            event_type: "harness.diagnostic".to_owned(),
+            priority: EventPriority::P0,
+            payload: json!({
+                "provider": next.config.provider,
+                "code": "open_turn_settled_after_restart",
+                "severity": "warning",
+                "providerTurnId": turn_id,
+                "outcome": if completed { "completed" } else { "lost" },
+            }),
+        })?;
+        next.settle_active_provider_turn_identity()?;
+        let settled = next
+            .tool_bridge
+            .settle_turn("provider_turn_terminated")
+            .map_err(|error| {
+                DurableRunnerError::invalid(format!(
+                    "failed to settle semantic tools of a turn left open: {error}"
+                ))
+            })?;
+        for result in settled {
+            next.push_terminal_event(semantic_result_event(&self.event_identity()?, &result))?;
+        }
+        // The run ends here in either case, also with a goal that is still active: nothing goes on in this conversation.
+        let events = if completed {
+            with_terminal_outcome(
+                normalize_provider_notification(
+                    &mut next,
+                    "turn/completed",
+                    &json!({"threadId": state.thread_id, "turn": {"id": turn_id, "status": "completed"}}),
+                )?,
+                terminal_events(&next, "turn.completed", None),
+            )
+        } else {
+            let lost = NormalizedProviderEvent {
+                event_type: "turn.failed".to_owned(),
+                priority: EventPriority::P0,
+                payload: json!({
+                    "provider": next.config.provider,
+                    "providerTurnId": turn_id,
+                    "status": "failed",
+                    "providerTerminalObserved": true,
+                    "error": {
+                        "code": RESTART_LOST_TURN_CODE,
+                        "recoverable": false,
+                        "message": "The runner ended before it recorded the end of this turn, and the turn left no accepted result. Its conversation is not opened again.",
+                    },
+                }),
+            };
+            with_terminal_outcome(vec![lost], terminal_events(&next, "turn.failed", None))
+        };
+        next.extend_terminal_events(events)?;
+        next.active_provider_turn_id = None;
+        next.restored_active_provider_turn_id = None;
+        next.runner_interrupted_provider_turn_id = None;
+        next.ambiguous_turn_start_pending = false;
+        next.completed_turn_authoritative = false;
+        next.completed_turn_process_generation = None;
+        next.completed_provider_turn_id = None;
+        next.receipt_limit_diagnostic_emitted = false;
+        next.receipt_limit_interrupt_pending = false;
+        next.receipt_limit_interrupt_accepted = false;
+        next.receipt_limit_interrupt_attempts = 0;
+        next.receipt_limit_interrupt_deadline_unix_ms = None;
+        next.active_provider_result_fingerprint = None;
+        next.active_provider_result_disposition = None;
+        next.clear_terminal_tool_rejection();
+        next.last_agent_message = None;
+        next.fresh_session_required = true;
+        // The end and the settled state are one write: a further restart finds no open turn and says nothing again.
+        self.persist_state(&next)?;
+        self.state = Some(next);
+        Ok(())
     }
 
     /// A runner killed during a provider launch leaves an unadmitted startup
@@ -3010,7 +3226,9 @@ impl CodexCommandExecutor {
 
     fn load_state_without_provider(&mut self) -> Result<(), DurableRunnerError> {
         let path = self.state_path();
-        let mut file = match open_private_regular_file(&path) {
+        let opened =
+            crate::atomic_replace::read_on_its_disk(&path, || open_private_regular_file(&path));
+        let mut file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -3031,6 +3249,9 @@ impl CodexCommandExecutor {
         file.read_to_end(&mut input).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to read Codex provider state: {error}"))
         })?;
+        self.owned_states
+            .borrow_mut()
+            .add_read(crate::atomic_replace::state_digest(&input), &file);
         let mut state: CodexProviderState = serde_json::from_slice(&input).map_err(|error| {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
@@ -3137,10 +3358,12 @@ impl CodexCommandExecutor {
         let mut provider = self
             .start_observed_provider(ProviderStartupTrigger::Restore, process_generation)
             .map_err(|error| {
-                DurableRunnerError::invalid(format!(
-                    "failed to resume {provider_name} provider: {error}"
-                ))
-                .with_provider_failure(error.provider_failure())
+                keep_start_class(
+                    DurableRunnerError::invalid(format!(
+                        "failed to resume {provider_name} provider: {error}"
+                    )),
+                    &error,
+                )
             })?;
         let admission = (|| -> Result<(), DurableRunnerError> {
             provider.enable_durable_tool_call_replays();
@@ -3738,7 +3961,23 @@ impl CodexCommandExecutor {
         Ok(())
     }
 
+    /// Fork: a disk that goes away and comes back does not end the Runner, see there.
     fn write_state_bytes(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
+        let own = crate::atomic_replace::OwnContents {
+            before: self.owned_states.borrow().clone(),
+            saving: crate::atomic_replace::state_digest(bytes),
+        };
+        crate::atomic_replace::save_on_a_returning_disk(&self.state_path(), &own, |ask| {
+            self.write_state_bytes_once(bytes, &own, ask)
+        })
+    }
+
+    fn write_state_bytes_once(
+        &self,
+        bytes: &[u8],
+        own: &crate::atomic_replace::OwnContents,
+        ask: bool,
+    ) -> Result<(), DurableRunnerError> {
         fs::create_dir_all(&self.state_dir).map_err(|error| {
             DurableRunnerError::invalid(format!(
                 "failed to create provider state directory: {error}"
@@ -3759,7 +3998,8 @@ impl CodexCommandExecutor {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
+            own.rename_replace(&temporary, &path, ask)?;
+            self.owned_states.borrow_mut().add(own.saving);
             #[cfg(unix)]
             File::open(&self.state_dir)?.sync_all()?;
             Ok(())
@@ -3873,7 +4113,7 @@ impl CodexCommandExecutor {
         if self
             .state
             .as_ref()
-            .is_some_and(|state| state.lifecycle == "reconciliation_required")
+            .is_some_and(CodexProviderState::needs_fresh_session)
         {
             return Err(DurableRunnerError::invalid(
                 "Codex provider session requires explicit reconciliation and a fresh session",
@@ -3897,8 +4137,12 @@ impl CodexCommandExecutor {
             let mut provider = self
                 .start_observed_provider(ProviderStartupTrigger::Ensure, process_generation)
                 .map_err(|error| {
-                    DurableRunnerError::invalid(format!("failed to start Codex provider: {error}"))
-                        .with_provider_failure(error.provider_failure())
+                    keep_start_class(
+                        DurableRunnerError::invalid(format!(
+                            "failed to start Codex provider: {error}"
+                        )),
+                        &error,
+                    )
                 })?;
             let admission = (|| -> Result<(), DurableRunnerError> {
                 provider.enable_durable_tool_call_replays();
@@ -4067,6 +4311,34 @@ impl CodexCommandExecutor {
             .as_mut()
             .map(CodexProvider::drain_completed_turn_tail_for_warm_attachment)
             .unwrap_or_else(|| (Vec::new(), Ok(())));
+        // Fork: late reports about a finished turn that keep coming are no fault of the conversation. What was read is kept,
+        // the rest arrives with the ordinary reads, and a diagnostic says so. Anything unsafe in the tail still fails closed.
+        if result.is_err()
+            && self
+                .provider
+                .as_ref()
+                .is_some_and(CodexProvider::completed_tail_not_quiet)
+        {
+            let reports = tail.len();
+            self.persist_completed_accounting_tail(tail, false)?;
+            let state = self.state.as_mut().ok_or_else(|| {
+                DurableRunnerError::invalid("Codex provider has not been prepared")
+            })?;
+            let payload = json!({
+                "provider": state.config.provider,
+                "code": "completed_turn_accounts_not_quiet",
+                "severity": "warning",
+                "providerTurnId": state.active_provider_turn_id.as_ref().or(state.completed_provider_turn_id.as_ref()),
+                "reportsRead": reports,
+                "message": "Usage reports kept coming after the turn completed; the rest is read as it arrives.",
+            });
+            state.push_event(NormalizedProviderEvent {
+                event_type: "harness.diagnostic".to_owned(),
+                priority: EventPriority::P1,
+                payload,
+            })?;
+            return self.save_state();
+        }
         self.persist_completed_accounting_tail(tail, result.is_err())?;
         result.map_err(|error| {
             DurableRunnerError::invalid(format!(
@@ -4107,7 +4379,7 @@ impl CodexCommandExecutor {
         if next_state.lifecycle == "closed" {
             blockers.push("session_closed");
         }
-        if next_state.lifecycle == "reconciliation_required" {
+        if next_state.needs_fresh_session() {
             blockers.push("reconciliation_required");
         }
         if next_state.active_provider_turn_id.is_some() {
@@ -5047,6 +5319,8 @@ impl CodexCommandExecutor {
             .as_mut()
             .expect("Codex state remains available after provider termination");
         if state.active_provider_turn_id.is_some() {
+            // Fork: a new run's Runner can be told to stop before it settles anything, see `settle_turn_left_open`.
+            state.fresh_session_required |= state.lifecycle == "reconciliation_required";
             state.settle_active_provider_turn_identity()?;
         }
         let settled = state
@@ -5079,7 +5353,10 @@ impl CodexCommandExecutor {
         // Do not let the runner.drain command that follows turn.stop restore a
         // fresh provider process. `prepared` retains the durable thread while
         // deferring the only authorized restart to the successor run.attach.
-        state.lifecycle = "prepared".to_owned();
+        // Fork: a conversation that is not opened again keeps its mark, see `fresh_session_required`.
+        if !state.fresh_session_required {
+            state.lifecycle = "prepared".to_owned();
+        }
         let provider_termination_receipt = state.provider_termination_receipt.clone();
         self.save_state()?;
         let mut result = json!({
@@ -6022,7 +6299,7 @@ impl CodexCommandExecutor {
         if !state.queued_events.is_empty() {
             warm_attach_blockers.push("durable_queued_events");
         }
-        if state.lifecycle == "reconciliation_required" {
+        if state.needs_fresh_session() {
             warm_attach_blockers.push("reconciliation_required");
         }
         let warm_attach_ready = warm_attach_blockers.is_empty();
@@ -6432,8 +6709,11 @@ impl CodexCommandExecutor {
                         .state
                         .as_ref()
                         .is_some_and(|state| goal_continues_after_turn(state, goal_remains_active));
+                    // Fork: an unsafe tail still ends this process, but only after the turn's end below is written. The accounts
+                    // stay before that end in the event order, because the controller settles the run's usage at it.
+                    let mut unsafe_tail = None;
                     if terminal_event_type.as_deref() == Some("turn.completed") && !run_continues {
-                        self.retain_completed_accounting_tail()?;
+                        unsafe_tail = self.retain_completed_accounting_tail().err();
                     }
                     let working_now = self
                         .provider
@@ -6672,6 +6952,10 @@ impl CodexCommandExecutor {
                     } else {
                         self.unsaved_frame_state.set(true);
                     }
+                    // Fork: the end is saved; now the unsafe tail counts.
+                    if let Some(error) = unsafe_tail {
+                        return Err(error);
+                    }
                     if reconciliation_required {
                         break;
                     }
@@ -6841,6 +7125,10 @@ impl CodexCommandExecutor {
 }
 
 impl CommandExecutor for CodexCommandExecutor {
+    fn watch_for_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.stop_signal = Some(stop);
+    }
+
     fn host_park_ready(&mut self) -> Result<bool, DurableRunnerError> {
         self.save_before_provider_writes(false)?;
         let Some(state) = self.state.as_ref() else {
@@ -6903,6 +7191,8 @@ impl CommandExecutor for CodexCommandExecutor {
     }
 
     fn execute(&mut self, command: &Command) -> Result<CommandExecution, DurableRunnerError> {
+        let received = std::time::Instant::now();
+        self.provider_start_deadline = provider_start_deadline(command);
         self.startup_command = Some(ProviderStartupCommand {
             command_id: command.command_id.clone(),
             controller_seq: command.controller_seq,
@@ -6955,7 +7245,7 @@ impl CommandExecutor for CodexCommandExecutor {
             if self
                 .state
                 .as_ref()
-                .is_some_and(|state| state.lifecycle == "reconciliation_required")
+                .is_some_and(CodexProviderState::needs_fresh_session)
                 && !matches!(
                     command.command_type.as_str(),
                     "session.snapshot"
@@ -6969,9 +7259,22 @@ impl CommandExecutor for CodexCommandExecutor {
                         | "turn.stop"
                 )
             {
-                return Err(DurableRunnerError::invalid(
+                let error = DurableRunnerError::invalid(
                     "Codex provider session requires explicit reconciliation and a fresh session",
-                ));
+                );
+                // Fork: the mark stays whatever is tried, so a new run says so by name and the controller gives it a new
+                // conversation. A tool call without a recorded result is a side effect: its class keeps that from happening.
+                return Err(if command.command_type != "run.attach" {
+                    error
+                } else if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.tool_bridge.pending_calls().next().is_some())
+                {
+                    error.with_classification(PROVIDER_SIDE_EFFECT_PENDING)
+                } else {
+                    error.with_classification(PROVIDER_STATE_INCOMPATIBLE)
+                });
             }
             match command.command_type.as_str() {
                 "run.prepare" => self.prepare(&command.payload),
@@ -7001,6 +7304,19 @@ impl CommandExecutor for CodexCommandExecutor {
                         .as_ref()
                         .map(|state| state.config.provider.clone())
                         .unwrap_or_else(|| "codex".to_owned());
+                    // Fork: how long a good opening took, so that the live system shows how near its limit it comes.
+                    if self.provider_start_deadline.is_some() {
+                        execution.events.push((
+                            "harness.diagnostic".to_owned(),
+                            EventPriority::P1,
+                            json!({
+                                "code": "provider_start_timing",
+                                "provider": provider,
+                                "openedMs": u64::try_from(received.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                "waitMs": provider_start_wait_ms(&command.payload),
+                            }),
+                        ));
+                    }
                     execution.events.push((
                         "run.attached".to_owned(),
                         EventPriority::P0,
@@ -7038,6 +7354,11 @@ impl CommandExecutor for CodexCommandExecutor {
         })();
         self.startup_command = None;
         self.startup_terminal_result_ids = None;
+        self.provider_start_deadline = None;
+        self.stop_signal = None;
+        if let Some(provider) = self.provider.as_mut() {
+            provider.end_start();
+        }
         outcome
     }
 
@@ -7224,7 +7545,10 @@ impl CommandExecutor for CodexCommandExecutor {
         })?;
         state.validate()?;
         Ok(
-            if state.lifecycle == "prepared" && state.active_provider_turn_id.is_none() {
+            // Fork: a turn whose end was told after a restart has no process either, see `settle_turn_left_open`.
+            if (state.lifecycle == "prepared" || state.fresh_session_required)
+                && state.active_provider_turn_id.is_none()
+            {
                 TerminalDeliveryReconciliation::CleanupCompleted
             } else {
                 TerminalDeliveryReconciliation::ProviderCleanupPending
@@ -8392,6 +8716,46 @@ done
             json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
                 "compactionId":"cmp_abc", "sameSession":true, "preTokens":829905, "postTokens":null})
         );
+    }
+
+    // Fork: Anthropic names a compaction by the message that made it.
+    #[test]
+    fn pi_automatic_compaction_is_recorded_for_an_anthropic_message_id() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let mut receive =
+            |p: &Value| normalize_provider_notification(&mut state, "thread/compacted", p).unwrap();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"msg_01AbC-d_e",
+            "preTokens":123, "trigger":"automatic"});
+        let events = receive(&params);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "context.compacted");
+        assert_eq!(
+            events[0].payload,
+            json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
+                "compactionId":"msg_01AbC-d_e", "sameSession":true, "preTokens":123, "postTokens":null})
+        );
+        let longest = format!("msg_{}", "a".repeat(124));
+        for id in [
+            "msg_",
+            "msg-01",
+            "resp_01",
+            "xmsg_01",
+            "msg_a b",
+            "msg_a/b",
+            "msg_\u{e9}",
+            &format!("{longest}a"),
+        ] {
+            let mut refused = params.clone();
+            refused["compactionId"] = json!(id);
+            assert!(receive(&refused).is_empty(), "{id}");
+        }
+        let mut accepted = params.clone();
+        accepted["compactionId"] = json!(longest);
+        assert_eq!(receive(&accepted).len(), 1);
+        let mut other_turn = params.clone();
+        other_turn["turnId"] = json!("other");
+        assert!(receive(&other_turn).is_empty());
     }
 
     #[test]
@@ -9620,6 +9984,7 @@ done
     fn rejects_inconsistent_provider_state() {
         let state = CodexProviderState {
             awaiting_run_attach: false,
+            fresh_session_required: false,
             startup_attempt: None,
             schema: PROVIDER_STATE_SCHEMA.to_owned(),
             lifecycle: "turn_active".to_owned(),
@@ -9668,6 +10033,7 @@ done
             descendant_owner_turns: std::collections::BTreeMap::new(),
             descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
+            recorded_compactions: VecDeque::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,

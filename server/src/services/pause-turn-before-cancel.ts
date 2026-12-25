@@ -215,13 +215,14 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
   // A person's answer to the agent's own question whose own run, queued and never started, this pause's stop cancelled: nothing of it reached
   // the agent, so its wake waits again, as a person's message still queued at the pause does. Cancelled after this pause began, on a task the
-  // agent is assigned, and its run never started.
-  const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), eq(agentWakeupRequests.status, "cancelled"),
+  // agent is assigned, and its run never started. The Pause route stops the same runs beside this pass, and a run's stop commits before its
+  // wake's: a wake still queued on its cancelled run is saved here too (the late half of that stop then leaves it: answerLeftItsRun, person-own-wake.ts).
+  const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), inArray(agentWakeupRequests.status, ["queued", "cancelled"]),
     sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%'`, eq(agentWakeupRequests.requestedByActorType, "user"),
     sql`exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${agentWakeupRequests.companyId} and stopped.id = ${agentWakeupRequests.runId}
-      and stopped.status = 'cancelled' and stopped.started_at is null)`,
-    sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.pausedAt} is not null
-      and ${agentWakeupRequests.finishedAt} >= ${agents.pausedAt})`,
+      and stopped.status = 'cancelled' and stopped.started_at is null
+      and exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.pausedAt} is not null
+        and coalesce(${agentWakeupRequests.finishedAt}, stopped.finished_at) >= ${agents.pausedAt}))`,
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);

@@ -267,6 +267,15 @@ These envelopes are local Local runner implementation contracts.
   renew. See [durable recovery](durable-recovery.md#execution-duration-and-operation-deadlines)
   for retry and warm-handoff rules. Peers lacking this capability retain their
   original lease expiry.
+- `hello.startStopVersion: 1` says that the Runner takes a `start_stop` control
+  frame while it starts a provider. Its payload names the open `run.attach` or
+  `session.open` by `commandId`. The Runner ends that start and answers the
+  command as failed with the class `provider_start_stopped`, unless the start
+  was faster. The frame is not a command, has no answer of its own and is not
+  repeated. A controller never sends it to a Runner without this field, and a
+  controller that does not know the field ignores it. Such a Runner also reads
+  `run.attach` `providerStartRestoringWaitMs` (60,000 to 600,000) instead of
+  `providerStartWaitMs`: the longer wait while the machine's disk comes back.
 - `hello.resume` reports the last processed controller sequence, next source
   sequence, cumulative ACK cursor, and current unacknowledged range.
 - `welcome` selects the one overlapping protocol version, returns the core's

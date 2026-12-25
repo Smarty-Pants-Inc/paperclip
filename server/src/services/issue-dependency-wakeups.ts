@@ -6,6 +6,9 @@ import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 
+/** Fork: the end of a blocker did not start a task whose refused text still stands (heartbeat/queue.ts). A person decides. */
+export const REFUSED_TEXT_STANDS_REASON = "issue_refused_text_stands";
+
 export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
 
 /** The settled-hold drain fenced this one wake. A retry with a copied
@@ -201,6 +204,7 @@ function parseWakeCycleDate(blockedTransitionAt: IssueBlockersResolvedWakeCycleI
 function wakeCoversIssueBlockersResolvedReadyState(
   wake: {
     status: string;
+    reason?: string | null;
     idempotencyKey: string | null;
     requestedAt: Date;
   },
@@ -213,6 +217,12 @@ function wakeCoversIssueBlockersResolvedReadyState(
 ): boolean {
   const idempotencyKey = wake.idempotencyKey;
   if (!idempotencyKey) return false;
+
+  // Fork: that skip settled the end of these blockers. A wake for it at every pass would only be skipped again.
+  if (wake.reason === REFUSED_TEXT_STANDS_REASON && wake.status === "skipped") {
+    return idempotencyKey === keys.cycleKey
+      || (keys.legacyKeys.has(idempotencyKey) && keys.blockedTransitionAt !== null && wake.requestedAt.getTime() >= keys.blockedTransitionAt.getTime());
+  }
 
   if (idempotencyKey === keys.cycleKey) {
     return IDEMPOTENT_DEPENDENCY_WAKE_STATUS_SET.has(wake.status);
@@ -277,6 +287,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     .select({
       id: agentWakeupRequests.id,
       status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason,
       idempotencyKey: agentWakeupRequests.idempotencyKey,
       requestedAt: agentWakeupRequests.requestedAt,
       // A person's Stop covers this exact ready cycle even after the wake

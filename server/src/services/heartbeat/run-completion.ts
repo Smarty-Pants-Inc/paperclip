@@ -1,3 +1,4 @@
+import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
@@ -58,7 +59,7 @@ import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus, runEndResultSql } from "./run-lifecycle.js";
 import { buildRunLogExcerptSettlement, runLogContentNotDeletedSql, runLogExcerptsInS3Enabled } from "./run-output.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
@@ -120,6 +121,7 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
+import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -1068,9 +1070,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
+            resultJson: runEndResultSql(status, preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            ),
+            )),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
@@ -1470,6 +1472,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "stderr",
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
+        // The run's log is closed by now: the run itself keeps why its answer is not in the thread. Only the server's own
+        // words: a failed query's message repeats its values.
+        await appendRunEvent(livenessRun, { eventType: "lifecycle", stream: "system", level: "warn",
+          message: "The run's answer was not posted",
+          payload: { reason: err instanceof ChatCompletionSupersededError || err instanceof HttpError ? err.message
+            : err instanceof Error ? err.name : "unknown" } }).catch(() => undefined);
       }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);
@@ -2790,6 +2798,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
         environmentName: resolvedEnvironmentProviderUnavailable.environmentName,
         ...(environmentProviderUnavailable?.unavailableUntil ? { unavailableUntil: environmentProviderUnavailable.unavailableUntil } : {}) } } : {}),
+      // Fork: a refused resume that can pass by itself names its environment too, so that the wait for the provider covers it.
+      ...(setupFailureErrorCode === reusableSandboxResumeFailure?.code && reusableSandboxResumeFailure.passing
+        && outerErr instanceof EnvironmentRunError && outerErr.environmentId
+        ? { environmentProvider: { environmentId: outerErr.environmentId, environmentName: outerErr.environmentName ?? null } } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
@@ -2806,7 +2818,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(!providerDispatchStarted && !signal.aborted
         ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null),
     };
-    const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", {
+    const setupFailureWrite = await writeSetupFailure(runId, () => setRunStatusIfRunning(runId, "failed", {
       error: message,
       errorCode: setupFailureErrorCode,
       finishedAt: new Date(),
@@ -2835,11 +2847,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
     }, { setupFailure: true, deferLiveStatusBroadcast: true,
-      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
-    if (!setupFailureWrite.updated) {
+    if ("unwritten" in setupFailureWrite) {
+      // Fork: said above, by name. The run has not left its state.
+    } else if (!setupFailureWrite.updated) {
       logger.info(
         {
           runId,

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, ne, not, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, not, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -256,7 +256,9 @@ export async function preTurnRetrySession(db: AttemptReader, input: Required<Sou
   // pre-selection process loss has no checkpoint of its own to pin over it.
   if (fromScheduler && source.mode === "legacy" && source.errorCode === "process_lost") return null;
   // Fork: a failed opening may already carry somebody else's instruction.
-  // Only the interrupted person's own comments qualify for this exception.
+  // Only the interrupted person's own comments qualify for this exception, and
+  // what an agent wrote in a run, whoever that run worked for: this same start
+  // was let in with it, for this person. Nobody can edit an agent's comment.
   const context = source.contextSnapshot;
   const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context?.wakeCommentId, context?.commentId]
     .filter((id): id is string => typeof id === "string" && !!id))];
@@ -264,7 +266,9 @@ export async function preTurnRetrySession(db: AttemptReader, input: Required<Sou
     if (!source.person || !ids.every(isUuidLike)) return null;
     const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
-      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, source.person), isNull(issueComments.deletedAt)));
+      or(and(eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, source.person)),
+        and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId))),
+      isNull(issueComments.deletedAt)));
     if (own.length !== ids.length) return null;
   }
   const saved = await savedTaskSession(db, input, lockWriter);
@@ -351,6 +355,21 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
         "retiredLeases" in failed) earlierSignInMiss = true;
   }
   return { first: attempts[end - 1]!.id, earlierSignInMiss };
+}
+
+/** Fork: only silence speaks against a box: no connection, or nothing heard on it until the time was over. A 502 or 504 is
+ * silence too: the provider's edge found nothing listening in the box. Any other status, 429 for one, is the edge's own
+ * refusal, and a Runner that said hello or hung up is there. */
+export function silentRunnerSignIn(signInProgress: unknown): boolean {
+  const { outcome, stage, httpStatus, closeCode } = record(signInProgress);
+  return outcome === "deadline" && (stage === null || stage === "endpoint_dialed") && closeCode === undefined
+    && (httpStatus === undefined || httpStatus === 502 || httpStatus === 504);
+}
+
+/** Fork: how often this run's own Runner was started in its box and nothing was heard from it. */
+export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | null | undefined): number {
+  return (recoveryHistory ?? []).filter(entry => record(entry).reason === "runner_ingress_startup_failed" &&
+    silentRunnerSignIn(record(entry).runnerIngressSignIn)).length;
 }
 
 // Fork: one stopped opening can be a brief outage. A second run that

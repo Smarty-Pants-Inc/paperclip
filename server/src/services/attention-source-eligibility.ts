@@ -9,6 +9,11 @@ export function recoveryActionAttentionCondition() {
   return and(inArray(issueRecoveryActions.status, [...OPEN_RECOVERY_ATTENTION_STATUSES]),
     inArray(issueRecoveryActions.ownerType, [...HUMAN_RECOVERY_OWNER_TYPES]))!;
 }
+/** Fork: `recoveryActionAttentionCondition` for a row already read. */
+export function isPersonsCard(action: { status: string; ownerType: string }) {
+  return (OPEN_RECOVERY_ATTENTION_STATUSES as readonly string[]).includes(action.status)
+    && (HUMAN_RECOVERY_OWNER_TYPES as readonly string[]).includes(action.ownerType);
+}
 export const ATTENTION_BUDGET_WARNING_PERCENT = 85;
 export const ATTENTION_AGENT_ERROR_STATUS = "error";
 

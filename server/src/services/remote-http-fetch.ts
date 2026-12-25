@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { RemoteHttpConnectionPool } from "./remote-http-connection-pool.js";
-import { classifyRemoteConnectionError, markRemoteConnectionFailure, recordRemoteConnectionAttempts } from "./remote-connection-failure.js";
+import { classifyRemoteConnectionError, CONNECT_TIMEOUT_CODE, markRemoteConnectionFailure, recordRemoteConnectionAttempts } from "./remote-connection-failure.js";
 
 import {
   isAlwaysDeniedLinkLocalIp,
@@ -448,7 +448,8 @@ function once(
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
-      settle(markRemoteConnectionFailure(new Error(`Timed out trying to ${input.what} the remote MCP endpoint`), "connection_timeout"));
+      settle(markRemoteConnectionFailure(Object.assign(new Error(`Timed out trying to ${input.what} the remote MCP endpoint`),
+        { code: CONNECT_TIMEOUT_CODE }), "connection_timeout"));
     }, input.timeoutMs);
     timer.unref?.();
 

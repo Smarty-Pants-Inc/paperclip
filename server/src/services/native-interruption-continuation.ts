@@ -116,7 +116,7 @@ export async function continueNativeInterruption(tx: Db, input: {
   // A changed task can itself cause a refusal. Only hand off a hold the
   // stopped run still owns, under the disposition pass's task and run locks.
   if (input.current && action.ownerType === "system" && (systemSignInWait(action) || isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode)) &&
-      (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
+      (fresh.kind === "person_owned" || fresh.kind === "not_applicable")) {
     const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
       ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) })
       .where(and(eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.id, action.id),

@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   agentRuntimeState,
@@ -28,6 +28,9 @@ import {
   issueComments,
   issues,
   nativeRunFinalizations,
+  toolApplications,
+  toolConnections,
+  toolInvocations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -35,20 +38,6 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 
-// As upstream: lets the test mark a run as having used Google Workspace; every
-// other lookup is the real one.
-const googleRunIds = vi.hoisted(() => new Set<string>());
-vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
-  return {
-    ...actual,
-    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
-      const found = await actual.runsThatUsedGoogleWorkspace(...args);
-      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
-      return found;
-    },
-  };
-});
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -89,8 +78,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
   }, 120_000);
 
   afterEach(async () => {
-    googleRunIds.clear();
-    vi.restoreAllMocks();
     await db.delete(activityLog);
     await db.delete(heartbeatRunEvents);
     await db.delete(issueComments);
@@ -112,6 +99,14 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
     await tempDb?.cleanup();
     if (externalDatabaseUrl) await db.$client.end({ timeout: 1 });
   });
+
+  /** The run called a tool through a Google Workspace connection, as the real lookup reads it. */
+  async function markRunUsedGoogleWorkspace(companyId: string, runId: string) {
+    const [application] = await db.insert(toolApplications).values({ companyId, name: "Gmail", type: "mcp_http" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Gmail",
+      uid: randomUUID(), transport: "mcp_remote", status: "active", config: { oauth: { connectorProfile: "gmail.draft" } } }).returning();
+    await db.insert(toolInvocations).values({ companyId, connectionId: connection!.id, runId, toolName: "read_message", status: "succeeded" });
+  }
 
   /** Upstream's fixture, cut to one owner, one private task and one native run with a saved answer. */
   async function seedFixture() {
@@ -204,7 +199,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
       responsibleUserId: userId, resultJson: { summary: "Read the confidential email" },
       contextSnapshot: { issueId, wakeCommentId: comment!.id },
     });
-    googleRunIds.add(runId);
+    await markRunUsedGoogleWorkspace(companyId, runId);
     const admin = { source: "cloud_tenant" as const, isInstanceAdmin: true };
     const path = `/api/issues/${issueId}/runs?requestCommentIds=${comment!.id}`;
     const full = await request(createBoardApp(companyId, userId, admin)).get(path);
@@ -228,7 +223,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
 
   it("gives the owner a run's answer completions and a support session none, on every run route", async () => {
     const f = await seedFixture();
-    googleRunIds.add(f.runId);
+    await markRunUsedGoogleWorkspace(f.companyId, f.runId);
     const admin = { source: "cloud_tenant" as const, isInstanceAdmin: true };
     const support = createBoardApp(f.companyId, f.ownerUserId, { ...admin, supportSession: true });
     const owner = createBoardApp(f.companyId, f.ownerUserId, admin);
