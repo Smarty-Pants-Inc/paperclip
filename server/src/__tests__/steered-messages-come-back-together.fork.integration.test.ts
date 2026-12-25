@@ -11,9 +11,11 @@ import { errorHandler } from "../middleware/index.js";
 import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { steeredOpeningInstruction } from "../services/queued-comment-steering.js";
 
 // A person writes to an agent while it works. The messages go into the running turn, and their own requests are done. When that turn ends without an
@@ -21,6 +23,10 @@ import { steeredOpeningInstruction } from "../services/queued-comment-steering.j
 // takes them with it, however the agent put it up. Real PostgreSQL, routes, wake queue and answer delivery; the turn itself is written down as the
 // run's events, as Pi's driver writes them.
 const support = await getEmbeddedPostgresTestSupport();
+const QUESTION = { kind: "ask_user_questions", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "bed", prompt: "Which bed?",
+  selectionMode: "single", options: [{ id: "north", label: "North" }, { id: "south", label: "South" }] }] } };
+const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Plant the north bed?" } };
+
 (support.supported ? describe : describe.skip).each([["one server", ""], ["several servers", "true"]])("messages that were steered into a turn that was cut (%s)", (_name, shared) => {
   let db: ReturnType<typeof createDb>, temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   beforeAll(async () => {
@@ -106,6 +112,16 @@ const support = await getEmbeddedPostgresTestSupport();
           steered++;
           return { id, note };
         },
+        /** A card that a script of the agent puts up through the API, from inside one tool call. */
+        async card(body: Record<string, unknown> = QUESTION, during?: () => Promise<unknown>, background = false) {
+          const call = `script-${seq}`;
+          await event("item.started", call, "dynamicToolCall");
+          if (background) await event("item.completed", call, "dynamicToolCall");
+          await during?.();
+          const made = await own.post(`/api/issues/${issueId}/interactions`).send(body);
+          expect(made.status, JSON.stringify(made.body)).toBe(201);
+          return made.body.id as string;
+        },
         async ends(status: "succeeded" | "failed" = "succeeded") {
           await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(sourceRun);
           await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
@@ -122,6 +138,11 @@ const support = await getEmbeddedPostgresTestSupport();
         const ids = (context: Record<string, any> | null | undefined, key: string) => (Array.isArray(context?.[key]) ? context![key] as string[] : []).map(name);
         return { runs: runs.map(run => ({ id: run.id, card: run.context?.interactionId ?? null, messages: ids(run.context, "wakeCommentIds"), carried: ids(run.context, "carriedQuestionCommentIds") })),
           waiting: waiting.map(wake => ids(wake.payload?._paperclipWakeContext as Record<string, any>, "wakeCommentIds")) };
+      },
+      putAway: (cardId: string) => person.post(`/api/issues/${issueId}/interactions/${cardId}/dismiss`).send({}).expect(200),
+      async answer(cardId: string) {
+        await person.post(`/api/issues/${issueId}/interactions/${cardId}/respond`).send({ answers: [{ questionId: "bed", optionIds: ["north"] }] }).expect(200);
+        await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(cardId);
       },
     };
   }
@@ -144,5 +165,57 @@ const support = await getEmbeddedPostgresTestSupport();
     const next = await c.next();
     expect(next.runs.map(run => run.messages)).toEqual([["one", "two", "four"]]);
     expect(next.waiting).toEqual([["three"]]);
+  }, 60_000);
+
+  it.each([["a question", QUESTION], ["a confirmation", CONFIRMATION]] as const)("wait on %s that a script of the agent put up, and nothing starts before its answer", async (_kind, body) => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    await t.steer("three");
+    const card = await t.card(body);
+    await t.ends();
+    expect(await c.next()).toEqual({ runs: [], waiting: [] });
+    if (body !== QUESTION) return;
+    await c.answer(card);
+    const next = await c.next();
+    expect(next.runs).toHaveLength(1);
+    expect(next.runs[0]!.card).toBe(card);
+    expect([...new Set([...next.runs[0]!.messages, ...next.runs[0]!.carried])]).toEqual(["one", "two", "three"]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it("come back together when the turn after the answer is cut as well", async () => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    const card = await t.card();
+    await t.ends();
+    await c.answer(card);
+    const after = await c.turn(null, (await c.next()).runs[0]!.id);
+    await after.steer("three");
+    await after.ends();
+    const next = await c.next();
+    expect(next.runs.map(run => run.messages)).toEqual([["one", "two", "three"]]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it("come back when the agent hadn't read them before it put its question up", async () => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    await t.card(QUESTION, () => t.steer("three"));
+    await t.ends();
+    const next = await c.next();
+    expect(next.runs.map(run => run.messages)).toEqual([["three"]]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it("come back when a command of the agent put the question up in the background, and they came in after that", async () => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.card(QUESTION, undefined, true);
+    await t.steer("two");
+    // The next command is not the one that asked.
+    await db.update(heartbeatRunEvents).set({ createdAt: new Date(Date.now() + 10_000) }).where(eq(heartbeatRunEvents.sourceEventId, await t.event("item.started", "next", "commandExecution")));
+    await t.ends();
+    const next = await c.next();
+    expect(next.runs.map(run => run.messages)).toEqual([["one", "two"]]);
+    expect(next.waiting).toEqual([]);
   }, 60_000);
 });
