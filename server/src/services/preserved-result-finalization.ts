@@ -1,10 +1,11 @@
 import { notifyNativeFinalizationWork } from "./native-finalization-notifications.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
-import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, not, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { preservedResultHasStop } from "./native-runtime/preserved-native-result-finalization.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
+import { preDispatchExecutionWaitPredicate } from "./pre-dispatch-execution-wait.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
@@ -50,14 +51,15 @@ async function readPreservedResult(db: Db, companyId: string, runId: string, loc
 }
 
 // Fork: admission and finalization must agree on which attempts overtake a result.
-// Do not count only successful runs: a cancelled start also closes this generation.
+// Do not count only successful runs: a cancelled start also closes this generation. A run that a hold refused before its start
+// doesn't: it was queued while the files were still being saved, did nothing and took nothing over.
 export async function newerResultAttempt(db: Db, companyId: string, issueId: string,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">) {
   const [newer] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, run.id),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
-    gte(heartbeatRuns.createdAt, run.createdAt),
+    gte(heartbeatRuns.createdAt, run.createdAt), not(preDispatchExecutionWaitPredicate()),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return newer;
 }
