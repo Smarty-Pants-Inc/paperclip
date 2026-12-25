@@ -80,6 +80,7 @@ import { adoptsLiveRemoteRunner, adoptsLiveRunner } from "./heartbeat/live-runne
 import { createRunLogWriterAuthority } from "./heartbeat/run-log-authority.js";
 import { watchShutdownHandoff } from "./heartbeat/shutdown-handoff.js";
 import { createHeartbeatRunOutput } from "./heartbeat/run-output.js";
+import { RunLogNotSaved, writeWithLogLines } from "./heartbeat/setup-failure-write.fork.js";
 import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
@@ -2522,6 +2523,7 @@ export function heartbeatService(
       ProviderResourceDisposition | undefined;
     // Fork: set when this attempt ends a run that has only waited for another server's session.
     let endingWaiter: WaiterEnd | undefined;
+    let attemptOutput: ReturnType<typeof createHeartbeatRunOutput> | undefined;
     let handBackLog: Parameters<typeof executeHeartbeatRuntime>[1]["output"]["handBackLog"];
     const waiterScope = { companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner };
     const preserveNativeWorkspaceOnFailure = async (preparationFailure?: { error: unknown }) => {
@@ -2574,8 +2576,11 @@ export function heartbeatService(
       const userRedaction = await getCurrentUserRedactionOptions();
       const failureText = maskedFailureText(failureError, text => redactCurrentUserText(identityRedactor.redact(text), userRedaction)).slice(0, 2_000);
       // Fork: another server may take the run once it is handed back, so its log lines are saved first.
-      const handBack = await (handBackLog?.save() ?? Promise.resolve()).then(() => handBackFailedResumePreparation({ db,
-        companyId: run.companyId, runId: run.id, ...claim, failure, nextAttemptAt, failureText })).catch(handBackError => {
+      const handBack = await (attemptOutput?.saveBeforeHandBack(runLogStore, true) ?? Promise.resolve()).then(() => {
+        const refusedLogLines = attemptOutput?.refusedLogLines;
+        return writeWithLogLines(run.id, refusedLogLines, () => handBackFailedResumePreparation({ db,
+          companyId: run.companyId, runId: run.id, ...claim, failure, nextAttemptAt, failureText, refusedLogLines }));
+      }).catch(handBackError => {
         logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
         return null;
       });
@@ -4401,6 +4406,7 @@ export function heartbeatService(
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
         signal: executionControl.controller.signal,
       });
+      attemptOutput = runOutput;
       handBackLog = {
         save: () => runOutput.saveBeforeHandBack(runLogStore),
         retire: () => runOutput.closeDeferredAttempt(runLogStore, true)
@@ -4869,15 +4875,13 @@ export function heartbeatService(
           issueContext, onLog,
         }));
       } catch (err) {
-        if (err instanceof ConfigurationSupersededFailure ||
+        if (err instanceof RunLogNotSaved || err instanceof ConfigurationSupersededFailure ||
             (err instanceof StaleExecutionContinuationError && err.code === "continuation_provider_changed")) throw err;
         await persistUsageCaptureFailure?.();
         if (err instanceof AgentDirectoryPreparationDeferral) {
           // Fork: this can be the end of a run that only waited. Then its failure closes the log, with size and digest.
           if (runOptions.nativeResumeClaim) await handBackLog.save();
-          else await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
-            logger.warn({ runId }, "failed to finalize run log before deferring preparation");
-          });
+          else await runOutput.closeDeferredAttempt(runLogStore);
         }
         let timedOut = err instanceof NativeWarmOwnerHandoverTimeoutError;
         let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
@@ -5210,7 +5214,10 @@ export function heartbeatService(
           triggerKind: "pre_lease_failed",
         }).catch(() => undefined);
       }
-      if (configurationSupersessionClaimLost) {
+      if (outerErr instanceof RunLogNotSaved) {
+        nativeOwnershipHeld = true;
+        logger.error({ runId }, "Run log could not be saved; leaving the run for recovery");
+      } else if (configurationSupersessionClaimLost) {
         logger.info({ runId: run.id }, "Configuration supersession found its claim taken over by another controller; detaching");
       } else if (configurationSuperseded) {
         // Its configuration_superseded event was kept with the park.
@@ -5265,8 +5272,9 @@ export function heartbeatService(
           eventMessage: "superseded chat completion turn cancelled before dispatch",
           suppressImmediateRecovery: true,
         });
-      } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr)
+      } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr, attemptOutput?.refusedLogLines)
         .catch(deferralErr => {
+          if (deferralErr instanceof RunLogNotSaved) nativeOwnershipHeld = true;
           logger.error({ err: deferralErr, runId }, "failed to finalize agent-directory deferral");
           return false;
         })) {
@@ -5303,6 +5311,7 @@ export function heartbeatService(
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets, waiterEnd: endingWaiter,
+              refusedLogLines: attemptOutput?.refusedLogLines,
             });
             if (endingWaiter?.committed && !endingWaiter.ended) { endingWaiter = undefined; await preserveNativeWorkspaceOnFailure(); } // Fork: as above.
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;

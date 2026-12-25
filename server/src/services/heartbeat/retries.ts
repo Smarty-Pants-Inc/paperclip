@@ -1735,6 +1735,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   async function finalizeAgentDirectoryBusyDeferral(
     run: typeof heartbeatRuns.$inferSelect,
     deferral: AgentDirectoryPreparationDeferral,
+    refusedLogLines?: Record<string, unknown[]>,
   ): Promise<boolean> {
     if (executionRetryAttemptCount(run, AGENT_DIRECTORY_BUSY_RETRY_REASON) >= AGENT_DIRECTORY_BUSY_MAX_DEFERRALS) return false;
     const now = new Date();
@@ -1744,6 +1745,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: deferral.message, errorCode: AGENT_DIRECTORY_BUSY_ERROR_CODE, finishedAt: now,
       resultJson: {
+        ...(refusedLogLines ? { refusedLogLines } : {}),
         executionRecovery: { kind: "agent_directory_wait", providerWorkStarted: false },
         cancellation: {
           source: "control_plane",

@@ -1,4 +1,5 @@
 import type { Db } from "@paperclipai/db";
+import { parseObject } from "../../adapters/utils.js";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, gt, inArray, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -371,6 +372,7 @@ export type ResumePreparationHandBack =
 export async function handBackFailedResumePreparation(input: {
   db: Db; companyId: string; runId: string; leaseOwner: string; attempt: number; failure: ReattachPreparationFailure; nextAttemptAt: Date;
   maxHandBacks?: number;
+  refusedLogLines?: Record<string, unknown[]>;
   /** Fork: the failure in words, already masked, for a run that ends while it waits for its next try. */
   failureText?: string;
 }): Promise<ResumePreparationHandBack> {
@@ -445,7 +447,10 @@ export async function handBackFailedResumePreparation(input: {
       message: "Preparation failed on a same-run retry before any provider work; the same run is retried",
       payload: { retryReasonCode: RESUME_PREPARATION_FAILED, handBack: count + 1, maxHandBacks, ...input.failure,
         nextAttemptAt: nextAttemptAt.toISOString() },
-      runUpdate: { contextSnapshot: { ...context, resumePreparationHandBacks: count + 1 } },
+      // The run is locked. Keep previous attempts' lines through this claim's release.
+      runUpdate: { contextSnapshot: { ...context, resumePreparationHandBacks: count + 1 },
+        ...(input.refusedLogLines ? { resultJson: { ...run.resultJson,
+          refusedLogLines: { ...parseObject(run.resultJson?.refusedLogLines), ...input.refusedLogLines } } } : {}) },
     });
     return { outcome: "handed_back" as const, count: count + 1, event: event.row, nextAttemptAt };
   });

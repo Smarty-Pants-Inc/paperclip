@@ -549,6 +549,112 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     for (const line of diagnostics) expect.soft(events.some(event => event.message === line.trimEnd()), line.slice(0, 80)).toBe(true);
   }, 200_000);
 
+  async function refuseDiagnosticEvents(failFirstRow: boolean) {
+    const key = t.agentId.replaceAll("-", "");
+    const attempts = sql.identifier("events_" + key), writes = sql.identifier("writes_" + key);
+    // Sequences count attempts even in a transaction which rolls back. Affect only this fixture's agent.
+    await t.db.execute(sql`create sequence ${attempts}`);
+    await t.db.execute(sql`create sequence ${writes}`);
+    await t.db.execute(sql`create function ${attempts}() returns trigger language plpgsql as $$
+      begin perform nextval('events_${sql.raw(key)}'); raise exception 'diagnostic refused'; end $$`);
+    await t.db.execute(sql`create trigger ${attempts} before insert on heartbeat_run_events for each row
+      when (new.agent_id = '${sql.raw(t.agentId)}' and new.payload->>'reason' = 'log_line_not_in_log') execute function ${attempts}()`);
+    if (failFirstRow) {
+      await t.db.execute(sql`create function ${writes}() returns trigger language plpgsql as $$
+        begin if nextval('writes_${sql.raw(key)}') = 1 then raise exception 'run result refused'; end if; return new; end $$`);
+      await t.db.execute(sql`create trigger ${writes} before update on heartbeat_runs for each row
+        when (new.agent_id = '${sql.raw(t.agentId)}' and new.result_json ? 'refusedLogLines' and old.result_json->'refusedLogLines' is null)
+        execute function ${writes}()`);
+    }
+    return {
+      tried: async () => (await t.db.execute(sql`select is_called from ${attempts}`))[0]!.is_called,
+      writes: async () => Number((await t.db.execute(sql`select last_value from ${writes}`))[0]!.last_value),
+    };
+  }
+
+  type RefusedLine = { ts: string; chunk: string; stream: string };
+  async function expectSavedLine(id: string, { ts, chunk, stream }: RefusedLine) {
+    const run = await t.heartbeat.getRun(id);
+    const lines = Object.values(run?.resultJson?.refusedLogLines ?? {}).flat();
+    expect.soft(lines.filter(line => line.ts === ts && line.stream === stream && line.chunk === chunk), id).toHaveLength(1);
+  }
+
+  boxIt.each([false, true])("keeps the original line and answers once after busy files and two refusals (first row refused: %s)", async failFirstRow => {
+    await setup(true);
+    await t.say("Check March.");
+    const [first] = await t.drain();
+    expect(first!.status).toBe("succeeded");
+    const skill = await companySkillService(t.db).createLocalSkill(t.companyId, { name: `Ledger ${randomUUID().slice(0, 8)}`, markdown: "# Ledger" });
+    await t.db.update(issues).set({ description: `Use [/skill](${buildSkillMentionHref(skill.id, skill.slug)}).` }).where(eq(issues.id, t.issueId));
+    const probe = await refuseDiagnosticEvents(failFirstRow);
+    const refused: RefusedLine[] = [];
+    beforePut = async (_path, bytes) => {
+      if (!bytes.includes("Enabled run-scoped skills from issue mentions:")) return;
+      for (const line of bytes.toString().trim().split("\n")) if (line.includes("Enabled run-scoped skills")) refused.push(JSON.parse(line));
+      return "refuse";
+    };
+    const previous = process.env.PAPERCLIP_EPHEMERAL_SERVER;
+    try {
+      process.env.PAPERCLIP_EPHEMERAL_SERVER = "true";
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`agent-directory:${t.companyId}:${t.agentId}`}, 0))`);
+        await t.say(WORDS);
+        await t.heartbeat.resumeQueuedRuns();
+        // Release the files as soon as preparation has met the lock, before the old session needs to save them.
+        await expect.poll(probe.tried,
+          { timeout: 40_000 }).toBe(true);
+      });
+      await t.heartbeat.drainActiveRunExecutions();
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_EPHEMERAL_SERVER;
+      else process.env.PAPERCLIP_EPHEMERAL_SERVER = previous;
+      beforePut = undefined;
+    }
+    const [, busy, retry] = await t.runs();
+    expect(busy).toMatchObject({ status: "cancelled", errorCode: "agent_directory_busy" });
+    expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: busy!.id });
+    expect(await t.heard(WORDS)).toBe(0);
+    expect(refused).toHaveLength(1);
+    await expectSavedLine(busy!.id, refused[0]!);
+    if (failFirstRow) expect(await probe.writes()).toBe(2);
+    await startWorkers();
+    await t.heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1));
+    await expect.poll(async () => (await t.runs()).slice(2).map(run => run.status), { timeout: 90_000 }).toEqual(["succeeded"]);
+    expect(await t.heard(WORDS)).toBe(1);
+    await expectSavedLine(busy!.id, refused[0]!);
+  }, 200_000);
+
+  boxIt.each(["failed preparation", "final turn"])("keeps a line refused by both stores through the answer after %s", async when => {
+    const { second, claim } = await runWaits("in_progress", false, "comment", true, "diagnostic");
+    const preparing = when === "failed preparation";
+    const probe = await refuseDiagnosticEvents(true);
+    const refused: RefusedLine[] = [];
+    beforePut = async (path, bytes) => {
+      if (!path.includes(second.id) || !bytes.includes("Enabled run-scoped skills from issue mentions:")) return;
+      for (const line of bytes.toString().trim().split("\n")) if (line.includes("Enabled run-scoped skills")) refused.push(JSON.parse(line));
+      return "refuse";
+    };
+    const open = preparing ? await shutFolder() : undefined;
+    try {
+      await startsAgain(second.id);
+      await t.heartbeat.drainActiveRunExecutions();
+      if (preparing) {
+        expect((await claim()).failureCode, second.id).toBe("resume_preparation_failed");
+        expect(await t.heard(WORDS)).toBe(0);
+        expect(await probe.writes()).toBe(2);
+      }
+    } finally { await open?.(); beforePut = undefined; }
+    expect(await probe.tried()).toBe(true);
+    if (!preparing) expect(await probe.writes()).toBe(2);
+    expect(refused).toHaveLength(1);
+    await expectSavedLine(second.id, refused[0]!);
+    if (preparing) await startsAgain(second.id);
+    await t.heartbeat.drainActiveRunExecutions();
+    await expect.poll(async () => (await row(second.id)).status, { timeout: 60_000 }).toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
+    await expectSavedLine(second.id, refused[0]!);
+  }, 200_000);
+
   boxIt.each(["the first wait", "a failed preparation"])("keeps every line that the store refused when the run is handed on after %s", async when => {
     // A later attempt can write the same words again: a line is known by its time too.
     const refused = new Map<string, { ts: string; chunk: string }>();

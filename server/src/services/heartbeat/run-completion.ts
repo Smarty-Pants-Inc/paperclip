@@ -1,6 +1,6 @@
 import type { WaiterEnd } from "../native-runtime/native-controller-recovery.js";
 import { releaseReportsHeldForWaiter } from "../native-runtime/refused-waiter-end-receipt.js";
-import { writeSetupFailure } from "./setup-failure-write.fork.js";
+import { writeSetupFailure, writeWithLogLines } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
@@ -200,6 +200,7 @@ interface RunCompletionOutput {
   settleDeferredLogRecovery?: () => Promise<void>;
   completeNativeLog?: () => Promise<boolean>;
   saveFinalLines?: () => Promise<void>;
+  readonly refusedLogLines?: Record<string, unknown[]>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
@@ -301,6 +302,7 @@ export interface FailHeartbeatRunSetupInput {
   readFailureReportSecrets: () => string[];
   /** Fail only while no controller holds an unexpired native claim: a run another controller took over is left to it. */
   onlyWhileNativeLeaseLapsed?: true;
+  refusedLogLines?: Record<string, unknown[]>;
   /** See FailHeartbeatRunInput.waiterEnd. */
   waiterEnd?: WaiterEnd;
 }
@@ -1035,7 +1037,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       exitCode: adapterResult.exitCode,
       signal: adapterResult.signal,
       usageJson: { ...usageJson, ledgerScope },
-      resultJson: persistedResultJson,
+      resultJson: output.refusedLogLines ? { ...persistedResultJson, refusedLogLines: output.refusedLogLines } : persistedResultJson,
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       ...fields,
@@ -1088,7 +1090,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           eq(heartbeatRuns.companyId, run.companyId),
           eq(heartbeatRuns.agentId, run.agentId),
         );
-        persistedRun = await db
+        persistedRun = await writeWithLogLines(run.id, output.refusedLogLines, () => db
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
@@ -1101,7 +1103,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           })
           .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
           .returning()
-          .then((rows) => rows[0] ?? null);
+          .then((rows) => rows[0] ?? null));
         // A person may delete the run's content once it is published terminal.
         // The late result then brings only its accounting fields and exit status.
         if (!persistedRun) {
@@ -2183,6 +2185,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         errorMessage: thrownMessage,
         resultJson: {
           ...parseObject(stopSnapshot?.resultJson),
+          ...(output.refusedLogLines ? { refusedLogLines: output.refusedLogLines } : {}),
           ...(failureCause && !stoppedDuringFailure ? { failureCause } : {}),
           ...(pluginTaskError ? { pluginTaskError } : {}),
           ...(nativePromptCauseFromError(err) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(err) } : {}),
@@ -2852,6 +2855,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : {}),
       ...(!providerDispatchStarted && !signal.aborted
         ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null),
+      ...(input.refusedLogLines ? { refusedLogLines: input.refusedLogLines } : {}),
     };
     const setupFailurePatch = {
       error: message,
