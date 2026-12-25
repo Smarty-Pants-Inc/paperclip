@@ -83,7 +83,7 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
     if (kept.length) {
       const latest = kept[kept.length - 1]!;
       Object.assign(carried, { wakeCommentIds: kept, wakeCommentId: latest, commentId: latest },
-        personTraceRequest(context, people.filter(comment => kept.includes(comment.id))));
+        await personTraceRequest(db, run.companyId, context, kept));
     }
   }
 
@@ -194,7 +194,7 @@ export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select"
     const context: Record<string, unknown> = {
       issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
       source: mine ? "issue.document_annotation_reaction" : "issue.comment", forceFreshSession: false,
-      ...personTraceRequest(carried, people.filter(comment => ids.includes(comment.id))),
+      ...await personTraceRequest(tx, input.run.companyId, carried, ids),
       ...(mine ? { annotationCommentId: mine.annotationCommentId, annotationThreadId: mine.annotationThreadId,
         annotationReaction: mine.annotationReaction, annotationReactionUserId: author } : {}),
     };

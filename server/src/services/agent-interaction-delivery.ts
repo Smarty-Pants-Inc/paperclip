@@ -636,7 +636,7 @@ async function retainAllowedMessages(tx: Executor, run: Run, issueId: string, al
       const actorType = actorAgentId ? "agent" : comment.authorUserId ? "user" : "system";
       const actorId = actorAgentId ?? comment.authorUserId;
       const context = { issueId, taskId: issueId, wakeReason: "issue_commented", source: "interaction.permission_recheck",
-        wakeCommentId: commentId, wakeCommentIds: [commentId], ...personTraceRequest(run.contextSnapshot, [{ id: commentId, authorUserId: actorType === "user" ? actorId : null }]) };
+        wakeCommentId: commentId, wakeCommentIds: [commentId], ...await personTraceRequest(tx, run.companyId, run.contextSnapshot, [commentId]) };
       const payload = withPluginInteractionOrigin(undefined, () =>
         withInteractionDeliveryOrigin({ issueId, commentId, _paperclipWakeContext: context }, actorType, actorId));
       const wakeId = randomUUID();

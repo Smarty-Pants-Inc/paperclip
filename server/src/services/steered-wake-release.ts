@@ -111,7 +111,7 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], ...personTraceRequest(input.runContext, [{ id: commentId, authorUserId: input.userId }]),
+      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], ...await personTraceRequest(tx, input.companyId, input.runContext, [commentId]),
     } },
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });

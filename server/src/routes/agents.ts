@@ -7533,23 +7533,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       entityId: run.id,
       details: { agentId: id },
     });
-    if (req.body.debug?.providerTrace === "raw") {
-      await logActivity(db, {
-        companyId: agent.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: run.id,
-        action: "provider_trace.capture_requested",
-        entityType: "heartbeat_run",
-        entityId: run.id,
-        details: {
-          mode: "raw",
-          retentionHours: 24,
-          maxBytes: 64 * 1024 * 1024,
-        },
-      });
-    }
 
     // Permission to wake a peer is not permission to read its saved session or dispatch context.
     res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
@@ -7657,23 +7640,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       entityId: run.id,
       details: { agentId: id },
     });
-    if (providerTraceRequested) {
-      await logActivity(db, {
-        companyId: agent.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: run.id,
-        action: "provider_trace.capture_requested",
-        entityType: "heartbeat_run",
-        entityId: run.id,
-        details: {
-          mode: "raw",
-          retentionHours: 24,
-          maxBytes: 64 * 1024 * 1024,
-        },
-      });
-    }
 
     res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   });

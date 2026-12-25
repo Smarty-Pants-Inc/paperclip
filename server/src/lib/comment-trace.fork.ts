@@ -1,8 +1,13 @@
-// A run opens at most one trace. Its messages can later start *different* runs, so
-// keep each request's target before coalescing overwrites the latest comment/actor.
+import { isUuidLike } from "@paperclipai/shared";
+import { issueComments, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { queuedCommentIdsFromRunContext } from "./queued-comment-context.js";
+
+// A run opens at most one trace, and keeps its request however many messages wait and whoever wrote them. Its messages
+// can later start *different* runs, so each request also keeps the comment it named or, for the button, which names
+// none, the comments it was pressed `among` (none: any later one), and all that have waited `beside` it.
 type Context = Record<string, unknown>;
-type Request = { commentId: string; userId: string };
-type Message = { id: string; authorUserId: string | null };
+type Request = { userId: string; commentId?: string; among: string[]; beside: string[] };
 
 function record(value: unknown): Context {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Context : {};
@@ -14,24 +19,21 @@ function requester(context: Context) {
     (context.providerTraceRequestSource == null || context.providerTraceRequestSource === "deferred_user") ? by : null;
 }
 
-function requests(context: Context, joining: readonly string[] = []): Request[] {
+function requests(context: Context, waiting: string[] = []): Request[] {
   const userId = requester(context);
   if (!userId) return [];
-  const ids = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [];
-  const saved = context.providerTraceCommentRequests;
-  if (saved !== undefined) {
-    // An empty list is intentional: never infer a new target after a split.
-    return Array.isArray(saved) ? saved.filter((r): r is Request => typeof r?.commentId === "string" &&
-      ids.includes(r.commentId) && typeof r.userId === "string" && r.userId.trim().length > 0) : [];
-  }
-  // A manual request may name a comment, or arrive alone while exactly one
-  // message waits. Never use a mixed batch's latest comment as the target.
-  const targets = ids.length ? ids : joining;
-  return targets.length === 1 && typeof targets[0] === "string" ? [{ commentId: targets[0], userId }] : [];
+  // A saved list is final, even an empty one: never infer a new target after a split.
+  if (Array.isArray(context.providerTraceCommentRequests)) return context.providerTraceCommentRequests
+    .map(r => ({ among: r.commentId ? [r.commentId] : [], beside: [], ...r }));
+  const own = queuedCommentIdsFromRunContext(context);
+  return [{ userId, ...(own.length === 1 ? { commentId: own[0] } : {}), among: own.length ? own : waiting, beside: [] }];
 }
 
-function distinct(requests: Request[]) {
-  return requests.filter((r, i) => requests.findIndex(other => other.commentId === r.commentId && other.userId === r.userId) === i);
+/** The same requests, each once, now that these messages wait together. */
+function together(list: Request[], ids: string[]) {
+  const key = (r: Request) => `${r.userId} ${r.commentId} ${r.among}`;
+  return list.filter((r, i) => list.findIndex(other => key(other) === key(r)) === i)
+    .map(r => ({ ...r, beside: [...new Set([...r.beside, ...ids])] }));
 }
 
 /** The newest personal request still wins the shared run, not the agent default. */
@@ -41,7 +43,7 @@ export function mergeCommentTraces(merged: Context, incoming: Context, existing:
   merged.debug = { ...record(merged.debug), providerTrace: "raw" };
   merged.providerTraceRequestedBy = winner.providerTraceRequestedBy;
   merged.providerTraceRequestSource = winner.providerTraceRequestSource;
-  if (ids.length) merged.providerTraceCommentRequests = distinct([...requests(incoming, ids), ...requests(existing, ids)]);
+  merged.providerTraceCommentRequests = together([...requests(incoming, ids), ...requests(existing)], ids);
 }
 
 function deferred(list: Request[]) {
@@ -49,36 +51,47 @@ function deferred(list: Request[]) {
     providerTraceRequestSource: "deferred_user", providerTraceCommentRequests: list };
 }
 
-/** Only company- and issue-scoped, still owed comments with their real authors. */
-export function personTraceRequest(context: unknown, messages: readonly Message[]): Context {
-  const kept = requests(record(context)).filter(r => messages.some(m => m.id === r.commentId && m.authorUserId === r.userId));
+/** The requests that stay with this batch of the messages that were `sent`: all, while no other message is left elsewhere.
+ * After a split a request goes only with its own person's message, and only if it is certain which one. */
+async function staying(db: Pick<Db, "select">, companyId: string, list: Request[], sent: string[], batch: string[]): Promise<Request[]> {
+  const here = (id: string) => batch.includes(id);
+  if (!list.length || !sent.some(here)) return [];
+  const ids = [...sent, ...list.flatMap(r => [...r.among, ...r.beside])].filter(isUuidLike);
+  const rows = new Map((await db.select({ id: issueComments.id, userId: issueComments.authorUserId, deletedAt: issueComments.deletedAt,
+    agent: sql<boolean>`coalesce(${issueComments.authorAgentId}, ${issueComments.derivedAuthorAgentId}, ${issueComments.createdByRunId}) is not null`,
+  }).from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)))).map(row => [row.id, row]));
+  const left = (id: string) => !here(id) && rows.get(id)?.deletedAt === null;
+  return list.flatMap((r): Request[] => {
+    // An agent's note that the queue took out is no split. The comment that a request named must still be here.
+    if (!sent.some(left) && !r.beside.some(id => left(id) && !rows.get(id)!.agent) && (!r.commentId || here(r.commentId))) return [r];
+    const asked = r.among.length ? r.among : r.beside;
+    const own = asked.filter(id => rows.get(id)?.userId === r.userId && !rows.get(id)!.agent);
+    if (!own.length || !own.every(here) || !asked.every(id => rows.has(id))) return [];
+    return [{ userId: r.userId, ...(own.length === 1 ? { commentId: own[0] } : {}), among: own, beside: own }];
+  });
+}
+
+/** The requests for messages that a run gives back. */
+export async function personTraceRequest(db: Pick<Db, "select">, companyId: string, context: unknown, batch: string[]): Promise<Context> {
+  const kept = await staying(db, companyId, requests(record(context)), queuedCommentIdsFromRunContext(context), batch);
   return kept.length ? deferred(kept) : {};
 }
 
-/** A fresh comment can adopt saved receipts instead of promoting any one of them. */
+/** A fresh run can adopt saved receipts instead of promoting any one of them. */
 export function adoptCommentTraces(context: Context, saved: Context[], ids: string[]) {
-  const adopted = saved.flatMap(c => c.providerTraceRequestSource === "deferred_user" && Array.isArray(c.providerTraceCommentRequests)
-    ? requests(c) : []);
-  const list = distinct([...requests(context), ...adopted]).filter(r => ids.includes(r.commentId));
+  const list = together([...requests(context, ids), ...saved.flatMap(c => requests(c))], ids);
   if (requester(context)) return { ...context, providerTraceCommentRequests: list };
   if (!list.length) return context;
   return { ...context, ...deferred(list), debug: { ...record(context.debug), providerTrace: "raw" } };
 }
 
-/** Queue edits and liveness filtering can remove the last requested message.
- * Check the final input, without changing the original run or a prior receipt. */
-export function recheckCommentTrace(context: Context, messages: readonly Message[], original: Context = context) {
-  if (original.providerTraceCommentRequests === undefined &&
-      !(original.providerTraceRequestSource === "deferred_user" && Array.isArray(original.wakeCommentIds) && original.wakeCommentIds.length)) {
-    return context;
-  }
-  // A legacy mixed batch must not become an apparently unambiguous single
-  // request because the queue just discarded its other messages.
-  const live = new Set(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []);
-  const kept = personTraceRequest(original, messages.filter(m => live.has(m.id)));
-  if (kept.providerTraceRequestedBy) return { ...context, ...kept, debug: context.debug,
-    // Immediate requests were already audited by their HTTP route.
-    providerTraceRequestSource: context.providerTraceRequestSource };
+/** The queue can move or drop messages while they wait. Check the final input of a start that carries a
+ * request, without changing the original run or a prior receipt. */
+export async function recheckCommentTrace(db: Pick<Db, "select">, companyId: string, context: Context) {
+  if (!requester(context) || !Array.isArray(context.providerTraceCommentRequests)) return context;
+  const live = queuedCommentIdsFromRunContext(context);
+  const kept = await staying(db, companyId, requests(context), live, live);
+  if (kept.length) return { ...context, providerTraceRequestedBy: kept[0]!.userId, providerTraceCommentRequests: kept };
   const next = { ...context };
   const debug = { ...record(context.debug) };
   delete debug.providerTrace;

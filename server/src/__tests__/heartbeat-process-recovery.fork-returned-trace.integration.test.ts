@@ -89,11 +89,16 @@ async function setup(on: boolean) {
     source: "on_demand", triggerDetail: "manual", reason: trace ? "rerun_with_provider_trace" : "issue_commented",
     payload: { issueId, commentId }, ...(trace ? { debug: { providerTrace: "raw" } } : {}),
   }, user);
+  // The ledger's "Rerun with raw trace" names the task, never a message.
+  const press = (user: typeof a) => api(`/agents/${agentId}/wakeup`, "POST", { source: "on_demand", triggerDetail: "manual",
+    reason: "rerun_with_provider_trace", payload: { issueId, taskId: issueId, taskKey: issueId }, debug: { providerTrace: "raw" } }, user);
   const saved = (id: string) => waitFor(async () => (await server.db.select({ payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).some(({ payload }) => payload?.commentId === id));
   async function queued(during: () => Promise<void>) {
     await atFirstEvent(() => comment(a), async () => { await drain(); await during(); });
     await waitFor(async () => (await runs()).some(r => r.status === "queued"));
+    // The first turn is over, so the next event is the waiting run's own.
+    await waitFor(async () => (await api("/instance/task-drain")).quiescent);
   }
   async function check(ids: string[], by: string | null) {
     await waitFor(async () => (await runs()).some(r => r.status === "succeeded" && r.ids.includes(ids[0]!)));
@@ -112,8 +117,20 @@ async function setup(on: boolean) {
     expect.soft(audits).toEqual(by ? [by === setting ? ["system", "system"] : ["user", by]] : []);
     expect.soft(run.context?.providerTraceRequestedBy ?? null).toBe(by);
   }
+  /** "A1": A sends message 1. "A-1": A deletes it. "A!": A presses the button. The agent is busy, so each of them waits. */
+  async function play(steps: string, ids: Record<string, string> = {}) {
+    for (const [who, what, ...rest] of steps.split(" ")) {
+      const user = who === "A" ? a : b;
+      if (what === "!") await press(user);
+      else if (what === "-") {
+        await api(`/issues/${issueId}/comments/${ids[rest[0]!]}`, "DELETE", undefined, user);
+        delete ids[rest[0]!];
+      } else await saved(ids[what!] = await comment(user));
+    }
+    return ids;
+  }
   const setting = `agent:${agentId}:debug-setting`;
-  return { companyId, issueId, agentId, command, createAgent, ready, runs, comment, saved, wake, queued, check, setting };
+  return { companyId, issueId, agentId, command, createAgent, ready, runs, comment, saved, wake, press, play, queued, check, setting };
 }
 
 it.each([
@@ -166,4 +183,102 @@ it.each(["same", "other"])("after Pause and Resume the %s author comments; both 
   await t.ready();
   const fresh = await t.comment(author === "same" ? a : b);
   await t.check([old, fresh], a);
+}, 90_000);
+
+const person: Record<string, string> = { A: a, B: b };
+// `apart`: whose trace each message's own run has after a split. Together, the last person who pressed has it.
+const rows: Array<{ steps: string; apart: Record<string, "A" | "B" | null>; together?: "B" }> = [
+  { steps: "A1 A!", apart: { 1: "A" } },
+  { steps: "A1 A2 A!", apart: { 1: null, 2: null } },
+  { steps: "A! A1 A2", apart: { 1: null, 2: null } },
+  { steps: "A1 A! A2 A!", apart: { 1: "A", 2: null } },
+  { steps: "B1 A!", apart: { 1: null } },
+  { steps: "A! B1", apart: { 1: null } },
+  { steps: "A1 B2 A!", apart: { 1: "A", 2: null } },
+  { steps: "A1 A! A2 A-1", apart: { 2: null } },
+  { steps: "A! A1 A2 B3", apart: { 1: null, 2: null, 3: null } },
+  { steps: "B1 A! A2", apart: { 1: null, 2: null } },
+  { steps: "A1 B2 A! B!", together: "B", apart: { 1: "A", 2: "B" } },
+];
+it.each(rows)("keeps the button's request with the whole batch: $steps", async ({ steps, together = "A" }) => {
+  const t = await setup(false);
+  let ids: Record<string, string> = {};
+  await t.queued(async () => { ids = await t.play(steps); });
+  await dispatch();
+  await t.check(Object.values(ids), person[together]!);
+}, 90_000);
+
+it.each(rows)("gives the button's request only to the presser's one certain message after a split: $steps", async ({ steps, apart }) => {
+  const t = await setup(false);
+  const sender = await t.createAgent("Sender");
+  const [note] = await server.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+    authorType: "agent", authorAgentId: sender.id, body: "Agent note" }).returning();
+  let ids: Record<string, string> = {};
+  await t.queued(async () => {
+    ids = await t.play(steps);
+    await t.wake(a, note!.id, false);
+  });
+  await atFirstEvent(dispatch, async () => {
+    await server.db.update(agents).set({ permissions: sql`${agents.permissions} || '{"interactions":{"canReceiveCommentsFromAgents":false}}'::jsonb` })
+      .where(eq(agents.id, t.agentId));
+  });
+  for (const [message, by] of Object.entries(apart)) await t.check([ids[message]!], by && person[by]!);
+  const denied = (await t.runs()).filter(r => r.error === "agent_interaction_delivery_denied");
+  expect(denied.map(r => r.ids)).toEqual([[...Object.values(ids), note!.id]]);
+}, 90_000);
+
+it.each<{ before: string; after: string; back?: string; by?: null }>([
+  { before: "A1", after: "A!" },
+  { before: "A1 A2", after: "A!" },
+  { before: "B1", after: "A!" },
+  { before: "A1 A2 A!", after: "B3" },
+  { before: "B1 A!", after: "B2" },
+  // This Pause gives back only the messages of the last person who wrote.
+  { before: "B1 A2 A!", after: "B3", back: "2" },
+  { before: "A1 B2 A!", after: "B3", back: "2", by: null },
+])("keeps the button's request over a Pause and Resume: $before, then $after", async ({ before, after, back, by = a }) => {
+  const t = await setup(false);
+  await server.db.update(agents).set({ adapterConfig: { command: t.command, provider: "pi_rpc" } }).where(eq(agents.id, t.agentId));
+  let ids: Record<string, string> = {};
+  await t.queued(async () => { ids = await t.play(before); });
+  await api(`/agents/${t.agentId}/pause`, "POST", {});
+  await dispatch();
+  await drain();
+  await api(`/agents/${t.agentId}/resume`, "POST", {});
+  await t.ready();
+  const together = back ? [ids[back]!] : Object.values(ids);
+  if (after === "A!") await t.press(a);
+  else together.push(await t.comment(b));
+  await dispatch();
+  await t.check(together, by);
+}, 90_000);
+
+it("does not take an agent's note that the queue refuses for a split", async () => {
+  const t = await setup(false);
+  const sender = await t.createAgent("Sender");
+  const [note] = await server.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+    authorType: "agent", authorAgentId: sender.id, body: "Agent note" }).returning();
+  let ids: Record<string, string> = {};
+  await t.queued(async () => {
+    ids = await t.play("B1 A!");
+    await t.wake(a, note!.id, false);
+  });
+  await server.db.update(agents).set({ permissions: sql`${agents.permissions} || '{"interactions":{"canReceiveCommentsFromAgents":false}}'::jsonb` })
+    .where(eq(agents.id, t.agentId));
+  await dispatch();
+  await t.check(Object.values(ids), a);
+}, 90_000);
+
+it("reports the button's request with the run that takes it, and not on a run that never starts", async () => {
+  const t = await setup(false);
+  await drain();
+  const never = await t.press(a);
+  await api(`/heartbeat-runs/${never.id}/cancel`, "POST", {});
+  const taken = await t.press(a);
+  const message = await t.comment(b);
+  await dispatch();
+  await t.check([message], a);
+  expect((await t.runs()).find(r => r.ids.includes(message))!.id).toBe(taken.id);
+  const activity: Array<{ runId: string; action: string }> = await api(`/companies/${t.companyId}/activity?entityType=heartbeat_run`);
+  expect(activity.filter(x => x.action === "provider_trace.capture_requested").map(x => x.runId)).toEqual([taken.id]);
 }, 90_000);

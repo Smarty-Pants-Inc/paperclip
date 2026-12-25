@@ -465,8 +465,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       const batch = remaining.filter(comment => !stopper || comment.author === author);
       const input = batch.map(comment => comment.id);
       const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
-        wakeReason: "issue_commented", forceFreshSession: false, ...personTraceRequest(contextSnapshot,
-          batch.map(comment => ({ id: comment.id, authorUserId: comment.author }))),
+        wakeReason: "issue_commented", forceFreshSession: false, ...await personTraceRequest(tx, scope.companyId, contextSnapshot, input),
         ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
       }, input);
       await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,

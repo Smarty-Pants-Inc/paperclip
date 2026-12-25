@@ -2695,7 +2695,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 tx
                   .select({
                     id: issueComments.id,
-                    authorUserId: issueComments.authorUserId,
                     deletedAt: issueComments.deletedAt,
                     createdAt: issueComments.createdAt,
                   })
@@ -2732,7 +2731,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...(await tx
                         .select({
                           id: issueComments.id,
-                          authorUserId: issueComments.authorUserId,
                           deletedAt: issueComments.deletedAt,
                           createdAt: issueComments.createdAt,
                         })
@@ -2956,6 +2954,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // For a configuration supersession, leave the wake to the dispatch fence.
               const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
               const bindIssueExecution = Boolean(issueId && issueClaim.ownsIssue);
+              const claimContext = await recheckCommentTrace(tx, run.companyId,
+                withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds));
               await Promise.all([
                 notifyChatRunMilestones(tx, { companyId: run.companyId, issueId }),
                 bindIssueExecution ? notifyStatusCardIssueChange(tx, run.companyId) : Promise.resolve(),
@@ -2985,8 +2985,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     startedAt: lockedRun.startedAt ?? claimedAt,
                     contextSnapshot: traceContextAtClaim(
                       lockedRun,
-                      recheckCommentTrace(withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds),
-                        commentRows, parseObject(lockedRun.contextSnapshot)),
+                      claimContext,
                     ),
                     updatedAt: claimedAt,
                   })

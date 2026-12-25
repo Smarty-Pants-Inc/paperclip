@@ -2821,10 +2821,8 @@ export function heartbeatService(
       if (providerTraceRequested) {
         const requestedBy = readNonEmptyString(context.providerTraceRequestedBy);
         const fromSetting = context.providerTraceRequestSource === "agent_debug_setting";
-        // The route already audits immediate requests. Deferred wakes and
-        // automatic copies get their own run id without a route to log it.
-        const copied = run.invocationSource === "automation" && run.triggerDetail === "system" && run.retryOfRunId;
-        if (fromSetting || (requestedBy && (context.providerTraceRequestSource === "deferred_user" || copied))) {
+        // Reported here and not by the route, once: a requested run can end before it starts, or start again.
+        if ((fromSetting || requestedBy) && !(await traceStore.getByRun(run.id))) {
           try {
             await logActivity(db, {
               companyId: run.companyId,

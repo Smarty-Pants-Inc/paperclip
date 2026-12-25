@@ -216,7 +216,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
         ...(input.executionWait ? { executionWait: input.executionWait } : {}),
         [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
           source: "issue.comment", wakeCommentIds: remaining, wakeCommentId: latest, ...resumeIntent, ...swarmMarker,
-          ...personTraceRequest(input.runContext, live.filter(row => !row.authorAgentId && remaining.includes(row.id))) } }, remaining),
+          ...await personTraceRequest(tx, input.companyId, input.runContext, remaining) } }, remaining),
     }).returning({ id: agentWakeupRequests.id });
     if (saved && issue.status === "done" && input.reopenAgentClosedDone) {
       const { issueService } = await import("./issues.js");

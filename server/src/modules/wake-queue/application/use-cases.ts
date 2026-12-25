@@ -1,4 +1,3 @@
-import { recheckCommentTrace } from "../../../lib/comment-trace.fork.js";
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
@@ -322,7 +321,7 @@ async function runReleaseDrain(
       continue;
     }
 
-    let liveness: Awaited<ReturnType<WakeQueueTransaction["getQueuedCommentLiveness"]>> =
+    let liveness: { liveNonSelfCommentIds: string[]; containedSelfAuthoredComment: boolean; deliveredCommentIds?: string[] } =
       { liveNonSelfCommentIds: candidate.queuedCommentIds, containedSelfAuthoredComment: false };
     // The message is an authorization edge for this independent response,
     // even when an earlier turn already received the message itself.
@@ -396,12 +395,6 @@ async function runReleaseDrain(
       });
       if (!normalized) continue;
       workingCandidate = normalized;
-    }
-
-    if (liveness.authors) {
-      const seed = workingCandidate.deferredContextSeed;
-      const checked = recheckCommentTrace(seed, liveness.authors, candidate.deferredContextSeed);
-      if (checked !== seed) workingCandidate = { ...workingCandidate, deferredContextSeed: checked };
     }
 
     // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
@@ -1112,8 +1105,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
               : {}),
           });
 
-    // A deferred request has no run id for the HTTP route to audit. Carry the
-    // authenticated request to the run that will actually capture the trace.
+    // Carry the authenticated request to the run that will actually capture the trace.
     const deferredContext = manualUserWakeActorId &&
       input.contextSnapshot.providerTraceRequestedBy === manualUserWakeActorId &&
       parseObject(input.contextSnapshot.debug).providerTrace === "raw"

@@ -80,7 +80,7 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
       [HANDED_BACK_INPUT_KEY]: { sourceRunId: run.id, status: task.status, statusVersion: task.statusVersion,
         lastStatusDecisionId: task.lastStatusDecisionId },
       _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented",
-        ...personTraceRequest(context, ids.map(id => ({ id, authorUserId: live.get(id)! }))) }, ids) }, ids),
+        ...await personTraceRequest(tx, run.companyId, context, ids) }, ids) }, ids),
     requestedByActorType: "user", requestedByActorId: live.get(ids.at(-1)!)!,
     // It stands for the waiter's own request, so it keeps that request's place in dispatch order.
     requestedAt, idempotencyKey: key,
