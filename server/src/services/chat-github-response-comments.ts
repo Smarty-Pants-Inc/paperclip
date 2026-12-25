@@ -430,7 +430,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
             eq(chatActions.companyId, source.endpoint.companyId),
             eq(chatActions.endpointId, source.endpoint.id),
             eq(chatActions.conversationId, source.conversation.id),
-            eq(chatActions.kind, "github_response_comment"),
+            // Literal, so that a generic plan can use the partial index on conversation_id.
+            sql`${chatActions.kind} = 'github_response_comment'`,
             ne(chatActions.deliveryId, deliveryId),
             gt(chatDeliveries.createdAt, source.delivery.createdAt),
           )).limit(1);

@@ -31,7 +31,7 @@ const support = await getEmbeddedPostgresTestSupport();
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
   /** A chat run ALPHA woke, KIWI saved while it works (its wake deferred behind it), the run owned by this process. */
-  async function seed(input: { chat?: boolean; activeTurn?: boolean; opening?: string[]; reply?: boolean } = {}) {
+  async function seed(input: { chat?: boolean; activeTurn?: boolean; opening?: string[]; reply?: boolean; kiwiAt?: number; wait?: Record<string, unknown> } = {}) {
     const chat = input.chat ?? true;
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const runCreatedAt = new Date(Date.now() - 300_000);
@@ -59,11 +59,11 @@ const support = await getEmbeddedPostgresTestSupport();
     if (input.reply) await db.insert(issueComments).values({ id: priorId, companyId, issueId: issue!.id, authorType: "agent",
       authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(10_000) });
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user",
-      authorUserId: userId, body: "reply with KIWI", createdAt: at(30_000) });
+      authorUserId: userId, body: "reply with KIWI", createdAt: at(input.kiwiAt ?? 30_000) });
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
       reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
-      requestedAt: at(30_000), idempotencyKey: `conversation-comment:${kiwiId}`,
-      payload: { issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id,
+      requestedAt: at(input.kiwiAt ?? 30_000), idempotencyKey: `conversation-comment:${kiwiId}`,
+      payload: { ...(input.wait ? { executionWait: input.wait } : {}), issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id,
         source: "issue.comment", wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: [kiwiId] } } });
     return { companyId, agentId, userId, runId, issueId: issue!.id, alphaId, kiwiId, priorId, startTurn, scope: { companyId, issueId: issue!.id, agentId } };
   }
@@ -141,6 +141,45 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
       "turn-1:final-1": { commentId: randomUUID(), questionCommentIds: [first] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
+  }, 60_000);
+
+  // A reply has just ended and is still being closed. The person sends two messages in a row: both are saved before the
+  // next run exists, and only the first one opens it. The second follows the opening like one sent a moment later.
+  const closing = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+  it.each([["after the opening, before the run exists", -100, "steering_temporarily_unavailable", undefined],
+    ["before the opening", -300, "not_sent", "next_run"]] as const)("a message saved %s", async (_when, kiwiAt, sent, hold) => {
+    const f = await seed({ kiwiAt, wait: closing });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run!,
+      actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null } });
+    expect(board.entries.find(entry => entry.comment.id === f.kiwiId)?.automaticHold).toBe(hold);
+    expect(await attempt(f.scope)).toBe(sent);
+  }, 60_000);
+
+  // "Answer this message now" names one message. The others keep their place until its reply is there.
+  it("a message saved after an opening that the person had answered on its own waits for the next reply", async () => {
+    const f = await seed({ kiwiAt: -100, wait: closing });
+    await db.update(issueComments).set({ chatDeliveryIntent: { mode: "interrupt", runId: randomUUID(), revision: randomUUID(), state: "pending" } }).where(eq(issueComments.id, f.alphaId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run!,
+      actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null } });
+    expect(board.entries.find(entry => entry.comment.id === f.kiwiId)?.automaticHold).toBe("next_run");
+    expect(await attempt(f.scope)).toBe("not_sent");
+  }, 60_000);
+
+  it("the opening itself is not sent a second time when a waiting request still names it", async () => {
+    const f = await seed({ kiwiAt: -100 });
+    await db.update(agentWakeupRequests).set({ payload: sql`replace(${agentWakeupRequests.payload}::text, ${f.kiwiId}, ${f.alphaId})::jsonb` })
+      .where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(await attempt(f.scope)).toBe("not_sent");
+  }, 60_000);
+
+  it("a message saved after the opening waits when the run names no message of its own", async () => {
+    const f = await seed({ kiwiAt: -100, wait: closing });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, taskId: f.issueId } }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await attempt(f.scope)).toBe("not_sent");
   }, 60_000);
 
   // (b) No active turn at the save: nothing is sent. Its turn starts; the next tool boundary retries and sends it.
