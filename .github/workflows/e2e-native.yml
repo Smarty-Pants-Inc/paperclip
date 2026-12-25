@@ -261,7 +261,14 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: |
+          set -uo pipefail
+          echo "Count: the tree of 451f1807 as one commit, with 18 native la" > .race-commit; port=4600; out=tests/e2e/test-results/seq; mkdir -p $out; : > $out/all.txt
+          for way in next first; do
+            port=$((port+100)); [ $way = first ] && export SEQ_CARD_WHILE=first || unset SEQ_CARD_WHILE
+            echo "WAY $way"; RACE_ROUNDS=5 RACE_PEERS=0 timeout 1500 node .github/seq-kit/journey.mjs $PWD $port 0 $PWD/$out/$way 2>&1 | cut -c1-900 | tee -a $out/all.txt
+          done
+          ok=$(grep -cE "^(desktop|phone) [0-9]+ PASS" $out/all.txt); echo "SEQUENCE ROUNDS PASSED $ok OF 20 (peers 0)"; [ "$ok" = 20 ]
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
