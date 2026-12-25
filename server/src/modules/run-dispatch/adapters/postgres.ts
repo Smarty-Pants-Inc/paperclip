@@ -21,6 +21,7 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
+import { unnamedExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
@@ -1322,8 +1323,8 @@ export function createPostgresRunDispatchAdapter(
     const [deferred] = await tx.update(agentWakeupRequests).set({
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
       payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
-        executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
-          message: "Waiting for execution recovery. Your message is saved." } }, commentIds), updatedAt: now,
+        executionWait: { ...parseObject(run.resultJson?.executionWait),
+          ...unnamedExecutionWait(parseObject(run.resultJson?.executionWait).recoveryActionId) } }, commentIds), updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
       eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, receiptRunId),
       inArray(agentWakeupRequests.status, origin ? ["cancelled", "skipped"] : ["queued", "claimed"])))

@@ -11,8 +11,11 @@ import { errorHandler } from "../middleware/index.js";
 import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { issueRoutes } from "../routes/issues.js";
+import { unnamedExecutionWait } from "../services/deferred-execution-wait.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { callbacks } from "../services/heartbeat/__tests__/run-control-fixtures.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { createHeartbeatRunControl } from "../services/heartbeat/run-control.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
@@ -140,6 +143,12 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
         return { runs: runs.map(run => ({ id: run.id, card: run.context?.interactionId ?? null, messages: ids(run.context, "wakeCommentIds"), carried: ids(run.context, "carriedQuestionCommentIds") })),
           waiting: waiting.map(wake => ids(wake.payload?._paperclipWakeContext as Record<string, any>, "wakeCommentIds")) };
       },
+      async send(body: string) {
+        const sent = await person.post(`/api/issues/${issueId}/comments`).send({ body, clientRequestId: randomUUID() });
+        expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      },
+      waits: async () => (await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(wake => (wake.payload?.executionWait ?? {}) as { reason?: string; message?: string }),
       putAway: (cardId: string) => person.post(`/api/issues/${issueId}/interactions/${cardId}/dismiss`).send({}).expect(200),
       async answer(cardId: string) {
         await person.post(`/api/issues/${issueId}/interactions/${cardId}/respond`).send({ answers: [{ questionId: "bed", optionIds: ["north"] }] }).expect(200);
@@ -278,5 +287,18 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     const next = await c.next();
     expect(next.runs.map(({ card: asked, messages }) => ({ asked, messages }))).toEqual([{ asked: card, messages: ["one", "two", "three"] }]);
     expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it("a message that waits only for the reply before it names no recovery", async () => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    await t.ends();
+    // The turn that answers both is the next one. This message comes while the one before it is still being closed.
+    await c.send("Is the north bed in the sun?");
+    const [closed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, t.runId));
+    await createHeartbeatRunControl(db, callbacks(db)).resumeRemoteStopComments(closed!);
+    expect(await c.waits()).toEqual([expect.objectContaining({ reason: "execution_recovery", message: "Your message is saved. Your agent takes it as soon as the reply before it is finished." })]);
+    // A recovery that is open is named.
+    expect(unnamedExecutionWait(randomUUID()).message).toBe("Waiting for execution recovery. Your message is saved.");
   }, 60_000);
 });

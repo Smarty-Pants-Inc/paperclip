@@ -42,7 +42,7 @@ import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -5888,7 +5888,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (enrichedContextSnapshot.recoveryActionId === action.id) reconciledRecoveryActionId = action.id;
           }
 
-          let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+          let continuationWait: { reason: string; message: string } | null = null;
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
@@ -5898,7 +5898,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
-              condition: { recoveryActionId: executionBlocker.recoveryActionId, ...continuationWait },
+              condition: { recoveryActionId: executionBlocker.recoveryActionId, ...(continuationWait ?? unnamedExecutionWait(executionBlocker.recoveryActionId)) },
               nextAction: executionBlocker.nextAction,
               coalesce: coalesceExecutionWait,
               publications: issueActivityPublications,
@@ -5933,7 +5933,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
           const continuationHold = () => executionBlocker ?? {
-            recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
+            recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: (continuationWait ?? unnamedExecutionWait(null)).message,
           };
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
