@@ -56,17 +56,11 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
   });
 } else if (crossProcessWorkEnabled()) await joinSplitServers(db, process.env.DATABASE_URL!, heartbeat);
 
-type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true }) => {
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; drain: true }) => {
   if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
     if ("drain" in message) return heartbeat.drainActiveRunExecutions();
-    if ("comment" in message) {
-      const { sandboxBoard } = await import("../helpers/sandbox-board.fork.js");
-      await sandboxBoard(db, pluginWorkerManager, message.comment).comment(message.comment.body);
-      return;
-    }
     if ("press" in message) return void await createQueuedCommentQueue(db, {} as never).steerQueuedComment(...message.press);
     if ("takesOver" in message) await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     else if (!message.wake) return void await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
