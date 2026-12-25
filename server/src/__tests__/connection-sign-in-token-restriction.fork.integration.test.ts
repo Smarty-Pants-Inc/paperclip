@@ -604,12 +604,15 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       try {
         const { companyId, connectionId, port } = await signIn("shared", "new", service);
         const handMadeValue = synthetic();
-        const handMade = await createSecretThroughRoute(companyId, handMadeValue, `tool_app.${randomUUID()}.oauth_client_secret`);
+        const handMade = await createSecretThroughRoute(companyId, handMadeValue);
         const read = await readConnection(connectionId);
         const placed = await patchConnection(connectionId, {
           credentialSecretRefs: [...read.credentialSecretRefs, { secretId: handMade.id, versionSelector: "latest", configPath: "oauth.client_secret", required: false, label: "OAuth client secret" }],
         });
         expect(placed.status, JSON.stringify(placed.body?.error ?? null)).toBe(200);
+        // Its key moves to setup's namespace while the connection names it.
+        const renamed = await request(secretsApp()).patch(`/api/secrets/${handMade.id}`).send({ key: `tool_app.${randomUUID()}.oauth_client_secret` });
+        expect(renamed.status, JSON.stringify(renamed.body?.error ?? null)).toBe(200);
         const takenOff = await patchConnection(connectionId, { credentialSecretRefs: read.credentialSecretRefs });
         expect(takenOff.status, JSON.stringify(takenOff.body?.error ?? null)).toBe(200);
         expect(await secretService(db).resolveSecretValue(companyId, handMade.id, "latest") === handMadeValue).toBe(true);
@@ -862,6 +865,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     }
 
     const REFUSED_ELSEWHERE = { status: 422, code: "sign_in_token_named_elsewhere", unchanged: true };
+    // Another connection is refused by the address rule, which holds for every saved sign-in.
+    const REFUSED_FOR_ANOTHER_APP = { status: 409, code: "credential_destination_changed", unchanged: true };
 
     it.each(["shared", "per_user_with_fallback"] as const)("(%s, new sign-in) an edit that adds a second header naming the access token is refused and stores nothing; a reconnect then rotates the token in place, and Remove deletes both tokens", async (policy) => {
       const service = await startSignInService();
@@ -968,7 +973,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         }
         const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
         expect({ named, rotatedInPlace: written === accessToken, after })
-          .toEqual({ named: REFUSED_ELSEWHERE, rotatedInPlace: true, after: NOTHING_LEFT });
+          .toEqual({ named: REFUSED_FOR_ANOTHER_APP, rotatedInPlace: true, after: NOTHING_LEFT });
       } finally {
         await service.close();
       }

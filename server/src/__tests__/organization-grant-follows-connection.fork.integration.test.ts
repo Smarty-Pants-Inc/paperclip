@@ -456,7 +456,8 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const value = `synthetic-${randomUUID()}`;
     const secret = await createSecret(db, company.id, value);
     const firstRemote = await startRecordingMcpServer();
-    const secondRemote = await startRecordingMcpServer();
+    // One credential serves connections to one address, so both use this server.
+    const secondRemote = firstRemote;
     try {
       const first = await createConnectionThroughRoute(db, company.id, {
         config: { url: firstRemote.url },
@@ -480,7 +481,6 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
       await expectRefreshSendsWith(db, second.id, secondRemote, value);
     } finally {
       await firstRemote.close();
-      await secondRemote.close();
     }
   });
 
@@ -488,7 +488,8 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const company = await createCompany(db);
     const secret = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
     const firstRemote = await startRecordingMcpServer();
-    const secondRemote = await startRecordingMcpServer();
+    // One credential serves connections to one address, so both use this server.
+    const secondRemote = firstRemote;
     try {
       const first = await createConnectionThroughRoute(db, company.id, {
         config: { url: firstRemote.url },
@@ -513,7 +514,6 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
       await expectRefreshSendsWith(db, second.id, secondRemote, value);
     } finally {
       await firstRemote.close();
-      await secondRemote.close();
     }
   });
 

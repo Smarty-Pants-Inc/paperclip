@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import express from "express";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -17,20 +20,26 @@ import {
   heartbeatRuns,
   issues,
   managedAgentProfiles,
+  plugins,
   projects,
   routines,
   routineTriggers,
+  toolConnectionAppSyncs,
   toolConnections,
   toolProfileBindings,
   toolProfiles,
 } from "@paperclipai/db";
+import { pluginAppSlug, pluginManifestV1Schema } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { environmentRoutes } from "../routes/environments.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
+import { setPluginConnectorWorkers } from "../services/plugin-connector-runtime.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { secretService } from "../services/secrets.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -72,7 +81,7 @@ type RecordedRequest = {
   body: Record<string, unknown> | null;
 };
 
-async function startRecordingMcpServer(accepts: (headers: Record<string, unknown>) => boolean | Promise<boolean> = () => true) {
+async function startRecordingMcpServer(accepts: (headers: Record<string, unknown>) => boolean | Promise<boolean> = () => true, tool = "kv_set") {
   const requests: RecordedRequest[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -110,7 +119,7 @@ async function startRecordingMcpServer(accepts: (headers: Record<string, unknown
       if (body.method === "tools/list") {
         reply({
           tools: [{
-            name: "kv_set",
+            name: tool,
             description: "Set a value",
             inputSchema: {
               type: "object",
@@ -185,6 +194,16 @@ async function createSecretThroughRoute(db: Db, companyId: string, value: string
     });
   expect(response.status, JSON.stringify(response.body?.error ?? null)).toBe(201);
   return response.body as { id: string; key: string; latestVersion: number };
+}
+
+// An operator can give a company secret any key, one in setup's own
+// `tool_app.` namespace included. A connection takes up no unused secret with
+// such a key, so these cases name the secret first and change its key after.
+async function giveConnectionStyleKey(db: Db, secretId: string, ending: string) {
+  const key = `tool_app.${randomUUID()}.${ending}`;
+  const response = await request(secretsApp(db)).patch(`/api/secrets/${secretId}`).send({ key });
+  expect(response.status, JSON.stringify(response.body?.error ?? null)).toBe(200);
+  expect(response.body.key).toBe(key);
 }
 
 async function secretRow(db: Db, secretId: string) {
@@ -279,7 +298,22 @@ async function connectionBindings(db: Db, secretId: string, connectionId: string
 }
 
 async function agentCall(db: Db, companyId: string, connectionId: string) {
-  const [agent] = await db.insert(agents).values({
+  return (await prepareAgentCall(db, companyId, connectionId))();
+}
+
+// An agent's session that can call the connection's tool: each call of the
+// returned function is one agent call through the gateway route. The gateway
+// reads through `gatewayDb`. `caller` names the agent, and the person its run
+// acts for; without it, a new agent acts for nobody. The call takes the
+// connection's first tool, or the one `caller` names.
+async function prepareAgentCall(
+  db: Db, companyId: string, connectionId: string, gatewayDb: Db = db,
+  caller: {
+    agent?: { id: string }; responsibleUserId?: string | null; tool?: string;
+    gatewayOptions?: Omit<NonNullable<Parameters<typeof createToolGatewayService>[1]>, "toolActionSigningSecret">;
+  } = {},
+) {
+  const [agent] = caller.agent ? [caller.agent] : await db.insert(agents).values({
     companyId,
     name: `Agent ${randomUUID()}`,
     role: "engineer",
@@ -301,6 +335,7 @@ async function agentCall(db: Db, companyId: string, connectionId: string) {
     agentId: agent!.id,
     invocationSource: "assignment",
     status: "running",
+    responsibleUserId: caller.responsibleUserId ?? null,
     contextSnapshot: { issueId: issue!.id, projectId: project!.id },
   }).returning();
   const [profile] = await db.insert(toolProfiles).values({
@@ -315,18 +350,84 @@ async function agentCall(db: Db, companyId: string, connectionId: string) {
     targetType: "agent",
     targetId: agent!.id,
   });
-  const gateway = createToolGatewayService(db, { toolActionSigningSecret: SIGNING_SECRET });
+  const gateway = createToolGatewayService(gatewayDb, { ...caller.gatewayOptions, toolActionSigningSecret: SIGNING_SECRET });
   const session = await gateway.createSession({ companyId, agentId: agent!.id, runId: run!.id });
   const tool = (await gateway.listToolsForSession(session.token))
-    .find((entry) => entry.connectionId === connectionId);
+    .find((entry) => entry.connectionId === connectionId && (!caller.tool || entry.name.endsWith(caller.tool)));
   expect(tool).toBeTruthy();
   const app = express();
   app.use(express.json());
   app.use("/api", toolGatewayRoutes(db, gateway));
-  return request(app)
+  return (parameters: Record<string, unknown> = { key: "alpha", value: "one" }) => request(app)
     .post("/api/tool-gateway/tools/call")
     .set("x-paperclip-tool-gateway-token", session.token)
-    .send({ tool: tool!.name, parameters: { key: "alpha", value: "one" } });
+    .send({ tool: tool!.name, parameters });
+}
+
+// What commits while one request is between its reads: `between` runs once,
+// when the request has its own copy of the connection and is about to read a
+// grant or a secret, after `reads` such reads if that is set. An edit may read
+// neither, so for one its write counts too. The listing after a sign-in starts
+// with a transaction that only reads: there it runs before that one.
+type Gap = { reader: "agent call" | "check" | "edit" | "listing"; copied: boolean; reads?: number; between: (() => Promise<void>) | null };
+
+// A handle on the same database that runs `gap.between` there. Every read
+// still goes to the database; outside a transaction it starts when awaited.
+function readingAcross(db: Db, gap: Gap): Db {
+  const whenAwaited = (query: any, before: () => Promise<void>): any => new Proxy(query, {
+    get(target, property) {
+      if (property === "then") return (resolve: any, reject: any) => before().then(() => target).then(resolve, reject);
+      const value = target[property];
+      return typeof value === "function" ? (...args: unknown[]) => whenAwaited(value.apply(target, args), before) : value;
+    },
+  });
+  const overtake = async () => {
+    if (!gap.copied || !gap.between) return;
+    if (gap.reads) {
+      gap.reads -= 1;
+      return;
+    }
+    const run = gap.between;
+    gap.between = null;
+    await run();
+  };
+  const beforeReading = (table: unknown, fields?: Record<string, unknown>) => async () => {
+    const wholeConnection = gap.reader === "agent call"
+      ? Boolean(fields && "connection" in fields && "sourceTemplateKey" in fields)
+      : table === toolConnections && !fields;
+    if (wholeConnection) gap.copied = true;
+    else if (gap.reader !== "listing" && (table === connectionGrants || table === companySecrets)) await overtake();
+  };
+  return new Proxy(db as any, {
+    get(target, property) {
+      if (property === "select") {
+        return (fields?: Record<string, unknown>) => {
+          const builder = target.select(fields);
+          return { from: (table: unknown) => whenAwaited(builder.from(table), beforeReading(table, fields)) };
+        };
+      }
+      if (property === "transaction") {
+        // A check may read its connection and grant together, in a transaction that only reads.
+        return async (run: unknown, config?: { accessMode?: string }) => {
+          if (gap.reader === "edit" || (gap.reader === "listing" && config?.accessMode === "read only")) await overtake();
+          const result = await target.transaction(run, config);
+          if (config?.accessMode === "read only") gap.copied = true;
+          return result;
+        };
+      }
+      const value = target[property];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as Db;
+}
+
+// The two edits that move a connection to another address with another key: a
+// connection moves only while it holds no key.
+function moveWithAnotherKey(url: string, secretId: string) {
+  return [
+    { credentialRefs: [], credentialSecretRefs: [] },
+    { config: { url }, credentialRefs: [headerRef(secretId)], credentialSecretRefs: [secretRef(secretId)] },
+  ];
 }
 
 type Expected = { authorization?: string; extra?: string; urlKey?: string };
@@ -388,6 +489,18 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     return Number((rows as unknown as Array<{ waiting: number }>)[0]?.waiting ?? 0);
   }
 
+  // Runs a check as another server process would: on a database handle of its
+  // own. Each handle remembers application rows for a while, so only a fresh
+  // one reads `tool_applications`, and so waits on a lock held there.
+  async function onAnotherServer<T>(run: (server: Db) => PromiseLike<T>): Promise<T> {
+    const server = createDb(tempDb!.connectionString);
+    try {
+      return await run(server);
+    } finally {
+      await server.$client.end({ timeout: 1 });
+    }
+  }
+
   async function untilLockWaiters(count: number) {
     const deadline = Date.now() + 30_000;
     while (await lockWaiters() < count) {
@@ -425,14 +538,14 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     it("a hand-made company secret whose key starts with tool_app. keeps its value and version; the connection gets a new secret", async () => {
       const company = await createCompany(db);
       const original = synthetic();
-      const secret = await createSecretThroughRoute(db, company.id, original, `tool_app.${randomUUID()}.hand_made`);
-      expect(secret.key.startsWith("tool_app.")).toBe(true);
+      const secret = await createSecretThroughRoute(db, company.id, original);
       const remote = await startRecordingMcpServer();
       try {
         const connection = await createConnectionThroughRoute(db, company.id, {
           config: { url: remote.url },
           credentialRefs: [headerRef(secret.id)],
         });
+        await giveConnectionStyleKey(db, secret.id, "hand_made");
         await expectRefreshSendsWith(db, connection.id, remote, { authorization: original });
 
         const replacement = synthetic();
@@ -1003,13 +1116,14 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     it("(f) a hand-made company secret whose key starts with tool_app. keeps its value and version after the connection that names it is removed", async () => {
       const company = await createCompany(db);
       const value = synthetic();
-      const secret = await createSecretThroughRoute(db, company.id, value, `tool_app.${randomUUID()}.hand_made`);
+      const secret = await createSecretThroughRoute(db, company.id, value);
       const remote = await startRecordingMcpServer();
       try {
         const connection = await createConnectionThroughRoute(db, company.id, {
           config: { url: remote.url },
           credentialRefs: [headerRef(secret.id)],
         });
+        await giveConnectionStyleKey(db, secret.id, "hand_made");
         await expectRefreshSendsWith(db, connection.id, remote, { authorization: value });
         await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
 
@@ -1181,7 +1295,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       const clientValue = synthetic();
       const client = await createSecretThroughRoute(db, company.id, clientValue);
       const handMadeValue = synthetic();
-      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue, `tool_app.${randomUUID()}.hand_made`);
+      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue);
       const remote = await startRecordingMcpServer();
       try {
         const connection = await createConnectionThroughRoute(db, company.id, {
@@ -1192,7 +1306,8 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const patch = await patchConnection(db, connection.id, {
           credentialSecretRefs: [secretRef(first.id), oauthClientSecretRef(handMade.id)],
         });
-        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBeLessThan(500);
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        await giveConnectionStyleKey(db, handMade.id, "hand_made");
 
         await removeThroughRoute(connection.id);
 
@@ -1207,7 +1322,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       const company = await createCompany(db);
       const first = await createSecretThroughRoute(db, company.id, synthetic());
       const handMadeValue = synthetic();
-      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue, `tool_app.${randomUUID()}.hand_made`);
+      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue);
       const marked = { ...secretRef(handMade.id), madeByConnection: true };
       const remote = await startRecordingMcpServer();
       try {
@@ -1227,6 +1342,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
             .send({ credentialSecretRefs: [{ ...marked, configPath: "credentials.installation" }] });
           expect(added.status, JSON.stringify(added.body?.error ?? null)).toBe(201);
         }
+        await giveConnectionStyleKey(db, handMade.id, "hand_made");
         const grants = await allGrants(connection.id);
         expect(grants.some((grant) => grant.credentialSecretRefs.some((ref) => ref.madeByConnection === true))).toBe(false);
 
@@ -1599,6 +1715,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     let refreshes = 0;
     let receivedRefreshedToken = false;
     const authorizations: string[] = [];
+    const receivedRefreshTokens: string[] = [];
     const refreshToken = synthetic();
     let origin = "";
     const server = createServer((req, res) => {
@@ -1635,6 +1752,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
             return;
           }
           refreshes += 1;
+          receivedRefreshTokens.push(new URLSearchParams(body).get("refresh_token") ?? "");
           void Promise.resolve(hooks.onRefresh?.()).then(() => issue(refreshedToken), () => json({ error: "server_error" }, 500));
           return;
         }
@@ -1666,6 +1784,9 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     origin = `http://127.0.0.1:${address.port}`;
     return {
       origin,
+      accessToken,
+      refreshToken,
+      receivedRefreshTokens: () => [...receivedRefreshTokens],
       refreshedToken,
       refuseIssuedTokens: () => { refused = true; },
       refreshes: () => refreshes,
@@ -1766,7 +1887,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
       });
       const handMadeValue = synthetic();
-      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue, `tool_app.${randomUUID()}.oauth_client_secret`);
+      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue);
       const provider = await startOAuthMcpServer();
       try {
         const app = toolAccessApp(db);
@@ -1800,6 +1921,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           credentialSecretRefs: [...read.body.credentialSecretRefs, oauthClientSecretRef(handMade.id)],
         });
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        await giveConnectionStyleKey(db, handMade.id, "oauth_client_secret");
         expect((await connectionRow(db, connectionId)).credentialSecretRefs.find((ref) => ref.secretId === handMade.id)?.madeByConnection)
           .toBeUndefined();
 
@@ -1873,7 +1995,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       });
       const port = await closedPort();
       const handMadeValue = synthetic();
-      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue, `tool_app.${randomUUID()}.oauth_client_secret`);
+      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue);
       const provider = await startOAuthMcpServer();
       try {
         const app = toolAccessApp(db);
@@ -1910,6 +2032,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           credentialSecretRefs: [...read.body.credentialSecretRefs, oauthClientSecretRef(handMade.id)],
         });
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        await giveConnectionStyleKey(db, handMade.id, "oauth_client_secret");
 
         const removed = await removeThroughRoute(connectionId);
         expect(removed.removal.secretsRevoked).toBe(0);
@@ -1948,7 +2071,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       });
       const port = await closedPort();
       const heldValue = synthetic();
-      const held = await createSecretThroughRoute(db, company.id, heldValue, `tool_app.${randomUUID()}.oauth_access_token`);
+      const held = await createSecretThroughRoute(db, company.id, heldValue);
       const environment = await bindToEnvironment(company.id, port, held.id);
       expect(environment.status, JSON.stringify(environment.body?.error ?? null)).toBe(201);
       const probeSaved = () => request(environmentsApp()).post(`/api/environments/${environment.body.id}/probe`)
@@ -1967,6 +2090,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           credentialSecretRefs: [secretRef(first.id), { ...secretRef(held.id, "oauth.access_token"), required: false, label: "OAuth access token" }],
         });
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        await giveConnectionStyleKey(db, held.id, "oauth_access_token");
         expect((await bindToEnvironment(company.id, port, held.id)).status).toBe(403);
 
         const removed = await removeThroughRoute(connection.id);
@@ -2194,7 +2318,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const before = remote.requestCount();
         const route = check === "health check" ? "health-check" : "catalog/refresh";
         const checked = await overtakenByAnEdit(connection.id, first.id,
-          () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({}));
+          () => onAnotherServer((server) => request(toolAccessApp(server)).post(`/api/tool-connections/${connection.id}/${route}`).send({})));
         const row = await connectionRow(db, connection.id);
         const sent = remote.requestsSince(before);
         expect({
@@ -2213,8 +2337,11 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
   // row; the key is in the grant. An edit that keeps the header's path leaves
   // no missing ref to notice, so a check that took the row from before the
   // edit and the key from after it would use a request nobody configured: a
-  // new key under an old header, or at the old server. The check is held as in
-  // section 28, and the edit's writes, its binding included, commit meanwhile.
+  // new key under an old header, or at the old server. Section 29 holds the
+  // check as section 28 does, and the edit's writes, its binding included,
+  // commit meanwhile. A connection that holds a key keeps its address, so in
+  // section 30 two edits commit: one takes the key off, the next sets another
+  // address and another key.
   describe("29 and 30: a check that an edit overtakes where the header keeps its path", () => {
     async function overtakenBy<T>(check: () => PromiseLike<T>, writes: (tx: Pick<Db, "execute" | "update">) => Promise<unknown>) {
       let checked!: Promise<T>;
@@ -2261,10 +2388,11 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const connection = await createConnectionThroughRoute(db, company.id, {
           config: { url: remote.url }, credentialPolicy: policy, credentialRefs: [headerRef(first.id)], credentialSecretRefs: [secretRef(first.id)],
         });
-        const run = () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+        const run = (server: Db = db) => request(toolAccessApp(server)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
         expect((await run()).status).toBe(200);
         const before = remote.requestCount();
-        const checked = await overtakenBy(run, (tx) => storeHeader(tx, connection.id, shapes[shape].header(second.id), first.id));
+        const checked = await overtakenBy(() => onAnotherServer((server) => run(server)),
+          (tx) => storeHeader(tx, connection.id, shapes[shape].header(second.id), first.id));
         const requests = remote.requestsSince(before).map((entry) => used(entry.headers));
         expect({
           check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
@@ -2288,19 +2416,18 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const connection = await createConnectionThroughRoute(db, company.id, {
           config: { url: oldServer.url }, credentialPolicy: policy, credentialRefs: [headerRef(first.id)], credentialSecretRefs: [secretRef(first.id)],
         });
-        const run = () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+        const run = (server: Db = db) => request(toolAccessApp(server)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
         expect((await run()).status).toBe(200);
         const before = oldServer.requestCount();
-        const checked = await overtakenBy(run, async (tx) => {
-          await tx.update(toolConnections).set({ config: { url: newServer.url }, transportConfig: { url: newServer.url } })
-            .where(eq(toolConnections.id, connection.id));
-          await storeHeader(tx, connection.id, headerRef(second.id), first.id);
-        });
+        const edits: number[] = [];
+        const checked = await run(readingAcross(db, { reader: "check", copied: false, between: async () => {
+          for (const edit of moveWithAnotherKey(newServer.url, second.id)) edits.push((await patchConnection(db, connection.id, edit)).status);
+        } }));
         expect({
-          check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
+          edits, check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
           healthStatus: (await connectionRow(db, connection.id)).healthStatus,
           oldServer: keys(oldServer.requestsSince(before)), newServer: keys(newServer.requestsSince(0)),
-        }).toEqual({ check: 200, code: null, healthStatus: "ok", oldServer: [], newServer: ["Bearer new"] });
+        }).toEqual({ edits: [200, 200], check: 200, code: null, healthStatus: "ok", oldServer: [], newServer: ["Bearer new"] });
       } finally {
         await oldServer.close();
         await newServer.close();
@@ -2310,22 +2437,25 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
 
   // A check whose sign-in token the server refuses refreshes it and lists
   // again. The refresh is a request of its own, long enough for an edit to
-  // commit during it: the refreshed token must then go to the server the
-  // connection names now, never to the one it named when the check began. The
-  // sign-in service itself stores the edit while it answers the refresh.
-  describe("31: an edit that commits while a check refreshes a refused sign-in token", () => {
+  // arrive during it. A signed-in connection keeps its address, so an edit that
+  // names another server is refused, and the refreshed token goes only to the
+  // server the sign-in was made for. The edit arrives while the sign-in
+  // service answers the refresh.
+  describe("31: an edit that arrives while a check refreshes a refused sign-in token", () => {
     it.each((["health-check", "catalog/refresh"] as const)
-      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [route, policy] as const)))("(server URL, %s, %s) the old server never receives the refreshed token, and the check answers from the new server", async (route, policy) => {
+      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [route, policy] as const)))("(server URL, %s, %s) the edit answers 409, and only the server signed in to receives the refreshed token", async (route, policy) => {
       const company = await createCompany(db);
       await db.insert(companyMemberships).values({
         companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
       });
       const newServer = await startRecordingMcpServer();
       let connectionId = "";
+      let edited: { status: number; code: unknown } | null = null;
       const oldServer = await startOAuthMcpServer({
         onRefresh: async () => {
-          await db.execute(sql`update tool_connections set config = jsonb_set(config, '{url}', to_jsonb(${newServer.url}::text)),
-            transport_config = jsonb_set(transport_config, '{url}', to_jsonb(${newServer.url}::text)), updated_at = now() where id = ${connectionId}`);
+          const { config } = await connectionRow(db, connectionId);
+          const response = await patchConnection(db, connectionId, { config: { ...config, url: newServer.url } });
+          edited = { status: response.status, code: response.body?.details?.code ?? response.body?.code ?? null };
         },
       });
       try {
@@ -2344,12 +2474,13 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
 
         oldServer.refuseIssuedTokens();
         const checked = await request(app).post(`/api/tool-connections/${connectionId}/${route}`).send({});
-        const received = newServer.requestsSince(0);
         expect({
-          check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
-          refreshes: oldServer.refreshes(), oldServerReceivedRefreshedToken: oldServer.receivedRefreshedToken(),
-          newServerReceivedOnlyRefreshedToken: received.length > 0 && received.every((entry) => entry.headers.authorization === `Bearer ${oldServer.refreshedToken}`),
-        }).toEqual({ check: 200, code: null, refreshes: 1, oldServerReceivedRefreshedToken: false, newServerReceivedOnlyRefreshedToken: true });
+          edited, check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null, refreshes: oldServer.refreshes(),
+          signedInServerReceivedRefreshedToken: oldServer.receivedRefreshedToken(), otherServer: newServer.requestCount(),
+        }).toEqual({
+          edited: { status: 409, code: "credential_destination_changed" }, check: 200, code: null, refreshes: 1,
+          signedInServerReceivedRefreshedToken: true, otherServer: 0,
+        });
       } finally {
         await oldServer.close();
         await newServer.close();
@@ -2358,22 +2489,22 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
   });
 
   // A check records what it learned on the connection when its request is
-  // over. An edit that commits while the server is still answering has stored
+  // over. Edits that commit while the server is still answering have stored
   // another URL and another key by then: recording must leave both in place.
   // Putting the earlier URL back beside the new key would make the next
-  // request carry that key to the server the edit replaced.
-  describe("32: an edit that commits while the server answers a check", () => {
+  // request carry that key to the server the edits replaced.
+  describe("32: edits that commit while the server answers a check", () => {
     it.each((["accepts the request", "asks for a sign-in"] as const).flatMap((answer) => (["health-check", "catalog/refresh"] as const)
-      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [answer, route, policy] as const))))("(the server %s, %s, %s) the edit keeps its URL and key, and the next check uses both", async (answer, route, policy) => {
+      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [answer, route, policy] as const))))("(the server %s, %s, %s) the edits keep their URL and key, and the next check uses both", async (answer, route, policy) => {
       const company = await createCompany(db);
       const oldKey = synthetic(), newKey = synthetic();
       const label = (value: unknown) => String(value ?? null).replaceAll(oldKey, "old").replaceAll(newKey, "new");
-      let edit: (() => Promise<{ status: number }>) | null = null;
-      let edited: number | null = null;
+      let edit: (() => Promise<number[]>) | null = null;
+      let edited: number[] | null = null;
       const editOnce = async () => {
         const run = edit;
         edit = null;
-        if (run) edited = (await run()).status;
+        if (run) edited = await run();
         return true;
       };
       const newServer = await startRecordingMcpServer();
@@ -2390,9 +2521,11 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const run = () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
         // The protocol is on record before the check under test, as on any connection in use.
         if (accepting) expect((await run()).status).toBe(200);
-        edit = () => patchConnection(db, connection.id, {
-          config: { url: newServer.url }, credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(second.id)],
-        });
+        edit = async () => {
+          const statuses: number[] = [];
+          for (const body of moveWithAnotherKey(newServer.url, second.id)) statuses.push((await patchConnection(db, connection.id, body)).status);
+          return statuses;
+        };
         await run();
         const stored = await connectionRow(db, connection.id);
         const next = await run();
@@ -2401,7 +2534,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           secretIds: stored.credentialSecretRefs.map((ref) => ref.secretId), next: next.status,
           oldServer: oldServerKeys(), newServer: [...new Set(newServer.requestsSince(0).map((entry) => label(entry.headers.authorization)))],
         }).toEqual({
-          edited: 200, config: newServer.url, transportConfig: newServer.url, secretIds: [second.id], next: 200,
+          edited: [200, 200], config: newServer.url, transportConfig: newServer.url, secretIds: [second.id], next: 200,
           oldServer: ["Bearer old"], newServer: ["Bearer new"],
         });
       } finally {
