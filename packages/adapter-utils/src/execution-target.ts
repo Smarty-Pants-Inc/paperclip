@@ -197,6 +197,8 @@ export interface SandboxLeaseAcquisition {
   rebootedAt?: string;
   /** This process-loss generation already has a successfully started successor Runner. */
   handledProcessRestartKey?: string;
+  /** Fork: the provider handed the sandbox over while its disk was still being brought back, so reads are slow at first. */
+  diskRestoring?: true;
   reason?: "not_found" | "expired" | "identity_mismatch" | "resume_failed";
 }
 
