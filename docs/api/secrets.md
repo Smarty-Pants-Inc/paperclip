@@ -164,8 +164,13 @@ person the run acted for with the request, and checks authority again under both
 in the transaction that applies the binding. It does not matter that the run has
 ended by then, or that somebody else wrote to it and it acts for them now. If the
 proposer or that person loses permission, the server rejects the request with a
-reason. Completing, cancelling or deleting that task expires the pending request,
-with or without a card. If only the policy changes (for example the company turned to `approval`, the secret was marked as
+reason. After a wait it checks that task, the task the run was started for and that
+person; another task the run held is checked only when it asks. Completing or
+cancelling that task expires a request that waits for its target, and one with a
+card on the task. Deleting it expires only a request that waits. A pending
+request with no card on a task, or whose task was deleted, can still be decided
+in the company's settings. If the task the run was started for has been deleted,
+a person decides. If only the policy changes (for example the company turned to `approval`, the secret was marked as
 holding another party's data, or the secret became a connection's credential),
 it gets a person's card, and the card keeps the hold (`approvalWaitsFor:
 "target_conversations"`): approval from the board or a plug-in is refused with `409`
@@ -192,7 +197,8 @@ Under `automatic`, a request is refused with `403`, saved nowhere and shown to n
 when the company, the proposer, the target or a manager between them is not active, one of
 them is not approved yet, one of them or a task or project has low trust, or the
 person the run acts for is not an active member or is a viewer. No person is asked
-in these cases.
+in these cases. Under `approval`, a request is refused in the same way when a task
+has low trust, or when that person is not an active member or is a viewer.
 
 Under `approval`, and for the other requests above that do not qualify (for example
 a marked secret, a secret not sorted yet, a connection's own credential, or a

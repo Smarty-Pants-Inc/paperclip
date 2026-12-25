@@ -57,6 +57,7 @@ export async function bindingAuthority(tx: Db, request: BindingRequest, waiting:
   // A card updates its task. Serialize that write with closure, even if the
   // company has switched to approval or the run has released checkout.
   const taskIds = issueId ? [issueId] : [];
+  let ownTaskGone = false;
   if (issueId) {
     const [issue] = await tx.select({ status: issues.status, projectId: issues.projectId })
       .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("update");
@@ -66,6 +67,13 @@ export async function bindingAuthority(tx: Db, request: BindingRequest, waiting:
       const held = await tasksHeldByRun(tx, companyId, originRunId);
       if (!held.includes(issueId) && run.issueId?.toLowerCase() !== issueId.toLowerCase()) throw forbidden(notItsOwn);
       taskIds.push(...held.filter((id) => id !== issueId));
+    }
+    if (run.issueId && run.issueId.toLowerCase() !== issueId.toLowerCase()) {
+      // A deleted task takes its trust setting with it. What the run was
+      // allowed can no longer be read, so a person decides.
+      const [ownTask] = await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.companyId, companyId), sql`${issues.id}::text = lower(${run.issueId})`));
+      ownTaskGone = !ownTask;
     }
     if (issue.projectId) {
       const [project] = await tx.select({ id: projects.id }).from(projects)
@@ -125,5 +133,5 @@ export async function bindingAuthority(tx: Db, request: BindingRequest, waiting:
     });
     if (!decision.allowed) throw forbidden(decision.explanation);
   }
-  return company.mode === "automatic" ? "automatic" : "approval";
+  return company.mode === "automatic" && !ownTaskGone ? "automatic" : "approval";
 }

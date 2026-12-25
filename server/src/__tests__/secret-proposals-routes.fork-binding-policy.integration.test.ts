@@ -11,6 +11,7 @@ import {
   activityLog,
   agentConfigRevisions,
   agentTaskSessions,
+  agentWakeupRequests,
   agents,
   authUsers,
   companies,
@@ -28,6 +29,7 @@ import {
   companySkills,
   connectionGrants,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueThreadInteractions,
@@ -110,7 +112,10 @@ describe("agent secret binding policy", () => {
     await db.delete(agentTaskSessions).where(inArray(agentTaskSessions.companyId, ids));
     await db.delete(userCompanyPreferences).where(inArray(userCompanyPreferences.companyId, ids));
     await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, ids));
+    // A person who closes a task ends its run, which leaves events and wakes.
+    await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, ids));
     await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, ids));
+    await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, ids));
     await db.delete(agentConfigRevisions).where(inArray(agentConfigRevisions.companyId, ids));
     await db.delete(agents).where(inArray(agents.companyId, ids));
     await db.delete(companySkills).where(inArray(companySkills.companyId, ids));
@@ -2176,6 +2181,48 @@ describe("agent secret binding policy", () => {
       await db.update(issues).set({ executionPolicy: lowTrust(f) }).where(eq(issues.id, second));
     }
     expect(await settleReport(f, busy)).toMatchObject({ status: change === "given low trust" ? "rejected" : "expired", resolvedByPolicy: null });
+  });
+
+  it.each((["given back", "kept"] as const).flatMap((own) => (["cancelled", "done"] as const).map((end) => [own, end] as const)))(
+    "ends a waiting binding when a person closes the task it was made on, and binds nothing once the task is opened again (the run's task is %s; closed as %s)",
+    async (own, end) => {
+      const f = await seed();
+      if (own === "given back") {
+        await db.update(issues).set({ assigneeAgentId: f.leadId, checkoutRunId: f.runId }).where(eq(issues.id, f.issueId));
+        expect((await request(runThreadApp(f)).post(`/api/issues/${f.issueId}/release`).send({})).status).toBe(200);
+      }
+      const busy = await waitingReport(f);
+      expect((await proposalsOf(f))[0]).toMatchObject({
+        status: "pending", waitsFor: "target_conversations", originIssueId: own === "kept" ? f.issueId : null, requestedOnIssueId: f.issueId,
+      });
+      const person = threadApp(f);
+      expect((await request(person).patch(`/api/issues/${f.issueId}`).send({ status: end })).status).toBe(200);
+      // Opened again as backlog, which wakes no agent.
+      expect((await request(person).patch(`/api/issues/${f.issueId}`).send({ status: "backlog" })).status).toBe(200);
+      expect(await settleReport(f, busy)).toMatchObject({
+        status: "expired", waitsFor: null, resolutionReason: "Issue closed before the secret proposal was resolved",
+      });
+      expect(await cards(f)).toHaveLength(0);
+    },
+  );
+
+  it.each(["before it asks", "while the request waits"])("leaves the decision with a person when the run's own task, of low trust by then, was deleted %s", async (when) => {
+    const f = await seed();
+    const second = await switchTask(f, "kept");
+    const deleteOwn = async () => {
+      await db.update(issues).set({ executionPolicy: lowTrust(f) }).where(eq(issues.id, f.issueId));
+      expect((await request(runThreadApp(f)).delete(`/api/issues/${f.issueId}`)).status).toBe(200);
+    };
+    if (when === "before it asks") {
+      await deleteOwn();
+      expect(await proposeOwn(f)).toMatchObject({ status: 201, body: { status: "pending", waitsFor: null, originIssueId: second } });
+    } else {
+      const busy = await waitingReport(f);
+      await deleteOwn();
+      expect(await settleReport(f, busy)).toMatchObject({ status: "pending", waitsFor: null, resolvedByPolicy: null });
+    }
+    expect(await agentEnv(f.reportId)).toEqual({});
+    expect(await cards({ ...f, issueId: second })).toHaveLength(1);
   });
 
   /** Another member writes on the task while the lead's run is live, and the run takes the message up: it works for that person from then on. */

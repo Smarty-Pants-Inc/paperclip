@@ -1492,10 +1492,14 @@ export function createSecretProposalsService(db: Db) {
     });
   }
 
-  /** Waiting requests have no interaction for the task's card cleanup to find. */
+  /**
+   * Waiting requests have no interaction for the task's card cleanup to find.
+   * They are found by the task they were made on: a run that held no task when
+   * it asked has no origin task.
+   */
   async function expireWaitingBindingsForIssue(companyId: string, issueId: string) {
     const waiting = await db.select({ id: companySecretProposals.id }).from(companySecretProposals).where(and(
-      eq(companySecretProposals.companyId, companyId), eq(companySecretProposals.originIssueId, issueId),
+      eq(companySecretProposals.companyId, companyId), eq(companySecretProposals.requestedOnIssueId, issueId),
       eq(companySecretProposals.status, "pending"), eq(companySecretProposals.waitsFor, WAITS_FOR_TARGET_CONVERSATIONS),
     ));
     for (const row of waiting) {
