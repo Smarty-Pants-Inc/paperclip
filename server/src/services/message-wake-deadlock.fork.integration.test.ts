@@ -9,11 +9,21 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { deliverConversationComments, undeliveredConversationComments } from "./agent-conversations.js";
+import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { cancellationResultJson } from "./run-cancellation.js";
 import { heartbeatService } from "./heartbeat.js";
 import { applyOwnershipReportBackstops } from "./native-runtime/native-finalization-reconciler.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+
+// A saved message whose earlier conversation cannot be confirmed: nobody may take it along.
+const unconfirmed = vi.hoisted(() => ({ wakeId: "" }));
+vi.mock("./fresh-continuation-fallback.js", async original => {
+  const actual = await original<typeof import("./fresh-continuation-fallback.js")>();
+  return { ...actual, savedInputSessionDecision: async (...input: Parameters<typeof actual.savedInputSessionDecision>) =>
+    input[5] === unconfirmed.wakeId ? "wait" : actual.savedInputSessionDecision(...input) };
+});
 
 // Fork: a person's message right after a Stop wakes the agent in one transaction that locks the task and then the stopped
 // run. A write that settles that run locks them the other way round, for example the insert of a workspace operation,
@@ -157,12 +167,180 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     expect(await saved(f)).toEqual([]);
   }, 60_000);
 
-  it.each([["40001", 5], ["23514", 1], ["55P03", 1]])("is asked for again only for a lost conflict: %s, %i tries", async (code, tries) => {
+  it.each([["40001", 5], ["23514", 1], ["55P03", 5]])("is asked for again only for a lost conflict or a busy row: %s, %i tries", async (code, tries) => {
     const f = await stoppedRun(), commentId = await comment(f);
     await refuse(1_000, "", code);
     await wake(f, commentId).catch(() => null);
     expect((await outside.execute<{ tries: number }>(sql`select last_value::int as tries from made_up_tries`))[0]!.tries).toBe(tries);
     expect(await saved(f)).toEqual(tries > 1 ? ["wake_lost"] : []);
+  }, 60_000);
+
+  // A server that settles the stopped run holds its row meanwhile. Taking a message in waits for that row a second at most.
+  describe("while somebody holds the stopped run's row", () => {
+    let hurried: ReturnType<typeof createDb>, name = "";
+    beforeAll(async () => {
+      [{ name }] = await outside.execute<{ name: string }>(sql`select current_database() as name`) as unknown as [{ name: string }];
+      await outside.execute(sql.raw(`alter database "${name}" set lock_timeout = '1s'`));
+      hurried = createDb(database.connectionString);
+    });
+    afterAll(async () => { await hurried?.$client.end(); await outside.execute(sql.raw(`alter database "${name}" reset lock_timeout`)); });
+    /** Holds the row until `enough`. */
+    const whileHeld = (f: Fixture, enough: () => Promise<unknown>) => outside.transaction(async tx => {
+      await tx.execute(sql`select 1 from heartbeat_runs where id = ${f.sourceRunId} for update`);
+      await enough();
+    });
+    const waiters = async () => (await db.execute<{ pid: number; since: string }>(sql`select pid, xact_start::text as since from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'`)).map(row => `${row.pid} ${row.since}`);
+    /** The first try gave up, and another one waits. */
+    async function anotherTry() {
+      let first: string | undefined;
+      await expect.poll(async () => {
+        const now = await waiters();
+        first ??= now[0];
+        return Boolean(first && now.length && !now.includes(first));
+      }, { timeout: 20_000, interval: 20 }).toBe(true);
+    }
+    /** Both passes of a server over saved messages. */
+    const bothSweeps = async (f: Fixture) => {
+      await sweep(f);
+      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    };
+    const wakes = async (f: Fixture, commentId: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(row => JSON.stringify(row.payload).includes(commentId)).length;
+    const free = (error: unknown) => String((error as { cause?: unknown }).cause ?? error);
+    // The pass that looks for messages without a wake leaves a task in review or in the backlog out.
+    const kinds = ["in_progress", "in_review", "blocked", "backlog"];
+    async function on(status: string) {
+      const f = await stoppedRun(), commentId = await comment(f);
+      await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+      return { f, commentId };
+    }
+
+    it.each(kinds)("is heard once when the row is free again after a try, on a task that is %s", async status => {
+      const { f, commentId } = await on(status);
+      let answer!: Promise<string>;
+      await whileHeld(f, async () => {
+        answer = wake(f, commentId, hurried).then(run => run ? "woken" : "kept for later", free);
+        await anotherTry();
+      });
+      expect(await answer).toBe("woken");
+      expect({ heard: await heard(f, commentId), wakes: await wakes(f, commentId) }).toEqual({ heard: 1, wakes: 1 });
+      await sweep(f);
+      expect({ heard: await heard(f, commentId), wakes: await wakes(f, commentId) }).toEqual({ heard: 1, wakes: 1 });
+    }, 60_000);
+
+    it.each(kinds)("is saved when the row stays busy, and heard once as soon as it is free, on a task that is %s", async status => {
+      const { f, commentId } = await on(status);
+      let answer = "";
+      await whileHeld(f, async () => { answer = await wake(f, commentId, hurried).then(run => run ? "woken" : "kept for later", free); });
+      expect(answer).toBe("kept for later");
+      expect(await saved(f), "kept for later means that it is kept").toEqual(["wake_lost"]);
+      await sweep(f);
+      await sweep(f);
+      expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 1, saved: [] });
+    }, 60_000);
+
+    // That pass leaves a person's own conversation with the agent out too. It has a list of its own: what isn't delivered stays on it.
+    describe("in a person's own conversation", () => {
+      async function said(first: (f: Fixture) => Promise<void> = async () => {}) {
+        const f = await stoppedRun(), commentId = randomUUID();
+        await db.update(issues).set({ status: "in_progress", conversationAgentId: f.agentId, conversationUserId: person, conversationState: "active" }).where(eq(issues.id, f.issueId));
+        await first(f);
+        await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: person,
+          body: "Please go on with the other part.", clientRequestId: randomUUID() });
+        const deliver = (on = db) => deliverConversationComments(on, { id: f.issueId, companyId: f.companyId, conversationAgentId: f.agentId },
+          (agentId, options) => heartbeatService(on).wakeup(agentId, options));
+        const owed = async () => (await undeliveredConversationComments(db, f.companyId, f.issueId)).length;
+        return { f, commentId, deliver, owed };
+      }
+
+      it("is heard once when the row is free again after a try", async () => {
+        const { f, commentId, deliver, owed } = await said();
+        let answer!: Promise<string>;
+        await whileHeld(f, async () => {
+          answer = deliver(hurried).then(String, free);
+          await anotherTry();
+        });
+        expect(await answer).toBe("delivered");
+        await deliver();
+        expect({ heard: await heard(f, commentId), wakes: await wakes(f, commentId), owed: await owed() }).toEqual({ heard: 1, wakes: 1, owed: 0 });
+      }, 60_000);
+
+      it("is still owed when the row stays busy, and the server itself delivers it, once, although nobody writes again", async () => {
+        const work = createDeliveryWorkCoordinator({ owner: hurried, canRun: () => true, onError: () => undefined });
+        await heartbeatService(hurried).registerIssueStateRecoveryWork(work, () => true).ready;
+        let release = () => {}, holding: Promise<unknown> = Promise.resolve();
+        try {
+          const { f, commentId, deliver, owed } = await said(f => new Promise<void>((held, failed) => {
+            holding = whileHeld(f, () => { held(); return new Promise<void>(done => { release = done; }); });
+            holding.catch(failed);
+          }));
+          expect(await deliver(hurried).then(String, free)).toBe("deferred");
+          // The server comes back for it by itself. It finds the row busy still, and has to come once more.
+          await expect.poll(waiters, { timeout: 45_000, interval: 20 }).not.toEqual([]);
+          await expect.poll(waiters, { timeout: 10_000, interval: 20 }).toEqual([]);
+          expect({ heard: await heard(f, commentId), wakes: await wakes(f, commentId), owed: await owed() }).toEqual({ heard: 0, wakes: 0, owed: 1 });
+          release();
+          await holding;
+          await expect.poll(() => heard(f, commentId), { timeout: 65_000, interval: 250 }).toBe(1);
+          await deliver();
+          expect({ heard: await heard(f, commentId), wakes: await wakes(f, commentId), owed: await owed() }).toEqual({ heard: 1, wakes: 1, owed: 0 });
+        } finally { release(); await holding.catch(() => undefined); await work.stop(); }
+      }, 180_000);
+    });
+
+    it("ends in an error when nothing keeps it: the start of a task that was just assigned", async () => {
+      const f = await stoppedRun(), issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another task", status: "todo", assigneeAgentId: f.agentId, responsibleUserId: person });
+      await refuse(1_000, "", "55P03");
+      const answer = await heartbeatService(db).wakeup(f.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "system",
+        payload: { issueId, mutation: "create" }, contextSnapshot: { issueId, taskId: issueId, source: "issue.create", wakeReason: "issue_assigned" } }).then(() => "answered", free);
+      expect(answer).toContain("deadlock detected"); // The made-up refusal's text; its code is the busy row's.
+      expect(await saved(f)).toEqual([]);
+    }, 60_000);
+
+    it("is saved too on a task that no run has worked on yet", async () => {
+      const f = await stoppedRun(), issueId = randomUUID(), commentId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another task", status: "todo", assigneeAgentId: f.agentId, responsibleUserId: person });
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user", authorUserId: person, body: "Please begin." });
+      await refuse(1_000, "", "55P03");
+      expect(await wake({ ...f, issueId }, commentId)).toBeNull();
+      expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 0, saved: ["wake_lost"] });
+      await refuse(0);
+      await bothSweeps(f);
+      await bothSweeps(f);
+      expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 1, saved: [] });
+    }, 60_000);
+
+    it("keeps its receipt, without an error, when a saved message is offered again", async () => {
+      const { f, commentId } = await on("in_progress");
+      await refuse(1_000);
+      await wake(f, commentId);
+      await refuse(0);
+      expect(await saved(f)).toEqual(["wake_lost"]);
+      await whileHeld(f, () => heartbeatService(hurried).resumeExecutionWaitComments({ companyId: f.companyId }));
+      expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 0, saved: ["wake_lost"] });
+      await bothSweeps(f);
+      await bothSweeps(f);
+      expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 1, saved: [] });
+    }, 60_000);
+  });
+
+  it("is saved beside another saved message that it may not take along", async () => {
+    const f = await stoppedRun(), first = await comment(f);
+    await refuse(1_000);
+    await wake(f, first);
+    await refuse(0);
+    const [{ id }] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))) as [{ id: string }];
+    unconfirmed.wakeId = id;
+    try {
+      const second = await comment(f);
+      const answer = await wake(f, second).then(run => run ? "woken" : "kept for later", error => String(error));
+      const kept = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))))
+        .filter(row => JSON.stringify(row.payload).includes(second)).length;
+      expect({ answer, kept, heard: await heard(f, second) }).toEqual({ answer: "kept for later", kept: 1, heard: 0 });
+    } finally { unconfirmed.wakeId = ""; }
   }, 60_000);
 
   it("goes into one start with a message that comes while it still tries", async () => {
