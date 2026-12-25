@@ -9,7 +9,7 @@ import { authUsers, companyMemberships, environmentLeases, issueComments, native
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
-import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { nativeSessionUntouchedByRun, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
@@ -119,7 +119,10 @@ describeEmbeddedPostgres("a start that went back to the last saved turn and fell
     const { first, box } = await lostTurn("is gone");
     await fall(box, "/provider-pack", 2);
     await serverWorksUntil(t, async () => (await t.turns()).length > 2, 150_000);
-    expect((await t.runs()).filter(run => run.status === "failed"), await seen()).toHaveLength(2);
+    const fallen = (await t.runs()).filter(run => run.status === "failed");
+    expect(fallen, await seen()).toHaveLength(2);
+    // The server can decide how the task goes on before such a start has written its own end down. That must not make it the conversation's last run.
+    for (const run of fallen) expect(await nativeSessionUntouchedByRun(t.db, run), `${run.id} took the task's conversation over`).toBe(true);
     await expectSameConversation(first, [FELL]);
   }, 280_000);
 

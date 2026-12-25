@@ -99,7 +99,8 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
   if (row.mode !== "native") return null;
   // Fork: after settlement only the restart selector can pass the upload barrier.
   // The older unpinned receipt reader checks its original pointer separately.
-  if (failedAtRunnerStageUpload(row)) return purpose !== "legacy" && result.freshContinuationSupersededAt ? null : row;
+  // The run itself asks to publish ("publish"): it can write its end down after that settlement, and still took nothing over.
+  if (failedAtRunnerStageUpload(row)) return purpose === "resume" && result.freshContinuationSupersededAt ? null : row;
   if (failedOnlyOnControllerLease(row)) return row;
   if (!row.issueId || !row.sessionId || !row.runnerInstanceId || row.lease || row.adopted
     || (row.phase !== "terminal_failure" && row.phase !== "retryable_failure")) return null;
