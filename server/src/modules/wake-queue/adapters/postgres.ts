@@ -421,13 +421,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           const wait = parseObject(row.payload?.executionWait);
           // A Stop can meet a falling start before its waiting messages have been handed back. A later
           // release can get here before even the first check of a message. Recheck the writer's Stop,
-          // leaving that request saved and letting the drain consider the others.
+          // leaving that request saved and letting the drain consider the others. A message that came in from
+          // outside under the writer's account never goes back to their input box, so it doesn't wait for that.
           if (row.requestedByActorType === "user" && row.requestedByActorId && !row.idempotencyKey?.startsWith("chat-inbound:") &&
               candidate.wakeReason === "issue_commented" && !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length) {
             const ids = candidate.queuedCommentIds.filter(isUuidLike);
             const [last] = ids.length ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(
               eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, row.requestedByActorId),
-              inArray(issueComments.id, ids), isNull(issueComments.deletedAt))).orderBy(sql`${issueComments.createdAt} desc`).limit(1) : [];
+              inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
+              sql`coalesce(${issueComments.metadata}->>'sourceChannel', '') = ''`)).orderBy(sql`${issueComments.createdAt} desc`).limit(1) : [];
             if (last && !await savedInputFollowsStops(tx, task, row.agentId, last.at, null, row.requestedByActorId, ids)) {
               skipped.push(row.id);
               continue;
