@@ -353,7 +353,15 @@ const recordOf = (value: unknown): Record<string, unknown> => value && typeof va
  */
 export async function nativeSessionLineage(db: Db, input: { companyId: string; agentId: string; nativeSessionId: string })
   : Promise<{ clean: boolean; runIds: Set<string>; persons: string[]; runs: LineageRun[] }> {
-  const rows = await db.select().from(heartbeatRuns)
+  // Fork: every start asks this about every run the conversation ever had, so only what decides is read: a run's context,
+  // profile and result are large. The database opens a context only for a run whose own columns name no task, and
+  // hands over its task alone.
+  const rows = await db.select({ id: heartbeatRuns.id, responsibleUserId: heartbeatRuns.responsibleUserId,
+    activeIdentityContextId: heartbeatRuns.activeIdentityContextId, nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
+    contextSnapshot: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.nativeIssueId} is not null or ${heartbeatRuns.issueId} is not null then null
+      when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object' then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')
+      else ${heartbeatRuns.contextSnapshot} end`.mapWith(heartbeatRuns.contextSnapshot),
+    createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
   const runIds = new Set(rows.map(run => run.id));
@@ -368,7 +376,7 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
     cause: runIdentityContexts.cause, status: runIdentityContexts.status, revision: runIdentityContexts.revision }).from(runIdentityContexts)
     .where(and(eq(runIdentityContexts.companyId, input.companyId), inArray(runIdentityContexts.runId, ids)));
   const isPerson = (person: unknown): person is string => typeof person === "string" && person.length > 0;
-  const task = (run: typeof heartbeatRuns.$inferSelect) => [run.nativeIssueId, run.issueId, recordOf(run.contextSnapshot).issueId]
+  const task = (run: (typeof rows)[number]) => [run.nativeIssueId, run.issueId, recordOf(run.contextSnapshot).issueId]
     .find((id): id is string => typeof id === "string" && isUuidLike(id)) ?? null;
   const runs: LineageRun[] = rows.map(run => {
     const own = contexts.filter(context => context.runId === run.id);
