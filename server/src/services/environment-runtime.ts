@@ -3953,6 +3953,7 @@ function createSandboxEnvironmentDriver(
         lease: input.lease,
         failureReason: input.failureReason ?? "lease_destroyed",
         ownedCleanupAttemptId: input.ownedCleanupAttemptId,
+        operatorDiscard: input.operatorDiscard,
       });
     },
   };
@@ -4173,12 +4174,14 @@ function createSandboxEnvironmentDriver(
     ownedCleanupAttemptId?: string;
     /** Fork: this call is made by whileReplacedSandboxUnused, and the saves were opened before it. */
     unused?: true;
+    /** An operator consented to discard this sandbox. */
+    operatorDiscard?: boolean;
     /** Fork: the provider was asked just now and sees it destroyed. That is its receipt, whatever the destroy below answers. */
     seenDestroyed?: boolean;
   }): Promise<EnvironmentLease | null> {
     // Fork: outside of the lock below, which every new lease of the sandbox waits for. Null: go on.
     const keptForItsSaves = async (): Promise<{ lease: EnvironmentLease | null } | null> => {
-      const answer = await savesOpenedBeforeRemoval(db, input.lease, input.failureReason);
+      const answer = await savesOpenedBeforeRemoval(db, input.lease, input.failureReason, input.seenDestroyed || input.operatorDiscard);
       if (answer !== "keep") return answer === "go" ? null : { lease: null };
       const attempt = input.lease.metadata?.pendingCleanupAttemptId;
       return { lease: await environmentsSvc.releaseLease(input.lease.id, "pending_cleanup", {
@@ -5382,6 +5385,7 @@ export function environmentRuntimeService(
         lease,
         failureReason: input.failureReason,
         ownedCleanupAttemptId: attemptId,
+        operatorDiscard: input.operatorDiscard,
       });
       return released ?? (input.runId ? null : lease);
     } catch (error) {
