@@ -4,6 +4,7 @@ import { failedToolCallDecision } from "./tool-call-refusals.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
+import { ADDRESS_CHANGED_DURING_CALL, connectionAddressMoved } from "./connection-address-current.js"; // Fork.
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
@@ -6040,6 +6041,16 @@ export function createToolGatewayService(
     }
   }
 
+  /** Fork: call after a credential is read for a request to the connection's address, and before it is used. */
+  async function assertConnectionAddressCurrent(connection: typeof toolConnections.$inferSelect) {
+    if (await connectionAddressMoved(db, connection)) throw addressChangedDuringCall(connection);
+  }
+
+  function addressChangedDuringCall(connection: Pick<typeof toolConnections.$inferSelect, "id">) {
+    const { status, message, code } = ADDRESS_CHANGED_DURING_CALL;
+    return new ToolGatewayHttpError(status, message, code, { connectionId: connection.id });
+  }
+
   async function resolveGrantSecretValue(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -6457,6 +6468,7 @@ export function createToolGatewayService(
               grant,
               resolveOptions,
             );
+      await assertConnectionAddressCurrent(connection);
       if (tracked)
         await db
           .update(runIdentityContexts)
@@ -7105,6 +7117,7 @@ export function createToolGatewayService(
       const ref = grant.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
       if (!ref) throw new ToolGatewayHttpError(409, "Reconnect this connection to add its credential.", "grant_credential_missing");
       credential = { kind: "api_key", value: await resolveGrantSecretValue(session, connection, grant, ref) };
+      await assertConnectionAddressCurrent(connection);
     }
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
     try {
@@ -7851,6 +7864,10 @@ export function createToolGatewayService(
       }
     }
     if (template.templateId === "paperclip.cognee-cloud") {
+      // Fork: Cognee's address is a saved value too, and a reconnect replaces it together with the key. Read it again after the key.
+      const addressRef = grant.credentialSecretRefs.find((ref) => ref.configPath === "env.COGNEE_BASE_URL");
+      const address = addressRef && await resolveGrantSecretValue(session, connection, grant, addressRef).catch(() => null);
+      if (address !== env.COGNEE_BASE_URL) throw addressChangedDuringCall(connection);
       try { cogneeCloudUrl(env.COGNEE_BASE_URL ?? ""); }
       catch {
         throw new ToolGatewayHttpError(422, "Reconnect Cognee with the tenant API Base URL from its API Keys page.", "cognee_cloud_url_invalid");

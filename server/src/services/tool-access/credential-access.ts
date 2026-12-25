@@ -25,6 +25,7 @@ import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
 import { credentialScope } from "./oauth/client-settings.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "./identifiers.js";
 import type { MatchingRead } from "./catalog/matching-read.js";
+import { ADDRESS_CHANGED_DURING_CALL, connectionAddressMoved } from "../connection-address-current.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -487,11 +488,20 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
   }
   // What a bound check resolves is used only while its read is still current.
   const whileCurrent = <T>(resolve: () => Promise<T>): Promise<T> => read ? read.whileCurrent(resolve) : resolve();
+  // Without a read, as for app setup, the address is read again after the credential.
+  const atItsAddress = async <T>(connection: typeof toolConnections.$inferSelect, resolve: () => Promise<T>): Promise<T> => {
+    if (read) return read.whileCurrent(resolve);
+    const resolved = await resolve();
+    if (await connectionAddressMoved(db, connection)) {
+      throw unprocessable(ADDRESS_CHANGED_DURING_CALL.message, { code: ADDRESS_CHANGED_DURING_CALL.code, connectionId: connection.id });
+    }
+    return resolved;
+  };
   return {
     vaultGrantForConnection, readVaultGrant, readSharedGrant, whileCurrent,
-    resolveCredentialHeaders: (...args: Parameters<typeof resolveCredentialHeaders>) => whileCurrent(() => resolveCredentialHeaders(...args)),
-    resolveCredentialHeadersHeldByGrant: (...args: Parameters<typeof resolveCredentialHeadersHeldByGrant>) => whileCurrent(() => resolveCredentialHeadersHeldByGrant(...args)),
-    resolvedRemoteEndpoint: (...args: Parameters<typeof resolvedRemoteEndpoint>) => whileCurrent(() => resolvedRemoteEndpoint(...args)),
+    resolveCredentialHeaders: (...args: Parameters<typeof resolveCredentialHeaders>) => atItsAddress(args[0], () => resolveCredentialHeaders(...args)),
+    resolveCredentialHeadersHeldByGrant: (...args: Parameters<typeof resolveCredentialHeadersHeldByGrant>) => atItsAddress(args[0], () => resolveCredentialHeadersHeldByGrant(...args)),
+    resolvedRemoteEndpoint: (...args: Parameters<typeof resolvedRemoteEndpoint>) => atItsAddress(args[0], () => resolvedRemoteEndpoint(...args)),
   };
 }
 
