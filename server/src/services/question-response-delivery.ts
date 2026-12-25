@@ -840,21 +840,31 @@ async function inherit(tx: Store, target: Target, predecessorId: string, options
  * Each reserved answer is judged by its own authorizing request; without that request it stays saved. */
 async function returnOvertaken(tx: Store, target: Target) {
   const mine = and(scoped(target), owed, eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "coalesced"));
+  // Here heartbeatRuns is the target. The Stop check below reads the interrupted run instead.
+  const carried = sql`coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb)
+    || jsonb_build_array(${heartbeatRuns.contextSnapshot}->'wakeCommentId')`;
+  const payload = agentWakeupRequests.payload;
   const answers = await tx.select({ id: delivery.id, userId: delivery.answeringUserId, requestId: agentWakeupRequests.id,
+    commentIds: sql<string>`(${carried}
+      || coalesce(${payload}->'wakeCommentIds', '[]'::jsonb)
+      || coalesce(${payload}#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb)
+      || jsonb_build_array(${payload}->'commentId', ${payload}->'wakeCommentId',
+        ${payload}#>'{_paperclipWakeContext,commentId}', ${payload}#>'{_paperclipWakeContext,wakeCommentId}'))::text`,
     owned: sql<boolean>`${agentWakeupRequests.reason} is distinct from 'task_retry'
       or ${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId} or ${agentWakeupRequests.runId} = ${heartbeatRuns.id}
       or (${agentWakeupRequests.runId} is not null and ${heartbeatRuns.retryOfRunId} is not null)`,
     at: sql<string>`greatest(${agentWakeupRequests.requestedAt}, (select max(said.created_at) from issue_comments said
       where said.company_id = ${target.companyId} and said.issue_id = ${target.issueId} and said.author_user_id = ${delivery.answeringUserId}
-        and coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb) || jsonb_build_array(${heartbeatRuns.contextSnapshot}->'wakeCommentId') ? said.id::text))` })
+        and (${carried}) ? said.id::text))` })
     .from(delivery).leftJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, delivery.authorizingReceiptId), eq(agentWakeupRequests.companyId, delivery.companyId)))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, delivery.targetRunId), eq(heartbeatRuns.companyId, delivery.companyId))).where(mine);
   const overtaken: string[] = [];
   for (const answer of answers) {
-    // A task Pause is not a Stop, and another person's Stop sends this person's message on.
+    // A task Pause is not a Stop. A returned message releases only an answer it carries.
     const lets = sql`${heartbeatRuns.resultJson} ? 'treeHoldTurnStop' or exists (select 1 from issue_tree_hold_members held join issue_tree_holds hold on hold.id = held.hold_id
       where held.active_run_id = ${heartbeatRuns.id} and not held.skipped and hold.mode = 'pause') or exists (select 1 from issue_comments sent
-      where sent.author_user_id = ${answer.userId} and sent.issue_id = ${target.issueId} and ${heartbeatRuns.resultJson}->'personStopReadmitted' ? sent.id::text)`;
+      where sent.company_id = ${target.companyId} and sent.issue_id = ${target.issueId} and sent.author_user_id = ${answer.userId}
+        and ${answer.commentIds}::jsonb ? sent.id::text and ${heartbeatRuns.resultJson}->'personStopReadmitted' ? sent.id::text)`;
     if (answer.requestId && answer.owned) {
       const [decided] = await tx.select({ status: sql<string>`${activityLog.details}->>'status'` }).from(activityLog).where(and(
         eq(activityLog.companyId, target.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, target.issueId),
