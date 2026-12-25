@@ -9,6 +9,7 @@ import {
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
 } from "./native-restart-recovery.js";
+import { releaseReportsHeldForWaiter } from "./refused-waiter-end-receipt.js";
 import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
@@ -584,7 +585,10 @@ export async function claimNativeSessionResumptions(input: {
       void reportRunFailure(input.db, terminalRunToEmit);
     }
     // The run left running in the committed transaction: wake its waiters now.
-    if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
+    if (endedRunningRun) {
+      await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
+      await releaseReportsHeldForWaiter(input.db, { id: candidate.runId, companyId: candidate.companyId, nativeIssueId: candidate.issueId });
+    }
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
     else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && !ownerWaitDeferred && (claimFailed || input.deferIneligible !== false || waiterRefused)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);

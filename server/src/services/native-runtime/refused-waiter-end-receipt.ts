@@ -1,10 +1,19 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { logger } from "../../middleware/logger.js";
 
 /** Set by settleWaiterEnd at the wait deadline or on the last preparation attempt, only before any turn. */
 export const REFUSED_WAITER_ENDED_AT_BOUND = "refusedWaiterEndedAtBound";
 
 type Run = typeof heartbeatRuns.$inferSelect;
+
+/** After the end is committed: a completion report held for this conversation's turn goes now, as after every other run's end
+ * (releaseIssueExecutionAndPromote, which a waiter's end does not call), not when its lease runs out. It starts no retry. */
+export async function releaseReportsHeldForWaiter(db: Db, run: Pick<Run, "id" | "companyId" | "nativeIssueId">) {
+  if (run.nativeIssueId) await (await import("../chat-completion-delivery.js"))
+    .releaseHeldChatCompletionReports(db, { companyId: run.companyId, conversationId: run.nativeIssueId })
+    .catch(err => logger.warn({ err, runId: run.id }, "held chat completion report release deferred to its lease"));
+}
 
 /**
  * A waiter that ended at its time or retry bound before any provider turn, with no Stop on it. Its finalization stays

@@ -12,7 +12,7 @@ import { chmod, cp, stat } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, assets, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, assets, chatCompletionDeliveries, chatTaskHandoffs, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { currentProcessStartedAtMs } from "../controller-process-identity.js";
@@ -43,8 +43,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  // Delay real journal PUTs at the HTTP boundary, not the log or the executor.
-  let beforePut: ((path: string, bytes: Buffer) => Promise<void>) | undefined;
+  // Delay or refuse real journal PUTs at the HTTP boundary, not the log or the executor.
+  let beforePut: ((path: string, bytes: Buffer) => Promise<void | "refuse">) | undefined;
   const proxy = createServer();
   beforeAll(async () => {
     await currentProcessStartedAtMs(); // A server knows its own start time before its first claim.
@@ -62,8 +62,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const bytes = Buffer.concat(chunks);
-      await beforePut(url.pathname, bytes);
-      forward().end(bytes);
+      if (await beforePut(url.pathname, bytes) === "refuse") res.writeHead(400).end();
+      else forward().end(bytes);
     });
     await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
     const address = proxy.address();
@@ -117,7 +117,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     if (scenario === "diagnostic") {
-      const skill = await companySkillService(t.db).createLocalSkill(t.companyId, { name: "Ledger", markdown: "# Ledger" });
+      const skill = await companySkillService(t.db).createLocalSkill(t.companyId, { name: `Ledger ${randomUUID().slice(0, 8)}`, markdown: "# Ledger" });
       await t.db.update(issues).set({ description: `Use [/skill](${buildSkillMentionHref(skill.id, skill.slug)}).` }).where(eq(issues.id, t.issueId));
     }
     if (dependency) await openDependency();
@@ -342,6 +342,18 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await answered(waiting);
   }, 300_000);
 
+  /** A finished task's report to this conversation, held while the conversation's turn has not reached the provider. */
+  async function heldReport() {
+    const taskId = randomUUID(), { companyId } = t;
+    await t.db.insert(issues).values({ id: taskId, companyId, title: "Close April", status: "done", responsibleUserId: t.owner });
+    await t.db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: t.issueId, agentId: t.agentId, sessionGeneration: 0 });
+    const [report] = await t.db.insert(chatCompletionDeliveries).values({ companyId, taskId, statusVersion: 1, error: "chat_completion_held",
+      nextAttemptAt: new Date(Date.now() + 3_600_000) }).returning();
+    return async () => {
+      const [now] = await t.db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, report!.id));
+      return { held: now!.error !== null, due: now!.nextAttemptAt.getTime() <= Date.now() };
+    };
+  }
   const row = async (runId: string) => (await t.runs()).find(r => r.id === runId)!;
   /** What a run leaves behind: a whole log from the moment it is seen as failed, its real failure, and a closed trace. */
   async function expectRecord(runId: string, failure: RegExp, inAttempt: boolean, ended: () => Promise<void>) {
@@ -503,6 +515,39 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(atPublication).toEqual(["observed"]);
   }, 200_000);
 
+  boxIt.each(["the first wait", "a failed preparation"])("keeps every line that the store refused when the run is handed on after %s", async when => {
+    // A later attempt can write the same words again: a line is known by its time too.
+    const refused = new Map<string, { ts: string; chunk: string }>();
+    const refuseLines = async (path: string, bytes: Buffer) => {
+      const run = (await t.runs())[1];
+      if (!run || !path.includes(run.id) || path.endsWith("/head.json")) return;
+      const lines = bytes.toString().split("\n").filter(line => line.startsWith('{"ts"')).map(line => JSON.parse(line) as { ts: string; chunk: string });
+      if (lines.length) { for (const line of lines) refused.set(line.ts + line.chunk, line); return "refuse" as const; }
+    };
+    if (when === "the first wait") beforePut = refuseLines;
+    const waiting = await runWaits("in_progress", false, "comment", true, "diagnostic"), { second, claim } = waiting;
+    if (when === "a failed preparation") {
+      beforePut = refuseLines;
+      const open = await shutFolder();
+      try {
+        await startsAgain(second.id);
+        await t.heartbeat.drainActiveRunExecutions();
+        await expect.poll(async () => (await claim()).failureCode, { timeout: 40_000, interval: 50 }).toBe("resume_preparation_failed");
+      } finally { await open(); }
+    }
+    beforePut = undefined; // The store takes writes again.
+    expect(refused.size, "the store refused log lines").toBeGreaterThan(0);
+    await startsAgain(second.id);
+    await t.heartbeat.drainActiveRunExecutions();
+    await expect.poll(async () => (await row(second.id)).status, { timeout: 60_000 }).toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
+    let log = "", offset: number | undefined = 0;
+    while (offset !== undefined) { const page = await t.heartbeat.readLog(second.id, { offset }); log += page.content; offset = page.nextOffset; }
+    const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.id));
+    for (const { ts, chunk } of refused.values()) expect.soft(log.split("\n").some(line => line.includes(JSON.stringify(ts)) && line.includes(JSON.stringify(chunk)))
+      || events.some(event => event.payload?.ts === ts && event.message === chunk.trimEnd()), chunk.slice(0, 200)).toBe(true);
+  }, 200_000);
+
   boxIt.each([["taken", 0], ["expired", 0], ["rollback", 1], ["rollback", 3]] as const)("respects the claim through the status commit: %s, commits refused: %s", async (change, refused) => {
     const { second, claim } = await runWaits("in_progress", false, "comment", true);
     await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, resumePreparationHandBacks: 3 } })
@@ -528,12 +573,14 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await t.db.execute(sql`create constraint trigger reject_one_end after update on heartbeat_runs deferrable initially deferred
         for each row when (new.id = '${sql.raw(second.id)}' and old.status = 'running' and new.status = 'failed') execute function reject_one_end()`);
     }
-    const open = await shutFolder();
+    const report = await heldReport(), open = await shutFolder();
     try {
       await startsAgain(second.id);
       await t.heartbeat.drainActiveRunExecutions();
     } finally { await open(); }
     expect(intercepted).toBe(true);
+    // Only the committed end lets the report go, and no other run ends here.
+    expect.soft(await report()).toEqual(change === "rollback" ? { held: false, due: true } : { held: true, due: false });
     const run = await row(second.id);
     const receipts = await t.db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${second.id}`));
@@ -565,7 +612,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   boxIt.each<["agent comment" | "by hand", "in_progress" | "blocked" | "in_review", boolean]>([
     ["agent comment", "in_progress", true], ["agent comment", "blocked", true], ["agent comment", "in_review", false], ["by hand", "in_review", false],
   ])("leaves a Retry or an answer when its tries are used up and no person's message goes back: %s, task %s, open dependency %s", async (wake, status, dependency) => {
-    const { second } = await runWaits(status, dependency, wake, true);
+    const { second, comment } = await runWaits(status, dependency, wake, true);
     const open = await shutFolder();
     try {
       await startWorkers();
@@ -578,8 +625,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     // As without this change: the page offers Retry, or the product goes on by itself and answers.
     await expect.poll(async () => {
       const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
-      return (await taskInterruptionPresentation(t.db, task!))?.canRetry === true || (await t.holds()).some(h => h.status === "active")
-        || (await t.runs()).slice(2).some(run => run.status === "succeeded");
+      return (await taskInterruptionPresentation(t.db, task!))?.canRetry === true
+        || (await t.runs()).slice(2).some(run => run.status === "succeeded" && (wake === "by hand" || JSON.stringify(run.contextSnapshot).includes(comment.id)));
     }, { timeout: 150_000, interval: 500 }).toBe(true);
   }, 300_000);
 
@@ -606,8 +653,10 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const { second } = await runWaits("in_progress", false, "by hand");
     await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: second.id, seq: 9_999, eventType: "native.process_start_requested" });
     await pause("pause");
+    const report = await heldReport();
     await take(t.db, second.id, 11);
     expect(await row(second.id)).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+    expect(await report()).toEqual({ held: false, due: true });
   }, 200_000);
 
   boxIt.each(["open dependency", "person blocked"])("answers after all preparation tries fail without a pause (%s)", async why => {
@@ -683,6 +732,28 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeCommentIds: [later!.id, comment.id] } }).where(eq(heartbeatRuns.id, second.id));
       await deleteComment(db);
       expect(await due(db), "another comment of the same run still stands").toMatchObject([{ runId: second.id }]);
+    });
+    const wake = eq(agentWakeupRequests.id, second.wakeupRequestId!);
+    for (const minutes of [1, 11]) await branch(async db => {
+      await db.update(agentWakeupRequests).set({ requestedByActorId: randomUUID() }).where(wake);
+      expect(await take(db, second.id, minutes), `somebody else than the comment's author asked for the run, ${minutes}`).toEqual([]);
+    });
+    const asked: Record<string, (db: Db) => Promise<unknown>> = {
+      "a comment that reopened the task": db => db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot,
+        wakeReason: "issue_reopened_via_comment", source: "issue.comment.reopen" } }).where(eq(heartbeatRuns.id, second.id)),
+      "a mention": db => db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot,
+        wakeReason: "issue_comment_mentioned", source: "comment.mention" } }).where(eq(heartbeatRuns.id, second.id)),
+      "another person's comment that joined the run": async db => {
+        const other = randomUUID();
+        const [joined] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: other, body: "And May." }).returning();
+        await db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, runId: second.id, source: "automation", reason: "issue_execution_same_name",
+          status: "coalesced", requestedByActorType: "user", requestedByActorId: other, payload: { issueId: t.issueId, commentId: joined!.id } });
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeCommentIds: [comment.id, joined!.id], wakeCommentId: joined!.id } }).where(eq(heartbeatRuns.id, second.id));
+      },
+    };
+    for (const [what, change] of Object.entries(asked)) await branch(async db => {
+      await change(db);
+      expect(await due(db), what).toMatchObject([{ runId: second.id }]);
     });
     await branch(async db => {
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, t.issueId));

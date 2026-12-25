@@ -34,6 +34,8 @@ export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
  */
 const NATIVE_LOG_RETRY_MS = 1_000;
 const NATIVE_LOG_RETRIES = 6;
+/** Fork: how much of the lines that the log refused is held back for the run's events (saveUnsavedLines). */
+const MAX_UNSAVED_LINE_CHARS = 1024 * 1024;
 /** Fork: how much longer the end of a run may take to write events that its log still lacks. Past it, the log stays open. */
 const NATIVE_LOG_COMPLETION_MS = 30_000;
 
@@ -218,6 +220,27 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let progressWrite: Promise<void> | null = null;
   let recordingFailureReported = false;
   let deferredLogRecovery: Promise<void> | null = null;
+  // Fork: what no native event holds, so that no later attempt can write it again. Each entry leaves once the log has it.
+  type Line = Parameters<typeof appendRunEvent>[1];
+  const unsaved = new Set<{ lines: Line[]; saved: Promise<boolean> }>();
+  let refusedChars = 0;
+  const holdUntilSaved = (lines: Line[], write: Promise<unknown>) => {
+    const entry = { lines, saved: write.then(() => true, () => false) };
+    unsaved.add(entry);
+    void entry.saved.then(saved => {
+      if (!saved) refusedChars += JSON.stringify(lines).length;
+      if (saved || refusedChars > MAX_UNSAVED_LINE_CHARS) unsaved.delete(entry);
+    });
+  };
+  /** Before another server may take the run: lines that the log refused become events of the run. If that fails too, this throws, and
+   * the run is not handed on. */
+  const saveUnsavedLines = async () => {
+    for (const entry of [...unsaved]) {
+      if (!await entry.saved) for (const line of entry.lines) await appendRunEvent(run, identityRedactor.redact(line));
+      unsaved.delete(entry);
+    }
+    if (refusedChars > MAX_UNSAVED_LINE_CHARS) throw new Error("run_log_lines_not_saved");
+  };
   // Until begin() has opened the export, only a log without native events is known to be whole.
   let completeNativeLog = async () => handle?.store !== "s3_segments" || run.runtimeMode !== "native";
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
@@ -413,9 +436,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           sourceCursor,
           preservesSourceCoverage: source?.kind === "canonical_native" || !nativeLooking,
         };
-        committed = runLogStore.enqueue
-          ? (await runLogStore.enqueue(handle, event)).committed
-          : runLogStore.append(handle, event);
+        const admission = runLogStore.enqueue?.(handle, event);
+        const append = admission ? null : runLogStore.append(handle, event);
+        if (!source) holdUntilSaved([{ eventType: "lifecycle", stream, level: "info", message: sanitizedChunk.trimEnd(),
+          payload: { reason: "log_line_not_in_log", ts } }], append ?? admission!.then(({ committed }) => committed));
+        committed = append ?? (await admission!).committed;
       }
       const recorded = committed.then(async (appendedBytes) => {
         persistedLogBytes += appendedBytes;
@@ -655,13 +680,13 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       let spanEvents: RunLogSpanEntry[] = [];
       const admit = async () => {
         if (spanEvents.length === 0) return;
-        try {
-          if (!runLogStore.enqueue) throw new Error("run_span_enqueue_unavailable");
-          const { committed } = await runLogStore.enqueue(writer, { ...envelope, spanEvents, preservesSourceCoverage: true });
-          void committed.catch(reportRecordingFailure);
-        } catch {
-          void reportRecordingFailure();
-        }
+        const admission = runLogStore.enqueue?.(writer, { ...envelope, spanEvents, preservesSourceCoverage: true })
+          ?? Promise.reject(new Error("run_span_enqueue_unavailable"));
+        const write = admission.then(({ committed }) => committed);
+        holdUntilSaved(spanEvents.map(({ message, payload }) => ({ eventType: NATIVE_RUN_SPAN_EVENT_TYPE, stream: "system", level: "info",
+          message: message ?? undefined, payload })), write);
+        void write.catch(reportRecordingFailure);
+        await admission.catch(() => undefined);
         spanEvents = [];
         bytes = envelopeBytes;
       };
@@ -720,8 +745,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     /** Fork: save what this attempt has written, before another server may take the run. The log stays open for this attempt: if the
      * run ends here after all, its failure closes the log as every other one. */
     async saveBeforeHandBack(store: Pick<RunLogStore, "flush">) {
-      if (handle) await store.flush?.(handle);
-      await flushOutputProgress({ force: true });
+      if (handle) await store.flush?.(handle).catch(() => {
+        logger.warn({ runId }, "failed to save the run log before hand-back; its lines are kept as run events");
+      });
+      await saveUnsavedLines();
+      await flushOutputProgress({ force: true }).catch(() => undefined);
     },
     // A preparation retry opens a new writer, even on the same run. Drain this attempt before
     // releasing its authority. A refused hand-back can still enter failRun; don't close twice.
@@ -734,6 +762,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         handle = null;
         await store.finalize(writer, { computeDigest: false, ...(leaveOpen ? { leaveOpen } : {}) });
       }
+      await saveUnsavedLines();
       await flushOutputProgress({ force: true });
     },
     // Finalization awaits I/O and can receive more output before persisting excerpts.

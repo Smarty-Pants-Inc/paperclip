@@ -1,4 +1,5 @@
 import type { WaiterEnd } from "../native-runtime/native-controller-recovery.js";
+import { releaseReportsHeldForWaiter } from "../native-runtime/refused-waiter-end-receipt.js";
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
@@ -2374,7 +2375,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           workspaceStorageWait?.outcome === "scheduled";
         const releaseClaim = async (nativeRetry?: { outcome: string } | null, retirementDecided = false) =>{
           // Fork: the end of a run that only waited has freed the task and woken what waits behind it.
-          if (!endedWaiter) await releaseIssueExecutionAndPromote(livenessRun, {
+          if (endedWaiter) await releaseReportsHeldForWaiter(db, livenessRun);
+          else await releaseIssueExecutionAndPromote(livenessRun, {
             // Native recovery owns the original heartbeat run through
             // exhaustion. A terminal coordinator must not spawn a generic
             // retryOfRunId chain for the same provider work.
@@ -3014,7 +3016,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       if (broadcastSetupRun) {
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }
-      if (!endedWaiter) await releaseIssueExecutionAndPromote(livenessRun, {
+      if (endedWaiter) await releaseReportsHeldForWaiter(db, livenessRun);
+      else await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,

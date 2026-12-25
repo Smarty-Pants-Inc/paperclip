@@ -42,9 +42,10 @@ export async function startsAfterItsWait(tx: Db, task: Task, run: Run, owner: Ow
   // An answer can bring a saved comment along. Recheck both as alternatives, even after a hand-back.
   const hasComment = allowsIssueInteractionWake(context, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS);
   if (expired || hasComment) {
+    // Before and after the ten minutes: the comment must come from the person or agent who asked for this run.
     const commentStands = hasComment && await commentStillStands(tx, task, run)
-      && (!expired || await isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId,
-        contextSnapshot: context, runId: run.id, wakeupRequestId: run.wakeupRequestId }));
+      && await isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId,
+        contextSnapshot: context, runId: run.id, wakeupRequestId: run.wakeupRequestId });
     if (!commentStands && !await isVerifiedDependencyInteractionResponse(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId, context })) return false;
   }
   if (!(await issueService(tx).getDependencyReadiness(task.id, tx)).isDependencyReady && !await startsPastOpenDependency(tx, run, task.id)) return false;

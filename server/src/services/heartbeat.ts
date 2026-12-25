@@ -2571,11 +2571,11 @@ export function heartbeatService(
       awaitingPredecessorRetirement = Boolean(instructionWorkingCopy?.nativeInstructionReservation);
       const nextAttemptAt = new Date(Date.now()
         + (awaitingPredecessorRetirement ? RESUME_PREPARATION_RETIREMENT_BOUND_MS : RESUME_PREPARATION_RETRY_MS));
-      await handBackLog?.save(); // Fork: another server may take the run once it is handed back.
       const userRedaction = await getCurrentUserRedactionOptions();
       const failureText = maskedFailureText(failureError, text => redactCurrentUserText(identityRedactor.redact(text), userRedaction)).slice(0, 2_000);
-      const handBack = await handBackFailedResumePreparation({ db, companyId: run.companyId, runId: run.id,
-        ...claim, failure, nextAttemptAt, failureText }).catch(handBackError => {
+      // Fork: another server may take the run once it is handed back, so its log lines are saved first.
+      const handBack = await (handBackLog?.save() ?? Promise.resolve()).then(() => handBackFailedResumePreparation({ db,
+        companyId: run.companyId, runId: run.id, ...claim, failure, nextAttemptAt, failureText })).catch(handBackError => {
         logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
         return null;
       });
@@ -4402,8 +4402,7 @@ export function heartbeatService(
         signal: executionControl.controller.signal,
       });
       handBackLog = {
-        save: () => runOutput.saveBeforeHandBack(runLogStore)
-          .catch(() => { logger.warn({ runId }, "failed to save the run log before hand-back; continuing recovery"); }),
+        save: () => runOutput.saveBeforeHandBack(runLogStore),
         retire: () => runOutput.closeDeferredAttempt(runLogStore, true)
           .catch(() => { logger.warn({ runId }, "failed to give up the run log after hand-back"); }),
       };
