@@ -5224,22 +5224,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     await assertMayControlPrimaryAgent(req, agent);
 
     const taskKey: string | null = req.body.taskKey ?? null;
-    const reset = await heartbeat.resetRuntimeSession(id, { taskKey });
+    // Fork: it writes the activity itself, together with the reset.
+    const reset = await heartbeat.resetRuntimeSession(id, { taskKey, userId: req.actor.userId });
     // Fork: what is left of the agent's last run is not told when that run was on a link thread the caller may not read.
     const [lastRun] = reset?.lastRunId ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, reset.lastRunId), eq(heartbeatRuns.companyId, agent.companyId))) : [];
     const state = reset && (await closedLinkThreads(req.actor, agent.companyId, [lastRun?.issueId])).size > 0
       ? { ...reset, lastRunId: null, lastRunStatus: null, stateJson: {} } : reset;
-
-    await logActivity(db, {
-      companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "agent.runtime_session_reset",
-      entityType: "agent",
-      entityId: id,
-      details: { taskKey: taskKey ?? null },
-    });
 
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
   });
