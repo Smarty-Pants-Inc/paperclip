@@ -776,13 +776,12 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect({ turns: turns.length, status: await f.status() }).toEqual({ turns: 1, status: parked });
   }, 120_000);
 
-  it("answer now on one waiting message: that one alone is answered, the others keep their place and go out together afterwards", async () => {
+  it("answer now on one waiting message: that one alone is answered, the others keep their place and are answered one by one afterwards", async () => {
     const f = await chat();
     const working = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
     script = async turn => {
       if (turn.number === 1) { working.resolve(); await turn.read(); return; }
       if (turn.number === 2) { await turn.tool("look"); await second.promise; await turn.tool("look-again"); }
-      if (turn.number === 3) await turn.read();
       await turn.final(`Answer ${turn.number}.`);
     };
     await f.send("Plan the garden.");
@@ -804,10 +803,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     await waitForCondition("the turn to take messages", async () => (await getNativeSessionSteeringState(turns[1]!.runId)).disposition === "available", 30_000);
     await reconsiderQueuedCommentSteering(db, f);
     second.resolve();
-    await f.reply("Answer 3.");
+    await f.reply("Answer 4.");
     const asked = (opening: string) => ["the beans?", "the peas?", "the water?"].filter(words => opening.includes(words));
     expect({ openings: turns.slice(1).map(turn => asked(turn.opening)), read: turns.slice(1).map(turn => turn.read), replies: await f.replies(), waiting: await f.waiting() }).toEqual({
-      openings: [["the beans?"], ["the peas?"]], read: [[], [waits[2]]], replies: ["Answer 2.", "Answer 3."], waiting: 0 });
+      openings: [["the beans?"], ["the peas?"], ["the water?"]], read: [[], [], []], replies: ["Answer 2.", "Answer 3.", "Answer 4."], waiting: 0 });
   }, 120_000);
 
   it("the start with the person's answer is refused before the provider begins, and the person writes again: the next turn brings the answer and the message", async () => {

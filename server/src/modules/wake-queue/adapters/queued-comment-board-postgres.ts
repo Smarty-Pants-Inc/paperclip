@@ -385,24 +385,12 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
   return several && !several.name ? "The agent is answering a batch of messages." : null;
 }
 
-/** In a chat, the time before which a message is held from this run rather than steered in: that of the newest message the
- * run was started to answer. What a person wrote after it follows it, also when the run did not exist yet: between two
- * replies the one before is still being closed, and a second message sent in that moment is older than the run. What is
- * older than the opening is the backlog of an earlier run and keeps its own, and so does the opening itself when a waiting
- * request still names it: the run has it already. A system start or a person's Interrupt keeps the line at run creation:
- * choosing one message to answer now does not bring the rest of the waiting queue with it. */
-async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
+/** In a chat, the time before which a later message is held from this run rather than steered in: the run's
+ * creation. A message saved after the run was created is steered into its first turn (the hold until the run's first
+ * reply is removed); the opening's own messages were saved before it. */
+async function chatSteeringBoundary(_executor: IssueQueueDb, _issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
-  const created = activeRun.createdAt.getTime(), opening = queuedCommentIdsFromRunContext(activeRun.contextSnapshot);
-  if (!opening.length) return created;
-  const [messages] = await executor.select({
-    newest: sql<string | null>`max(${issueComments.createdAt})`,
-    interrupt: sql<boolean | null>`bool_or(${issueComments.chatDeliveryIntent} @> '{"mode":"interrupt","state":"pending"}'::jsonb)`,
-  }).from(issueComments).where(and(
-    eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user"),
-    inArray(issueComments.id, opening)));
-  if (!messages?.newest || messages.interrupt) return created;
-  return Math.min(created, new Date(messages.newest).getTime() + 1);
+  return activeRun.createdAt.getTime();
 }
 
 // Same binding as steerableCopy's last check. Read just the attachment registry once for

@@ -44,7 +44,7 @@ test.beforeAll(async ({ playwright }, info) => {
   companyId = company.id;
   prefix = company.issuePrefix;
   // One agent per case, so each case has a chat of its own.
-  for (const mode of [...Object.keys(OPENING), "after-a-reply"]) {
+  for (const mode of Object.keys(OPENING)) {
     const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
       name: `Chat agent ${mode}`, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: realPi ? { provider: "pi_rpc", model: process.env.CHAT_ROWS_PI_MODEL ?? "paperclip/agent-default" } : { provider: "codex", model: "gpt-5.1-codex-mini" },
@@ -165,48 +165,3 @@ for (const mode of Object.keys(OPENING) as Array<keyof typeof OPENING>) {
     if (!realPi) expect(replies(seen.list)).toHaveLength(mode === "one-final" ? 1 : 2);
   });
 }
-
-// A reply is written, but its run is not closed yet. The person sends two messages in a row in that moment: the first one
-// starts the next run, the second is saved before that run exists. It joins the reply like any other message in a row.
-test("two messages sent just as a reply ends are answered in one reply", async ({ page, request }) => {
-  test.skip(realPi, "the moment between two replies needs the scripted provider");
-  const agentId = agents["after-a-reply"]!;
-  const second = "CHAT-ROWS-AFTER-A-REPLY Reply with the word KIWI, round 1.", third = "And with the word MANGO, round 1.";
-  await watchTray(page);
-  await page.goto(`/${prefix}/chats/${agentId}`);
-  await send(page, "CHAT-ROWS-SLOW-TO-CLOSE Please reply with the word ALPHA.");
-  await expect.poll(async () => {
-    const value = await request.get(`/api/companies/${companyId}/chats/${agentId}`);
-    return lookupChatId = value.ok() ? (await value.json() as { id?: string } | null)?.id ?? "" : "";
-  }, { timeout: 60_000 }).not.toBe("");
-  const chatId = lookupChatId;
-  let firstRun = "";
-  await expect.poll(async () => {
-    const live = await json(await request.get(`/api/issues/${chatId}/live-runs`)) as Array<{ id: string }>;
-    firstRun = live[0]?.id ?? firstRun;
-    return firstRun ? REPLY.test(JSON.stringify(await json(await request.get(`/api/heartbeat-runs/${firstRun}/events`)))) : false;
-  }, { timeout: 60_000 }).toBe(true);
-  await send(page, second);
-  await page.keyboard.insertText(third);
-  await page.keyboard.press("Enter");
-  let quietReads = 0;
-  await expect.poll(async () => {
-    const live = await json(await request.get(`/api/issues/${chatId}/live-runs`)) as unknown[];
-    const queue = await json(await request.get(`/api/issues/${chatId}/queued-comments`)) as { entries?: unknown[] };
-    return quietReads = live.length === 0 && (queue.entries ?? []).length === 0 ? quietReads + 1 : 0;
-  }, { timeout: 120_000 }).toBeGreaterThanOrEqual(3);
-
-  const list = await comments(request, chatId);
-  const sent = (body: string) => list.find((comment) => !comment.authorAgentId && comment.body === body)!;
-  const answer = await json(await request.get(`/api/companies/${companyId}/heartbeat-runs?agentId=${agentId}&limit=50`));
-  const runs = (Array.isArray(answer) ? answer : answer.items ?? []) as Array<{ id: string; createdAt: string; contextSnapshot?: { wakeCommentId?: string } }>;
-  const next = runs.find(({ contextSnapshot }) => contextSnapshot?.wakeCommentId === sent(second).id);
-  const written = replies(list).map((comment) => comment.body.replace(/^Reply [^:]+: /, "")).sort();
-  console.log("between two runs", JSON.stringify({ second: sent(second).createdAt, third: sent(third).createdAt, next: next?.createdAt, written, runs: runs.length }));
-  // Only then is it the case this test is about.
-  expect(Date.parse(sent(third).createdAt), "the second message is saved before the run it follows exists").toBeLessThan(Date.parse(next!.createdAt));
-  // One reply for both, and the agent got the second message once: not in the opening's history and again as a joined message.
-  expect(written).toEqual(["ALPHA", "KIWI + MANGO (second message received 1x)"]);
-  expect(runs).toHaveLength(2);
-  expect(await everInTray(page)).toEqual({});
-});
