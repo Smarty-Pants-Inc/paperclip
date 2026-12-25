@@ -1,4 +1,5 @@
 import { setupWaitCards } from "./setup-wait.fork.js";
+import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
@@ -137,6 +138,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   failedStage?: string | null;
   previousSessionUnconfirmed?: boolean;
   environmentProviderWaitName?: string | null;
+  savedConversationWait?: string | null;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -571,6 +573,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && Number.isFinite(interruptAt) && now - interruptAt < QUEUED_INTERRUPT_HANDOFF_GRACE_MS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
+  // Fork: a message or Retry waits for the start the server owes after a crash.
+  if (crashStartWaitShown(issue, run, [wait, retryWait], now)) return { ...base, state: "working", canRetry: false, observedRunStartOwed: true };
   const waiting = input.waitingContinuation;
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
@@ -628,6 +632,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "retry_scheduled", nextRetryAt: new Date(deadline).toISOString() };
     if (!pending) return { ...base, state: "failed", canRetry: retryWait.preparationStatus !== "cancelled" };
   }
+  // Fork: this wait can take hours, so the page says why, and when the next try is. A Retry or a message is a try at once.
+  if (run.status === "scheduled_retry" && run.savedConversationWait && run.scheduledRetryAt && !system)
+    return { ...base, state: "retry_scheduled", nextRetryAt: run.scheduledRetryAt.toISOString(), canRetry: true,
+      retryWait: { reason: STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, message: run.savedConversationWait } };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -10,6 +10,7 @@ import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, RUN_END_CLOCK_DIFFERENCE, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
+import { savedInputFollowsStops } from "../saved-receipt-authority.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
@@ -128,6 +129,26 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   }
 }
 
+/**
+ * Fork: a message whose start failed waits for new input, and only a turn of its own person takes it. When another person's turn
+ * went well in between, nothing else would ever send it. It becomes an ordinary waiting message, which this very release sends as
+ * that person's own request. If its start fails again it waits as before: only another turn that goes well sends it once more.
+ */
+async function sendParkedInputOfOthers(tx: Db, issue: typeof issues.$inferSelect,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "createdAt">) {
+  if (issue.conversationAgentId || issue.originKind === "chat_channel" || issue.assigneeAgentId !== run.agentId || issue.status === "cancelled") return;
+  for (const wake of await pendingParkedReceipts(tx, issue, run).for("update")) {
+    const sourceRunId = String(wake.payload?.preDispatchSourceRunId);
+    if (wake.requestedByActorType !== "user" || wake.requestedByActorId === run.responsibleUserId) continue;
+    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, sourceRunId), lt(heartbeatRuns.createdAt, run.createdAt)));
+    // A Stop since then holds this message back, too.
+    if (!earlier || !await savedInputFollowsStops(tx, issue, run.agentId, wake.requestedAt, sourceRunId)) continue;
+    await tx.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'preDispatchInputOnly'`, updatedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
+  }
+}
+
 // Recovery must recognize the same receipts the next opening can take. An
 // intervening failed opening does not transfer an older receipt to its run.
 export function pendingParkedInputCondition(
@@ -161,7 +182,11 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         context.conversationSessionGeneration != null && context.conversationSessionGeneration !== issue.conversationSessionGeneration)) return null;
   await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
-  const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
+  const receipts = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
+  // Fork: a turn that went well can have had a task's message in its history. Such a request can still lie here from an older server.
+  const delivered = issue.conversationAgentId ? new Set<string>() : await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId: issue.id,
+    agentId: run.agentId, commentIds: receipts.filter(isUuidLike) });
+  const parked = receipts.filter(id => !delivered.has(id))
     .filter(isUuidLike);
   const copiedTake = parseObject(context.parkedInputTaken);
   const recorded = (key: string) => Array.isArray(copiedTake[key])
@@ -340,7 +365,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // decide it and read the whole row, under the same lock, only for a failed or cancelled one.
     const [locked] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, run: {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      responsibleUserId: heartbeatRuns.responsibleUserId,
+      responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["conversationSessionGeneration"]),
     }, config: agents.adapterConfig }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
@@ -348,6 +373,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .for("update", { of: heartbeatRuns });
     if (!locked || locked.config.provider !== "pi_rpc") return;
     if (locked.finishedAt) await settlePassiveInput(tx, issue, locked.run);
+    if (locked.status === "succeeded") await sendParkedInputOfOthers(tx as unknown as Db, issue, locked.run);
     // A pause stop is a cancelled run (isGovernancePauseStop), so no other status reaches the checks below.
     if (locked.status !== "failed" && locked.status !== "cancelled") return;
     const [row] = await tx.select({ run: heartbeatRuns }).from(heartbeatRuns)
