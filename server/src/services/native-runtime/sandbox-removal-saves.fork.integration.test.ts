@@ -18,7 +18,7 @@ import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { errorWord } from "./native-harness-backup-store-check.fork.js";
-import { unopenedSavesOfSandbox, unopenedSavesOfSandboxQuery } from "./sandbox-removal-saves.fork.js";
+import { savesOpenedBeforeRemoval, unopenedSavesOfSandbox, unopenedSavesOfSandboxQuery } from "./sandbox-removal-saves.fork.js";
 
 describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved conversation", () => {
   const fixture = nativeRestartFixture(), stores: CheckedObjectStore[] = [];
@@ -189,6 +189,54 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     const t = await conversation({ ...options, storeAnswers: false });
     await remove(t);
     expect(t.store.sent()).toEqual([REMOVED]);
+  });
+
+  /** The sandbox had another conversation before. Its save is gone from the store, a later start found that out, and the task went on in a new one. */
+  async function lostConversationIn(t: Conversation, worked: boolean) {
+    const session = randomUUID(), [end] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, t.runId)), [now] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, t.leaseId));
+    for (const [lost, here] of [[false, worked], [true, true]] as const) {
+      const id = randomUUID(), { id: _lease, ...lease } = now!;
+      await t.db.insert(heartbeatRuns).values({ id, companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, nativeIssueId: t.issueId, nativeSessionId: session, invocationSource: "automation", runtimeMode: "native",
+        status: lost ? "failed" : "succeeded", startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 90_000), createdAt: new Date(Date.now() - 120_000) });
+      await t.db.insert(nativeRunFinalizations).values({ ...end!, runId: id, phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, resultId: null, failureCode: "adapter_failed",
+        failureDetail: lost ? { savedConversationUnread: "lost" } : null });
+      if (here) await t.db.insert(environmentLeases).values({ ...lease, status: "expired", heartbeatRunId: id, createdAt: new Date(Date.now() - 120_000), metadata: { ...lease.metadata, nativeHarnessBackup: null } });
+    }
+  }
+
+  it.each(roads)("only stops a sandbox with the last copy of a lost conversation when %s", async (road, remove, options) => {
+    const t = await conversation({ ...options, storeAnswers: false });
+    await lostConversationIn(t, true);
+    await remove(t);
+    if (road === "its environment is deleted") {
+      // Somebody read that this takes along what is only in its sandboxes, and agreed.
+      expect(t.store.sent()).toEqual([REMOVED]);
+      return;
+    }
+    for (let pass = 0; pass < 3; pass++) await t.clean();
+    expect(t.store.sent()).not.toContain(REMOVED);
+    expect(await t.lease()).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" }, lastCopyOfLostConversation: true } });
+    // Nothing asks for it again and again.
+    const asked = t.calls.length;
+    await t.clean();
+    expect(t.calls).toHaveLength(asked);
+    await t.runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    for (let pass = 0; pass < 2; pass++) await t.clean();
+    expect(t.store.sent()).not.toContain(REMOVED);
+  }, 60_000);
+
+  it.each(roads.slice(0, 2))("removes a sandbox in which the lost conversation never was, when %s", async (_road, remove, options) => {
+    const t = await conversation({ ...options, storeAnswers: false });
+    await lostConversationIn(t, false);
+    await remove(t);
+    expect(t.store.sent()).toEqual([REMOVED]);
+  });
+
+  it("keeps the sandbox when the question for a lost conversation gets no answer", async () => {
+    const t = await conversation({ storeAnswers: false }), lease = (await environmentService(t.db).getLeaseById(t.leaseId))!;
+    const busy = new Proxy(t.db, { get: (db, key) => key === "execute" ? async () => { throw new Error("canceling statement due to lock timeout"); } : Reflect.get(db, key) });
+    expect(await savesOpenedBeforeRemoval(busy, lease, "test")).toBe("keep");
+    expect(await savesOpenedBeforeRemoval(t.db, lease, "test")).toBe("go");
   });
 
   it("removes a sandbox after the read when this login may not ask for a version of an object", async () => {
