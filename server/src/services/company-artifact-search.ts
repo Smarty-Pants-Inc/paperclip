@@ -2,6 +2,7 @@ import { and, eq, isNotNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assets, documents, issueAttachments, issueDocuments, issues, issueWorkProducts } from "@paperclipai/db";
 import { SYSTEM_ISSUE_DOCUMENT_KEYS, type CompanyArtifactsQuery } from "@paperclipai/shared";
+import { mayContainIgnoringCase } from "./task-search.js";
 
 const BROAD_DOCUMENT_BODY_HIT_FLOOR = 40;
 const BROAD_DOCUMENT_SAMPLE_LIMIT = 24;
@@ -105,6 +106,23 @@ function nonToastDocumentMatchArms(
     ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}`;
 }
 
+/** The text between the outer `%` of a plain `%several words%` pattern, else undefined. */
+function phraseOf(pattern: string): string | undefined {
+  const phrase = /^%((?:[^\\%_]|\\.)*)%$/.exec(pattern)?.[1]?.replace(/\\(.)/g, "$1");
+  return phrase && /\S\s+\S/.test(phrase) ? phrase : undefined;
+}
+
+/**
+ * `field ILIKE pattern`. For a phrase, a regex first discards the texts that do not
+ * hold it, which is cheaper: its words are often common, but the phrase is rare.
+ */
+function bodyMatches(field: SQL, pattern: string): SQL<boolean> {
+  const phrase = phraseOf(pattern);
+  return phrase
+    ? sql`(${mayContainIgnoringCase(field, phrase)} AND ${field} ILIKE ${pattern})`
+    : sql`${field} ILIKE ${pattern}`;
+}
+
 function hasUsableTrigramLiteral(pattern: string): boolean {
   let run = 0;
   for (let i = 0; i < pattern.length; i += 1) {
@@ -146,7 +164,7 @@ export async function probeBroadDocumentArtifactSearch(
       FROM ${documents}
       WHERE "company_id" = ${companyId}
         ${floorAgentGuard}
-        AND "latest_body" ILIKE ${pattern}
+        AND ${bodyMatches(sql`"latest_body"`, pattern)}
       LIMIT ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
     ),
     "sampled_ids" AS (
@@ -221,7 +239,7 @@ export function documentArtifactSearchCondition(
     WHERE "doc_body_match"."company_id" = ${companyId}
       ${bodyAgentGuard}
       AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
-      AND "doc_body_match"."latest_body" ILIKE ${pattern}
+      AND ${bodyMatches(sql`"doc_body_match"."latest_body"`, pattern)}
   )`;
 }
 
