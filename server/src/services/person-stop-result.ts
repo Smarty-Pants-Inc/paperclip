@@ -11,6 +11,12 @@ export function personStopOutcome(result: unknown): "confirmed" | "pending" | nu
   return Array.isArray(stop.pending) && stop.pending.length ? "pending" : null;
 }
 
+/** Fork: a person's own Stop ended this run's turn and was confirmed. A Pause writes the same mark beside its own; its work goes on at the Resume. */
+export function personStoppedTurn(result: unknown): boolean {
+  const marks = (result ?? {}) as Record<string, unknown>;
+  return personStopOutcome(result) === "confirmed" && !marks.pauseTurnStop && !marks.treeHoldTurnStop && !marks.pauseStop;
+}
+
 /** Seam 0260 for a decision made once, at run end. A confirmed Stop holds it for good. While a press is still settling,
  * the decision is recorded as owed on the mark and held; the Stop route decides it again if that press found no turn. */
 export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; companyId: string }) {
