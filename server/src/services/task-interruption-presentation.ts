@@ -25,6 +25,7 @@ import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { latestAttemptAt } from "./native-runtime/native-run-order.fork.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -1315,7 +1316,7 @@ export async function taskInterruptionPresentations(
       or(...[...owedInputs].map(([issueId, owed]) => and(eq(issues.id, issueId),
         gte(heartbeatRuns.createdAt, owed.createdAt)))),
     )).where(and(eq(issues.companyId, companyId), inArray(issues.id, [...owedInputs.keys()])))
-    .orderBy(issues.id, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)) : [];
+    .orderBy(issues.id, desc(latestAttemptAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)) : [];
   const failureRunMap = new Map(owedFailures.map(run => [run.issueId, run]));
   const settledChannelRuns = new Set(recoveryRows.flatMap(row =>
     row.status === "resolved" && row.cause === "native_continuation_requires_reconciliation"

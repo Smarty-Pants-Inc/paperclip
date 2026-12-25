@@ -49,6 +49,20 @@ export function lastStartedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date> {
 }
 
 /**
+ * The order of a task's ATTEMPTS: the start that came last, no later than its run's end. One stopped while it waited
+ * counts from its end; any other without a start time has no recorded start and stands where it was made.
+ */
+export function attemptStartedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date> {
+  return sql<Date>`case when ${run}.started_at is null and ${run}.status <> 'cancelled' then ${run}.created_at
+    when ${run}.status = 'running' then ${lastStartedAt(run)} else least(${lastStartedAt(run)}, ${run}.finished_at) end`;
+}
+
+/** The same order as a task's page shows it: a run that still waits comes after every start, since it goes on by itself. */
+export function latestAttemptAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date> {
+  return sql<Date>`case when ${run}.status in ('queued', 'scheduled_retry') then 'infinity'::timestamptz else ${attemptStartedAt(run)} end`;
+}
+
+/**
  * Whether a run of the query came after `runId`: it started later. A late event of an earlier run does not make it a
  * follower. While either has not ended and has no claim record, the one made later came after.
  */
