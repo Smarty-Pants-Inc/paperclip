@@ -27,6 +27,21 @@ export function handedBackDecision(wakeId: string, payload: unknown): SavedDecis
     lastStatusDecisionId: typeof mark.lastStatusDecisionId === "string" ? mark.lastStatusDecisionId : null };
 }
 
+/** Promotion does not make a returned message new. Under the task lock, compare the block
+ * with the receipt again before taking the wait and before reserving the first turn. */
+export async function newerBlockHoldsReturnedMessage(tx: Pick<Db, "select">,
+  task: Pick<typeof issues.$inferSelect, "id" | "status" | "statusVersion" | "lastStatusDecisionId">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "wakeupRequestId">) {
+  if (task.status !== "blocked" || !run.wakeupRequestId) return false;
+  const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.id, run.wakeupRequestId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`));
+  const saved = handedBackDecision(run.wakeupRequestId, wake?.payload);
+  return saved !== null && (saved.status !== task.status || saved.statusVersion !== task.statusVersion
+    || saved.lastStatusDecisionId !== task.lastStatusDecisionId);
+}
+
 /** An open task that waits for no other one: the product's own recovery starts its next run. */
 export async function taskGoesOnByItself(db: Db, companyId: string, issueId: string): Promise<boolean> {
   const [task] = await db.select({ status: issues.status }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));

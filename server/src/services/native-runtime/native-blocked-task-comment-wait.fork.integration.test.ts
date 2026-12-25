@@ -26,6 +26,7 @@ import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { issueService } from "../issues.js";
+import { logActivity } from "../activity-log.js";
 import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, waiterEnd } from "./native-controller-recovery.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
@@ -291,6 +292,71 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await look(t.db, bound + 60_000)).toEqual([]);
     await expectAnswer(waiting, "native_warm_owner_handover_timeout");
   }, 260_000);
+
+  boxIt.each(["before the comment", "during the second wait"])("honours the block in force for a returned message: blocked %s", async when => {
+    await setup(false);
+    const { companyId, issueId, db } = t;
+    const peer = await t.otherServer();
+    await t.say("Check March.", {}, peer.wakeup);
+    const [first] = await t.drain();
+    expect(first!.status).toBe("succeeded");
+    const words = `Check invoice ${randomUUID()} in April.`;
+    const earlier = when === "before the comment";
+    const state = async (id: string) => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id)))[0];
+    const saved = async (id: string) => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${id}`))))[0];
+    const blockTask = async () => {
+      await block("person");
+      await logActivity(db, { companyId, actorType: "user", actorId: t.owner, action: "issue.updated",
+        entityType: "issue", entityId: issueId, details: { status: "blocked" } });
+    };
+    // Keep the first server's conversation warm across both waits. Only stop this fixture's own child.
+    expect(peer.child.kill("SIGSTOP")).toBe(true);
+    try {
+      if (earlier) {
+        await blockTask();
+        const comment = await issueService(db).addComment(issueId, words, { userId: t.owner });
+        await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId, commentId: comment.id, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", debug: { providerTrace: "raw" } } });
+      } else await t.say(words, { debug: { providerTrace: "raw" } });
+      const [, original] = await t.drain();
+      expect((await state(original!.id))?.failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
+      await pause("pause");
+      await take(db, original!.id, 660);
+      expect((await row(original!.id)).status).toBe("failed");
+      const receipt = await saved(original!.id);
+      expect(receipt).toMatchObject({ status: "deferred_issue_execution", payload: { handedBackInput: { sourceRunId: original!.id } } });
+      await startWorkers();
+      await pause("resume");
+      await t.heartbeat.resumeQueuedRuns();
+      await expect.poll(async () => {
+        const next = (await t.runs())[2];
+        return next && (await state(next.id))?.failureDetail;
+      }, { timeout: 150_000 }).toMatchObject({ waitingForOwner: { runId: first!.id } });
+      const replacement = (await t.runs())[2]!;
+      expect(replacement.wakeupRequestId).toBe(receipt!.id);
+      await holdTimer(replacement.id);
+      if (!earlier) await blockTask();
+      expect(await t.heard(words)).toBe(0);
+    } finally { peer.child.kill("SIGCONT"); }
+    await expect.poll(async () => (await state(first!.id))?.failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    const [, original, replacement] = await t.runs();
+    await startsAgain(replacement!.id);
+    await t.heartbeat.drainActiveRunExecutions();
+    if (earlier) {
+      await expect.poll(async () => (await row(replacement!.id)).status, { timeout: 60_000 }).toBe("succeeded");
+      expect(await t.heard(words)).toBe(1);
+    } else {
+      expect(await t.heard(words), replacement!.id).toBe(0);
+      expect((await state(replacement!.id))?.phase).toBe("retryable_failure");
+      expect(await take(db, replacement!.id, 660)).toEqual([]);
+      expect((await row(replacement!.id)).status).toBe("failed");
+      expect(await saved(replacement!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        payload: { preDispatchInputOnly: true, commentId: original!.contextSnapshot!.wakeCommentId } });
+      expect(await t.heard(words)).toBe(0);
+    }
+  }, 240_000);
 
   boxIt("parks the message instead of offering it again if the replacement also waits and fails", async () => {
     const { second, comment } = await runWaits("in_progress", true);

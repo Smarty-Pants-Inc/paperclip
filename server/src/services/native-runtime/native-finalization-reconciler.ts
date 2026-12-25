@@ -9,6 +9,7 @@ import {
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
 } from "./native-restart-recovery.js";
+import { newerBlockHoldsReturnedMessage } from "./refused-waiter-handback.js";
 import { releaseReportsHeldForWaiter } from "./refused-waiter-end-receipt.js";
 import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -285,7 +286,9 @@ export async function claimNativeSessionResumptions(input: {
       )
         return false;
 
-      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator }, onlyWaited ? now : null);
+      const admission = onlyWaited && await newerBlockHoldsReturnedMessage(tx, issue, run)
+        ? { refused: "newer_block" }
+        : await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator }, onlyWaited ? now : null);
       if (!("agent" in admission)) {
         if (admission.obsoleteSince !== undefined) {
           const bound = admission.obsoleteSince + WARM_OWNER_HANDOVER_TIMEOUT_MS;
