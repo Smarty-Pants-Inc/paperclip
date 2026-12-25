@@ -1615,7 +1615,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       throw notFound("Email conversation not found");
     const sourceIssueId = conversation?.issueId ?? input.parentIssueId!;
     const sourceTask = await authorize(endpoint, sourceIssueId, actor, true);
-    const digest = hash({ input, actor });
+    // Fork: the digest is compared with one that an earlier version stored. A field that a later version adds to the actor stays out.
+    const digest = hash({ input, actor: { ...actor, ignoreInstanceAdmin: undefined } });
     const [previous] = await db
       .select()
       .from(emailSends)
