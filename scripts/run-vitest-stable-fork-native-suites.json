@@ -214,5 +214,6 @@
   "server/src/services/native-runtime/stop-during-save.fork.integration.test.ts",
   "server/src/services/native-runtime/later-save-without-stamp.fork.integration.test.ts",
   "server/src/services/native-runtime/late-sandbox-stop.fork.integration.test.ts",
-  "server/src/services/earlier-start-without-turn.fork.integration.test.ts"
+  "server/src/services/earlier-start-without-turn.fork.integration.test.ts",
+  "server/src/services/native-runtime/waiter-beside-owed-retry.fork.integration.test.ts"
 ]
