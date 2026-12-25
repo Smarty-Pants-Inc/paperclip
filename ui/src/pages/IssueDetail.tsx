@@ -2799,6 +2799,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
     const cardAnswerIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
+    const questionRuns = new Set(interactions.filter(card => card.kind === "ask_user_questions").map(card => card.sourceRunId));
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
@@ -2858,7 +2859,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
-      if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
+      // An opening already read by the turn that asked a question keeps its place, even if a
+      // later turn still owes the reply. It is neither a new send nor an unread input at the tail.
+      const openedBeforeQuestion = conversationMode && !classicTaskInterfaceEnabled && comment.authorType === "user" &&
+        queuedIds.has(comment.id) && !cardAnswerIds.has(comment.id) && comment.consumedByRunId && questionRuns.has(comment.consumedByRunId);
+      if (inThread || pendingPlacement || heldForResume || waitsInLog || openedBeforeQuestion) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
@@ -2892,7 +2897,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingInLogCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
-    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
+    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, interactions,
     expectedSteerRequestRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
