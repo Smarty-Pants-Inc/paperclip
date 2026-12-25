@@ -30,3 +30,15 @@ export async function assertAgentDeletesNoTaskRecord(tx: Pick<Db, "select">, tas
     { code: "task_record_kept", kept },
   );
 }
+
+/**
+ * Deleting a file erases its bytes for good. An agent may do that only to a file that an agent made: what a person uploaded, and what came in
+ * by mail or chat (which records no uploader), is part of the task's record. Call this before anything of the file is withdrawn or removed.
+ */
+export function assertAgentDeletesOnlyAgentsFile(file: { createdByAgentId: string | null }) {
+  if (file.createdByAgentId) return;
+  throw forbidden(
+    "An agent can't delete a file that a person put on the task, because that erases it for good. A person can remove it.",
+    { code: "person_file_kept" },
+  );
+}
