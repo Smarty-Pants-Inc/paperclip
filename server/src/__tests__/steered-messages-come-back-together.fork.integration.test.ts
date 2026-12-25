@@ -267,4 +267,16 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     expect(next.runs.map(run => run.messages)).toEqual([["one", "two", "three", "four"]]);
     expect(next.waiting).toEqual([]);
   }, 60_000);
+
+  it("come back with the answer, in one turn, when the person answered while the turn went on and the turn then fell", async () => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    const card = await t.card();
+    await c.answer(card);
+    await t.steer("three");
+    await t.ends("failed");
+    const next = await c.next();
+    expect(next.runs.map(({ card: asked, messages }) => ({ asked, messages }))).toEqual([{ asked: card, messages: ["one", "two", "three"] }]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
 });
