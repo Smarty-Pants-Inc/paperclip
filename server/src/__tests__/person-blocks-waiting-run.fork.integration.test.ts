@@ -238,12 +238,13 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
 
   it.each([["the first agent is busy", false], ["the first agent has a place again", true]] as const)("a message that went along to another agent waits for the person's Blocked too, %s", async (_name, place) => {
     const t = await setup(), id = await message(t);
-    if (place) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2, wakeOnDemand: true } } }).where(eq(agents.id, t.workerId));
     const [other] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.otherAgentId, status: "running", startedAt: new Date() }).returning();
     await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
     // The page's answer comes before the new agent's wake is saved. The person says Blocked after that.
     await expect.poll(async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.otherAgentId))).length, { timeout: 15_000 }).toBe(1);
     await block(t, id);
+    // Only now: before, the message's own wake could still be on its way, and it would start the first agent.
+    if (place) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2, wakeOnDemand: true } } }).where(eq(agents.id, t.workerId));
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, other!.id));
     t.free();
     const settle = async () => { const heartbeat = heartbeatService(db); for (let i = 0; i < 3; i++) { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); } };
