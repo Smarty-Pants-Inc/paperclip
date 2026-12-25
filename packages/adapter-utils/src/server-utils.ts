@@ -14,6 +14,7 @@ import {
 } from "./local-process-sandbox.js";
 import { buildSshSpawnTarget, type SshRemoteExecutionSpec } from "./ssh.js";
 import { redactCommandText } from "./command-redaction.js";
+import { resolvePaperclipInstanceRootForAdapter } from "./instance-root.js";
 import { boundExecutionContinuationForPrompt, continuationPromptOmissionNote, cutTurnNotes, shownCutNote } from "./execution-continuation-bounds.js";
 export { boundInteractionResponsesForRunnerTurn, continuationMessageRevisions, runnerCommandBytes } from "./execution-continuation-bounds.js";
 
@@ -4350,6 +4351,25 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+// Fork: upstream's #26199 moved the installed folders and compared a link only with the current one.
+const UUID_SEGMENT = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+const INSTALLED_SKILL_FOLDER = new RegExp(
+  `^(?:runtime-context-assets/bundles/[a-f0-9]{64}|skills/${UUID_SEGMENT}/__versions__/${UUID_SEGMENT}/${UUID_SEGMENT})$`,
+);
+
+/**
+ * Whether a link in an agent's skills home is Paperclip's own: it points at the
+ * skill's current folder, or at a folder that only this instance's installer
+ * creates, namely another content bundle or a version folder from servers that
+ * did not share bundles yet. Anything else is a person's own install.
+ */
+export function isManagedSkillTarget(target: string | null | undefined, source: string): boolean {
+  if (!target) return false;
+  return target === source || INSTALLED_SKILL_FOLDER.test(
+    normalizePathSlashes(path.relative(resolvePaperclipInstanceRootForAdapter(), target)),
+  );
+}
+
 export async function syncPersistentSkillLinks(
   skillsHome: string,
   availableEntries: PaperclipSkillEntry[],
@@ -4363,7 +4383,8 @@ export async function syncPersistentSkillLinks(
     const target = path.join(skillsHome, entry.runtimeName);
     if (desired.has(entry.key)) {
       await ensurePaperclipSkillSymlink(entry.source, target);
-    } else if (installed.get(entry.runtimeName)?.targetPath === entry.source) {
+    // Fork: also a link that an earlier server or version left.
+    } else if (isManagedSkillTarget(installed.get(entry.runtimeName)?.targetPath, entry.source)) {
       await fs.unlink(target).catch(() => {});
     }
   }
@@ -4415,7 +4436,8 @@ export function buildPersistentSkillSnapshot(
     let managed = false;
     let detail: string | null = null;
 
-    if (installedEntry?.targetPath === available.source) {
+    // Fork: our own older link is managed, not a person's install.
+    if (isManagedSkillTarget(installedEntry?.targetPath, available.source)) {
       managed = true;
       state = desired ? "installed" : "stale";
       detail = installedDetail ?? null;
@@ -4820,7 +4842,8 @@ export async function ensurePaperclipSkillSymlink(
     .stat(resolvedLinkedPath)
     .then(() => true)
     .catch(() => false);
-  if (linkedPathExists) {
+  // Fork: our own older link moves to the current folder even while the old folder still exists.
+  if (linkedPathExists && !isManagedSkillTarget(resolvedLinkedPath, source)) {
     return "skipped";
   }
 

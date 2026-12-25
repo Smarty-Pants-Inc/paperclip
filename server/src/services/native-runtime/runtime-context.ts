@@ -399,8 +399,13 @@ export async function installSkillVersion(db: Db, version: StoredSkillVersion,
   return materializeAssetInternal(projection, "skill", admitted, repairPath);
 }
 
-export async function publishSkillVersion(db: Db, version: StoredSkillVersion): Promise<{ source: string }> {
-  return preparedSkillSource(await installSkillVersion(db, version));
+/** Fork: "folder": a directory adapter links its agent straight to the shared folder, and nothing checks a
+ * file again when it is read. Check and repair every file, nested ones included, before each handover. */
+export async function publishSkillVersion(db: Db, version: StoredSkillVersion,
+  destination: "local" | "folder" = "local"): Promise<{ source: string }> {
+  if (destination === "local") return preparedSkillSource(await installSkillVersion(db, version));
+  const bundle = await installSkillVersion(db, version, await describeSkillVersion(db, version));
+  return preparedSkillSource({ ...bundle }, "folder");
 }
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {

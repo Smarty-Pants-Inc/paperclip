@@ -9,6 +9,7 @@ import type {
 import {
   buildPersistentSkillSnapshot,
   ensurePaperclipSkillSymlink,
+  isManagedSkillTarget,
   isPaperclipSkillSourceMissing,
   readPaperclipRuntimeSkillEntries,
   readInstalledSkillTargets,
@@ -93,7 +94,8 @@ export async function syncGeminiSkills(
     const available = availableByRuntimeName.get(name);
     if (!available) continue;
     if (desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
+    // Fork: also a link that an earlier server or version left.
+    if (!isManagedSkillTarget(installedEntry.targetPath, available.source)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 

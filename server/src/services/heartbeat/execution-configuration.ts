@@ -36,7 +36,7 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery, type ConnectionInstructionOmission } from "../connection-instructions.js";
-import { describeSkillVersion } from "../native-runtime/runtime-context.js";
+import { describeSkillVersion, publishSkillVersion } from "../native-runtime/runtime-context.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
@@ -738,7 +738,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         environmentRows,
-        publishVersion: agent.adapterType === "paperclip_runner" && stageOnRunner
+        // Fork: a directory adapter gets a folder whose every file was checked.
+        publishVersion: agent.adapterType !== "paperclip_runner"
+          ? (database, version) => publishSkillVersion(database, version, "folder")
+          : stageOnRunner
           ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version), "runner")
           : undefined,
         versionSelections, admittedVersionsOnly: reuseAdmittedSkills,
