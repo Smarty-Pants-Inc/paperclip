@@ -86,6 +86,7 @@ import {
   type DurableChatWakeupRequest,
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
+import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
@@ -2021,7 +2022,8 @@ export function createPostgresIssueWakeAdmission(db: Db) {
     }) => Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow>>,
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
-      return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+      let evaluating = false;
+      const admit = () => db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
         // Archive locks the company before cancelling deferred receipts. Take
         // the same order here: promotion updates a receipt before run insertion.
         const status = await lockCompanyForAdmission(tx, companyId);
@@ -2062,6 +2064,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
+        evaluating = true;
         return evaluate(tx, {
           lockedIssue,
           lockIssue,
@@ -2106,6 +2109,19 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           fresh: createFreshIssueRunStore(tx, companyId),
         });
       }));
+      // PostgreSQL ends one transaction of a deadlock and rolls it back whole. A lost wake is not sent again, so run the
+      // whole transaction again, but only while `evaluate` has not started. From then on, hand the error out as a result,
+      // so that the retry does not see it.
+      const attempt = await retryDeadlockVictim(async () => {
+        try {
+          return { outcome: await admit() };
+        } catch (error) {
+          if (evaluating) return { error };
+          throw error;
+        }
+      });
+      if ("error" in attempt) throw attempt.error;
+      return attempt.outcome;
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
