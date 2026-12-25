@@ -1,3 +1,4 @@
+import { wakeOfNoUnknownAnswer } from "../../../services/answer-delivery-states.fork.js";
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
@@ -8,11 +9,13 @@ import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
 import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED } from "../../../services/native-runtime/native-tool-call-limit.js"; // Fork: see its use.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
+import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
@@ -36,7 +39,7 @@ import { currentConversationCommentCondition, isConversation, isConversationRese
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
-import { automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -44,6 +47,7 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
+import { personStoppedBeforeRunner } from "../../../services/native-runtime/stopped-before-runner.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -56,9 +60,11 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { carryPermissionToNextRun } from "../../../services/unstarted-run-permission.fork.js";
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
+import { isRefusedBeforeItStarted, isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -113,6 +119,7 @@ import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, spli
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
+import { overruledAgentDirectionWake } from "../../../services/agent-direction.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -384,7 +391,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .where(
             and(
               eq(agentWakeupRequests.companyId, companyId),
-              eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), wakeOfNoUnknownAnswer,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -403,6 +410,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
+        // Fork: also when a run that a hold refused releases the queue. It can be newer than the stopped review.
+        if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
+          && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
@@ -621,6 +631,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
+      // Fork: a person stopped the task after an agent had given this direction. It starts nothing by itself.
+      if (await overruledAgentDirectionWake(tx, { companyId, issueId, agentId, payload })) return "person_stopped_since";
       if (task && !activePauseHold) {
         const session = await savedInputSessionDecision(tx, task, agentId, payload, "release", wakeId);
         if (session === "wait") return "saved_session_unverified";
@@ -633,6 +645,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const [current] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
       if (!current) return "task_missing";
       return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
+    },
+
+    async isHeldAfterRefusedReview(input) {
+      const { heldAfterRefusedReview } = await import("../../../services/native-runtime/model-after-refusal.fork.js");
+      return heldAfterRefusedReview(tx as unknown as Db, input);
     },
 
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
@@ -945,6 +962,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             isNull(agentWakeupRequests.runId),
           ),
         );
+      await carryPermissionToNextRun(tx, { companyId: input.companyId, issueId: input.issue.id, runId: newRun.id });
 
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
@@ -1396,6 +1414,10 @@ async function recordNativeTerminalRecoveryIfNeeded(
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || acknowledgedNativeStop || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // Fork: a continuation withdrawn for waiting input before its turn is no incident. The input's own run goes on (cap-start.fork.ts).
+  if (run.errorCode === CAP_START_REFUSED && issue.status === "in_progress" && run.resultJson?.firstTurnDispatchCommitted !== true) return false;
+  // Fork: the same Stop, only so early that there was nothing to deliver it to.
+  if (await personStoppedBeforeRunner(tx, run)) return false;
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
@@ -1404,6 +1426,10 @@ async function recordNativeTerminalRecoveryIfNeeded(
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
+  // Fork: the system stopped this review for a newer version. Once its Runner is proven stopped there is nothing to hold.
+  // Until then the hold is the system's and the task keeps its status (superseded-review-stop.ts clears the hold).
+  const supersededReview = isSupersededReviewStop(run);
+  if (supersededReview && await supersededReviewStopProven(tx, run)) return false;
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
@@ -1437,11 +1463,14 @@ async function recordNativeTerminalRecoveryIfNeeded(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
         ),
-        // Ours (fork): this run's own system-owned save of its files, not yet continued, is not this incident.
-        // A run that failed before provider work can record that save before this release, so whichever lands
-        // first, the run still gets its continuation (and the save is folded into it, as when the release lands first).
+        // Ours (fork): this run's own save of its files, not yet continued, is not this incident.
+        // A save can land while the run is still running, before `systemRecovery` is attached, so the
+        // run still gets its continuation whichever lands first (and the save is folded into it, as
+        // when the release lands first). Files proved not put back, or a save already continued,
+        // remain this run's incident.
         sql`not (${issueRecoveryActions.fingerprint} = ${`native-workspace:${run.id}`}
-          and ${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence} ? 'systemRecovery'
+          and ${issueRecoveryActions.status} = 'resolved'
+          and coalesce(${issueRecoveryActions.evidence}->>'filesNotPutBack', 'false') <> 'true'
           and ${issueRecoveryActions.evidence}->'freshContinuation' is null
           and ${issueRecoveryActions.evidence}->'coalescedIntoRecoveryActionId' is null)`,
       ),
@@ -1453,9 +1482,10 @@ async function recordNativeTerminalRecoveryIfNeeded(
   const pin = parseObject(run.contextSnapshot?.preTurnRetrySession);
   const refused = run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && pin.receivingRunId === run.id && !!pin.failedStartId;
   const cause = refused ? NATIVE_CHECKPOINT_RESUME_REFUSED : "native_continuation_requires_reconciliation";
-  const ownerType = committed || refused ? "board" : "system";
+  // Fork: a superseded review is never the board's.
+  const ownerType = refused || (committed && !supersededReview) ? "board" : "system";
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
-  if (issue.status !== "blocked") {
+  if (issue.status !== "blocked" && !supersededReview) { // Fork: a superseded review never sets Blocked.
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
     if (projected) {
       nativeFailureBlock = { runId: run.id, statusVersion: projected.statusVersion };
@@ -1505,7 +1535,8 @@ async function recordNativeTerminalRecoveryIfNeeded(
       returnOwnerAgentId: run.agentId,
       cause,
       fingerprint: `native-continuation:${run.id}`,
-      evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
+      evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
+        ...(supersededReview ? { [AWAITS_REVIEW_STOP_KEY]: true } : {}) }, // Fork: cleared by the proof of its stop.
       nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
@@ -1898,6 +1929,7 @@ const issueAdmissionFields = {
   status: issues.status,
   statusVersion: issues.statusVersion,
   blockedTransitionAt: issues.blockedTransitionAt,
+  unblockDescriptor: issues.unblockDescriptor,
   lastStatusDecisionId: issues.lastStatusDecisionId,
   projectId: issues.projectId,
   projectWorkspaceId: issues.projectWorkspaceId,
@@ -2050,7 +2082,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (input.resumeStrandedQueue && (!run.finishedAt || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status))) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        const contextIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const contextIssueId = input.resumeStrandedQueue
+          ? boundRunIssueId(run)
+          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
 
         // Ordinary stranded recovery cannot drain behind a terminal failure.
         // New messages cannot change that verdict: a resolved hold has its own
@@ -2275,8 +2309,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           settledHoldWakeIds?.length ? sql`(${heartbeatRuns.status} = 'cancelled'
             and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb
             and ${inArray(heartbeatRuns.wakeupRequestId, settledHoldWakeIds)}) is not true` : undefined,
-          or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),
+          eq(boundRunIssueIdSql(), issueRow.id),
           or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
             input.resumeStrandedQueue ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
               SELECT source.created_at, source.id FROM heartbeat_runs source
@@ -2470,6 +2503,7 @@ export function createFreshIssueRunStore(
         }).where(and(inCompany, inArray(agentWakeupRequests.id, adopted.wakeIds)));
         await tx.update(agentWakeupRequests).set({ payload: preserveWakeDispatchSlot(adopted.payload) }).where(primaryReceipt);
       }
+      if (primary?.issueId) await carryPermissionToNextRun(tx, { companyId, issueId: primary.issueId, runId });
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
     },
     orderCommentIds(issueId, commentIds) {

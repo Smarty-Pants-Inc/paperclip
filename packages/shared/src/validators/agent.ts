@@ -3,6 +3,7 @@ import { aiRuntimeConnectionBindingSchema as aiConnectionBindingSchema } from ".
 import { z } from "zod";
 import {
   AGENT_ICON_NAMES,
+  AGENT_MAX_RESERVED_RUNS,
   AGENT_ROLES,
   INBOX_MINE_ISSUE_STATUS_FILTER,
 } from "../constants.js";
@@ -72,6 +73,10 @@ export const createAgentInstructionsBundleSchema = z.object({
   }),
 });
 
+export function isReservedRunsValue(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= AGENT_MAX_RESERVED_RUNS;
+}
+
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
   cloudTrialInference: z.boolean().optional(),
@@ -84,6 +89,15 @@ export const agentRuntimeConfigSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ["modelProfiles"],
       message: "runtimeConfig.modelProfiles is no longer supported",
+    });
+  }
+  // Fork: places reserved for the agent (assertMaySetReservedRuns says who may). Absent means none.
+  const reserved = (value.heartbeat as { reservedRuns?: unknown } | null | undefined)?.reservedRuns;
+  if (reserved !== undefined && !isReservedRunsValue(reserved)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["heartbeat", "reservedRuns"],
+      message: `runtimeConfig.heartbeat.reservedRuns must be a whole number from 0 to ${AGENT_MAX_RESERVED_RUNS}`,
     });
   }
 });

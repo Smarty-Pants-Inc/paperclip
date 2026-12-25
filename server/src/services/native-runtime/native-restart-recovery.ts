@@ -49,6 +49,7 @@ import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
+import { waitsBeforeNativeRetrySql } from "../pre-dispatch-execution-evidence.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
@@ -1148,7 +1149,7 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
  * hasNativeExecutionStartEvidence, the controller's own process-start and
  * identity records do not count: a relaunched runner that exited before run.prepare
  * has those, but nothing the runner itself sent. */
-async function hasNativeRunnerOriginatedEvidence(
+export async function hasNativeRunnerOriginatedEvidence( // Fork: also asked by runner-orders.fork.ts
   tx: Pick<Db, "select">, run: { companyId: string; id: string },
 ): Promise<boolean> {
   const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
@@ -1953,6 +1954,7 @@ export async function claimNativeRestartRecoveries(input: {
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
+            failedRemoteRetry ? sql`not ${waitsBeforeNativeRetrySql(row.run, issue.id, issue.executionRunId)}` : undefined,
           )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {
@@ -2728,6 +2730,18 @@ export async function claimNativeRestartRecoveries(input: {
               eq(issues.checkoutRunId, row.run.id),
             ),
           );
+        if (!preserveExecutionBinding) await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun);
+        // The hold is the system's only while the same transaction recorded the
+        // run's save and system recovery adopted it; otherwise a person owns it.
+        const savedWorkspace = !preserveExecutionBinding && (await tx.select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, row.run.companyId),
+            eq(issueRecoveryActions.sourceIssueId, row.coordinator.issueId),
+            eq(issueRecoveryActions.fingerprint, `native-workspace:${row.run.id}`),
+            eq(issueRecoveryActions.status, "resolved"),
+            eq(issueRecoveryActions.ownerType, "system"),
+            sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+          )).limit(1)).length > 0;
         if (
           preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId &&
           !["done", "cancelled"].includes(row.issueStatus))
@@ -2738,7 +2752,7 @@ export async function claimNativeRestartRecoveries(input: {
             companyId: row.run.companyId,
             sourceIssueId: row.coordinator.issueId,
             kind: "active_run_watchdog",
-            ownerType: "board",
+            ownerType: savedWorkspace ? "system" : "board",
             returnOwnerAgentId: row.run.agentId,
             cause: "native_restart_recovery_blocked",
             fingerprint: `native-restart:${row.run.id}`,
@@ -2758,7 +2772,6 @@ export async function claimNativeRestartRecoveries(input: {
             wakePolicy: null,
             supersedeOnIdentityChange: true,
           });
-        if (!preserveExecutionBinding) await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun);
         return { kind: "blocked", runId: row.run.id, reason } as const;
       }
 

@@ -17,6 +17,8 @@ import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { heartbeatService } from "../heartbeat.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { giveBackClaimOfStoppedStart } from "./stopped-before-runner.fork.js";
 
 // Fork suite. A person's message starts a run on the task's kept conversation; that person presses Stop while the run
 // is still starting (after the runtime chose the native path, before its executor claims the run), through the board's
@@ -83,7 +85,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: avery, createdByUserId: avery });
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
-    const edits: { beforeClaim?: (runId: string) => void } = {};
+    const edits: { beforeClaim?: (runId: string) => void; beforeRunner?: (runId: string) => Promise<void> } = {};
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -115,7 +117,13 @@ child.on('exit', code => process.exit(code ?? 0));
       gate?.(execution.binding.runId);
       const backend = driver(execution);
       return {
-        descriptor: async () => (await backend).descriptor(),
+        // The executor has claimed the run and asks what its Runner can do. It has not asked for that Runner.
+        descriptor: async () => {
+          const gate = edits.beforeRunner;
+          delete edits.beforeRunner;
+          await gate?.(execution.binding.runId);
+          return (await backend).descriptor();
+        },
         openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => (await backend).recoverSession!(session, options),
       };
@@ -174,6 +182,25 @@ child.on('exit', code => process.exit(code ?? 0));
         nativeCancellation: { scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: false } } });
       return (await runs()).find(run => run.id === stopped!.id)!;
     }
+    /** The next run is stopped by its person after its executor has claimed it and before it asks for a Runner. The start goes on as soon
+     * as the Stop is on record, so its last check refuses it while the press is still on its way. Returns the run and its claim. */
+    async function commentThenStopBeforeRunner(author: string) {
+      let answer: Promise<request.Response> | undefined;
+      const claim = async (runId: string) => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
+      let mine: Awaited<ReturnType<typeof claim>> | undefined;
+      edits.beforeRunner = async runId => {
+        mine = await claim(runId);
+        answer = stop(runId, author);
+        for (let recorded = false; !recorded;) recorded = (await db.select({ is: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? 'startupCancellation', false)` })
+          .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.is;
+      };
+      await comment(author, "Check April too.");
+      const [, stopped] = await drain();
+      expect(mine).toMatchObject({ attempt: 1, leaseOwner: expect.any(String) });
+      const pressed = await answer!;
+      expect(pressed.status, JSON.stringify(pressed.body)).toBe(200);
+      return { stopped: (await runs()).find(run => run.id === stopped!.id)!, mine: mine!, claim: await claim(stopped!.id) };
+    }
     /** The "New session" line the thread shows for a run that started a new conversation. */
     const newSessionLine = async (runId: string) => (await db.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.issueId, issueId), sql`${issueComments.presentation}->>'kind' = 'system_notice'`,
@@ -186,7 +213,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     expect(first!.sessionIdAfter).toBeTruthy();
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
-    return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, comment, stop, commentThenStopWhileStarting,
+    return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, comment, stop, commentThenStopWhileStarting, commentThenStopBeforeRunner,
       newSessionLine, providerWork, hold: () => writeFile(hold, ""), held: () => existsSync(held),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
@@ -293,4 +320,35 @@ child.on('exit', code => process.exit(code ?? 0));
     await expectOneAnswer(t, next);
     await expectNewConversation(t, next);
   }, 180_000);
+
+  // The claim of the refused start's executor stayed standing for about 40 seconds more, and the next message waited for it.
+  realProcessIt.each([["one server", false], ["servers that share their work", true]] as const)(
+    "(e) a start that is refused because of the Stop before its server heard of it gives its claim back, and the next message goes on at once (%s)", async (_what, shared) => {
+      const t = await task(), own = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+      if (shared) process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; else delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+      try {
+        const { stopped, mine, claim } = await t.commentThenStopBeforeRunner(t.avery);
+        expect(stopped.status, stopped.error ?? "").toBe("cancelled");
+        expect(await t.providerWork(stopped.id)).toEqual([]);
+        expect(claim).toMatchObject({ phase: "terminal_failure", leaseOwner: null });
+        // Only that executor's own claim, and only of a start that asked for no Runner.
+        const its = { leaseOwner: mine.leaseOwner!, attempt: mine.attempt }, stands = { phase: "observed", ...its, leaseExpiresAt: new Date(Date.now() + 60_000) };
+        for (const [what, row, asked] of [["another controller's", { ...stands, leaseOwner: "another" }, false], ["a later try's", { ...stands, attempt: its.attempt + 1 }, false],
+          ["one that asked for a Runner", stands, true], ["its own", stands, false]] as const) await t.db.transaction(async tx => {
+          await tx.update(nativeRunFinalizations).set(row).where(eq(nativeRunFinalizations.runId, stopped.id));
+          if (asked) await tx.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: stopped.id, agentId: t.agentId, seq: 1_000_000, eventType: PROCESS_START_REQUESTED });
+          expect(await giveBackClaimOfStoppedStart(tx as unknown as typeof t.db, stopped, its), what).toBe(what === "its own");
+          tx.rollback();
+        }).catch((error: Error) => { if (error.constructor.name !== "TransactionRollbackError") throw error; });
+        const since = Date.now();
+        await t.comment(t.avery, "Only April, please.");
+        const next = (await t.drain()).at(-1)!;
+        expect(Date.now() - since, "ms until the message was answered").toBeLessThan(20_000);
+        expect(next.id).not.toBe(stopped.id);
+        expect(next.status, next.error ?? "the next run").toBe("succeeded");
+        expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
+        expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+        expect(await t.newSessionLine(next.id)).toBe(false);
+      } finally { if (own === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = own; }
+    }, 180_000);
 });
