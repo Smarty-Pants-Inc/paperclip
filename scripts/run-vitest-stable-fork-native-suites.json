@@ -173,6 +173,7 @@
   "server/src/services/native-runtime/overtaken-review-keeps-files.fork.integration.test.ts",
   "server/src/services/native-runtime/newer-start-takes-sandbox.fork.integration.test.ts",
   "server/src/services/native-runtime/refused-save-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/refused-save-retention.fork.integration.test.ts",
   "server/src/services/native-runtime/taken-up-while-add-on-is-down.fork.integration.test.ts",
   "server/src/services/workspace-recovery-claim-holder.fork.integration.test.ts",
   "server/src/services/native-runtime/message-while-files-are-saved.fork.integration.test.ts",

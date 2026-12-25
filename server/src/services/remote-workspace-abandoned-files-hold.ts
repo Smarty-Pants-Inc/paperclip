@@ -33,10 +33,12 @@ function days(count: number) {
   return `${count} ${count === 1 ? "day" : "days"}`;
 }
 
+const day = (at: Date) => new Intl.DateTimeFormat("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" }).format(at);
+
 export type AbandonedWorkspaceFilesReleaseReason = "recovered" | "discarded" | "retention_expired";
 
 type HoldLease = Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">;
-type Receipt = Record<string, unknown> & { location?: { providerLeaseId?: unknown }; released?: unknown };
+type Receipt = Record<string, unknown> & { location?: { providerLeaseId?: unknown; leaseId?: unknown }; released?: unknown };
 
 export function abandonedWorkspaceFilesHeldSql(companyId: SQL | string, providerLeaseId: SQL | string): SQL {
   return sql`exists (select 1 from execution_workspaces held_workspace
@@ -123,6 +125,34 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
     const issueId = await existingIssueId(tx, input.companyId, workspace.sourceIssueId ?? run?.issueId ?? null);
     const keptDays = Math.max(1, Math.round((now.getTime() - Date.parse(String(target.abandonedAt ?? now.toISOString()))) / 86_400_000));
     const marker = { issueId, workspaceId: workspace.id, abandonedEpoch: input.epoch, reason: input.reason, keptDays, runId: runId ?? null };
+    // Fork: a sandbox that refused to give a turn's files out stays for thirty more days, stopped. The date goes to the exact lease,
+    // also when its replacement comes later. The cleanup of replaced sandboxes reads it (cleanUpReplacedSandboxes). One that the
+    // cleanup will not remove then gets no date, and none is said. Files that came out of a sandbox nobody replaced need none
+    // either: the task goes on in there.
+    const { sandboxHasOnlyCopy, staysWhenReplaced } = await import("./replaced-sandbox-cleanup.js");
+    let kept = "";
+    if (runId && issueId && typeof target.location?.leaseId === "string") {
+      const replaced = sql<boolean>`not ${reusableSandboxNotKeptAfterReplacementSql()}`.mapWith(Boolean);
+      const [source] = await tx.select({ lease: environmentLeases, replaced }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, input.companyId), sql`${environmentLeases.id}::text = ${target.location.leaseId}`,
+        eq(environmentLeases.providerLeaseId, providerLeaseId), eq(environmentLeases.heartbeatRunId, runId),
+        eq(environmentLeases.issueId, issueId), eq(environmentLeases.executionWorkspaceId, workspace.id),
+        inArray(environmentLeases.status, ["released", "retained", "pending_cleanup"]),
+        sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' is distinct from 'destroyed'`,
+        sql`${environmentLeases.metadata}#>>'{replaceBeforeReuse,runId}' = ${runId}`,
+        sql`${environmentLeases.metadata}#>'{replaceBeforeReuse,refusedSave}' = 'true'::jsonb`,
+        input.reason === "recovered" ? replaced : undefined,
+        sql`not ${reusableSandboxRetiredSql()}`)).for("update");
+      if (source) {
+        const always = await sandboxHasOnlyCopy(tx, source.lease);
+        const until = always || await staysWhenReplaced(tx, source.lease) ? null : new Date(now.getTime() + ABANDONED_WORKSPACE_FILES_RETENTION_MS);
+        if (until) await tx.update(environmentLeases).set({ updatedAt: now,
+          metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_RELEASE_KEY]: {
+            ...marker, until: until.toISOString(), keptDays: keptDays + ABANDONED_WORKSPACE_FILES_RETENTION_DAYS } })}::jsonb`,
+        }).where(eq(environmentLeases.id, source.lease.id));
+        kept = ` The old sandbox ${until ? `should still be there until ${day(until)}` : "is kept, stopped"}${always || source.replaced ? "" : ", unless the task is closed first"}.`;
+      }
+    }
     const unparked = await writeEnvironmentCleanup(tx, write => write.update(environmentLeases).set({
       status: "pending_cleanup", cleanupStatus: "failed", failureReason: ABANDONED_WORKSPACE_FILES_RELEASED_REASON,
       releasedAt: now, updatedAt: now,
@@ -132,14 +162,17 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
       eq(environmentLeases.status, "retained"), sql`${environmentLeases.metadata} ? ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}`,
       // Fork: a sandbox parked while it was replaced goes too. This hold was all that kept it.
       sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`,
-      or(reusableSandboxNotKeptAfterReplacementSql(), reusableSandboxRetiredSql()))).returning({ id: environmentLeases.id }),
+      or(reusableSandboxNotKeptAfterReplacementSql(), reusableSandboxRetiredSql()))).returning(),
     { companyId: input.companyId });
-    const scheduled = unparked.length > 0;
-    const summary = input.reason === "retention_expired"
-      ? `Unsaved files from an interrupted run were kept for ${days(keptDays)}, and their retention period has ended.${scheduled ? " They are scheduled for removal." : ""}`
-      : input.reason === "discarded"
-        ? `Unsaved files from an interrupted run were discarded.${scheduled ? " They are scheduled for removal." : ""}`
-        : "Unsaved files from an interrupted run were saved to the task's recovered files.";
+    let onlyCopy = false;
+    for (const lease of unparked) onlyCopy ||= await sandboxHasOnlyCopy(tx, lease);
+    // Fork: what is said of the sandbox is what this very step decided.
+    const next = onlyCopy ? " The old sandbox is kept, stopped." : !unparked.length ? kept
+      : input.reason === "recovered" ? "" : " They are scheduled for removal.";
+    const summary = (input.reason === "retention_expired"
+      ? `Unsaved files from an interrupted run were kept for ${days(keptDays)}, and their retention period has ended.`
+      : input.reason === "discarded" ? "Unsaved files from an interrupted run were discarded."
+        : "Unsaved files from an interrupted run were saved to the task's recovered files.") + next;
     logger.info({ companyId: input.companyId, workspaceId: workspace.id, abandonedEpoch: input.epoch, reason: input.reason,
       actorType: input.actorType, actorId: input.actorId, leasesHandedToCleanup: unparked.length, issueId, runId: runId ?? null,
       summary }, "abandoned workspace files released");
@@ -249,9 +282,13 @@ export async function expireAbandonedWorkspaceFileHoldsWhenDue(db: Db, now = new
 export async function recordAbandonedWorkspaceFilesRemoved(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "metadata">): Promise<void> {
   const marker = lease.metadata?.[ABANDONED_WORKSPACE_FILES_RELEASE_KEY] as {
-    issueId?: string | null; workspaceId?: string; abandonedEpoch?: number; reason?: string; keptDays?: number; runId?: string | null;
+    issueId?: string | null; workspaceId?: string; abandonedEpoch?: number; reason?: string; keptDays?: number; runId?: string | null; until?: string;
   } | undefined;
   if (!marker || (marker.reason !== "retention_expired" && marker.reason !== "discarded")) return;
+  // Fork: at the end of the thirty days the sandbox can turn out to have the only copy of a turn. Then it was stopped, not removed.
+  if (marker.until && !(await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id),
+    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'destroyed'`))).length) return;
   const issueId = await existingIssueId(db, lease.companyId, marker.issueId ?? null);
   const runId = await existingRunId(db, lease.companyId, marker.runId);
   const summary = marker.reason === "retention_expired"
