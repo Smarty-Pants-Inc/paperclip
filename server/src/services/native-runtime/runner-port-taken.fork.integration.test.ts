@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import { companies, environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, companies, environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -141,6 +141,9 @@ describeEmbeddedPostgres("a Runner whose port is taken", () => {
     expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
       error: expect.stringContaining("runner_remote_authority_archive_failed") });
     expect(await readFile(live)).toEqual(state);
+    // The cases share a database, and the next one's passes work on all of it. They would take up this task, which still has no answer.
+    await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+    await t.db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.companyId, companyId));
   }, 400_000);
 
   boxIt("keeps its place while another Runner of this conversation is alive", async () => {
