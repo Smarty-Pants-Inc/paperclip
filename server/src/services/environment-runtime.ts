@@ -69,7 +69,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -340,7 +340,7 @@ export {
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
-import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { lastRunnerStartInSandbox, replacedDiskPeriod, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -3406,7 +3406,9 @@ function createSandboxEnvironmentDriver(
               config: workerConfig, providerLeaseId: input.lease.providerLeaseId,
               leaseMetadata: input.lease.metadata ?? {},
             }, Math.min(resolvePluginSandboxRpcTimeoutMs(workerConfig) ?? 60_000, 60_000, stopOnlyDispatchMs(input.dispatch))));
-            return remoteTerminationReceipt(input.lease, receipt)?.state === "destroyed" ? receipt : SANDBOX_PUT_AWAY;
+            const termination = remoteTerminationReceipt(input.lease, receipt);
+            // A release can confirm the stop, but it isn't a dedicated stop-and-retain call.
+            return termination ? { ...termination, [SANDBOX_PUT_AWAY]: true } : SANDBOX_PUT_AWAY;
           }
           if (!pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")) {
             throw new Error("Workspace export recovery requires verified stop-only cleanup.");
@@ -5164,13 +5166,17 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
   // Fork: a replaced sandbox is kept, stopped, also when its last save is older than its last turn.
-  if (!row || !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
+  if (!row || !(row.metadata?.[SANDBOX_PUT_AWAY_KEY] && reusableSandboxRetired(row)
+    || await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
+  // Only its own cleanup may let the disk go after the tasks have had their full notice period. All other holds still apply.
+  const disk = await replacedDiskPeriod(db, row, options.ownedClaimAttemptId);
+  if (disk && Date.parse(disk.until) <= Date.now()) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
     AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running'))`;
   const stopping = await prepareOwedWarmSandboxStop(db, row, {
-    claimAttemptId: options.ownedClaimAttemptId, condition: and(options.condition, runNotLive) });
+    claimAttemptId: options.ownedClaimAttemptId, condition: and(options.condition, runNotLive), disk });
   logger.warn({ leaseId: row.id, runId: row.heartbeatRunId, providerLeaseId: row.providerLeaseId, failureReason,
     stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
   return true;

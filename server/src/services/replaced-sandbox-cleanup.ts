@@ -1,7 +1,8 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeHarnessBackups, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY } from "./remote-workspace-abandoned-files-hold.js";
+import { insertIssueComment } from "./issue-comment-writes.js";
+import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_RETENTION_MS } from "./remote-workspace-abandoned-files-hold.js";
 import { lockLeaseAllocation } from "./environment-lease-handoff.js";
 import { nativeRunNeverLaunchedRunner, runLeftNoTurnInSandbox } from "./environment-lease-release-deferral.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
@@ -19,18 +20,24 @@ export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
  * Fork: a running sandbox that was replaced while its own run or its held files still needed it. The replacement only
  * marked it, and no run ever resumes a marked sandbox. The warm expiry leaves it out, so this is its only way down.
  * A sandbox marked to be kept is never listed, nor one with an operation in progress, held files or another live lease.
- * One that its provider put away without a word about a stop is listed as well: the cleanup comes back to it at `until`.
+ * An unconfirmed release has its own, earlier deadline. Old records without one are checked on the next pass.
  */
 const putAwayUntilSql = () => sql`(${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},until}`})::timestamptz`;
+const releaseCheckSql = () => sql`coalesce((${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},checkAt}`})::timestamptz, 'epoch'::timestamptz)`;
+const unconfirmedReleaseSql = () => sql`(${environmentLeases.status} = 'retained' and ${environmentLeases.metadata} ? ${SANDBOX_PUT_AWAY_KEY})`;
 
 function replacedSandboxCondition() {
   return and(
-    sql`${environmentLeases.status} = 'retained'`,
+    // A throwing release stays pending. Only the stop for this retired disk can come back for disposal at its deadline.
+    sql`((not (${environmentLeases.metadata} ? 'sandboxStopAndRetain') and (${environmentLeases.status} = 'retained'
+      or (${environmentLeases.status} = 'released' and ${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped')))
+      or (${environmentLeases.status} = 'pending_cleanup' and ${environmentLeases.environmentId} is not null
+        and ${environmentLeases.metadata}#>>'{sandboxStopAndRetain,warmSessionBackupOwed}' = 'true'
+        and not (${environmentLeases.metadata}->'sandboxStopAndRetain' ? 'priorStop') and ${putAwayUntilSql()} is not null))`,
     reusableSandboxRetiredSql(),
     sql`${environmentLeases.provider} is not null and ${environmentLeases.provider} <> 'local'`,
     sql`${environmentLeases.providerLeaseId} is not null`,
-    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
-      'workspaceRestoreRecovery', 'workspaceRecoveryCleanup'])`,
+    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup'])`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
     sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`,
@@ -212,6 +219,33 @@ export async function turnsInSandbox(db: Db, lease: Pick<typeof environmentLease
   return last;
 }
 
+/** The first dated notice is the clock, not the last stop, save or look at this lease. A disk can hold several tasks.
+ * A missing notice starts its own full period, even on an old lease. Deleting a notice doesn't renew the period. */
+export async function replacedDiskPeriod(db: Db, lease: typeof environmentLeases.$inferSelect, attemptId: string | undefined) {
+  if (!attemptId || lease.status !== "pending_cleanup" || lease.metadata?.pendingCleanupAttemptId !== attemptId
+    || lease.metadata.pendingCleanupInFlight !== true || !lease.provider || !lease.providerLeaseId || !reusableSandboxRetired(lease)) return;
+  const { companyId } = lease, clientRequestId = `sandbox-disk:${lease.id}`;
+  const tasks = await db.selectDistinct({ issueId: environmentLeases.issueId }).from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.provider, lease.provider),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId), sql`${environmentLeases.issueId} is not null`));
+  const now = new Date();
+  let since = 0;
+  for (const { issueId } of tasks) {
+    if (!issueId) continue;
+    const [notice] = await db.select({ at: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+      eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+    if (!notice) {
+      const day = new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })
+        .format(now.getTime() + ABANDONED_WORKSPACE_FILES_RETENTION_MS);
+      await insertIssueComment(db, { companyId, issueId, clientRequestId, authorType: "system", noSync: true, createdAt: now,
+        body: `The old sandbox’s disk will be removed on ${day} UTC. Any part of your conversation or files saved only there will be lost. If you need the unsaved turn, use Retry on this task before then.`,
+        presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true } });
+    }
+    since = Math.max(since, (notice?.at ?? now).getTime());
+  }
+  if (since) return { at: new Date(since).toISOString(), until: new Date(since + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() };
+}
+
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */
 export async function nextReplacedSandboxCleanupAt(db: Db, waitMs: number, now = Date.now()): Promise<number | null> {
   const later = sql`coalesce(${putAwayUntilSql()} > ${new Date(now).toISOString()}::timestamptz, false)`;
@@ -222,16 +256,37 @@ export async function nextReplacedSandboxCleanupAt(db: Db, waitMs: number, now =
   return row?.putAwayUntil ? new Date(row.putAwayUntil).getTime() : null;
 }
 
+/** The disk can stay for weeks. A sandbox that might still be running cannot wait that long. */
+export async function nextUnconfirmedReleaseAt(db: Db): Promise<number | null> {
+  const [row] = await db.select({ at: sql<string | Date | null>`min(${releaseCheckSql()})` }).from(environmentLeases)
+    .where(and(replacedSandboxCondition(), unconfirmedReleaseSql(), sql`not ${ownRunLiveSql()}`));
+  return row?.at ? new Date(row.at).getTime() : null;
+}
+
+/** Once per lease, also when release throws and the ordinary stop retry owns the next attempt. */
+export async function warnAboutUnconfirmedStop(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "metadata">, attempt: string) {
+  const stop = lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: boolean } | undefined;
+  if (!stop?.warmSessionBackupOwed || lease.metadata?.sandboxStopOverdue || !reusableSandboxRetired(lease)) return;
+  const mark = lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { recordedAt?: string };
+  if (!(Date.parse(mark.recordedAt ?? "") + 24 * 3_600_000 <= Date.now())) return;
+  const [warn] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"sandboxStopOverdue":true}'::jsonb` })
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`, sql`not (${environmentLeases.metadata} ? 'sandboxStopOverdue')`))
+    .returning({ leaseId: environmentLeases.id, companyId: environmentLeases.companyId });
+  if (warn) logger.error(warn, "the provider has not confirmed this replaced sandbox stopped in 24 hours; cleanup continues");
+}
+
 /** Hand every replaced sandbox that nothing needs any more to the pending cleanup. Its usual checks still decide between
  * a destroy and a stop that keeps an unsaved session. */
 export async function cleanUpReplacedSandboxes(db: Db, now = new Date()): Promise<void> {
   const due = and(replacedSandboxCondition(), sql`not ${ownRunLiveSql()}`,
-    sql`coalesce(${putAwayUntilSql()} <= ${now.toISOString()}::timestamptz, true)`);
+    sql`(coalesce(${putAwayUntilSql()} <= ${now.toISOString()}::timestamptz, true)
+      or (${unconfirmedReleaseSql()} and ${releaseCheckSql()} <= ${now.toISOString()}::timestamptz))`);
   const leases = await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(due).limit(100);
   for (const lease of leases) await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "pending_cleanup", cleanupStatus: "failed", failureReason: REPLACED_SANDBOX_CLEANUP_REASON, releasedAt: now, updatedAt: now,
-    metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text) || ${JSON.stringify({
+    metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text - 'sandboxStopAndRetain') || ${JSON.stringify({
       pendingCleanupInFlight: false, pendingCleanupRetryAfterMs: 0, pendingCleanupRetryAttempts: 0, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
   }).where(and(eq(environmentLeases.id, lease.id), due)), { companyId: lease.companyId, runId: lease.runId ?? undefined, leaseId: lease.id });
 }
