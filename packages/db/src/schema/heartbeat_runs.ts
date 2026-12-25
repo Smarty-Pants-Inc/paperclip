@@ -417,6 +417,11 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
       .concurrently(),
+    // Every retry of a run, in any status: the run projection names the newest one as the successor.
+    companyRetryOfIdx: index("heartbeat_runs_company_retry_of_idx")
+      .on(table.companyId, table.retryOfRunId)
+      .where(sql`${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
     companyLiveRecoveryActionIdx: index("heartbeat_runs_company_live_recovery_action_idx")
       .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`)
       .where(sql`${table.status} IN ('queued', 'running') AND (${table.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL`)

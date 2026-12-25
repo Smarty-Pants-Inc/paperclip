@@ -78,6 +78,65 @@ function offlineNavigationResponse() {
   });
 }
 
+// Fork: a front door that answers for a server which is away (it restarts, or it is being replaced) says so with these. When the
+// whole machine or its tunnel is away, Cloudflare answers with 520 to 530. The waiting page below asks by this same rule, and
+// src/lib/chunk-load-recovery.ts has a copy: keep them alike.
+const serverAway = (status) => (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+
+// Fork: a whole page asked for while the server is away. It keeps the address, asks the server every few seconds, and opens
+// the page as soon as the server answers. Colors follow the theme the person chose here, else their system.
+function serverAwayNavigationResponse() {
+  return new Response(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>We’ll be right back</title>
+<style>${OFFLINE_STYLES}
+.paperclip-offline.server-away { --offline-background: light-dark(#ffffff, #171716); --offline-foreground: light-dark(#171716, #fafafa);
+  --offline-muted: light-dark(#595959, #a3a3a3); color-scheme: light dark; }
+.paperclip-offline.server-away p { text-wrap: balance; }
+.paperclip-offline.server-away[data-theme="light"] { color-scheme: light; }
+.paperclip-offline.server-away[data-theme="dark"] { color-scheme: dark; }</style></head>
+<body class="paperclip-offline server-away"><main aria-labelledby="away-title">
+<div class="paperclip-offline-message">
+<h1 id="away-title">We’ll be right back</h1>
+<p id="away-text" role="status">This page opens again by itself. You don’t need to reload it.</p>
+<p>Your messages are saved, and so is the one you were typing.</p>
+</div>
+</main>
+<script>
+(() => {
+  const serverAway = ${serverAway};
+  try {
+    const theme = localStorage.getItem("paperclip.theme");
+    if (theme === "light" || theme === "dark") document.body.dataset.theme = theme;
+  } catch { /* The system's colors stay. */ }
+  setTimeout(() => {
+    document.getElementById("away-text").textContent = "This is taking longer than usual. We keep trying, and this page opens as soon as we’re back.";
+  }, 120000);
+  const ask = async () => {
+    try {
+      const answer = await fetch("/api/health", { cache: "no-store", signal: AbortSignal.timeout(10000) });
+      if (!serverAway(answer.status)) { location.reload(); return; }
+    } catch { /* Still away. */ }
+    setTimeout(ask, 5000);
+  };
+  setTimeout(ask, 5000);
+})();
+</script></body></html>`, {
+    status: 503,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
+async function cachedPublicAsset(request) {
+  if (privateRequests.has(request.url)) return undefined;
+  try {
+    const cached = await (await caches.open(CACHE_NAME)).match(request);
+    if (cached && !privateCacheControl.test(cached.headers.get("cache-control") ?? "")) return cached;
+  } catch { /* Unavailable cache storage is an offline miss. */ }
+  return undefined;
+}
+
 async function evictRequest(request) {
   await Promise.all((await caches.keys()).map(async (key) => {
     const cache = await caches.open(key);
@@ -135,6 +194,15 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(request)
       .then(async (response) => {
+        // Fork: an answer in the server's place is no answer. A build file comes from the stored copy, a whole page is the one
+        // that waits. A file that is really gone after an update answers 404 and is left alone: the page then reloads itself.
+        // Its Cache-Control speaks for the front door's own page: Cloudflare's error pages are private and no-store. It
+        // withdraws no stored file; only an answer of the server itself does that, below.
+        if (serverAway(response.status) && url.origin === self.location.origin) {
+          if (publicAsset) return (await cachedPublicAsset(request)) ?? response;
+          if (request.mode === "navigate" && (request.destination ?? "document") === "document") return serverAwayNavigationResponse();
+          return response;
+        }
         const cacheControl = response.headers.get("cache-control") ?? "";
         if (privateCacheControl.test(cacheControl)) {
           // Revoke earlier cacheable responses too. Keep an in-memory denylist
@@ -156,11 +224,7 @@ self.addEventListener("fetch", (event) => {
         if (!publicAsset) return request.mode === "navigate" ? offlineNavigationResponse() : Response.error();
         // Restrict lookup to this policy's cache; old arbitrary-response caches
         // must not become fallback candidates if activation cleanup fails.
-        try {
-          const cached = await (await caches.open(CACHE_NAME)).match(request);
-          if (cached && !privateCacheControl.test(cached.headers.get("cache-control") ?? "")) return cached;
-        } catch { /* Unavailable cache storage is an offline miss. */ }
-        return Response.error();
+        return (await cachedPublicAsset(request)) ?? Response.error();
       })
   );
 });

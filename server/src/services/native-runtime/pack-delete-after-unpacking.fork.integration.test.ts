@@ -38,10 +38,11 @@ describeEmbeddedPostgres("a half unpacked pack that can't be deleted at once", (
       const { outside } = [...t.boxes.values()][0]!, folders = "/box/.paperclip-workspaces";
       const [folder, ...others] = readdirSync(outside(folders));
       expect(others).toEqual([]);
-      // The exchange holds a folder of the half pack: rm says "Device or resource busy" and ends with 1.
-      locked = `${folders}/${folder}/.paperclip-runtime/paperclip-runner/provider-pack/of-the-exchanged-disk`;
-      mkdirSync(outside(locked)); inBox("mount", "-t", "tmpfs", "none", locked); // Not recursive: the pack's folder has to be there.
-      return true; // tar's own failure, code 2
+      // The exchange holds a folder of the pack that is being unpacked. The real tar can't write into it and ends with 2; the real
+      // rm says "Device or resource busy" and ends with 1.
+      locked = `${folders}/${folder}/.paperclip-runtime/paperclip-runner/provider-pack/dist`;
+      mkdirSync(outside(locked)); inBox("mount", "-t", "tmpfs", "-o", "ro", "none", locked); // Not recursive: the pack's folder has to be there.
+      return false;
     };
     await t.say(WORDS, {});
     const failed = (await t.drain()).at(-1)!;
@@ -65,6 +66,7 @@ describeEmbeddedPostgres("a half unpacked pack that can't be deleted at once", (
     expect(last.status, "a run that nobody had to start").toBe("succeeded");
     expect(last.id).not.toBe(failed.id);
     expect(last.nativeSessionId).toBe(first!.nativeSessionId);
+    expect(failed.error).toContain("runner_remote_provider_archive_extract_failed");
     expect(await t.heard(WORDS)).toBe(1);
   }, 240_000);
 });

@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
 import type { RunToolBinding, ToolGatewayService } from "../tool-gateway.js";
-import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
+import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, isPullRequestRead, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
@@ -119,7 +119,9 @@ export function createLiveAssignedMcpTools(input: {
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
       // References are randomized and run-bound. Compare stable operation identities instead.
-      return hashToolValue(["live.v1", budget, deferred,
+      // Fork: the room that a turn's own words take is no part of the catalog. Where it changes what fits, the actions differ. (A message of a
+      // start that fell goes along with the next one: two criteria instead of one, and the warm process was given up for that.)
+      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred,
         [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
     },
     deferDirectTools() {
@@ -159,7 +161,7 @@ export function createLiveAssignedMcpTools(input: {
       const ref = wrapped?.ref ?? direct?.ref;
       if (!ref) throw new Error("assigned_mcp_tool_unknown");
       const { sessionToken } = await catalog.authenticate();
-      let review = false;
+      let review = false, pullRequestRead = false;
       return executeAssignedAction(() => gateway.executeTool({
         sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
@@ -167,9 +169,10 @@ export function createLiveAssignedMcpTools(input: {
           ...binding, ref, deliveredInstructions, preparedDirect: wrapped ? undefined : direct,
           onResolved(tool) {
             review = tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "submit_review";
+            pullRequestRead = isPullRequestRead(tool); // Fork
           },
         },
-      }), onDemand, () => review);
+      }), onDemand, () => review, () => pullRequestRead);
     },
     close: catalog.close,
   };

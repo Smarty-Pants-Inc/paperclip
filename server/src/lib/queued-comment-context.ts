@@ -1,5 +1,7 @@
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** Fork: why a message waits while the server still owes the task a start after a crash (native-runtime/crash-start-owed.fork.ts). */
+export const CRASH_START_WAIT = "crash_continuation_pending";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
@@ -45,6 +47,16 @@ export function returnedWakeCardClose(payloadValue: unknown): Record<string, unk
   return { interactionId: card, interactionKind: payload.interactionKind ?? null, interactionStatus: "cancelled",
     sourceCommentId: payload.sourceCommentId ?? null, sourceRunId: payload.sourceRunId ?? null,
     ...(payload.interactionKind === "ask_user_questions" ? { mutation: "interaction" } : {}) };
+}
+
+/**
+ * Fork: whether what this wake brings needs a turn of its own, and so is never given to the turn that runs. That is one
+ * mark, and whether the turn opens a new conversation (`forceFreshSession`) is another: a native Pi task works on its
+ * approved plan in the conversation that made it, but the turn that made it may only plan, so it can't start the work.
+ */
+export function wakeNeedsOwnTurn(contextValue: unknown): boolean {
+  const context = parseObject(contextValue);
+  return context.forceFreshSession === true || context.workspaceRefreshReason === "accepted_plan_confirmation";
 }
 
 export function queuedCommentIdsFromRunContext(contextValue: unknown): string[] {

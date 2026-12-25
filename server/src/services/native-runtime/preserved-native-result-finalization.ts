@@ -31,8 +31,9 @@ export type PreservedNativeResultFinalization = {
 export function preservedResultHasStop(result: Record<string, unknown> | null) {
   if (!result) return false;
   const cancellation = result.cancellation as { source?: unknown } | undefined;
-  const personStop = result.personStop as { requestedAt?: unknown } | undefined;
-  return personStop?.requestedAt !== undefined || result.nativeCancellation != null || typeof result.cancelledByUserId === "string"
+  const personStop = result.personStop as { requestedAt?: unknown; afterResult?: unknown } | undefined;
+  // Fork: a Stop pressed after the answer was accepted cut no turn, so it takes nothing back from that answer.
+  return (personStop?.requestedAt !== undefined && personStop.afterResult !== true) || result.nativeCancellation != null || typeof result.cancelledByUserId === "string"
     || ["user", "board", "agent"].includes(String(result.cancelledByActorType ?? result.interruptedByActorType))
     || result.reassignmentStopRequested === true || ["operator", "queued_message"].includes(String(cancellation?.source));
 }

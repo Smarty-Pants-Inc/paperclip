@@ -11,6 +11,7 @@ import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
 import { contentFreeError, logger } from "./logger.js";
 import {
   isSecretSensitiveHttpRequest,
+  isPrivateChatMessageHttpRequest,
   isPrivatePersonTextHttpRequest,
   secretSensitiveRouteFamily,
   isPrivatePrimaryAgentLinkHttpRequest,
@@ -116,7 +117,9 @@ function reportCrash(error: Error, req: Request, reportToSentry = true): void {
   if (tc) trackErrorHandlerCrash(tc, { errorCode: error.name });
   if (reportToSentry) {
     // With tasks.privacy set, a crash on a route that carries a person's text is reported as it is logged: without its words.
-    const reported = newPrivateRootsDisabled() && isPrivatePersonTextHttpRequest(req.method, req.originalUrl)
+    const reported = newPrivateRootsDisabled() && (
+      isPrivatePersonTextHttpRequest(req.method, req.originalUrl) || isPrivateChatMessageHttpRequest(req.originalUrl)
+    )
       ? new SecretSensitiveRequestError(error, { routeFamily: "person_text", method: req.method,
           routePath: (req.route as { path?: unknown } | undefined)?.path })
       : error;

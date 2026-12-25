@@ -20,7 +20,7 @@ import type {
   PersistedHarnessSession,
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
-import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
+import { NativeSessionProtocolIntegrityError, ProviderStartStoppedError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
 import {
   HarnessReconciliationError,
   isRunnerResumeStateUnavailable,
@@ -28,6 +28,7 @@ import {
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
   providerStartFailure,
+  savedSessionReopenNoAnswer,
   runnerRecoveryFailureClass,
   withRecoveryCause,
 } from "../../contracts/harness-driver.js";
@@ -160,6 +161,8 @@ function bootstrapCancellation(
     rejectAborted = reject;
   });
   let abortStarted = false;
+  let startOver!: () => void;
+  const over = new Promise<void>(resolve => { startOver = resolve; }); // Fork: nobody waits for the provider's start any more.
   const onAbort = (): void => {
     if (abortStarted) return;
     abortStarted = true;
@@ -167,7 +170,15 @@ function bootstrapCancellation(
     // until its pending RPCs have been rejected and TERM/KILL cleanup has
     // completed. The cancellation reason remains authoritative if cleanup
     // itself reports a secondary failure.
-    void close(isNativeProviderRecoveryDeadlineError(signal?.reason) && transport.recoversForStop?.() !== true).then(
+    const personStop = signal?.reason instanceof ProviderStartStoppedError ? signal.reason : null;
+    const end = async (): Promise<void> => {
+      // Fork: a Runner whose line broke signs in again only after the start. To end its process before that would leave a state
+      // that nobody may open any more, and the person's next message would find no conversation.
+      if (personStop) await Promise.race([transport.startCanBeEnded?.(), over]);
+      await close(isNativeProviderRecoveryDeadlineError(signal?.reason) && transport.recoversForStop?.() !== true);
+      if (personStop) personStop.conversationSettled = transport.leftConversationSettled?.() === true;
+    };
+    void end().then(
       () =>
         rejectAborted(signal?.reason ?? new Error("Codex bootstrap aborted")),
       () =>
@@ -185,10 +196,18 @@ function bootstrapCancellation(
     },
     async wait<T>(operation: Promise<T>): Promise<T> {
       if (signal === undefined) return await operation;
-      const result = await Promise.race([operation, aborted]);
+      const result = await Promise.race([operation, aborted]).catch((error: unknown) => {
+        // Fork: the start that a person's Stop ended fails first; how its Runner was left is known only after the cleanup.
+        if (!(signal.reason instanceof ProviderStartStoppedError)) throw error;
+        startOver();
+        return aborted;
+      });
       // An operation and abort cleanup may settle in the same microtask turn.
       // Cancellation wins until session admission, and still awaits cleanup.
-      if (signal.aborted) return await aborted;
+      if (signal.aborted) {
+        startOver();
+        return await aborted;
+      }
       return result;
     },
   };
@@ -940,7 +959,9 @@ export class CodexAppServerDriver implements HarnessDriver {
       // None of them is proof that the saved session is bad, so all take the
       // road that keeps it. Without this class a timeout was unclassified and
       // the runtime replaced the conversation at once.
-      const startFailure = classified || resumeStateUnavailable ? null : providerStartFailure(providerFailure, error);
+      const startFailure = classified || resumeStateUnavailable ? null
+        // Fork: silence while the thread is read, or past the controller's own wait, is a start with no answer too.
+        : providerStartFailure(providerFailure, error) ?? savedSessionReopenNoAnswer(error);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;

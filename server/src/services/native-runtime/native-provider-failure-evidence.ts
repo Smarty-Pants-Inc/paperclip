@@ -1,6 +1,8 @@
-import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { type ProviderFailure, readProviderFailure } from "@paperclipai/shared";
 import { parseNativeExecutionInput, validatePrpEvent, type PrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { nativeSha256 } from "./canonical.js";
 import { createNativeProviderFailureObservation, isPiPolicyRefusal, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 
@@ -55,6 +57,12 @@ async function observePersistedNativeTurnFailure(
 ) {
   if (run.runtimeMode !== "native" || !turnId || !run.nativeSessionId || !run.runnerInstanceId ||
       terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
+  return observeFailedTurn(db, run, turnId);
+}
+
+/** Fork: the same for an earlier run, whose turn is known to have failed. */
+async function observeFailedTurn(db: Db, run: typeof heartbeatRuns.$inferSelect, turnId: string) {
+  if (run.runtimeMode !== "native" || !run.nativeSessionId || !run.runnerInstanceId) return null;
   let execution;
   try { execution = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput); } catch { return null; }
   if (execution.binding.runId !== run.id || execution.binding.companyId !== run.companyId ||
@@ -84,6 +92,17 @@ export async function readPersistedNativeProviderFailure(
   return (await observePersistedNativeTurnFailure(...args))?.forTerminal(turnId, terminal) ?? null;
 }
 
+/** Fork: a typed refusal of the turn's text, with the provider's own category and the model that answered, where the driver
+ * passes them on beside the failure. */
+export type PiRefusal = { category: string | null; answeredModel: string | null; beforeWork: boolean };
+
+async function piRefusalOf(db: Db, run: typeof heartbeatRuns.$inferSelect, observed: Awaited<ReturnType<typeof observeFailedTurn>>, failure: ProviderFailure | null): Promise<PiRefusal | null> {
+  if (!observed || run.driverKind !== "pi_rpc" || !isPiPolicyRefusal(failure)) return null;
+  const { refusalCategory: category, responseModel } = record(record(observed.event.payload).error);
+  return { category: typeof category === "string" ? category : null, answeredModel: typeof responseModel === "string" ? responseModel : null,
+    beforeWork: await refusedBeforeWork(db, run, observed.event) };
+}
+
 /**
  * Recovery can finalize before heartbeat saves the adapter result. Rebuild the
  * classified failure and the diagnostics-only turn failure from one event.
@@ -94,13 +113,136 @@ export async function readPersistedNativeFailureEvidence(
   const [db, run, turnId, terminal] = args;
   const observed = await observePersistedNativeTurnFailure(...args);
   const providerExplanation = observed?.providerFailureForTerminal(turnId, terminal) ?? null;
+  const piRefusal = await piRefusalOf(db, run, observed, providerExplanation);
   return {
     providerFailure: observed?.forTerminal(turnId, terminal) ?? null,
     turnFailure: observed?.unclassifiedTurnFailure(turnId, terminal) ?? null,
     providerExplanation,
-    initialPiRefusal: !!observed && run.driverKind === "pi_rpc" && isPiPolicyRefusal(providerExplanation)
-      && await refusedBeforeWork(db, run, observed.event),
+    initialPiRefusal: piRefusal?.beforeWork === true,
+    piRefusal, // Fork: also after some work.
   };
+}
+
+/** Newest first, read in steps: a long row of failed starts hides nothing. */
+async function* inSteps<T>(read: (offset: number, limit: number) => Promise<T[]>) {
+  for (let offset = 0, limit = 20; ; offset += limit) {
+    const step = await read(offset, limit);
+    yield* step;
+    if (step.length < limit) return;
+  }
+}
+
+/** Whether a turn of this run, other than the named one, gave any output. */
+export async function hasOutput(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, exceptTurnId: string | null) {
+  const e = heartbeatRunEvents;
+  const [output] = await db.select({ id: e.id }).from(e).where(and(
+    eq(e.companyId, run.companyId), eq(e.runId, run.id), sql`${e.payload}#>>'{prpEvent,sourceKind}' = 'runner'`,
+    exceptTurnId === null ? undefined : sql`${e.payload}#>>'{prpEvent,turnId}' is distinct from ${exceptTurnId}`,
+    or(inArray(e.eventType, ["tool.execution.started", "tool.execution.progressed", "tool.execution.completed", "semantic_tool.input"]),
+      and(inArray(e.eventType, ["item.delta", "item.completed"]),
+        sql`${e.payload}#>>'{prpEvent,payload,kind}' in ('agentMessage', 'reasoning', 'commandExecution', 'builtinToolCall', 'dynamicToolCall', 'mcpToolCall')`),
+      and(inArray(e.eventType, ["usage.reported", "item.completed"]),
+        sql`coalesce(${e.payload}#>'{prpEvent,payload,usage,runDelta,outputTokens}', ${e.payload}#>'{prpEvent,payload,runDelta,outputTokens}') > '0'::jsonb`)),
+  )).limit(1);
+  return output !== undefined;
+}
+
+async function lastFailedTurn(db: Db, run: typeof heartbeatRuns.$inferSelect) {
+  const [last] = await db.select({ turnId: sql<string | null>`${heartbeatRunEvents.payload}#>>'{prpEvent,turnId}'` }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      eq(heartbeatRunEvents.eventType, "turn.failed"), sql`${heartbeatRunEvents.payload}#>>'{prpEvent,sourceKind}' = 'runner'`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  return last?.turnId ?? null;
+}
+
+/**
+ * Fork: the refused runs right before this refused one, the newest first. A refused turn counts also when it had done some
+ * work. Runs that ended with neither a refusal nor output (a restart, a failed start, a Stop) are passed over, and so is who
+ * or what started a run. A turn that gave output or ended well, and was not refused, ends the row.
+ */
+export async function readRefusedRunsBefore(db: Db, run: typeof heartbeatRuns.$inferSelect) {
+  const row: { run: typeof heartbeatRuns.$inferSelect; refusal: PiRefusal }[] = [];
+  if (!run.nativeIssueId || await hasOutput(db, run, await lastFailedTurn(db, run))) return row;
+  const earlier = and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
+    eq(heartbeatRuns.agentId, run.agentId), lt(heartbeatRuns.createdAt, run.createdAt));
+  for await (const candidate of inSteps((offset, limit) => db.select().from(heartbeatRuns).where(earlier)
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).offset(offset).limit(limit))) {
+    if (candidate.status === "succeeded") break;
+    const turnId = await lastFailedTurn(db, candidate);
+    const observed = turnId === null ? null : await observeFailedTurn(db, candidate, turnId);
+    const refusal = await piRefusalOf(db, candidate, observed, readProviderFailure(record(record(observed?.event.payload).error).providerFailure));
+    if (refusal) row.push({ run: candidate, refusal });
+    if (await hasOutput(db, candidate, refusal ? turnId : null)) break;
+  }
+  return row;
+}
+
+type AgentsTask = { companyId: string; issueId: string; agentId: string };
+
+/**
+ * Fork: this agent's last turn on the task that did anything, when the provider refused it. Runs that ended with neither a
+ * refusal nor output are passed over, as above. Null when that turn was not refused.
+ */
+export async function lastTurnRefused(db: Db, task: AgentsTask) {
+  const ended = and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId),
+    eq(heartbeatRuns.agentId, task.agentId), eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt));
+  for await (const run of inSteps((offset, limit) => db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
+    nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt, failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'` }).from(heartbeatRuns)
+    .where(ended).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).offset(offset).limit(limit))) {
+    if (run.status === "succeeded") return null;
+    if (isPiPolicyRefusal(readProviderFailure(run.failure))) return run;
+    if (await hasOutput(db, run, null)) return null;
+  }
+  return null;
+}
+
+/**
+ * Fork: what the next turn of this task is told after refused ones. It is read from the runs, so every way to that turn has it:
+ * the server's own continuation, a person's message, a Retry. Tasks only: a chat stays as it is.
+ */
+export async function finishedCallsOfRefusedTurns(db: Db, task: AgentsTask): Promise<string | null> {
+  const last = await lastTurnRefused(db, task);
+  if (!last) return null;
+  const [refused] = await db.select({ run: heartbeatRuns, issue: { conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId } })
+    .from(heartbeatRuns).innerJoin(issues, eq(issues.id, heartbeatRuns.nativeIssueId)).where(eq(heartbeatRuns.id, last.id));
+  if (!refused || isConversation(refused.issue)) return null;
+  // Only what was refused in the same conversation, for the same person: an earlier one can have been somebody else's.
+  const { nativeSessionId, responsibleUserId } = refused.run;
+  const before = (await readRefusedRunsBefore(db, refused.run)).map(row => row.run).filter(run => run.nativeSessionId === nativeSessionId && run.responsibleUserId === responsibleUserId);
+  return readFinishedCalls(db, [...before.reverse(), refused.run]);
+}
+
+const MAX_NAMED_CALLS = 30;
+
+/**
+ * Fork: one line for the next turn after refused ones, in the words of the server: which calls these runs had finished, and
+ * which had begun without a recorded end. Names and states only. A shell call's name is its command, so it is not named.
+ */
+async function readFinishedCalls(db: Db, runs: readonly (typeof heartbeatRuns.$inferSelect)[]): Promise<string | null> {
+  const calls = new Map<string, { name: string; state: string | null }>();
+  for (const run of runs) {
+    const payload = sql`${heartbeatRunEvents.payload}#>'{prpEvent,payload}'`;
+    const events = await db.select({ type: heartbeatRunEvents.eventType, id: sql<string | null>`${payload}->>'executionId'`, name: sql<string | null>`${payload}->>'name'`,
+      transport: sql<string | null>`${payload}->>'transport'`, status: sql<string | null>`${payload}->>'status'`, exitCode: sql<string | null>`${payload}->>'exitCode'` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+        inArray(heartbeatRunEvents.eventType, ["tool.execution.started", "tool.execution.completed"]),
+        sql`${heartbeatRunEvents.payload}#>>'{prpEvent,sourceKind}' = 'runner'`)).orderBy(asc(heartbeatRunEvents.seq));
+    for (const event of events) {
+      const key = `${run.id}:${event.id}`, begun = calls.get(key);
+      const name = event.transport === "process" ? "a shell command" : /^[\w.:-]{1,120}$/.test(event.name ?? "") ? event.name! : "a tool call";
+      calls.set(key, { name: begun?.name ?? name, state: event.type !== "tool.execution.completed" ? begun?.state ?? null
+        : event.status === "completed" && (event.exitCode === null || event.exitCode === "0") ? "completed" : "failed" });
+    }
+  }
+  if (!calls.size) return null;
+  const counted = new Map<string, number>(), open = new Set<string>();
+  for (const { name, state } of calls.values()) {
+    if (state === null) open.add(name); else counted.set(`${name} (${state}`, (counted.get(`${name} (${state}`) ?? 0) + 1);
+  }
+  const listed = (items: string[]) => items.slice(0, MAX_NAMED_CALLS).join(", ") + (items.length > MAX_NAMED_CALLS ? `, and ${items.length - MAX_NAMED_CALLS} more: look them up in the conversation before you make any other call` : "");
+  return "This is a Paperclip system notice, not a message from a person. The provider refused the turn before this one, and its work is not lost."
+    + (counted.size ? ` These calls had already finished: ${listed([...counted].map(([call, times]) => `${call}${times > 1 ? `, ${times} times` : ""})`))}. Do not make them again.` : "")
+    + (open.size ? ` These had begun, and how they ended is not recorded: ${listed([...open])}. Check each one before you repeat it.` : "");
 }
 
 const TURN_LIFECYCLE_EVENT_TYPES = [

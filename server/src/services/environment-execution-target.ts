@@ -1,4 +1,4 @@
-import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { diskRestoringNote, sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { runnerStageSyncMinimumTimeoutMs } from "./runner-stage-sync-budget.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import { environmentLeases, type Db } from "@paperclipai/db";
@@ -42,6 +42,7 @@ export type PreResolvedSandboxTargetConfig = {
 };
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
+import { markOwnSandboxStop } from "./own-sandbox-stop.fork.js";
 
 export const DEFAULT_SANDBOX_REMOTE_CWD = "/tmp";
 
@@ -127,6 +128,7 @@ function sandboxLeaseAcquisitionFromMetadata(
       ? { previousProviderLeaseId: candidate.previousProviderLeaseId }
       : {}),
     ...(reason ? { reason } : {}),
+    ...diskRestoringNote(leaseMetadata), // Fork
     ...sandboxRestartMetadata({ metadata: { ...candidate,
       handledProcessRestartKey: leaseMetadata?.handledProcessRestartKey ?? candidate.handledProcessRestartKey } }),
   };
@@ -603,6 +605,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
                       // Observability must not change execution control flow.
                     }
                   }
+                  await markOwnSandboxStop(input.db, input.lease!, error); // Fork
                   throw error;
                 }
                 // The provider execution succeeded. The span timing and outcome

@@ -5,7 +5,11 @@ import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_NOT_SENT_CODES,
+  PROVIDER_INPUT_UNMASKABLE } from "./provider-input-codes.fork.js";
 import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+
+export { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_NOT_SENT_CODES, PROVIDER_INPUT_UNMASKABLE };
 
 /**
  * Ours: the masker for a person's input on its way to a provider: a wake's own comments, the messages a run's first turn
@@ -268,9 +272,6 @@ export function providerExcerpt(input: ProviderExcerptInput, source: string, lim
   };
 }
 
-/** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
-export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
-
 /** Whether a protocol value or receipt that is never rewritten (a kind, a status, a revision) holds a registered value of
  * eight or more characters. A shorter value is not looked for here: a receipt (a digest) can hold one by chance. */
 function holdsRegisteredValue(text: string, values: string[]) {
@@ -371,15 +372,6 @@ export async function maskProviderInputAfterEnvironment<Locals extends Record<st
   refreshProviderExcerpts.refreshCompleteness(projected.paperclipWakePayload);
   return projected;
 }
-
-/** The input could not be safely masked, including an unreadable registry or an unsafe identifier. */
-export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
-/** The error a delivery records when an answer, once masked, is longer than the provider takes: it is not sent. */
-export const PROVIDER_INPUT_MASKED_TOO_LONG = "provider_input_masked_too_long";
-/** The error a delivery records when a question's combined answers exceed one runner command: nothing is sent. */
-export const PROVIDER_INPUT_ANSWER_TOO_LARGE = "provider_input_answer_too_large";
-/** The delivery errors after which the person is told, once, that the answer was not sent. */
-export const PROVIDER_INPUT_NOT_SENT_CODES: readonly string[] = [PROVIDER_INPUT_UNMASKABLE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_ANSWER_TOO_LARGE];
 
 /** A log reason for a failed masking: one of this module's own codes, never an error's message text (it can quote input). */
 export function providerInputFailureCode(error: unknown) {

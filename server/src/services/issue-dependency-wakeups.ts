@@ -3,8 +3,12 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, type heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import { PERSON_BLOCKED_ACTION } from "./native-runtime/person-block.fork.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
+
+/** Fork: the end of a blocker did not start a task whose refused text still stands (heartbeat/queue.ts). A person decides. */
+export const REFUSED_TEXT_STANDS_REASON = "issue_refused_text_stands";
 
 export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
 
@@ -201,6 +205,7 @@ function parseWakeCycleDate(blockedTransitionAt: IssueBlockersResolvedWakeCycleI
 function wakeCoversIssueBlockersResolvedReadyState(
   wake: {
     status: string;
+    reason?: string | null;
     idempotencyKey: string | null;
     requestedAt: Date;
   },
@@ -213,6 +218,12 @@ function wakeCoversIssueBlockersResolvedReadyState(
 ): boolean {
   const idempotencyKey = wake.idempotencyKey;
   if (!idempotencyKey) return false;
+
+  // Fork: that skip settled the end of these blockers. A wake for it at every pass would only be skipped again.
+  if (wake.reason === REFUSED_TEXT_STANDS_REASON && wake.status === "skipped") {
+    return idempotencyKey === keys.cycleKey
+      || (keys.legacyKeys.has(idempotencyKey) && keys.blockedTransitionAt !== null && wake.requestedAt.getTime() >= keys.blockedTransitionAt.getTime());
+  }
 
   if (idempotencyKey === keys.cycleKey) {
     return IDEMPOTENT_DEPENDENCY_WAKE_STATUS_SET.has(wake.status);
@@ -277,6 +288,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     .select({
       id: agentWakeupRequests.id,
       status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason,
       idempotencyKey: agentWakeupRequests.idempotencyKey,
       requestedAt: agentWakeupRequests.requestedAt,
       // A person's Stop covers this exact ready cycle even after the wake
@@ -290,6 +302,15 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
           and stopped.context_snapshot->>'issueId' = task.id::text and stopped.status = 'cancelled'
           and stopped.result_json#>>'{cancellation,initiator,type}' = 'user'
           and stopped.result_json#>>'{cancellation,source}' in ('operator','queued_message'))`,
+      // Fork: neither does the end of a run that waited when a person blocked the task (person-block.fork.ts). A new wake would be
+      // younger than that Blocked, and start. When the person has named tasks to wait for since then, their end counts again.
+      blockedByPerson: sql<boolean>`exists (select 1 from heartbeat_runs ended
+        where ended.id = agent_wakeup_requests.run_id and ended.company_id = agent_wakeup_requests.company_id
+          and ended.wakeup_request_id = agent_wakeup_requests.id and ended.status = 'cancelled' and ended.error_code = 'issue_blocked')
+        and coalesce((select mark.details->>'awaitsTasks' is null from activity_log mark
+          where mark.company_id = agent_wakeup_requests.company_id and mark.entity_type = 'issue' and mark.entity_id = ${input.dependentIssueId}::text
+            and mark.action = ${PERSON_BLOCKED_ACTION}
+          order by coalesce(mark.details->>'saidAt', mark.details->>'blockedAt') desc limit 1), false)`,
     })
     .from(agentWakeupRequests)
     .where(
@@ -300,7 +321,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     );
 
   const covering = rows.find((row) =>
-    (row.stopped && (row.idempotencyKey === cycleKey || !blockedTransitionAt || row.requestedAt >= blockedTransitionAt)) ||
+    ((row.stopped || row.blockedByPerson) && (row.idempotencyKey === cycleKey || !blockedTransitionAt || row.requestedAt >= blockedTransitionAt)) ||
     wakeCoversIssueBlockersResolvedReadyState(row, {
       cycleKey,
       oldStateKey,

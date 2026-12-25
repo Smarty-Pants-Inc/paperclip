@@ -12,6 +12,7 @@
 // The caller reads the database and packs the result into a facts object.
 // This file only branches on that facts object; it never queries a
 // database, reads the clock, or reads the wake context payload directly.
+import { wakeNeedsOwnTurn } from "../../../lib/queued-comment-context.js";
 
 /** Automatic steering carries authored input, never a generated presentation or
  * the target agent's own output. Completion/stage wakes keep their own routes. */
@@ -30,7 +31,7 @@ export function isAutomaticSteeringComment(comment: {
 /** Only ordinary comment wakes may join a live turn; completion/review paths
  * retain their independent admission contract, even when they name a comment. */
 export function isAutomaticSteeringWake(reason: unknown, context: Record<string, unknown>, source?: string): boolean {
-  return context.forceFreshSession !== true && (source === "issue_comment" ||
+  return !wakeNeedsOwnTurn(context) && (source === "issue_comment" ||
     ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(String(context.wakeReason ?? reason)));
 }
 

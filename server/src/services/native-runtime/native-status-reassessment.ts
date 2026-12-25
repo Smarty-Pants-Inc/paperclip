@@ -285,7 +285,7 @@ export async function reassessNativeStatusFromSource(
           governanceGate,
           completionClaimPolicyAccepted: contractRow.risk === "low" && contractRow.completionAuthority === "agent_claim_policy",
           hasUnresolvedIssueBlockers,
-          reviewOwnerUserId: currentIssue.responsibleUserId ?? currentIssue.createdByUserId,
+          reviewOwnerUserId: currentIssue.responsibleUserId,
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
         })
       : resolveNativeReconciliationStatus({
@@ -328,7 +328,7 @@ export async function reassessNativeStatusFromSource(
           hasPendingChildCompletion, hasUnresolvedIssueBlockers: dependency.unresolvedBlockerCount > 0,
           allowIncompleteContinuation: record(wake?.payload).continuationIdempotencyKey !== "native-completion-incomplete",
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
-          reviewOwnerUserId: currentIssue.responsibleUserId ?? currentIssue.createdByUserId,
+          reviewOwnerUserId: currentIssue.responsibleUserId,
         });
         decision = { ...incomplete, effects: incomplete.effects.map(effect => effect.kind === "enqueue_continuation"
           ? { ...effect, summary: error.message } : effect.kind === "record_finalization_error"
@@ -364,9 +364,9 @@ export async function reassessNativeStatusFromSource(
     return { kind: "committed", result: {
       runId: row.runId,
       phase: "committed",
-      reconciliationAction: decision.reasonCode,
+      reconciliationAction: committed.appliedDecision.reasonCode,
       decisionId: committed.decision.id,
-      reconciliationDecision: decision,
+      reconciliationDecision: committed.appliedDecision,
     } };
   }
   return { kind: "unchanged" };

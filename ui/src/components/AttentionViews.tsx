@@ -45,7 +45,7 @@ export function AttentionViewSwitch({
 }) {
   return (
     <Tabs value={value} onValueChange={(next) => onChange(next as AttentionPersonalView)} className={className}>
-      <TabsList variant="line" aria-label="Decision views" className="p-0">
+      <TabsList variant="line" aria-label="Decision views" className="max-w-full min-w-0 justify-start p-0 scrollbar-none max-sm:h-13! max-sm:overflow-x-auto max-sm:pb-2!">
         {attentionViewsFor(everyone).map((view) => (
           <TabsTrigger key={view} value={view} data-attention-view={view}>
             {ATTENTION_VIEW_LABELS[view]}

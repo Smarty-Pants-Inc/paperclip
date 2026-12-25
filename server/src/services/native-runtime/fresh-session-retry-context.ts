@@ -1,5 +1,6 @@
 import { extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { boundExternalChatProvider } from "./external-chat-provider.js";
+import { withoutKeptCrash } from "./kept-crash-context.fork.js";
 
 const CONSUMED_WAKE_INPUT_KEYS = [
   "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
@@ -12,7 +13,7 @@ const CONSUMED_WAKE_INPUT_KEYS = [
 const DISPATCH_ATTESTATION_KEYS = ["paperclipHarnessCheckedOut", "paperclipExternalChatExecutionBound"] as const;
 
 export function freshSessionRetryContext(predecessor: Record<string, unknown> | null | undefined) {
-  const context: Record<string, unknown> = { ...predecessor };
+  const context = withoutKeptCrash({ ...predecessor });
   const chatCommentIds = boundExternalChatProvider(context.source) ? extractWakeCommentIds(context) : [];
   const carried = extractWakeCommentIds({ wakeCommentIds: context.carriedQuestionCommentIds }).filter(id => chatCommentIds.includes(id));
   for (const key of CONSUMED_WAKE_INPUT_KEYS) delete context[key];

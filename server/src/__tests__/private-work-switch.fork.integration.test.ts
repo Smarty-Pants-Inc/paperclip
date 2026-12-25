@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import {
   acceptPlan, expectRefused, freePort, hold, installWriter, REFUSED, requestLog, signUp, startServerProcess,
   STARTUP_DEADLINE_MS, untilDatabase, waitForBlocker, withFailures, type ServerProcess,
 } from "./helpers/private-work-switch.js";
+import { removeTestHome } from "./remove-test-home.js";
 
 // An operator who sets `tasks.privacy` in PAPERCLIP_HIDDEN_SETTINGS turns new private work off: no request may start a
 // task, project or channel that is private by its own mark, whoever sends it. Work that inherits privacy, private work
@@ -224,7 +225,7 @@ describe("the operator's tasks.privacy key, on the running server", () => {
     await server?.stop();
     await new Promise<void>((resolve) => sink.server.close(() => resolve()));
     await database?.cleanup();
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) removeTestHome(home); // Skill folders in it are sealed read-only.
   }, 60_000);
 
   it("K1 names the key in health", async () => {

@@ -66,7 +66,10 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  hasNonAsciiContent,
+  normalizeProjectUrlKey,
   envConfigSchema,
+  isReservedRunsValue,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
@@ -100,6 +103,7 @@ import { issueService } from "./issues.js";
 import { ownerRuleCoversTask } from "./responsibility-privacy.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
+import { closedPlace, newPrivateRootsDisabled, operatorRefusal } from "./new-private-root.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
 import { secretService } from "./secrets.js";
@@ -764,6 +768,10 @@ type ImportPlanInternal = {
   include: CompanyPortabilityInclude;
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
+  /** The target's projects as the plan read them. The import goes by the same list: two projects can share a key. */
+  existingProjects: Awaited<ReturnType<ReturnType<typeof projectService>["list"]>>;
+  /** One sentence for each existing project that the import would file tasks in and that takes none. */
+  closedProjects: string[];
 };
 
 type ImportMode = "board_full" | "agent_safe";
@@ -776,6 +784,8 @@ type ImportBehaviorOptions = {
   mode?: ImportMode;
   sourceCompanyId?: string | null;
   pauseAutomations?: boolean;
+  /** Fork: the caller may not set reserved places (maySetReservedRuns), so leave out those in the package. "agent_safe" always does. */
+  dropReservedRuns?: boolean;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
@@ -1342,7 +1352,7 @@ function parseFiniteNumberLike(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRuntimeConfig?: Record<string, unknown>) {
+function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, dropReservedRuns: boolean, existingRuntimeConfig?: Record<string, unknown>) {
   const next = clonePortableRecord(runtimeConfig) ?? {};
   delete next.modelProfiles;
   const heartbeat = isPlainRecord(next.heartbeat) ? { ...next.heartbeat } : {};
@@ -1351,6 +1361,10 @@ function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRunt
     const existingHeartbeat = isPlainRecord(existingRuntimeConfig.heartbeat) ? existingRuntimeConfig.heartbeat : {};
     heartbeat.maxConcurrentRuns = existingHeartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
   }
+  // Fork: reserved places come with a bundle only for a caller who may set them; an agent that has some keeps them.
+  if (dropReservedRuns || !isReservedRunsValue(heartbeat.reservedRuns)) delete heartbeat.reservedRuns;
+  const savedReservedRuns = isPlainRecord(existingRuntimeConfig?.heartbeat) ? existingRuntimeConfig.heartbeat.reservedRuns : undefined;
+  if (heartbeat.reservedRuns === undefined && isReservedRunsValue(savedReservedRuns)) heartbeat.reservedRuns = savedReservedRuns;
   next.heartbeat = heartbeat;
   if (isPlainRecord(next.debug)) {
     const debug = { ...next.debug };
@@ -1877,6 +1891,39 @@ function uniqueProjectName(baseName: string, existingProjectSlugs: Set<string>) 
     if (!existingProjectSlugs.has(candidateSlug)) return candidateName;
     idx += 1;
   }
+}
+
+/**
+ * Where importBundle will file a task that names a project, known before it saves anything: each name, and the id of the
+ * existing project behind it, or null for a project that the import makes. It takes the project plans in the order of the
+ * writes, because each write can give a project another key: a replace can rename it, and a name that is taken gets a
+ * number (resolveProjectNameForUniqueShortname). A plan's own slug goes before the key of any project.
+ */
+function plannedTaskProjects(
+  existing: Array<{ id: string; name: string; urlKey: string }>,
+  plans: CompanyPortabilityPreviewResult["plan"]["projectPlans"],
+): Map<string, string | null> {
+  const byKey = new Map<string, string | null>(existing.map((project) => [project.urlKey, project.id]));
+  const bySlug = new Map<string, string | null>();
+  const shortnames = new Map<string, string | null>(existing.map((project) => [project.id, normalizeProjectUrlKey(project.name)]));
+  plans.forEach((plan, index) => {
+    if (plan.action === "skip") return;
+    const existingId = plan.action === "update" ? plan.existingProjectId : null;
+    const row = existingId ?? `new project ${index}`;
+    const wanted = normalizeProjectUrlKey(plan.plannedName);
+    // A name with other than ASCII letters gets no number. Its key ends in a part of the project's id.
+    const plain = wanted !== null && !hasNonAsciiContent(plan.plannedName);
+    let shortname = wanted;
+    if (plain && wanted !== shortnames.get(row)) {
+      const taken = new Set([...shortnames].flatMap(([id, name]) => id === row ? [] : [name]));
+      for (let suffix = 2; taken.has(shortname); suffix += 1) shortname = `${wanted}-${suffix}`;
+    }
+    shortnames.set(row, shortname);
+    if (plain) byKey.set(shortname!, existingId);
+    else if (existingId) byKey.set(deriveProjectUrlKey(plan.plannedName, existingId), existingId);
+    bySlug.set(plan.slug, existingId);
+  });
+  return new Map([...byKey, ...bySlug]);
 }
 
 function normalizeInclude(input?: Partial<CompanyPortabilityInclude>): CompanyPortabilityInclude {
@@ -5072,6 +5119,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const issuePlans: CompanyPortabilityPreviewResult["plan"]["issuePlans"] = [];
     const existingProjectSlugToProject = new Map<string, { id: string; name: string }>();
     const existingProjectSlugs = new Set<string>();
+    let existingProjects: ImportPlanInternal["existingProjects"] = [];
 
     if (input.target.mode === "existing_company") {
       const existingAgents = await agents.list(input.target.companyId);
@@ -5081,7 +5129,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         existingAgentIds.add(existing.id);
         existingSlugs.add(slug);
       }
-      const existingProjects = await projects.list(input.target.companyId);
+      existingProjects = await projects.list(input.target.companyId);
       for (const existing of existingProjects) {
         if (!existingProjectSlugToProject.has(existing.urlKey)) {
           existingProjectSlugToProject.set(existing.urlKey, { id: existing.id, name: existing.name });
@@ -5258,6 +5306,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
+    // A project that takes no new tasks stops the import here, before anything is saved. importIssues asks again.
+    const closedProjects: string[] = [];
+    if (newPrivateRootsDisabled() && include.issues && input.target.mode === "existing_company") {
+      const taskProjects = plannedTaskProjects(existingProjects, projectPlans);
+      const filedIn = new Set(manifest.issues.flatMap((issue) => issue.projectSlug && !issue.recurring ? [issue.projectSlug] : []));
+      for (const slug of filedIn) {
+        const projectId = taskProjects.get(slug);
+        if (!projectId || !await closedPlace(db, input.target.companyId, { projectIds: [projectId] })) continue;
+        closedProjects.push(`This import files tasks in the project "${slug}", which is archived and private, so it takes no new tasks. `
+          + "Take the project out of the archive, or give the tasks another project.");
+      }
+      errors.push(...closedProjects);
+    }
+
     const preview: CompanyPortabilityPreviewResult = {
       include,
       targetCompanyId,
@@ -5287,6 +5349,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       include,
       collisionStrategy,
       selectedAgents,
+      existingProjects,
+      closedProjects,
     };
   }
 
@@ -5373,6 +5437,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
+    if (plan.closedProjects.length > 0) throw operatorRefusal(plan.closedProjects.join(" "));
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
     }
@@ -5395,6 +5460,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       throw unprocessable("Safe import routes only allow create or skip actions.");
     }
 
+    const maySetReservedRuns = mode !== "agent_safe" && options?.dropReservedRuns !== true; // Fork
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);
@@ -5793,10 +5859,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         preImportExistingAgentIds.add(existing.id);
         agentStatusById.set(existing.id, existing.status);
       }
+      // plannedTaskProjects foretells what these two maps say once the projects are saved. Change them together.
       const importedSlugToProjectId = new Map<string, string>();
       const importedProjectWorkspaceIdByProjectSlug = new Map<string, Map<string, string>>();
       const existingProjectSlugToId = new Map<string, string>();
-      const existingProjects = await projects.list(targetCompany.id);
+      const existingProjects = input.target.mode === "existing_company" ? plan.existingProjects : await projects.list(targetCompany.id);
       for (const existing of existingProjects) {
         existingProjectSlugToId.set(existing.urlKey, existing.id);
       }
@@ -5886,7 +5953,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             reportsTo: null,
             adapterType: normalizedAdapter.adapterType,
             adapterConfig: normalizedAdapter.adapterConfig,
-            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, existingImportAgent?.runtimeConfig),
+            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, !maySetReservedRuns, existingImportAgent?.runtimeConfig),
             budgetMonthlyCents: manifestAgent.budgetMonthlyCents,
             permissions: manifestAgent.permissions,
             metadata: manifestAgent.metadata,
@@ -5911,12 +5978,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
             // The name was applied with the other renames before any write: leave it out of this patch.
             const { name: _renamedBefore, ...updatePatch } = patch;
+            // Fork: only a package that brings a number, and only with an admin of the server, changes the agent's.
+            const reservedRunsOption: [] | [{ maySetReservedRuns: true }] = maySetReservedRuns
+              && isPlainRecord(patch.runtimeConfig.heartbeat) && patch.runtimeConfig.heartbeat.reservedRuns !== undefined ? [{ maySetReservedRuns: true }] : [];
             let updated: Awaited<ReturnType<typeof updateImportedAgent>>;
             if (pauseAutomations && !options?.interactionTransaction) {
-              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, undefined, undefined, "import");
+              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, reservedRunsOption[0], undefined, "import");
             } else {
               if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
-              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch });
+              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch }, ...reservedRunsOption);
             }
             if (inboxReadBefore && updated && !await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId)) {
               warnings.push(`The inbox:read grant of replaced agent ${planAgent.existingAgentId} was removed because the import lifted its restriction: ${INBOX_READ_DROPPED_WARNING}`);

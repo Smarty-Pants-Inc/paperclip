@@ -3,6 +3,7 @@ import { chatConversations, chatEndpoints, chatMessageLinks, heartbeatRuns, issu
 import type { ChatProvider } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../errors.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../run-task-binding.js";
+import { pinned, rowsOfLists } from "../prepared-pins.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "responsibleUserId" | "activeIdentityContextId" | "nativeIssueId" | "issueId" | "contextSnapshot">;
@@ -317,7 +318,7 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
   const legacyMessageIds = activeEntries.map(({ initialLegacyMessageId }) => initialLegacyMessageId);
 
   const rows = await db.execute(sql`
-    with recursive walk as (
+    with recursive ${pinned("chat.run-origin-walk")} walk as (
       select
         req.ordinal,
         req.company_id,
@@ -338,18 +339,16 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
           else null
         end as outcome,
         null::text as result_message_id
-      from unnest(
-        ${sql.param(runIds)}::uuid[],
-        ${sql.param(companyIds)}::uuid[],
-        ${sql.param(agentIds)}::uuid[],
-        ${sql.param(boundIssueIds)}::text[],
-        ${sql.param(boardIssueIds)}::uuid[],
-        ${sql.param(contextIds)}::uuid[],
-        ${sql.param(responsibleUserIds)}::text[],
-        ${sql.param(legacyMessageIds)}::text[]
-      ) with ordinality as req(
-        run_id, company_id, agent_id, bound_issue_id, board_issue_id, context_id, responsible_user_id, legacy_message_id, ordinal
-      )
+      from ${rowsOfLists("req", [
+        { name: "run_id", type: "uuid", values: runIds },
+        { name: "company_id", type: "uuid", values: companyIds },
+        { name: "agent_id", type: "uuid", values: agentIds },
+        { name: "bound_issue_id", type: "text", values: boundIssueIds },
+        { name: "board_issue_id", type: "uuid", values: boardIssueIds },
+        { name: "context_id", type: "uuid", values: contextIds },
+        { name: "responsible_user_id", type: "text", values: responsibleUserIds },
+        { name: "legacy_message_id", type: "text", values: legacyMessageIds },
+      ])}
       left join lateral (
         select
           ric.id,

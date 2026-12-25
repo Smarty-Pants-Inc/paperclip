@@ -1,3 +1,4 @@
+import { RunSandboxLeftError } from "../run-sandbox-use.fork.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
@@ -5,6 +6,9 @@ import {
   RemoteRunnerRecoveryError,
   type RemoteRunnerRecoveryDiagnostic,
 } from "./remote-runner-recovery-diagnostics.js";
+
+/** Fork: the mark of `markOwnSandboxStop` on a refused command. */
+const sandboxStopConfirmed = (error: unknown) => (error as { sandboxStopConfirmed?: unknown } | null)?.sandboxStopConfirmed === true;
 
 export const REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS = 30_000;
 export const REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS = 180_000;
@@ -54,10 +58,13 @@ export async function readRemoteRunnerRecoveryProbe(input: {
       if (!result.timedOut) return result;
       lastError = new RemoteRunnerRecoveryError({ stage: input.stage, reason: "probe_timeout" });
     } catch (error) {
+      // Fork: no more orders may go to this sandbox. A check we could not send does not prove the Runner exited.
+      if (error instanceof RunSandboxLeftError) throw error;
       if (input.readOnly && input.stall && isPluginRpcTimeout(error)) input.stall.observed = true;
       lastError = attachRemoteRunnerRecoveryDiagnostic(error, {
         stage: input.stage, reason: "probe_transport_failed",
       });
+      if (sandboxStopConfirmed(error)) break; // Fork: the answer stays the same until the time is up.
     }
     const delayMs = Math.min(250 * 2 ** Math.min(attempt, 3), 2_000);
     if (!input.readOnly || deadline() - Date.now() <= delayMs) break;

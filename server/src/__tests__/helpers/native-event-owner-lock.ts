@@ -23,7 +23,20 @@ export function assertNativeEventOwnerLocks() {
     const { program, errors } = parseSync(file, source);
     expect(errors, file).toHaveLength(0);
     const text = (node: Node) => source.slice(node.start, node.end).replace(/\s+/g, "");
+    const pipelinedLocks = new Map<Node, number>();
     function visit(node: Node, transaction?: Node) {
+      // Only the first query in an awaited batch may establish the coordinator
+      // lock. A later heartbeatRuns lock must not satisfy this check.
+      if (transaction && node.type === "AwaitExpression") {
+        const call = node.argument as Node;
+        if (call.type === "CallExpression" && text(call.callee as Node) === "Promise.all") {
+          const batch = (call.arguments as Node[])[0];
+          const first = batch?.type === "ArrayExpression" && (batch.elements as Node[])[0];
+          if (first && /^tx\.select\(\)\.from\(nativeRunFinalizations\)\.where\(.*\)\.for\("update"\)\.limit\(1\)\.then\(/.test(text(first))) {
+            pipelinedLocks.set(transaction, node.end);
+          }
+        }
+      }
       if (node.type === "CallExpression") {
         const callee = (node.callee as Node).type === "MemberExpression" ? text(node.callee as Node) : "";
         if (callee.endsWith(".transaction")) transaction = node;
@@ -43,7 +56,8 @@ export function assertNativeEventOwnerLocks() {
               expect(source.replace(/\s+/g, "")).toMatch(/constfinalizationQuery=tx\.select\([^;]*\.from\(nativeRunFinalizations\)[^;]*;constfinalizations=await\(input\.checkpoint\?finalizationQuery\.for\("update"\)/);
             } else {
               const locked = /awaittx\.select\([^;]*\.(?:from|innerJoin)\(nativeRunFinalizations[,)]([^;]*)\.for\("update"(?:,\{skipLocked:true\})?\)/;
-              expect(locked.test(before), `missing coordinator FOR UPDATE in ${file}`).toBe(true);
+              const batchCompleted = (pipelinedLocks.get(transaction!) ?? Infinity) <= node.start;
+              expect(locked.test(before) || batchCompleted, `missing coordinator FOR UPDATE in ${file}`).toBe(true);
             }
           }
         }

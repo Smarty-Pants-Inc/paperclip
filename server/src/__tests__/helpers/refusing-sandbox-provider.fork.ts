@@ -574,7 +574,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     files?: () => "whole" | "loading" | "missing" | undefined;
     /** Any call, before it is answered. */
     before?: (method: string, providerLeaseId: string | undefined) => Promise<void>;
-    /** Between a release and the word that the box has stopped: a real one takes a while, or throws when it can't confirm it. */
+    /** Between a release and the word that the box has stopped: a real one takes up to a minute, or throws when it can't confirm it. */
     beforeStopped?: (providerLeaseId: string) => void | Promise<void>;
     /** The box it already has that the provider hands out when it is asked for a new one. */
     handsOut?: string;

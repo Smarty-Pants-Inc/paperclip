@@ -427,8 +427,17 @@ fn copy_verified(
     display_path: &Path,
     expected_sha256: &str,
 ) -> Result<(), LocalRunnerError> {
+    let preallocated = source
+        .metadata()
+        .ok()
+        .map(|metadata| metadata.len())
+        .filter(|len| *len > 0);
+    if let Some(len) = preallocated {
+        let _ = destination.set_len(len);
+    }
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut copied: u64 = 0;
     loop {
         let count = source
             .read(&mut buffer)
@@ -439,6 +448,12 @@ fn copy_verified(
         digest.update(&buffer[..count]);
         destination
             .write_all(&buffer[..count])
+            .map_err(|error| snapshot_error(display_path, error))?;
+        copied = copied.saturating_add(count as u64);
+    }
+    if preallocated.is_some_and(|len| len != copied) {
+        destination
+            .set_len(copied)
             .map_err(|error| snapshot_error(display_path, error))?;
     }
     let actual = format!("sha256:{:x}", digest.finalize());
@@ -1039,6 +1054,7 @@ impl SupervisedProcess {
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            &[], // Fork: no values of its own.
             None,
             None,
         )
@@ -1058,6 +1074,29 @@ impl SupervisedProcess {
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            &[], // Fork: no values of its own.
+            None,
+            Some(cwd),
+        )
+    }
+
+    /// Fork: like `spawn_in_directory_with_environment_keys`, with values of the Runner's own that are in no environment.
+    pub(crate) fn spawn_in_directory_with_environment_values(
+        program: &Path,
+        args: &[String],
+        shutdown_grace: Duration,
+        max_line_bytes: usize,
+        additional_environment_keys: &[&str],
+        environment_values: &[(&str, String)],
+        cwd: &Path,
+    ) -> Result<Self, LocalRunnerError> {
+        Self::spawn_command(
+            program,
+            args,
+            shutdown_grace,
+            max_line_bytes,
+            additional_environment_keys,
+            environment_values,
             None,
             Some(cwd),
         )
@@ -1078,6 +1117,7 @@ impl SupervisedProcess {
                 shutdown_grace,
                 max_line_bytes,
                 additional_environment_keys,
+                &[], // Fork: no values of its own.
                 launch
                     .inherit_runtime_executable
                     .then_some(inherited.program.as_path()),
@@ -1106,12 +1146,14 @@ impl SupervisedProcess {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command(
         program: &Path,
         args: &[String],
         shutdown_grace: Duration,
         max_line_bytes: usize,
         additional_environment_keys: &[&str],
+        environment_values: &[(&str, String)], // Fork: the Runner's own values, see above.
         verified_runtime_executable: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<Self, LocalRunnerError> {
@@ -1160,6 +1202,8 @@ impl SupervisedProcess {
         crate::configured_environment::apply_configured_environment(&mut command, |key| {
             std::env::var(key).ok()
         })?;
+        // Fork: last, so that no configured value stands in for the Runner's own.
+        command.envs(environment_values.iter().map(|(key, value)| (key, value)));
         if let Some(executable) = verified_runtime_executable {
             // Node reports a sealed memfd launch as `/memfd:... (deleted)` via
             // process.execPath. Give descriptor-loaded runtimes the inherited,
@@ -2345,6 +2389,43 @@ mod tests {
 
         drop(inherited);
         assert!(!private_directory.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn copy_verified_truncates_preallocated_destination_when_copied_bytes_are_shorter() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-copy-verified-truncate-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let source_path = directory.join("source.bin");
+        let dest_path = directory.join("dest.bin");
+        let full = b"prefix-bytes-remaining-payload";
+        let prefix_len = b"prefix-bytes-".len();
+        let expected_tail = &full[prefix_len..];
+        fs::write(&source_path, full).unwrap();
+
+        let mut source = File::open(&source_path).unwrap();
+        source.seek(SeekFrom::Start(prefix_len as u64)).unwrap();
+        let mut destination = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&dest_path)
+            .unwrap();
+        let expected_sha = format!("sha256:{:x}", Sha256::digest(expected_tail));
+
+        copy_verified(&mut source, &mut destination, &source_path, &expected_sha).unwrap();
+
+        let written = fs::read(&dest_path).unwrap();
+        assert_eq!(written.len(), expected_tail.len());
+        assert_eq!(written, expected_tail);
         fs::remove_dir_all(directory).unwrap();
     }
 }

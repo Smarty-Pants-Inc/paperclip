@@ -262,7 +262,9 @@ export function agentInstructionRevisionService(db: Db) {
     if (actor.type === "agent" && actor.companyId !== target.companyId) {
       throw notFound("Agent not found");
     }
-    return withSharedAgentFileProjectionRead(
+    // Fork: only the file is read under the agent's lock, and every way returns the rest to do after the commit. The search
+    // for a save record can be long, and a run's own call would hold the row of its lease meanwhile.
+    const finish = await withSharedAgentFileProjectionRead<() => Promise<AgentInstructionSnapshot | null>>(
       db,
       { companyId: target.companyId, id: target.agentId },
       (agent) => {
@@ -280,19 +282,23 @@ export function agentInstructionRevisionService(db: Db) {
         }
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
         const bytes = await readInstructionBytes(root, entryFile);
-        if (bytes === null) return null;
-        const result = snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes), headGeneration));
-        if (headGeneration) tagSnapshotDurableGeneration(result, headGeneration);
-        return result;
+        if (bytes === null) return async () => null;
+        return async () => {
+          const result = snapshot(await withSaveRecord(db, currentRow(target, entryFile, bytes), headGeneration));
+          if (headGeneration) tagSnapshotDurableGeneration(result, headGeneration);
+          return result;
+        };
       },
-      () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
-        const lockedState = await lockTarget(tx, target, actor);
-        if (enforceReadAuthz) {
-          await authorizeRead(tx, actor, target);
-        }
-        const row = await currentFile(tx, target, lockedState);
-        return row ? snapshot(await withSaveRecord(tx, row)) : null;
-      }), { singleflight: true }),
+      async () => {
+        const row = await withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
+          const lockedState = await lockTarget(tx, target, actor);
+          if (enforceReadAuthz) {
+            await authorizeRead(tx, actor, target);
+          }
+          return currentFile(tx, target, lockedState);
+        }), { singleflight: true });
+        return async () => row ? snapshot(await withSaveRecord(db, row)) : null;
+      },
       async (connection, agent, _root, durableHead) => {
         if (enforceReadAuthz) {
           await authorizeRead(connection, actor, target);
@@ -304,9 +310,9 @@ export function agentInstructionRevisionService(db: Db) {
             { code: "INSTRUCTION_CONTENT_INVALID" },
           ),
         });
-        if (!resolved) return async () => null;
+        if (!resolved) return async () => async () => null;
         const { normalizedPath: entryFile, entry } = resolved;
-        return async () => {
+        return async () => async () => {
           const [raw, saved] = await Promise.all([
             readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
             findSaveRecord(db, target, entryFile, entry.sha256, durableHead.generation),
@@ -326,6 +332,7 @@ export function agentInstructionRevisionService(db: Db) {
         }),
       },
     );
+    return finish();
   }
   async function readCurrent(
     target: InstructionTarget,
@@ -520,10 +527,8 @@ export function agentInstructionRevisionService(db: Db) {
     actor: AuthorizationActor,
   ): Promise<AgentInstructionHistory> {
     const limit = Math.max(1, Math.min(100, target.limit ?? 50));
-    return withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
-      const state = await lockTarget(tx, target, actor);
-      await authorizeRead(tx, actor, target);
-      const current = await currentFile(tx, target, state);
+    const current = await readCurrentFile(target, actor);
+    return db.transaction(async (tx) => {
       const entryFile = instructionPath(target.entryFile);
       // History merges adopted legacy revision rows with the save records that
       // replaced them. Both share one (created_at, id) order.
@@ -558,25 +563,25 @@ export function agentInstructionRevisionService(db: Db) {
         revisions: rows.slice(0, limit).map(metadata),
         nextCursor: rows.length > limit ? rows[limit - 1]!.id : null,
       };
+    }, { accessMode: "read only" });
+  }
+  // Fork: the current file under the agent's lock, in a transaction of its own. The history can be long, and a run's own
+  // call would hold the agent's row and the row of its own lease while it's searched.
+  function readCurrentFile(target: InstructionTarget, actor: AuthorizationActor) {
+    return withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
+      const state = await lockTarget(tx, target, actor);
+      await authorizeRead(tx, actor, target);
+      return currentFile(tx, target, state);
     }), { singleflight: true });
   }
   async function readRevision(
     target: InstructionTarget & { entryFile: string; revisionId: string },
     actor: AuthorizationActor,
   ) {
-    return withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
-      const state = await lockTarget(tx, target, actor);
-      await authorizeRead(tx, actor, target);
-      return snapshot(
-        await resolveRevision(
-          tx,
-          target,
-          instructionPath(target.entryFile),
-          target.revisionId,
-          await currentFile(tx, target, state),
-        ),
-      );
-    }), { singleflight: true });
+    const current = await readCurrentFile(target, actor);
+    return db.transaction(async (tx) => snapshot(
+      await resolveRevision(tx, target, instructionPath(target.entryFile), target.revisionId, current),
+    ), { accessMode: "read only" });
   }
   async function diff(
     target: InstructionTarget & {

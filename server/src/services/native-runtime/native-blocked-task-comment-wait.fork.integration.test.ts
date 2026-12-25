@@ -4,10 +4,11 @@
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { issueService } from "../issues.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
@@ -29,7 +30,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
     await signals.ready();
   });
-  afterEach(async () => { await stopSignals?.(); await t?.close(); });
+  const crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  afterEach(async () => { vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcessWork); await stopSignals?.(); await t?.close(); });
 
   /** One turn on the other server, which keeps the session warm. Then a comment starts a run here, and it waits. */
   async function commentWaits(status: "in_progress" | "blocked", dependency: boolean) {
@@ -77,8 +79,9 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     if (dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
   }, 200_000);
 
-  boxIt("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused", async () => {
+  boxIt.each(["", "true"])("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused, cross-process work: '%s'", async crossProcess => {
     const { comment, second, claim } = await commentWaits("blocked", true);
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess); // Every look from here on.
     const due = (db: Db) => claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here",
       now: new Date(Date.now() + 60_000), deferIneligible: false, onError: error => { throw error; } });
     const rollback = new Error("end of a branch");
@@ -87,6 +90,22 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await branch(async db => {
       await db.delete(issueComments).where(eq(issueComments.id, comment.id));
       expect(await due(db), "the comment is gone").toEqual([]);
+    });
+    // A deleted comment keeps its row, without its words. The run is refused from then on, and ends at the bound of its wait.
+    const deleteComment = (db: Db) => issueService(db).tombstoneComment(comment.id, { actorType: "user", userId: t.owner });
+    await branch(async db => {
+      await deleteComment(db);
+      expect(await due(db), "its author deleted the comment").toEqual([]);
+      expect(await claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here", now: new Date(Date.now() + 11 * 60_000),
+        deferIneligible: false, onError: error => { throw error; } })).toEqual([]);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id)))[0]).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+      expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ status: "blocked", executionRunId: null });
+    });
+    await branch(async db => {
+      const [later] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "And May." }).returning();
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeCommentIds: [later!.id, comment.id] } }).where(eq(heartbeatRuns.id, second.id));
+      await deleteComment(db);
+      expect(await due(db), "another comment of the same run still stands").toMatchObject([{ runId: second.id }]);
     });
     await branch(async db => {
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, t.issueId));

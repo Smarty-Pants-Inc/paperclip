@@ -28,3 +28,11 @@ export const personMessageWakeRequestSql = sql`(${isPersonOwnWakeSql({ id: sql`$
   or (coalesce(${agentWakeupRequests.requestedByActorType} = 'user', false)
     and left(coalesce(${agentWakeupRequests.idempotencyKey}, ''), length('person-stop-postpress:')) = 'person-stop-postpress:'
     and not (coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb, false))))`;
+
+/**
+ * A person's answer that no longer waits on the cancelled run: the pause's stop saved it
+ * (pause-turn-before-cancel.ts), or another run took it since. The late half of that run's cancellation must not cancel the answer with it.
+ */
+export function answerLeftItsRun(wake: { idempotencyKey: string | null; runId: string | null }, cancelledRunId: string) {
+  return (wake.idempotencyKey ?? "").startsWith("question-response:") && wake.runId !== cancelledRunId;
+}

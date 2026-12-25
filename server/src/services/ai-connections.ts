@@ -56,6 +56,7 @@ import { secretService } from "./secrets.js";
 import { accountUsageSupported, probeAiConnectionUsage, usageMetadata } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
+import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -151,7 +152,8 @@ export function aiConnectionService(db: Db) {
           method: metadata.data.method,
           ...(metadata.data.routing ? { routing: metadata.data.routing } : {}),
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
-            ? { usePaidCredits: metadata.data.usePaidCredits !== false }
+            // Off unless explicitly on, as the runtime runs it: a sign-in saved without a choice is off.
+            ? { usePaidCredits: metadata.data.usePaidCredits === true }
             : {}),
           usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,
@@ -569,12 +571,12 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && decisionProviderForConnection(metadata.data) === "openrouter" ? "openrouter" as const : null;
-    if (!provider) throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
+    if (!metadata.success || !supportsPromptInjectionChecks(metadata.data))
+      throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
     await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
-      method: metadata.data!.method,
-      provider: metadata.data!.provider,
-      routing: metadata.data!.routing,
+      method: metadata.data.method,
+      provider: metadata.data.provider,
+      routing: metadata.data.routing,
     }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
@@ -594,7 +596,7 @@ export function aiConnectionService(db: Db) {
       )).limit(1);
       if (!install) throw forbidden("Connection is not permitted for this agent");
     }
-    return { ...row, provider };
+    return { ...row, metadata: metadata.data };
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
@@ -709,10 +711,12 @@ export function aiConnectionService(db: Db) {
     const existingUsePaidCredits = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
       : undefined;
+    // A Google sign-in always saves an explicit choice: paid credits stay off unless the person turned them on. An
+    // unset choice would read as paid to the billing guard once the company chooses Subscription only.
     const effectiveUsePaidCredits = isGoogleSubscription
       ? agy || (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
         ? false
-        : existingUsePaidCredits
+        : existingUsePaidCredits ?? false
       : "usePaidCredits" in input
         ? (input as { usePaidCredits?: boolean }).usePaidCredits
         : undefined;

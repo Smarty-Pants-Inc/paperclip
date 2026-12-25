@@ -186,8 +186,8 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(wakes.map(row => row.runId)).toEqual(successors.map(row => row.id));
   });
 
-  it.each(["unreserved", "reserved"])("a sibling save settles the same cap attempt: %s", async order => {
-    const { f, reserved, action } = await capAttempt(order);
+  /** Another recovery of the same run has saved its files. */
+  async function savedBySibling(f: Awaited<ReturnType<typeof seed>>) {
     const { run, authority } = await readFacts(f);
     const sibling = randomUUID(), snapshotId = randomUUID();
     const { companyId, issueId, runId, workspaceId } = f;
@@ -207,11 +207,69 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       snapshotId, writerRunId: null } } }).where(eq(executionWorkspaces.id, workspaceId));
     await db.update(heartbeatRuns).set({ runnerProfileJson: { ...run.runnerProfileJson, remoteWorkspace: {
       ...(run.runnerProfileJson!.remoteWorkspace as object), state: "saved", snapshotId } } }).where(eq(heartbeatRuns.id, runId));
+    return { sibling, receiptId: op!.id };
+  }
+
+  it.each(["unreserved", "reserved"])("a sibling save settles the same cap attempt: %s", async order => {
+    const { f, reserved, action } = await capAttempt(order);
+    const { sibling, receiptId } = await savedBySibling(f);
     expect(await settle(f)).toBe(true);
     const after = await readFacts(f);
-    expect(after.hold.evidence.siblingWorkspaceRecovery).toMatchObject({ receiptId: op!.id, recoveryActionId: sibling });
+    expect(after.hold.evidence.siblingWorkspaceRecovery).toMatchObject({ receiptId, recoveryActionId: sibling });
     expect(after.task).toMatchObject(reserved ? { status: "todo" } : { status: "blocked", unblockDescriptor: { owner: "board", action } });
   });
+
+  // The run's interruption blocked the task and left the run to its files' hold. The receipt of the block is on the first one.
+  it.each([
+    ["continues from the last save", "its own", "todo"], ["was saved by a sibling", "its own", "todo"],
+    ["continues from the last save", "an older", "blocked"], ["was saved by a sibling", "an older", "blocked"],
+  ] as const)("a run that %s lifts the block of its interruption's hold only while the receipt names the task's status: %s", async (how, version, status) => {
+    const f = await seed("fenced");
+    const { task: before, hold } = await readFacts(f);
+    await db.update(issues).set({ blockedTransitionAt: new Date(hold.createdAt.getTime() + 300_000) }).where(eq(issues.id, f.issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "native_session_interrupted", fingerprint: randomUUID(), status: "cancelled", outcome: "cancelled", ownerType: "system",
+      nextAction: "The workspace recovery holds this run.", resolvedAt: hold.createdAt, evidence: { runId: f.runId, supersedingRecoveryActionId: f.actionId,
+        nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) - (version === "its own" ? 0 : 1) } } });
+    if (how === "was saved by a sibling") await savedBySibling(f);
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(after.task.status).toBe(status);
+  });
+
+  // An open hold still looks after its run: its own next start knows why a saved conversation can't go on, and tells the person.
+  it.each(["continues from the last save", "was saved by a sibling"])("a run that %s leaves the block to its interruption's hold while that one is open", async how => {
+    const f = await seed("fenced");
+    const { task: before, hold } = await readFacts(f);
+    await db.update(issues).set({ blockedTransitionAt: new Date(hold.createdAt.getTime() + 300_000) }).where(eq(issues.id, f.issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "runner_harness_state_mismatch", fingerprint: randomUUID(), status: "active", ownerType: "system", nextAction: "A new run continues the task.",
+      evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) } } });
+    if (how === "was saved by a sibling") await savedBySibling(f);
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(after.hold.evidence.continuationDelivery, "this hold starts nothing").not.toBe("pending");
+    expect(after.task.status).toBe("blocked");
+  });
+
+  // A person answers a blocked task without a move: they write down who unblocks it, or say once more that it is blocked. A hold without a
+  // receipt goes by the time of the block, which stays the same.
+  it.each([["failed", "a note"], ["user_stop", "a note"], ["failed", "Blocked again"]] as const)(
+    "a block that a person has confirmed stays theirs: a run that ended as %s, and %s", async (source, how) => {
+      const f = await seed("fenced", source);
+      const { task: before } = await readFacts(f);
+      const unblockDescriptor = { owner: "board" as const, action: "Wait for the contract." };
+      if (how === "Blocked again") await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+        cause: "native_session_interrupted", fingerprint: randomUUID(), status: "cancelled", outcome: "cancelled", ownerType: "system",
+        nextAction: "The workspace recovery holds this run.", evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) } } });
+      await issueService(db).updateForCompany(f.issueId, f.companyId, { actorUserId: "responsible-user", status: "blocked", ...(how === "a note" ? { unblockDescriptor } : {}) });
+      expect(await settle(f)).toBe(true);
+      const { task, hold } = await readFacts(f);
+      expect(hold).toMatchObject({ status: "resolved", outcome: "restored", evidence: { continuationDelivery: "not_requested" } });
+      expect(task).toMatchObject({ status: "blocked", unblockDescriptor: how === "a note" ? unblockDescriptor : null });
+    });
 
   it("control: a failed run's dead-owner hold still asks for an automatic continuation, and the ledger says so", async () => {
     const f = await seed("fenced");

@@ -292,6 +292,16 @@ function manualPauseBeforeRunnerCondition() {
     and ${stoppedRunLeasesSettledCondition()})`;
 }
 
+// Fork: the same conservative check applies to a completed failure hold.
+// A result or provider event can survive even when turn.accepted did not.
+export function noProviderTurnWork(companyId: SQL, runId: SQL) {
+  return sql`(not exists (select 1 from ${heartbeatRunEvents} work
+      where work.company_id = ${companyId} and work.run_id = ${runId}
+        and ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)})
+    and not exists (select 1 from ${nativeRunResults} result
+      where result.company_id = ${companyId} and result.run_id = ${runId}))`;
+}
+
 /**
  * A Stop that the native startup owner fenced before it published a provider
  * handle proves that no provider turn ran, and so does a manual Pause that
@@ -306,11 +316,7 @@ export function stoppedBeforeProviderTurnCondition() {
     and stopped.result_json->'nativeCancellation'->>'scope' = 'run'
     and stopped.result_json->'nativeCancellation'->>'dispatchState' = 'acknowledged'
     and (stopped.result_json->'nativeCancellation'->'beforeProviderTurn' = 'true'::jsonb or ${manualPauseBeforeRunnerCondition()})
-    and not exists (select 1 from ${heartbeatRunEvents} work
-      where work.company_id = stopped.company_id and work.run_id = stopped.id
-        and ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)})
-    and not exists (select 1 from ${nativeRunResults} result
-      where result.company_id = stopped.company_id and result.run_id = stopped.id))`;
+    and ${noProviderTurnWork(sql`stopped.company_id`, sql`stopped.id`)})`;
 }
 
 export function interruptedPreparationBeforeProviderWorkCondition() {
@@ -656,17 +662,18 @@ export async function listExecutionBlockersForIssues(
   const result = new Map<string, ExecutionBlocker | null>(uniqueIds.map((id) => [id, null]));
   if (!uniqueIds.length) return result;
 
-  const loadCandidateRecoveryActions = (restoreOnly: boolean) => {
-    if (uniqueIds.length === 1) {
-      return candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
+  let anyActivePauseHold = false;
+  const loadCandidateRecoveryActions = async (restoreOnly: boolean): Promise<BlockerAction[]> => {
+    const rows = uniqueIds.length === 1
+      ? await candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
         companyId,
         issueId: uniqueIds[0]!,
+      })
+      : await candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
+        companyId,
+        issueIds: uniqueIds,
       });
-    }
-    return candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
-      companyId,
-      issueIds: uniqueIds,
-    });
+    return rows.map(({ anyActivePauseHold: active, ...action }) => { anyActivePauseHold = active; return action; });
   };
   const loadIssues = (ids: readonly string[]) => {
     const missing = ids.filter((id) => { const l = options?.lockedIssues?.get(id); return !(l && l.id === id && l.companyId === companyId); });
@@ -1017,7 +1024,7 @@ export async function listExecutionBlockersForIssues(
       : [],
     canRetryStoppedRunIds(db, companyId, [...retryableRunCandidatesMap.values()]),
     heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
-    issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds),
+    issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds, { anyActivePauseHold }),
   ]);
 
   const exportLeasesById = new Map(exportLeaseRows.map((lease) => [lease.id, lease]));

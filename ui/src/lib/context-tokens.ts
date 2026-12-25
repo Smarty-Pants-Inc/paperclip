@@ -5,13 +5,6 @@ export function formatContextTokens(value: number): string {
   return String(Math.round(value));
 }
 
-const fullContextTokens = new Intl.NumberFormat();
-
-/** A full context token count, grouped in the viewer's locale. */
-export function formatFullContextTokens(value: number): string {
-  return fullContextTokens.format(value);
-}
-
 function trimDecimal(value: number): string {
   return value.toFixed(1).replace(/\.0$/, "");
 }

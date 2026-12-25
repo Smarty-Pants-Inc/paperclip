@@ -5,15 +5,17 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -33,11 +35,19 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task;
   const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
-  let letGo = () => {}, stopServer = async () => {};
+  let letGo = () => {}, stopServer = async () => {}, leave = async () => {}, joined: ReturnType<typeof createDeliveryWorkCoordinator> | null = null;
+  async function join() {
+    joined = createDeliveryWorkCoordinator({ owner: t.db, crossProcessQueues: true, canRun: () => true, onError: () => undefined });
+    const parted = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat, joined);
+    leave = async () => { leave = async () => {}; await parted(); };
+  }
   /** One case on a task of its own. With files of its own the agent's warm session is put away while the run is still being
    * prepared, before its executor. It ends here and not in a hook: the fixture closes the database before any hook of ours. */
   async function onTask(agentFiles: boolean, body: () => Promise<void>) {
     t = await refusingSandboxTask(fixture, { agentFiles });
+    // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+    joined = null;
+    if (crossProcessWorkEnabled()) await join();
     try { await body(); }
     finally {
       letGo();
@@ -46,6 +56,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       await stopServer();
       // The background work looks at every task: what a failed case left open must not run in the next one.
       await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await leave();
       await t.close();
     }
   }
@@ -79,7 +90,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
 
   /** The server's own background work, as index.ts registers it: a parked message is released by it and by nothing else. */
   async function startServer() {
-    const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    const work = joined ?? createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
     const run = () => true, { heartbeat } = t;
     const cleanup = registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
       sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } });
@@ -91,7 +102,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeResultCommitWork(work, run),
       heartbeat.registerUnsafeWorkspaceExportWork(work, run), heartbeat.registerCancelledWorkspacePreservationWork(work, run)];
     await Promise.all(passes.map(pass => pass.ready));
-    stopServer = async () => { stopServer = async () => {}; await work.stop(); };
+    stopServer = async () => { stopServer = async () => {}; if (joined) { await leave(); await join(); } else await work.stop(); };
   }
 
   /** Until the person's words were answered. How long that may take is the caller's bound. */
@@ -285,28 +296,65 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: person, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    return { person, comment: comment!.id };
   }
 
-  // The conversation can hold what was read with the first person's access. After a Stop another person begins anew, whatever the
-  // stopped run was doing. A start that failed without a Stop leaves the conversation to whoever writes next, as it always did.
-  boxIt.each([["begins a new conversation", "a Stop", 2], ["goes on, as before this wait existed,", "a failed save", 1]] as const)(
-    "%s for another person after the start that waited was ended by %s", (_what, ending, conversations) => onTask(false, async () => {
+  /** The server's next try of a failed start can't be written, so that none waits when the next person writes. */
+  async function noNextTry() {
+    await t.db.execute(sql.raw(`create function no_next_try() returns trigger language plpgsql as $$ begin raise exception 'the next try is refused'; end $$`));
+    await t.db.execute(sql.raw(`create trigger no_next_try before insert on heartbeat_runs for each row when (new.retry_of_run_id is not null) execute function no_next_try()`));
+    return async () => { await t.db.execute(sql.raw(`drop function if exists no_next_try cascade`)); };
+  }
+
+  // The next turn after a start that failed or was stopped is a run of the one who writes. Another person than the one that start
+  // worked for begins anew.
+  boxIt.each(["a Stop", "a failed save, and no next try waits"] as const)(
+    "begins a new conversation for another person after the start that waited was ended by %s", ending => onTask(false, async () => {
       const first = await firstTurn();
       const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
-      if (ending === "a Stop") expect((await stop(run.id)).status).toBe(200);
-      await draining;
-      const ended = (await t.runs()).find(row => row.id === run.id)!;
-      expect(ended).toMatchObject({ status: ending === "a Stop" ? "cancelled" : "failed", responsibleUserId: t.owner });
-      expect(await events(run.id)).toContain("native.predecessor_wait_ended");
+      const again = ending === "a Stop" ? null : await noNextTry();
+      try {
+        if (ending === "a Stop") expect((await stop(run.id)).status).toBe(200);
+        await draining;
+        const ended = (await t.runs()).find(row => row.id === run.id)!;
+        expect(ended).toMatchObject({ status: ending === "a Stop" ? "cancelled" : "failed", responsibleUserId: t.owner });
+        expect(await events(run.id)).toContain("native.predecessor_wait_ended");
+        // The server is done with the failed start when it has saved the message for the first person's next one.
+        if (again) await expect.poll(async () => (await t.db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.agentId, t.agentId))).some(wake => wake.status === "deferred_issue_execution" && wake.payload?.preDispatchInputOnly === true), { timeout: 30_000 }).toBe(true);
+        expect(await t.runs()).toHaveLength(2);
+      } finally { await again?.(); }
       saved();
-      await anotherPersonSays("Only June, please.");
+      const { person, comment } = await anotherPersonSays("Only June, please.");
       await answered("Only June, please.", 180_000);
       const seen = await report(), last = (await t.runs()).at(-1)!;
-      expect(await t.heard("Only June, please.")).toBe(1);
-      expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(conversations === 1);
-      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(conversations);
-      // The server can try the failed start again first. Then its message is one of the turns before.
-      const turns = await t.turns();
-      expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(conversations === 1 ? turns.length - 1 : 0);
+      expect(await t.heard("Only June, please."), seen).toBe(1);
+      // The run opened for the one who wrote. The first person's own message can still join its turn later.
+      expect.soft((await t.db.select({ person: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
+        .where(and(eq(runIdentityContexts.runId, last.id), eq(runIdentityContexts.messageId, comment)))), seen).toEqual([{ person, cause: "instruction" }]);
+      expect.soft(last.nativeSessionId, seen).not.toBe(first.nativeSessionId);
+      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(2);
+      expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(0);
     }), 480_000);
+
+  // The server's next try is that start once more: the same person's, in the same conversation. Whoever writes while it waits joins it, as
+  // any message joins a run at work.
+  boxIt("leaves the server's next try, which waits already, to the person the start worked for when another person writes", () => onTask(false, async () => {
+    const first = await firstTurn();
+    const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
+    await draining;
+    await expect.poll(async () => (await t.runs()).at(-1)!, { timeout: 30_000 }).toMatchObject({ retryOfRunId: run.id, status: "scheduled_retry" });
+    const { comment } = await anotherPersonSays("Only June, please.");
+    // The save is still refused, so the try can't have begun.
+    const waits = (await t.runs()).at(-1)!;
+    expect(waits).toMatchObject({ retryOfRunId: run.id, startedAt: null, responsibleUserId: t.owner });
+    expect(waits.contextSnapshot?.wakeCommentIds).toContain(comment);
+    saved();
+    await answered("Only June, please.", 180_000);
+    const seen = await report(), last = (await t.runs()).at(-1)!;
+    expect(last, seen).toMatchObject({ id: waits.id, status: "succeeded", responsibleUserId: t.owner, nativeSessionId: first.nativeSessionId });
+    expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(1);
+    expect.soft((await t.turns()).map(turn => turn.before), seen).toEqual([0, 1]);
+    for (const words of ["Check April too.", "Only June, please."]) expect.soft(await t.heard(words), words).toBe(1);
+  }), 480_000);
 });

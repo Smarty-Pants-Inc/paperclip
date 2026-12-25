@@ -100,17 +100,17 @@ export function antigravitySwarmBinding(environment: NodeJS.ProcessEnv): { chann
 
 /**
  * Whether an Antigravity Google sign-in run may spend paid Google AI credits
- * (`useG1Credits`) when included subscription quota is exhausted. Defaults to
- * true unless explicitly disabled by the connection's settings.
+ * (`useG1Credits`) when included subscription quota is exhausted. Fails closed:
+ * only explicit `true` in the connection's credential facts opts in.
  */
 export function antigravityUsePaidCredits(environment: NodeJS.ProcessEnv | undefined): boolean {
-  if (!environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) return true;
+  if (!environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) return false;
   try {
     const parsed = JSON.parse(environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) as Record<string, unknown> | null;
     const facts = readGeneratedAntigravitySwarmCredentialFacts(parsed?.[GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]);
-    return facts?.usePaidCredits !== false;
+    return facts?.usePaidCredits === true;
   } catch {
-    return true;
+    return false;
   }
 }
 

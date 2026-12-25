@@ -1,3 +1,5 @@
+import { setupWaitCards } from "./setup-wait.fork.js";
+import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
@@ -38,6 +40,7 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -82,7 +85,8 @@ import {
 // These scheduled runs wait for a shared resource; none records a failed
 // attempt. Their dispatcher re-checks the resource, so the run can stay
 // scheduled past its retry time. Retry cannot free the resource either.
-const resourceWaitRetryReasons = new Set<string>([WORKSPACE_BUSY_RETRY_REASON, AI_CONNECTION_BUSY_RETRY_REASON,
+// Fork: built when asked, not while the files load: opened in some orders, these reasons are not there yet.
+const resourceWaitRetryReasons = () => new Set<string>([WORKSPACE_BUSY_RETRY_REASON, AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
   AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON]);
 
@@ -95,7 +99,7 @@ const QUEUED_INPUT_DISPATCH_GRACE_MS = 2 * 60_000;
 const AUTOMATIC_DISPOSITION_GRACE_MS = 2 * 60_000;
 const WAITING_CONTINUATION_MOVE_FORWARD_MS = 15 * 60_000;
 const NO_WORK_CONTINUATION_HANDOFF_GRACE_MS = 30_000;
-const NO_WORK_CONTINUATION_CAUSES = new Set(["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]);
+const NO_WORK_CONTINUATION_CAUSES = new Set([NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, "native_failed_before_provider_turn"]);
 export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON = "stopped_accepted_confirmation";
 export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
   "Your accepted confirmation was not applied because the run was stopped.";
@@ -134,6 +138,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   failedStage?: string | null;
   previousSessionUnconfirmed?: boolean;
   environmentProviderWaitName?: string | null;
+  savedConversationWait?: string | null;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -568,6 +573,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && Number.isFinite(interruptAt) && now - interruptAt < QUEUED_INTERRUPT_HANDOFF_GRACE_MS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
+  // Fork: a message or Retry waits for the start the server owes after a crash.
+  if (crashStartWaitShown(issue, run, [wait, retryWait], now)) return { ...base, state: "working", canRetry: false, observedRunStartOwed: true };
   const waiting = input.waitingContinuation;
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
@@ -587,7 +594,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
-  if (run.status === "failed" && NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause))
+  // The handoff grace is not a delivery owner for an unanswered chat message.
+  if (run.status === "failed" && input.owedInput?.deliveryOwner !== false
+      && (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
+        || NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause)))
       && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt
       && now - run.finishedAt.getTime() < NO_WORK_CONTINUATION_HANDOFF_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
@@ -622,10 +632,14 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "retry_scheduled", nextRetryAt: new Date(deadline).toISOString() };
     if (!pending) return { ...base, state: "failed", canRetry: retryWait.preparationStatus !== "cancelled" };
   }
+  // Fork: this wait can take hours, so the page says why, and when the next try is. A Retry or a message is a try at once.
+  if (run.status === "scheduled_retry" && run.savedConversationWait && run.scheduledRetryAt && !system)
+    return { ...base, state: "retry_scheduled", nextRetryAt: run.scheduledRetryAt.toISOString(), canRetry: true,
+      retryWait: { reason: STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, message: run.savedConversationWait } };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
-  if (run.status === "scheduled_retry" && resourceWaitRetryReasons.has(run.scheduledRetryReason ?? "") && !system)
+  if (run.status === "scheduled_retry" && resourceWaitRetryReasons().has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON && !system
       && (!run.scheduledRetryAt || now - run.scheduledRetryAt.getTime() < NATIVE_RESUME_DISPATCH_GRACE_MS))
@@ -1010,6 +1024,8 @@ export async function taskInterruptionPresentations(
      * not paused (a paused project and a budget stop still count). Only for
      * read-only reports of what a pause hides: it reports no failure. */
     liftPause?: boolean;
+    /** Fork: false leaves out the words about a wait. The sweep reads its facts so, because the words ask the sweep. */
+    setupWaits?: boolean;
   },
 ) {
   const selected = input.filter(issue => issue.companyId === companyId);
@@ -1480,6 +1496,13 @@ export async function taskInterruptionPresentations(
   const [, redactionOutcome] = await Promise.all([restoreHoldsPromise, redactionPromise]);
 
   applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
+  // Fork: a task that waits for a computer says so. `state` stays what it is, so the sweep reads the same facts.
+  const setupWaits = await setupWaitCards(db, companyId, options?.setupWaits === false ? [] : activeIssues.flatMap(issue => {
+    const presentation = result.get(issue.id);
+    return issue.status === "blocked" && presentation?.state === "failed" && presentation.canRetry && presentation.observedRunId
+      ? [{ issueId: issue.id, runId: presentation.observedRunId }] : [];
+  }));
+  for (const [issueId, setupWait] of setupWaits) result.set(issueId, { ...result.get(issueId)!, setupWait });
   await emitTaskInterruptionFailures({
     db,
     companyId,

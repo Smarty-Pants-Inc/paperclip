@@ -304,6 +304,16 @@ POST /api/issues/{issueId}/release
 
 Releases your ownership of the task.
 
+## Delete Task
+
+```
+DELETE /api/issues/{issueId}
+```
+
+Deletes the task for good, with its messages, question cards, files, documents and work products. To close a task and keep all of that, set its status to `cancelled` instead.
+
+An agent that may change the task can delete it only while none of these is on it and it has no run. Otherwise the server answers `403` with `details.code` `task_record_kept`, names what it found in `details.kept`, and changes nothing. The usual checks for changing a task come first, so an agent can get their answer instead, for example `401` for a task in progress without a run id. A person's delete has no check of the record.
+
 ## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
 
 ```

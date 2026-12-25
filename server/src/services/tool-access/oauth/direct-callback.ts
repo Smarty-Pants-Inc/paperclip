@@ -19,6 +19,7 @@ import type { ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { withoutRepeatableWrites } from "../repeatable-writes.fork.js";
 import { secretService } from "../../secrets.js";
 
 import { type OAuthStateStore } from "./state.js";
@@ -640,7 +641,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         requestedScopes: authorizedScopes,
       });
       const nextConfig = {
-        ...connection.config,
+        ...withoutRepeatableWrites(connection.config),
         oauth: {
           ...withoutOAuthRefreshLease(oauthConfig(connection)),
           provider: endpoints.provider,

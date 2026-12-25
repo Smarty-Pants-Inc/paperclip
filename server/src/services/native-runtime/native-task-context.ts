@@ -96,7 +96,7 @@ export function pageNativeTaskContextSnapshot(snapshot: NativeTaskContextSnapsho
     guidance: "This is a fragment of one authorized context snapshot, not standalone JSON or a fresh authority decision. Continue with view=full, nextOffset and the same contextDigest. Start again at offset 0 for current context. Do not infer missing scope or approval decisions from an incomplete set of pages." };
 }
 
-export function fitNativeTaskContext<T extends { activeTask: { id: string; executionRunId?: string | null };
+export function fitNativeTaskContext<T extends { activeTask: { id: string; executionRunId?: string | null; visibility?: string; originKind?: string };
   run?: { id: string; status: string }; completionContinuation?: unknown;
   acceptedPlan?: unknown; sourcePlanApproval?: unknown }>(context: T) {
   if (Buffer.byteLength(JSON.stringify(context)) <= RUNNER_TOOL_RESULT_MAX_BYTES) return context;
@@ -104,7 +104,8 @@ export function fitNativeTaskContext<T extends { activeTask: { id: string; execu
     outcome: "failed",
     code: "paperclip_runner_task_context_too_large",
     message: "This task context exceeds its delivery limit. Read its complete authorized JSON using get_task_context with view=full. This response is not complete context; do not infer missing scope or approval decisions.",
-    activeTask: { id: context.activeTask.id, executionRunId: context.activeTask.executionRunId ?? null },
+    activeTask: { id: context.activeTask.id, executionRunId: context.activeTask.executionRunId ?? null,
+      visibility: context.activeTask.visibility, originKind: context.activeTask.originKind },
     ...(context.run ? { run: { id: context.run.id, status: context.run.status } } : {}),
     ...(context.completionContinuation != null && Buffer.byteLength(JSON.stringify(context.completionContinuation)) <= 32_000
       ? { completionContinuation: context.completionContinuation } : {}),
