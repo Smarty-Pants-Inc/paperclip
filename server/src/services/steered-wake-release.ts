@@ -210,6 +210,14 @@ export function cardReturnsHeldInput(card: { kind: string; status: string; sourc
   return card.status !== "pending" || Boolean(card.dismissedAt);
 }
 
+/** How a card closed with no answer, as the agent is told: null for an answer or a decision, which has its own wake. */
+export function cardClosedUnansweredHow(card: { kind: string; status: string; dismissed?: boolean; outcome?: string | null }) {
+  if (card.status === "pending") return card.dismissed ? "dismissed" : null;
+  if (card.status === "cancelled") return card.outcome === "skipped" ? "skipped" : card.outcome === "withdrawn" ? "withdrawn" : "cancelled";
+  if (card.status === "rejected" && card.kind === "ask_user_questions") return "declined";
+  return null;
+}
+
 /** Whether a card in this state can give back input a chat turn held on it: a run's own question or confirmation, closed with no answer.
  * Such a close has no outcome of its own for the agent, so the input given back is the agent's one wake for it. */
 export function cardMayReturnHeldInput(card: { kind: string; status: string; sourceRunId?: string | null; dismissedAt?: Date | string | null }) {
@@ -249,10 +257,13 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   const answerRun = sql`from agent_wakeup_requests asked join heartbeat_runs answer on answer.company_id = asked.company_id and answer.id = asked.run_id
     where asked.company_id = card.company_id and asked.idempotency_key = 'question-response:' || card.id::text
       and asked.status not in ('queued', 'claimed', 'deferred_issue_execution') and answer.status = 'cancelled'`;
-  const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status,
+  const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status, card.title,
+      card.dismissed_at is not null as dismissed,
       -- A card can have had several requests (a failed, skipped or cancelled one leaves its key free): the newest speaks.
       (select ${cutByTheSystem(sql`answer.result_json`)} ${answerRun} order by asked.requested_at desc, asked.id desc limit 1) as cut_by_system,
-      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id,
+      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, 
+      coalesce(card.resolved_by_user_id = (select chat.conversation_user_id from issues chat
+        where chat.company_id = card.company_id and chat.id = card.issue_id), false) as by_person, card.source_comment_id::text as source_comment_id,
       card.continuation_policy as "continuationPolicy", card.payload
     from issue_thread_interactions card
     where card.company_id = ${scope.companyId}::uuid
@@ -272,7 +283,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         where own.company_id = card.company_id and own.id = card.source_run_id
           and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null
           and not coalesce(own.result_json->'cardHoldSettlements' ? hold.key, false))`) as unknown as Array<{ card_id: string; run_id: string;
-    kind: string; status: string; outcome: string | null; by_user: boolean; source_comment_id: string | null; continuationPolicy: string | null; payload: unknown;
+    kind: string; status: string; title: string | null; dismissed: boolean; outcome: string | null; by_user: boolean; by_person: boolean;
+    source_comment_id: string | null; continuationPolicy: string | null; payload: unknown;
     cut_by_system: boolean | null }>;
   const restored: string[] = [];
   const cardWake = new Map<string, string>();
@@ -333,7 +345,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   // A person's cancel or withdrawal woke the agent with the card's own close, which the native run presents as the typed close (its id, kind and
   // status, bound to its message). The held messages' wake is the agent's one wake for that close, so it carries the same close, marked as that
   // wake was (`mutation: "interaction"`, and in the context for a question card, as run preparation marks it): a wake not so marked loses the
-  // close when it becomes a run (wake-queue/domain/context.ts).
+  // close when it becomes a run (wake-queue/domain/context.ts). The run that gets the held messages back is also told how their card was closed
+  // (`heldInputCardClosed`): a close with no answer has no wake of its own.
   for (const [cardId, wakeId] of cardWake) {
     const card = closed.find(row => row.card_id === cardId);
     if (scope.wakes && card && !card.by_user) {
@@ -341,16 +354,21 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
       if (wake?.userId && !scope.wakes.has(wake.userId)) scope.wakes.set(wake.userId, wakeId);
     }
-    if (!card || !card.by_user || (!decisionGoesWithHeldInput(card) && (card.status !== "cancelled" || card.outcome === "skipped"))) continue;
+    if (!card) continue;
+    const closedHow = cardClosedUnansweredHow(card);
+    const typedClose = card.by_user && (decisionGoesWithHeldInput(card) || (card.status === "cancelled" && card.outcome !== "skipped"));
+    if (!closedHow && !typedClose) continue;
     const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId))).for("update");
     if (!wake) continue;
-    const close = { interactionId: cardId, interactionKind: card.kind, interactionStatus: card.status, sourceCommentId: card.source_comment_id,
-      sourceRunId: card.run_id };
+    const close = typedClose ? { interactionId: cardId, interactionKind: card.kind, interactionStatus: card.status, sourceCommentId: card.source_comment_id,
+      sourceRunId: card.run_id } : null;
+    const heldInputCardClosed = closedHow ? { cardId, kind: card.kind, title: card.title ?? null, closedHow, byPerson: card.by_person === true } : null;
     const payload = record(wake.payload);
-    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...payload, ...close, mutation: "interaction",
-      _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...close,
-        ...(card.kind === "ask_user_questions" ? { mutation: "interaction" } : {}) } } })
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...payload, ...(close ? { ...close, mutation: "interaction" } : {}),
+      ...(heldInputCardClosed ? { heldInputCardClosed } : {}),
+      _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...(close ?? {}),
+        ...(close && card.kind === "ask_user_questions" ? { mutation: "interaction" } : {}), ...(heldInputCardClosed ? { heldInputCardClosed } : {}) } } })
       .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
   }
   return restored;

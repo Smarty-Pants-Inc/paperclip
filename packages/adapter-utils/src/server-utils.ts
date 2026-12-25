@@ -873,6 +873,8 @@ type PaperclipWakePayload = {
   questionResponse: PaperclipWakeQuestionResponse | null;
   executionWorkspace: PaperclipWakeExecutionWorkspace | null;
   agentMessage: PaperclipWakeAgentMessage | null;
+  /** The agent's own card that held the person's messages in this wake, closed with no answer. */
+  heldInputCardClosed?: PaperclipWakeHeldInputCardClosed | null;
   annotationDeltas: PaperclipWakeAnnotationDelta[];
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
@@ -1902,6 +1904,7 @@ export function normalizePaperclipWakePayload(
     payload.executionWorkspace,
   );
   const agentMessage = normalizePaperclipWakeAgentMessage(payload.agentMessage);
+  const heldInputCardClosed = normalizePaperclipWakeHeldInputCardClosed(payload.heldInputCardClosed);
   const issue = normalizePaperclipWakeIssue(payload.issue);
   const skillTest =
     issue?.workMode === "skill_test" ||
@@ -1990,6 +1993,7 @@ export function normalizePaperclipWakePayload(
     questionResponse,
     executionWorkspace,
     agentMessage,
+    ...(heldInputCardClosed ? { heldInputCardClosed } : {}),
     childIssueSummaries,
     childIssueSummaryTruncated: asBoolean(
       payload.childIssueSummaryTruncated,
@@ -2374,6 +2378,25 @@ export function selectPaperclipPromptSections(
 // Runtime-only connector skills are supplied by the server after assignment resolution.
 // Shared-home adapters consume them here on fresh and resumed runs without installing
 // files into a user-wide skills directory. They are not part of serialized wake data.
+export interface PaperclipWakeHeldInputCardClosed {
+  kind: string | null;
+  closedHow: "dismissed" | "cancelled" | "skipped" | "withdrawn" | "declined";
+  /** The chat's own person closed it (not another member, an agent or the system). */
+  byPerson: boolean;
+  title: string | null;
+}
+
+const HELD_INPUT_CARD_CLOSED_HOW = new Set(["dismissed", "cancelled", "skipped", "withdrawn", "declined"]);
+
+function normalizePaperclipWakeHeldInputCardClosed(value: unknown): PaperclipWakeHeldInputCardClosed | null {
+  const card = parseObject(value);
+  const closedHow = asString(card.closedHow, "").trim();
+  if (!HELD_INPUT_CARD_CLOSED_HOW.has(closedHow)) return null;
+  const title = asString(card.title, "").trim();
+  return { kind: asString(card.kind, "").trim() || null, closedHow: closedHow as PaperclipWakeHeldInputCardClosed["closedHow"],
+    byPerson: card.byPerson === true, title: title ? title.slice(0, 200) : null };
+}
+
 export function renderPaperclipWakePrompt(
   value: unknown,
   options: Parameters<typeof renderPaperclipWakePromptBody>[1] = {},
@@ -3020,6 +3043,28 @@ function renderPaperclipWakePromptBody(
   }
   if (normalized.missingCount > 0) {
     lines.push(`- omitted comments: ${normalized.missingCount}`);
+  }
+
+  if (normalized.heldInputCardClosed) {
+    const card = normalized.heldInputCardClosed;
+    // A question is a question card; a confirmation or a checkbox confirmation is a confirmation request.
+    const noun = card.kind === "ask_user_questions" ? "question card" : "confirmation request";
+    // Name the person only for a close the person made.
+    const how = {
+      dismissed: `The person dismissed your ${noun} without answering it.`,
+      skipped: `The person skipped your ${noun} without answering it.`,
+      declined: `The person declined your ${noun}.`,
+      withdrawn: card.byPerson ? `The person withdrew your ${noun}.` : `Your ${noun} was withdrawn before the person answered it.`,
+      cancelled: `Your ${noun} was cancelled before the person answered it.`,
+    }[card.closedHow];
+    lines.push(
+      "",
+      "## Your card was closed without an answer",
+      "",
+      `${how} It is closed and the person no longer sees it.`,
+      ...(card.title ? ["", "[the card's title, as you wrote it]", markdownFencedText(card.title), ""] : []),
+      "The messages below were held for your card and come to you now that it is closed.",
+    );
   }
 
   if (normalized.agentMessage) {
