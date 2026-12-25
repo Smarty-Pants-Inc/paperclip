@@ -1576,6 +1576,17 @@ function createSecretService(db: Db | DbTransaction) {
 
   type SecretAccessEventInsert = typeof secretAccessEvents.$inferInsert;
 
+  /**
+   * Fork: the secrets that one environment setting reads at the same moment. They share one question and one insert
+   * into the log. The caller makes a new group for each use, so nothing is remembered from one use to the next.
+   */
+  type SecretReadGroup = {
+    environmentId: string;
+    refs: ReadonlyArray<{ secretId: string; path: string }>;
+    loaded?: Promise<(secretId: string, path: string) => PreloadedSecretResolution>;
+    log?: { rows: SecretAccessEventInsert[]; open: number; written: Promise<void>; resolve: (written: Promise<void>) => void };
+  };
+
   type PreloadedSecretResolution = {
     secret?: typeof companySecrets.$inferSelect | null;
     secretLoaded?: boolean;
@@ -2332,15 +2343,66 @@ function createSecretService(db: Db | DbTransaction) {
     return Boolean(value && ("bindingContext" in value || "accessContext" in value));
   }
 
+  async function loadSecretReadGroup(companyId: string, group: SecretReadGroup) {
+    const rows = await db
+      .select({ secret: companySecrets, version: companySecretVersions, binding: companySecretBindings })
+      .from(companySecrets)
+      .leftJoin(companySecretVersions, and(
+        eq(companySecretVersions.secretId, companySecrets.id),
+        eq(companySecretVersions.version, companySecrets.latestVersion),
+      ))
+      .leftJoin(companySecretBindings, and(
+        eq(companySecretBindings.secretId, companySecrets.id),
+        eq(companySecretBindings.companyId, companyId),
+        eq(companySecretBindings.targetType, "environment"),
+        eq(companySecretBindings.targetId, group.environmentId),
+        inArray(companySecretBindings.configPath, group.refs.map((ref) => ref.path)),
+      ))
+      .where(inArray(companySecrets.id, group.refs.map((ref) => ref.secretId)));
+    return (secretId: string, path: string): PreloadedSecretResolution => {
+      const own = rows.filter((row) => normalizeUuidKey(row.secret.id) === normalizeUuidKey(secretId));
+      const { secret, version } = own[0] ?? { secret: null, version: null };
+      // Another provider's secret is read by itself, as before.
+      if (secret && (secret.provider !== "local_encrypted" || secret.providerConfigId)) return {};
+      return { secret, secretLoaded: true, version, versionLoaded: true,
+        binding: own.find((row) => row.binding?.configPath === path)?.binding ?? null, bindingLoaded: true };
+    };
+  }
+
+  /** Every check of a single read runs here too, on rows that were read for this use. */
+  async function resolveSecretValueInGroup(
+    companyId: string, secretId: string, context: SecretBindingContext, group: SecretReadGroup,
+  ): Promise<string> {
+    group.loaded ??= loadSecretReadGroup(companyId, group);
+    if (!group.log) {
+      let resolve!: (written: Promise<void>) => void;
+      group.log = { rows: [], open: group.refs.length, written: new Promise<void>((done) => { resolve = done; }), resolve };
+    }
+    const log = group.log;
+    try {
+      const preloaded = (await group.loaded)(secretId, context.configPath!);
+      return (await resolveSecretValueInternal(companyId, secretId, "latest",
+        { bindingContext: context, accessContext: context }, false, { ...preloaded, accessEventBatch: log.rows })).value;
+    } finally {
+      log.open -= 1;
+      if (log.open === 0) log.resolve(flushAccessEventBatch(log.rows));
+      await log.written;
+    }
+  }
+
   async function resolveSecretValue(
     companyId: string,
     secretId: string,
     version: number | "latest",
     contextOrOptions?: SecretBindingContext | SecretResolutionOptions,
+    group?: SecretReadGroup,
   ): Promise<string> {
     const options = isSecretResolutionOptions(contextOrOptions)
       ? contextOrOptions
       : { bindingContext: contextOrOptions, accessContext: contextOrOptions };
+    if (group && version === "latest" && options.bindingContext) {
+      return resolveSecretValueInGroup(companyId, secretId, options.bindingContext, group);
+    }
     return (await resolveSecretValueInternal(companyId, secretId, version, options)).value;
   }
 

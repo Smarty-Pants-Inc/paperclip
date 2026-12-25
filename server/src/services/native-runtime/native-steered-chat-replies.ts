@@ -79,17 +79,21 @@ export async function readSteeredChatReplies(tx: Db, input: {
     .from(heartbeatRunEvents).where(and(eventScope, eq(heartbeatRunEvents.eventType, "turn.started")))
     .orderBy(asc(heartbeatRunEvents.seq)).limit(1);
   const ids = [...new Set([...openIds, ...applied.keys()])];
-  const people = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+  const people = await tx.select({ id: issueComments.id, deletedAt: issueComments.deletedAt }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
     eq(issueComments.authorUserId, input.userId), isNull(issueComments.authorAgentId), isNull(issueComments.derivedAuthorAgentId),
-    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+    isNull(issueComments.createdByRunId),
     sql`coalesce(${issueComments.authorType}, 'user') = 'user'`,
     // A reset can leave older chat comments present, but they are not input to this generation.
     input.boundaryId ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select boundary.created_at, boundary.id
       from issue_comments boundary where boundary.company_id = ${input.companyId} and boundary.issue_id = ${input.issueId}
       and boundary.id = ${input.boundaryId})` : undefined,
   )).for("share");
-  const person = new Set(people.map(({ id }) => id));
+  const person = new Set(people.filter(({ deletedAt }) => !deletedAt).map(({ id }) => id));
+  // The opening messages that still stand: one the person has deleted neither earns nor blocks the credit.
+  const deleted = new Set(people.filter(({ deletedAt }) => deletedAt).map(({ id }) => id));
+  const standing = openIds.filter(id => !deleted.has(id));
+  const personOpened = standing.length > 0 && standing.every(id => person.has(id));
   const replies = [];
   const seen = new Set<string>();
   let answeredSteer = false, openingAnswered = false;
@@ -111,10 +115,10 @@ export async function readSteeredChatReplies(tx: Db, input: {
     let questionCommentIds: string[];
     if (answers.length) {
       if (!answers.every(id => isCommentId(id) && person.has(id) && (applied.get(id) ?? Infinity) < row.seq)) return null;
-      // A steer whose delivered copy asked for one answer with the turn's sole opening (combinedOpeningId) shares
-      // the first final that names it with that opening, as in steered-reply-coverage.ts.
-      const opening: string[] = !openingAnswered && firstTurn?.id === input.turnId && openIds.length === 1 && person.has(openIds[0]!) &&
-        acks.some(ack => answers.includes(ack.id) && ack.combinedOpeningId === openIds[0]) ? [openIds[0]!] : [];
+      // A steer whose delivered copy asked for one answer with the turn's opening (combinedOpeningId) shares the first
+      // final that names it with every opening message, as in steered-reply-coverage.ts.
+      const opening: string[] = !openingAnswered && personOpened && firstTurn?.id === input.turnId && acks.some(ack =>
+        answers.includes(ack.id) && ack.combinedOpeningId !== null && ack.combinedOpeningId === context.wakeCommentId) ? standing : [];
       questionCommentIds = [...new Set([...opening, ...answers as string[]])];
       openingAnswered ||= opening.length > 0;
       answeredSteer = true;
@@ -124,8 +128,8 @@ export async function readSteeredChatReplies(tx: Db, input: {
       questionCommentIds = continuing;
     } else {
       // ACK can precede the opening answer. The actual user item, not the ACK, changes attribution.
-      if (firstTurn?.id !== input.turnId || openIds.length !== 1 || !person.has(openIds[0]) || row.seq >= nextInputSeq) return null;
-      questionCommentIds = openIds;
+      if (firstTurn?.id !== input.turnId || !personOpened || row.seq >= nextInputSeq) return null;
+      questionCommentIds = standing;
       openingAnswered = true;
     }
     replies.push({ key: final.replyKey, sourceEventId: final.sourceEventId, text: resolved.text, questionCommentIds });

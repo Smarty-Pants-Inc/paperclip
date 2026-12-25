@@ -1,3 +1,4 @@
+import { RunSandboxLeftError } from "../run-sandbox-use.fork.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
@@ -57,6 +58,8 @@ export async function readRemoteRunnerRecoveryProbe(input: {
       if (!result.timedOut) return result;
       lastError = new RemoteRunnerRecoveryError({ stage: input.stage, reason: "probe_timeout" });
     } catch (error) {
+      // Fork: no more orders may go to this sandbox. A check we could not send does not prove the Runner exited.
+      if (error instanceof RunSandboxLeftError) throw error;
       if (input.readOnly && input.stall && isPluginRpcTimeout(error)) input.stall.observed = true;
       lastError = attachRemoteRunnerRecoveryDiagnostic(error, {
         stage: input.stage, reason: "probe_transport_failed",
