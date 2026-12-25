@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { json, send, setup } from "./agent-chat.shared";
 
@@ -173,13 +175,19 @@ test("no line speaks of a recovery while three messages wait for their turn", as
 });
 
 // The queue holds the answer to a card as the text the agent gets, with its data. The person sees their answer, once.
-test("a card answered during a reply stands as the answer, not as the text for the agent", async ({ page, request }) => {
+test("a card answered during a reply stands as the answer, not as the text for the agent", async ({ page, request }, info) => {
   const f = await setup(request);
+  const release = info.outputPath("finish-reply");
   try {
+    // The answer only waits in the queue while this turn is still working. A timed reply
+    // could finish before the click, in which case the answer rightly starts a run at once.
+    await json(await request.patch(`/api/agents/${f.agent.id}`, { data: { adapterConfig: {
+      command: process.execPath, args: [resolve("tests/e2e/fixtures/answer-while-working.mjs"), release], graceSec: 1,
+    } } }));
     const said = await watchFor(page, /"(interactionId|optionIds|questionId|schema)"/);
     await page.goto(f.route);
-    await send(page, { action: "delayed" });
-    await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
+    await send(page, "Checking lunch.");
+    await expect(log(page).getByText(/Reply generation \d+: Checking lunch\./)).toBeVisible({ timeout: 60_000 });
     const chat = await json(await request.get(f.chatPath));
     await json(await request.post(`/api/issues/${chat.id}/interactions`, { data: {
       kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
@@ -195,11 +203,14 @@ test("a card answered during a reply stands as the answer, not as the text for t
     await expect(log(page).getByText("Answered questions")).toHaveCount(1);
     await page.reload();
     await expect(log(page).getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
+    expect((await queue())[0]?.source?.kind).toBe("interaction");
+    writeFileSync(release, "");
     await expect(log(page).getByText(/Reply generation \d+: Clarification received\./)).toBeVisible({ timeout: 90_000 });
     await expect.poll(async () => (await queue()).length).toBe(0);
     await expect(log(page).getByText("Answered questions")).toHaveCount(1);
     expect(said()).toEqual([]);
   } finally {
+    writeFileSync(release, "");
     await f.restore();
   }
 });
