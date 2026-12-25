@@ -396,11 +396,14 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const created = activeRun.createdAt.getTime(), opening = queuedCommentIdsFromRunContext(activeRun.contextSnapshot);
   if (!opening.length) return created;
-  const [newest] = await executor.select({ at: sql<string | null>`max(${issueComments.createdAt})`,
-    alone: sql<boolean | null>`bool_or(${issueComments.chatDeliveryIntent}->>'mode' = 'interrupt')` }).from(issueComments).where(and(
+  const [messages] = await executor.select({
+    newest: sql<string | null>`max(${issueComments.createdAt})`,
+    interrupt: sql<boolean | null>`bool_or(${issueComments.chatDeliveryIntent} @> '{"mode":"interrupt","state":"pending"}'::jsonb)`,
+  }).from(issueComments).where(and(
     eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user"),
     inArray(issueComments.id, opening)));
-  return newest?.at && !newest.alone ? Math.min(created, new Date(newest.at).getTime() + 1) : created;
+  if (!messages?.newest || messages.interrupt) return created;
+  return Math.min(created, new Date(messages.newest).getTime() + 1);
 }
 
 // Same binding as steerableCopy's last check. Read just the attachment registry once for
