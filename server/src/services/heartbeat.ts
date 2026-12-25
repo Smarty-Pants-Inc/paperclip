@@ -23,6 +23,7 @@ import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
+import { startsLikeMessage } from "./person-answer-start.fork.js";
 import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
@@ -2894,7 +2895,13 @@ export function heartbeatService(
           issueExecutionState: issueContext.executionState, isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
           agentId: agent.id })));
       const removal = issueId ? await removalForRun(db, run) : null;
+      // Fork: the run of a person's words takes the task from where it stands, as their message's run does. A closed task stays closed.
+      const personsRun = !saved && !automaticCrash && !removal && isResolvedInteractionContinuationWakeContext(context);
+      const lookForPerson = async () => issueId && personsRun ? await startsLikeMessage(db, { companyId: agent.companyId, issueId, context }) : null;
+      let taken = await lookForPerson();
+      const besideClosedTask = taken !== null && ["done", "cancelled"].includes(taken.status);
       if (
+        !besideClosedTask &&
         issueId &&
         issueContext &&
         (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
@@ -2926,16 +2933,24 @@ export function heartbeatService(
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;
-            return issuesSvc.checkout(
+            const start = () => issuesSvc.checkout(
               issueId,
               agent.id,
               [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
-                ...(blockedState ? ["blocked"] : [])],
+                ...(blockedState ? ["blocked"] : []), ...(taken ? [taken.status] : [])],
               run.id,
               blockedState
                 ? { blockedState, companyId: agent.companyId, includeLabels: false }
-                : { companyId: agent.companyId, includeLabels: false },
+                : { companyId: agent.companyId, includeLabels: false, ...(taken ? { statusVersion: taken.statusVersion } : {}) },
             );
+            // The state can move between the look and the start without anybody parking the task. Then it looks again: a person's words must not fall with it.
+            // What was closed since the first look stays closed.
+            for (let look = 1; personsRun && look < 4; look++) {
+              try { return await start(); } catch (error) { if (!isCheckoutConflictError(error)) throw error; }
+              taken = await lookForPerson();
+              if (taken && ["done", "cancelled"].includes(taken.status)) taken = null;
+            }
+            return start();
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } catch (error) {

@@ -243,6 +243,8 @@ export interface TaskChatQueuedMessagesProps {
   /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
   joinsLiveReply?: boolean;
   conversationMode?: boolean;
+  /** The saved answer owns this receipt until taken, even between turns with no live run or queue target. */
+  chatAnswerReader?: string;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
   /** The thread binds the hold to its latest request, not an older queued input. */
@@ -590,6 +592,7 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
       {...props}
       key="pending"
       queue={props.queue.pendingQueue}
+      chatAnswerReader={undefined}
       onInterrupt={undefined}
       onRowActions={undefined}
       autoSteerDelayMs={null}
@@ -599,7 +602,7 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
 
 function TaskChatQueuedMessageQueue({
   agentStarting, stopPending, joinsLiveReply,
-  conversationMode,
+  conversationMode, chatAnswerReader,
   executionRecoveryPending = true,
   heldRequest = true,
   queue,
@@ -1010,8 +1013,11 @@ function TaskChatQueuedMessageQueue({
   useLayoutEffect(() => () => onRowActions?.(null), [onRowActions]);
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
-  // Fork: messages that all stand in the log and only wait for the reply before them are not held (waitingForRun).
-  const held = isRequestHeld(queue) && !(waitingForRun && !entries.length);
+  // A saved answer belongs to the next turn, not to the controls for sending a new message.
+  // A real hold (including Stop) still gives its own instruction and actions.
+  const followsReply = (entry: IssueQueuedCommentEntry) => Boolean(chatAnswerReader) &&
+    entry.source?.interactionKind === "ask_user_questions" && (!queue.executionWait || waitingForRun);
+  const held = isRequestHeld(queue) && !(waitingForRun && entries.every(followsReply));
   const heldSource = useMemo(() => [...new Set(statusSentences(queue.executionWait?.message ?? ""))].join(" "), [queue.executionWait?.message]);
   const unshownHeldText = useMemo(() => unshownStatusText(retryInstructionText(heldSource, false), `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
   // A failed-delivery row already owns the hold; don't echo it in the strip.
@@ -1056,6 +1062,13 @@ function TaskChatQueuedMessageQueue({
             data-testid="task-chat-queued-messages-list"
           >
           {entries.map((entry) => {
+            if (followsReply(entry)) {
+              const own = currentUserId != null && entry.comment.authorUserId === currentUserId;
+              return <p key={entry.comment.id} role="status" data-testid={`task-chat-queued-message-${entry.comment.id}`}
+                className="px-3 py-2 text-xs text-muted-foreground wrap-anywhere">
+                {chatAnswerReader} has {own ? "your" : "the"} answer and goes on with it as soon as this reply is finished.
+              </p>;
+            }
             const action =
               pending?.commentId === entry.comment.id ? pending.action : null;
             const busy = Boolean(pending || reordering);

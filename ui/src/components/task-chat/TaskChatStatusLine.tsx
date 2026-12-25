@@ -118,10 +118,12 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", clockAfterMs = 0, startedAtMs, finishedAtMs, agent, agentName }: {
   state: TaskChatLineState;
   clockKey: string;
-  clockScope?: "run" | "turn";
+  clockScope?: "run" | "turn" | "wait";
+  /** Fork: a short wait shows no clock. It appears once the wait has lasted this long, and counts from its start. */
+  clockAfterMs?: number;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */
@@ -130,7 +132,8 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
 }) {
   const runId = useTaskChatStatusLine();
   useSecondTick(startedAtMs != null && finishedAtMs == null);
-  const duration = formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null }));
+  const elapsedMs = taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null });
+  const duration = elapsedMs != null && elapsedMs < clockAfterMs ? null : formatAnswerDuration(elapsedMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />

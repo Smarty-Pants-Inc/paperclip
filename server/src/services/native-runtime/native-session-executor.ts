@@ -196,6 +196,7 @@ import { readNativePlanWait } from "./native-plan-wait.js";
 import { nativeProviderLifecycle } from "./provider-lifecycle.js";
 import { NativePermissionDeclinedError, readCompletedNativePermissionDecline } from "./native-permission-decline.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { answerFirstCardCondition } from "../answer-first-cards.fork.js";
 import { resolveAcpxQualification, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "./acpx-qualification.js";
 import { nativeRunnerHireProvider } from "./native-agent-runtime-inheritance.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
@@ -397,6 +398,7 @@ import {
   isNotNull,
   like,
   lt,
+  not,
   notInArray,
   or,
   sql,
@@ -4002,6 +4004,8 @@ export async function readPendingGovernedWaitInteraction(db: Db, input: {
   agentId: string;
   continuingInteractionIds: readonly string[];
   midTurn: boolean;
+  /** Ours: leaves out the cards of answer-first-cards.fork.ts from the check of a live turn. */
+  answerFirst?: boolean;
 }): Promise<{ id: string; title: string | null; summary: string | null } | null> {
   const rows = await db
     .select({
@@ -4042,6 +4046,8 @@ function pendingGovernedWaitInteractionCondition(input: Parameters<typeof readPe
         ...(input.midTurn
           ? [notInArray(issueThreadInteractions.kind, [...TURN_END_GOVERNED_WAIT_KINDS])]
           : []),
+        // Ours: a live turn goes on to its written answer after a card that only asks.
+        input.midTurn && input.answerFirst ? not(answerFirstCardCondition()) : undefined,
   );
 }
 
@@ -17918,6 +17924,7 @@ async function executePaperclipNativeSessionAttempt(
       ...input.execution.binding,
       continuingInteractionIds: continuingPendingInteractionIds(input.execution),
       midTurn: options.midTurn === true,
+      answerFirst: true,
     };
     if (!await governedWaitMayBePending(input.db, interactionScope)) return null;
     const interaction = await readPendingGovernedWaitInteraction(input.db, interactionScope);

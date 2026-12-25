@@ -162,6 +162,8 @@ export type QueuedRunFacts = {
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
+  /** Fork: the status from which a person's words start this run, as their plain message would (person-answer-start.fork.ts). */
+  startsLikeMessageFrom?: string | null;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
@@ -546,7 +548,8 @@ export function decideQueuedRunStaleness(
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !canStartFromTodo && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !canStartFromTodo && !answersBlockedTask &&
+        !(facts.startsLikeMessageFrom && facts.startsLikeMessageFrom === facts.issueStatus),
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {
