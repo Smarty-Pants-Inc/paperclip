@@ -440,7 +440,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(whole.startsWith(one!) && whole.length > one!.length, "one more turn than after the first").toBe(true);
     await writeFile(file, one!);
     expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
-    expect(await savedRuns(), "the save is not the older version").toEqual([second.id]);
+    expect(await savedRuns()).toEqual([second.id]);
     for (const words of [WORDS, "Check May as well."]) {
       await t.say(words);
       await expect.poll(async () => { await pass(); return t.heard(words); }, { timeout: 120_000 }).toBe(1);
