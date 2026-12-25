@@ -3,12 +3,10 @@ import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinali
 import { providerInputRedactor } from "./provider-input-redaction.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
-import { sentBeforeAndForgotten } from "./open-steering-acceptance.fork.js";
-import { placedByCaller, reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
+import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 import {
   getNativeSessionSteeringState,
   NativeSessionSteeringError,
-  steeringUnderWay,
   steerNativeSession,
 } from "./native-runtime/native-session-executor.js";
 import { peerIpcConfigured, sendToPeer, type PeerIpcService } from "./peer-ipc.js";
@@ -255,10 +253,6 @@ export async function deliverSteeredMessage(db: Db, input: {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
   }, input.expectedTurnId);
   if (existing) return existing;
-  // Fork: nobody can say what became of an earlier send, so this one's outcome is as open. Asking again changes nothing.
-  if (input.identity && !placedByCaller(input.identity) && !steeringUnderWay(input.runId, input.messageId) && await sentBeforeAndForgotten(db, input.identity)) {
-    throw Object.assign(new NativeSessionSteeringError("steering_timeout", "Your message can be in this turn already. It stays queued for the next one."), { final: true });
-  }
 
   // Only the delivered copy changes. The stored comment, digests and receipts keep the person's words.
   const copy = await steerableCopy(input.executor ?? db, input);

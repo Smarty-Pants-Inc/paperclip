@@ -105,6 +105,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
     const resolveSecrets = vi.fn();
     const getExperimentalSettings = vi.fn();
     const listReadOnlyRuntimeSkillEntries = vi.fn().mockResolvedValue([]);
+    const listRuntimeSkillEntries = vi.fn();
     const adapterListSkills = vi.fn().mockResolvedValue(snapshot);
 
     const result = await buildAgentSkillSnapshotPayload({
@@ -124,6 +125,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
       resolveSecrets,
       getExperimentalSettings,
       listReadOnlyRuntimeSkillEntries,
+      listRuntimeSkillEntries,
       withAssignedSkillVersions: (snap) => snap,
     });
 
@@ -133,6 +135,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
     expect(listReadOnlyRuntimeSkillEntries).toHaveBeenCalledWith("company-1", {
       versionSelections: new Map(),
     });
+    expect(listRuntimeSkillEntries).not.toHaveBeenCalled();
     expect(adapterListSkills).toHaveBeenCalledTimes(1);
   });
 
@@ -171,6 +174,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
       resolveSecrets,
       getExperimentalSettings: vi.fn().mockResolvedValue({ enableBetaSkills: false }),
       listReadOnlyRuntimeSkillEntries: vi.fn().mockResolvedValue([]),
+      listRuntimeSkillEntries: vi.fn(),
       withAssignedSkillVersions: (snap) => snap,
     });
 
@@ -219,6 +223,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
       resolveSecrets,
       getExperimentalSettings: vi.fn().mockResolvedValue({ enableBetaSkills: false }),
       listReadOnlyRuntimeSkillEntries: vi.fn().mockResolvedValue([]),
+      listRuntimeSkillEntries: vi.fn(),
       withAssignedSkillVersions: (snap) => snap,
     });
 

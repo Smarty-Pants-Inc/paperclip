@@ -5,7 +5,6 @@ import { createPullRequestMergeStateResolver, extractGitHubPullRequestReferences
 import { GIT_CREDENTIAL_TOKEN_ENV_KEY, resolveGitHubApiCredential, type GitHubApiCredential } from "../git-credentials.js";
 import { resolveGitHubCompletionCredentials } from "../github-operation-credentials.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
-import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { parseWorkProductReference } from "../work-product-references.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -81,10 +80,8 @@ function isLowTrustProposedDraftPullRequestProduct(
 export async function nativePullRequestCompletionReferences(db: Db, binding: Binding, result: unknown) {
   const sourceQuery = db.select({
     issue: issues,
-    // The review ids are all that the two review readers take from the context.
-    context: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot,
-      ["nativeReviewInteractionId", "nativeReviewDecisionId", "executionPolicy"]),
-    resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["proposePullRequestReceipts"]),
+    context: heartbeatRuns.contextSnapshot,
+    resultJson: heartbeatRuns.resultJson,
     agentId: heartbeatRuns.agentId,
   }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
@@ -126,7 +123,7 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
   );
   if (originatingRunIds.length > 0) {
     const originatingRunsQuery = db.select({
-      resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["proposePullRequestReceipts"]),
+      resultJson: heartbeatRuns.resultJson,
     }).from(heartbeatRuns)
       .where(and(
         inArray(heartbeatRuns.id, originatingRunIds),

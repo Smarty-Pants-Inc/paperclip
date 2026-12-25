@@ -1040,6 +1040,14 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
   return "provider_error";
 }
 
+const RESERVED_INTERNAL_USER_SECRET_KEY_RE = /^(?:tool_app\.|tool_oauth\.|ai_[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}$)/i;
+
+export function assertBindableUserSecretKey(key: string) {
+  if (RESERVED_INTERNAL_USER_SECRET_KEY_RE.test(key.trim())) {
+    throw unprocessable(`Reserved internal user secret key cannot be bound: ${key}`);
+  }
+}
+
 function assertSafeEnvName(key: string) {
   if (looksLikeCredentialToken(key)) {
     throw unprocessable(SECRET_SHAPED_ENV_NAME_ERROR);
@@ -2148,35 +2156,12 @@ function createSecretService(db: Db | DbTransaction) {
     let secret: typeof companySecrets.$inferSelect | null;
     let joinedVersion: typeof companySecretVersions.$inferSelect | null = null;
     let joinedVersionLoaded = false;
-    let prefetchedBindingResult: PromiseSettledResult<typeof companySecretBindings.$inferSelect | null> | null = null;
-    const shouldPrefetchBinding = Boolean(
-      !preloaded?.bindingLoaded
-      && bindingContext?.configPath
-      && !preloaded?.secretLoaded
-      && !(preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)),
-    );
     if (preloaded?.secretLoaded) {
       secret = preloaded.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)
         ? preloaded.secret
         : null;
     } else if (preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)) {
       secret = preloaded.secret;
-    } else if (shouldPrefetchBinding) {
-      const [loadedResult, bindingResult] = await Promise.allSettled([
-        getSecretWithVersion(secretId, version),
-        getBinding({
-          companyId,
-          secretId,
-          consumerType: bindingContext!.consumerType,
-          consumerId: bindingContext!.consumerId,
-          configPath: bindingContext!.configPath!,
-        }),
-      ]);
-      if (loadedResult.status === "rejected") throw loadedResult.reason;
-      secret = loadedResult.value?.secret ?? null;
-      joinedVersion = loadedResult.value?.version ?? null;
-      joinedVersionLoaded = true;
-      prefetchedBindingResult = bindingResult;
     } else {
       const loaded = await getSecretWithVersion(secretId, version);
       secret = loaded?.secret ?? null;
@@ -2219,18 +2204,11 @@ function createSecretService(db: Db | DbTransaction) {
       }
       const trustPreloaded = secret.provider === "local_encrypted" && !secret.providerConfigId;
       await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
-      let preloadedBindingForCheck: { loaded: boolean; binding: typeof companySecretBindings.$inferSelect | null } | undefined;
-      if (prefetchedBindingResult && normalizeUuidKey(secret.id) === normalizeUuidKey(secretId)) {
-        if (prefetchedBindingResult.status === "rejected") throw prefetchedBindingResult.reason;
-        preloadedBindingForCheck = { loaded: true, binding: prefetchedBindingResult.value };
-      } else if (trustPreloaded && preloaded?.bindingLoaded) {
-        preloadedBindingForCheck = { loaded: true, binding: preloaded.binding ?? null };
-      }
       const binding = await assertBindingContext(
         companyId,
         secret.id,
         bindingContext,
-        preloadedBindingForCheck,
+        trustPreloaded && preloaded?.bindingLoaded ? { loaded: true, binding: preloaded.binding ?? null } : undefined,
       );
       if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
       const versionRow = joinedVersionLoaded
@@ -2881,6 +2859,7 @@ function createSecretService(db: Db | DbTransaction) {
         continue;
       }
       if (binding.type === "user_secret_ref") {
+        assertBindableUserSecretKey(binding.key);
         normalized[key] = binding;
         continue;
       }
@@ -7057,6 +7036,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
         if (binding.type === "user_secret_ref") {
+          assertBindableUserSecretKey(binding.key);
           await resolveUserSecretDefinition(companyId, { definitionKey: binding.key }, bindingDb, {
             envKey: key,
             configPath: `${pathPrefix}.${key}`,
@@ -7227,6 +7207,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.type === "secret_ref") {
           preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
         } else if (binding.type === "user_secret_ref") {
+          assertBindableUserSecretKey(binding.key);
           preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
         }
       }
@@ -7451,6 +7432,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.type === "secret_ref") {
           preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
         } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          assertBindableUserSecretKey(binding.key);
           preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
         }
       }
@@ -7461,6 +7443,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.type === "secret_ref") {
           preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: key });
         } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          assertBindableUserSecretKey(binding.key);
           preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: key });
         }
       }

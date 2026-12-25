@@ -580,7 +580,6 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       decodeScope: (hint: string): InstructionCollectionScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
       matches: (entry: CollectionEntry, scope?: InstructionCollectionScope) => !scope ||
         entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
-      scopeEntryId: scope => scope.runId || undefined,
       load: async (scope, signal) => await canRecover() ? loadCollection(scope, () => canRun() && !signal?.aborted) : [],
       check: async (entry, signal) => await canRecover() ? recoverCollection(entry, () => canRun() && !signal?.aborted) : null,
     }, canRun);
@@ -653,7 +652,6 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       decodeScope: (hint: string): DirectoryCleanupScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
       matches: (entry: DirectoryCleanupEntry, scope?: DirectoryCleanupScope) => !scope ||
         entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
-      scopeEntryId: scope => scope.runId || undefined,
       load: async (scope, signal) => await canRecover() ? loadDirectoryCleanup(scope, () => canRun() && !signal?.aborted) : [],
       check: async (entry, signal) => await canRecover() ? recoverDirectoryRelease(entry, () => canRun() && !signal?.aborted) : null,
     }, canRun);
@@ -704,7 +702,6 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       decodeScope: (hint: string): InstructionCommitScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
       matches: (entry: CommitEntry, scope?: InstructionCommitScope) => !scope ||
         entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
-      scopeEntryId: scope => scope.runId || undefined,
       load: async (scope, signal) => await canRecover() ? loadCommits(scope, () => canRun() && !signal?.aborted) : [],
       check: async (entry, signal) => await canRecover() ? recoverCommit(entry, () => canRun() && !signal?.aborted) : null,
     }, canRun);

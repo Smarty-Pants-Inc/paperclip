@@ -14,8 +14,8 @@ const IN_THE_CHAT = [
   "When your person wants something from their own agent in another company: "
     + "`GET /api/agents/me/primary-agent-links` lists the links they have, often none. Look only when they ask for it.",
   `Write over an open one with \`${SEND}/{linkId}/messages\` and \`{"body": "...", "idempotencyKey": "<new for each message>"}\`. `
-    + `Tell your person that you have asked, and link the task the call names as \`threadIssueId\`: the answer comes there, in a task that only the two of you read. You can read it only while you work on that task, not from here or from another one: point your person to it. ${NO_SECRETS}`,
-  "Others in the company may read what you send from here or from an open task. Something private is sent from the link's own task, the one named as `threadIssueId`: ask your person to write it there.",
+    + `Tell your person that you have asked, and link the task the call names as \`threadIssueId\`: the answer comes there, in a private task that only the two of you read. You can read it only while you work on that task, not from here or from another one: point your person to it. ${NO_SECRETS}`,
+  "Others in the company may read what you send from here or from an open task. Something private is sent from that private task: ask your person to write it there.",
 ].join("\n");
 
 /**
@@ -43,7 +43,7 @@ export async function loadPrimaryAgentLinkGuidance(db: Db, input: {
     .where(and(eq(primaryAgentLinkMessages.companyId, companyId), eq(primaryAgentLinkMessages.linkId, half.id), eq(primaryAgentLinkMessages.direction, "inbound")))
     .orderBy(desc(primaryAgentLinkMessages.createdAt), desc(primaryAgentLinkMessages.id)).limit(1);
   return [
-    `This task, which only your person and you read, holds the messages between you and your person's primary agent in ${named(half.label)}. The other agent does not read it: a comment or a final answer in this task stays in this company.`,
+    `This private task holds the messages between you and your person's primary agent in ${named(half.label)}. Your person and you read it here; the other agent does not: a comment or a final answer in this task stays in this company.`,
     `- To answer or ask it something: \`${SEND}/${half.id}/messages\` with \`{"body": "...", "idempotencyKey": "<new for each message>"${newest ? `, "inReplyToMessageId": "${newest.messageId}"` : ""}}\`.${newest ? " That id is its newest message." : ""}`,
     "- When its message asks for something, send the answer that way before you finish. Send nothing for thanks or a mere confirmation.",
     `- ${NO_SECRETS}`,

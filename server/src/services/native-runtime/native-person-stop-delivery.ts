@@ -94,6 +94,16 @@ export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) 
     ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
 }
 
+/** Fork: when a person last pressed Stop on this run, of the presses that took effect. Read from the row itself: the run that a caller holds can be a
+ * shortened one without the presses, and its mark keeps only the first. Null without such a press, or when its time is not readable. */
+export async function lastPersonStopPressAt(db: Db, run: { companyId: string; id: string }): Promise<Date | null> {
+  const [row] = await db.select({ resultJson: sql<Run["resultJson"]>`(select jsonb_object_agg(key, value) from jsonb_each(${heartbeatRuns.resultJson})
+    where key in ('personStop', 'personStopHeld', 'personStopPresses', 'personStopAttempts'))` }).from(heartbeatRuns)
+    .where(and(scope(run.companyId, run.id), sql`jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'`));
+  const last = row ? Math.max(...effectivePersonStopPresses({ id: run.id, resultJson: row.resultJson }).map(press => Date.parse(press.pressedAt))) : Number.NaN;
+  return Number.isFinite(last) ? new Date(last) : null;
+}
+
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
 function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {
@@ -180,8 +190,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const [finishing] = await tx.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations)
       .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
     if (finishing?.resultId) {
-      // Fork: as the route's mark does, say that the first press found the answer already accepted.
-      const confirmed: Stop = { ...mark, ...(records.mark?.requestedAt === undefined ? { afterResult: true } : {}) };
+      const confirmed: Stop = { ...mark };
       delete confirmed.pending;
       delete confirmed.deferred;
       await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: confirmed, attempts,
