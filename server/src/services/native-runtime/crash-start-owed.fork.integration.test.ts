@@ -458,6 +458,40 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await eachOnce(t, 3);
   }, 180_000);
 
+  realProcessIt.each([["AB", "A"], ["AB", "B"], ["BA", "A"], ["BA", "B"], ["ABC", "A"], ["ABC", "B"], ["ABC", "C"]])(
+    "Stop while the saved conversation opens: only the other messages are answered (%s, Stop by %s)", async (order, stop) => {
+      const t = await task();
+      const people: Record<string, typeof t.owner> = { A: t.owner, B: await t.person() };
+      if (order.includes("C")) people.C = await t.person();
+      const words: Record<string, string> = { A: VIOLET, B: ORANGE, C: "Check the green ledger" };
+      const ids: string[] = [];
+      let pressed: Promise<void> | undefined;
+      t.edits.beforeResume = async ({ binding: { runId } }) => {
+        t.edits.beforeResume = undefined;
+        for (const writer of order) ids.push(await t.write(words[writer]!, people[writer]!));
+        pressed = pressStop(t, runId, people[stop]!);
+        await expect.poll(async () => (await t.runs()).find(run => run.id === runId)?.resultJson, { timeout: 20_000 })
+          .toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
+      };
+      await t.recover("ok");
+      await pressed;
+      const runs = await t.passes(true, 5);
+      const wakes = await t.wakes(), inputs = (await t.inputs()).slice(1), took = (await t.took()).slice(3);
+      const expected = [...order].filter(writer => writer !== stop);
+      expect(runs[2]?.resultJson?.personStop).toMatchObject({ returned: [ids[order.indexOf(stop)]] });
+      expect(took.flat()).toEqual(expected.map(writer => order.indexOf(writer) + 1));
+      expect(await t.waiting()).toEqual([]);
+      expect(inputs).toHaveLength(took.length);
+      for (const [index, messages] of took.entries()) {
+        const run = runs[index + 3]!;
+        expect(run.status).toBe("succeeded");
+        const writers = messages.map(number => order[number - 1]!);
+        expect(writers.map(writer => people[writer])).toContain(wakes.find(wake => wake.id === run.wakeupRequestId)?.requestedByActorId);
+        for (const writer of writers) expect(inputs[index]).toContain(words[writer]!);
+        expect(inputs[index]).not.toContain(words[stop]!);
+      }
+    }, 240_000);
+
   realProcessIt("two persons get a run each", async () => {
     const t = await task();
     const second = await t.person();

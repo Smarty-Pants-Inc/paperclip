@@ -368,7 +368,7 @@ export async function buildExecutionContinuation(input: {
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   // Fork: a message that waits for its own turn is no history yet, and no objective of somebody else's run.
-  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId }) : new Set<string>();
+  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId, runId: input.runId }) : new Set<string>();
   const allRows = await db
     .select()
     .from(issueComments)

@@ -7764,9 +7764,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               liveRunExecutions: pendingResumeHold ? { has: () => true }
                 : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
-              // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
-              // comment joins only its own person's saved wake, never another person's.
-              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent)
+              // A run holding one person's input, or leaving messages for their own turns after a crash:
+              // keep the same author boundary here as when fresh-issue-run takes the waiting messages.
+              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
                 || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
