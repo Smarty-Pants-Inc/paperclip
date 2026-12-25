@@ -372,6 +372,11 @@ export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | nu
     silentRunnerSignIn(record(entry).runnerIngressSignIn)).length;
 }
 
+/** Fork: how often this run's own Runner was up in its box and Pi gave no answer while it opened a new conversation. */
+export function unansweredStarts(recoveryHistory: ReadonlyArray<unknown> | null | undefined): number {
+  return (recoveryHistory ?? []).filter(entry => record(entry).providerStartUnanswered === true).length;
+}
+
 // Fork: one stopped opening can be a brief outage. A second run that
 // could not connect to this very conversation must not return that box
 // to service. A person's message is not progress; a new writer is.

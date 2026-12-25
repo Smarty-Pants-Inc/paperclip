@@ -65,7 +65,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -129,6 +129,11 @@ createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params, ...answer } = JSON.parse(line);
   if (String(id).startsWith("model-call-")) return log({ event: "answer", thread, text: JSON.stringify(answer) });
   if (method === "thread/start") {
+    // Pi says nothing while the new conversation opens: its sandbox is too slow. The file says for how many starts.
+    if (existsSync(shared + "/hold-starts")) {
+      const left = Number(readFileSync(shared + "/hold-starts", "utf8"));
+      if (left > 0) return writeFileSync(shared + "/hold-starts", String(left - 1));
+    }
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
@@ -596,6 +601,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
     answersStop: () => writeFile(join(shared, "answers-stop"), ""),
+    /** Pi doesn't answer while it opens a new conversation, for so many starts. */
+    holdStarts: (times = 1) => writeFile(join(shared, "hold-starts"), String(times)),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
     crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },

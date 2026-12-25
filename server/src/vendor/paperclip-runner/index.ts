@@ -107,6 +107,7 @@ export const RUNNER_TOOL_SCOPE_TOKEN_HEADER = runner.RUNNER_TOOL_SCOPE_TOKEN_HEA
 export const DurablePrpControlPlane = runner.DurablePrpControlPlane;
 export const providerFailureFromError = runner.providerFailureFromError;
 export const providerStartupFailedStage = runner.providerStartupFailedStage;
+export const providerStartFailure = runner.providerStartFailure;
 export const isPrpAutomaticallyContinuedBlocker = runner.isPrpAutomaticallyContinuedBlocker;
 export const safeErrorCauseCode = runner.safeErrorCauseCode;
 export const nativeRunnerCheckpointError = runner.nativeRunnerCheckpointError;
