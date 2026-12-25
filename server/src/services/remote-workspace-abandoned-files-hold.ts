@@ -36,7 +36,7 @@ function days(count: number) {
 export type AbandonedWorkspaceFilesReleaseReason = "recovered" | "discarded" | "retention_expired";
 
 type HoldLease = Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">;
-type Receipt = Record<string, unknown> & { location?: { providerLeaseId?: unknown }; released?: unknown };
+type Receipt = Record<string, unknown> & { location?: { providerLeaseId?: unknown; leaseId?: unknown }; released?: unknown };
 
 export function abandonedWorkspaceFilesHeldSql(companyId: SQL | string, providerLeaseId: SQL | string): SQL {
   return sql`exists (select 1 from execution_workspaces held_workspace
@@ -123,6 +123,22 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
     const issueId = await existingIssueId(tx, input.companyId, workspace.sourceIssueId ?? run?.issueId ?? null);
     const keptDays = Math.max(1, Math.round((now.getTime() - Date.parse(String(target.abandonedAt ?? now.toISOString()))) / 86_400_000));
     const marker = { issueId, workspaceId: workspace.id, abandonedEpoch: input.epoch, reason: input.reason, keptDays, runId: runId ?? null };
+    // A refused save keeps the stopped disk for one more retention window. Date the exact source here, even if
+    // the replacement comes later. The replacement sweep, not this release, decides when to hand it to cleanup.
+    let keptUntil: string | null = null;
+    if (input.reason === "retention_expired" && runId && issueId && typeof target.location?.leaseId === "string") {
+      const until = new Date(now.getTime() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString();
+      const [kept] = await tx.update(environmentLeases).set({
+        metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_RELEASE_KEY]: {
+          ...marker, until, keptDays: keptDays + ABANDONED_WORKSPACE_FILES_RETENTION_DAYS } })}::jsonb`, updatedAt: now,
+      }).where(and(eq(environmentLeases.companyId, input.companyId), sql`${environmentLeases.id}::text = ${target.location.leaseId}`,
+        eq(environmentLeases.providerLeaseId, providerLeaseId), eq(environmentLeases.heartbeatRunId, runId),
+        eq(environmentLeases.issueId, issueId), eq(environmentLeases.executionWorkspaceId, workspace.id),
+        sql`${environmentLeases.metadata}#>>'{replaceBeforeReuse,runId}' = ${runId}`,
+        sql`${environmentLeases.metadata}#>'{replaceBeforeReuse,refusedSave}' = 'true'::jsonb`,
+        sql`not ${reusableSandboxRetiredSql()}`)).returning({ id: environmentLeases.id });
+      if (kept) keptUntil = until;
+    }
     const unparked = await writeEnvironmentCleanup(tx, write => write.update(environmentLeases).set({
       status: "pending_cleanup", cleanupStatus: "failed", failureReason: ABANDONED_WORKSPACE_FILES_RELEASED_REASON,
       releasedAt: now, updatedAt: now,
@@ -135,7 +151,8 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
       or(reusableSandboxNotKeptAfterReplacementSql(), reusableSandboxRetiredSql()))).returning({ id: environmentLeases.id }),
     { companyId: input.companyId });
     const scheduled = unparked.length > 0;
-    const summary = input.reason === "retention_expired"
+    const summary = keptUntil && !scheduled ? `The old sandbox should still be there until ${keptUntil}.`
+      : input.reason === "retention_expired"
       ? `Unsaved files from an interrupted run were kept for ${days(keptDays)}, and their retention period has ended.${scheduled ? " They are scheduled for removal." : ""}`
       : input.reason === "discarded"
         ? `Unsaved files from an interrupted run were discarded.${scheduled ? " They are scheduled for removal." : ""}`
@@ -249,9 +266,12 @@ export async function expireAbandonedWorkspaceFileHoldsWhenDue(db: Db, now = new
 export async function recordAbandonedWorkspaceFilesRemoved(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "metadata">): Promise<void> {
   const marker = lease.metadata?.[ABANDONED_WORKSPACE_FILES_RELEASE_KEY] as {
-    issueId?: string | null; workspaceId?: string; abandonedEpoch?: number; reason?: string; keptDays?: number; runId?: string | null;
+    issueId?: string | null; workspaceId?: string; abandonedEpoch?: number; reason?: string; keptDays?: number; runId?: string | null; until?: string;
   } | undefined;
   if (!marker || (marker.reason !== "retention_expired" && marker.reason !== "discarded")) return;
+  if (marker.until && !(await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id),
+    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'destroyed'`))).length) return;
   const issueId = await existingIssueId(db, lease.companyId, marker.issueId ?? null);
   const runId = await existingRunId(db, lease.companyId, marker.runId);
   const summary = marker.reason === "retention_expired"

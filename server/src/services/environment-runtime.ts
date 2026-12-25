@@ -5917,7 +5917,7 @@ export function environmentRuntimeService(
       }
       // Fork: a replaced sandbox is not stopped under its own run, when that goes on in it, nor under a new lease.
       const stop = input.lease.metadata?.sandboxStopAndRetain as { priorStop?: unknown } | undefined;
-      if (stop && !stop.priorStop && !hasNativeWorkspaceExportResume(input.lease) && reusableSandboxRetired(input.lease)) {
+      if (stop && !stop.priorStop && !hasNativeWorkspaceExportResume(input.lease) && reusableSandboxKeptAfterReplacement(input.lease)) {
         const stopped = await whileReplacedSandboxUnused(db, input.lease, () => driver.retryPendingSandboxTeardown!(input));
         if (!stopped) throw new Error("Replaced sandbox is in use again; it is not stopped now.");
         return stopped.result;

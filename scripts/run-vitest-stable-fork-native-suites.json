@@ -168,6 +168,7 @@
   "server/src/services/native-runtime/tool-call-limit-then-crash.fork.integration.test.ts",
   "server/src/services/native-runtime/newer-start-takes-sandbox.fork.integration.test.ts",
   "server/src/services/native-runtime/refused-save-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/refused-save-retention.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ended-run-sandbox-two-servers.fork.integration.test.ts",
   "server/src/services/native-runtime/message-behind-replaced-review.fork.integration.test.ts",
   "server/src/services/native-runtime/taken-up-while-add-on-is-down.fork.integration.test.ts",
