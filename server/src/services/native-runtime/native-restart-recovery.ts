@@ -1913,7 +1913,14 @@ export async function claimNativeRestartRecoveries(input: {
       // settle, and keep its sandbox lease from the orphan-lease sweep.
       const lockLostBootstrapRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.failureDetail?.recoveryMode === "bootstrap_retry" && row.issueExecutionRunId !== row.run.id;
-      const releasedRemoteRetry = failedRemoteRetry && row.issueExecutionRunId === null;
+      // Fork: the run that holds the task's lock can be waiting for the folder of this very writer. Neither could go on then: the waiter not
+      // before this retry has ended, this retry not without the lock. The waiter has done nothing yet, so this retry takes the lock back.
+      // Nothing can change that meanwhile: every start first locks the task's row, which is locked here, and then its own, locked now.
+      const waiterId = failedRemoteRetry && row.issueExecutionRunId && row.issueExecutionRunId !== row.run.id
+        ? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.run.companyId),
+          eq(heartbeatRuns.id, row.issueExecutionRunId), waitsBeforeNativeRetrySql(row.run, issue.id, issue.executionRunId)))
+          .for("update", { skipLocked: true }))[0]?.id ?? null : null;
+      const releasedRemoteRetry = failedRemoteRetry && (row.issueExecutionRunId === null || waiterId !== null);
       const unansweredRunnerReplacement = row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
         && row.coordinator.attempt === NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT;
       const exhaustedRemoteRetry = failedRemoteRetry && row.coordinator.attempt >= 3 && !unansweredRunnerReplacement;
@@ -2003,7 +2010,7 @@ export async function claimNativeRestartRecoveries(input: {
         }
       }
       const resumptionAgent = needsResumptionAdmission
-        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })
+        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator, waiterId })
         : null;
       if (needsResumptionAdmission && !resumptionAgent && !admission.exhausted) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
@@ -3013,7 +3020,7 @@ export async function claimNativeRestartRecoveries(input: {
         .where(and(eq(heartbeatRuns.companyId, row.run.companyId), eq(heartbeatRuns.id, row.run.id)));
 
       if (releasedRemoteRetry && resumptionAgent) {
-        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now });
+        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now, waiterId });
       }
 
       claimScope = { companyId: row.run.companyId, issueId: row.coordinator.issueId, controller, remote: Boolean(durableAuthority || portablePreparation) };
