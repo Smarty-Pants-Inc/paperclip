@@ -15,6 +15,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-wo
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
+import { personBlockedWaitingRun } from "../../../services/native-runtime/person-block.fork.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
@@ -161,6 +162,8 @@ type LoadGateFactsResult =
   | { agentFound: true; facts: ScheduledRetryFacts }
   | { agentFound: false; issueId: string | null };
 type LoadStalenessFactsInput = {
+  /** Fork: the run itself while it waits in the queue. */
+  waitingRun?: HeartbeatRun;
   saved: ReturnType<typeof savedDecision>;
   requireExecution: boolean;
   requiresRemovalCheckout: boolean;
@@ -939,6 +942,7 @@ export function createPostgresRunDispatchAdapter(
         : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
           ? "approval" : null,
       issueFound: issue !== null,
+      personBlockedSince: Boolean(issue && input.waitingRun && await personBlockedWaitingRun(dbOrTx, issue, input.waitingRun)),
       continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
@@ -1572,6 +1576,7 @@ export function createPostgresRunDispatchAdapter(
     status: issues.status,
     statusVersion: issues.statusVersion,
     lastStatusDecisionId: issues.lastStatusDecisionId,
+    blockedTransitionAt: issues.blockedTransitionAt,
     assigneeAgentId: issues.assigneeAgentId,
     executionRunId: issues.executionRunId,
     checkoutRunId: issues.checkoutRunId,
@@ -1613,6 +1618,7 @@ export function createPostgresRunDispatchAdapter(
       }),
       loadStalenessFacts(
         {
+          ...(run.status === "queued" ? { waitingRun: run } : {}),
           saved: savedDecision(run), requireExecution: run.status === "running",
           requiresRemovalCheckout: run.status === "running" && Boolean(await removalForRun(tx, run)),
           runId: run.id,

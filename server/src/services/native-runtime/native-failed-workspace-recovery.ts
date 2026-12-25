@@ -520,6 +520,18 @@ export async function failedWriterSaveIsSystems(db: Db, run: typeof heartbeatRun
   return finalization.phase === "terminal_failure" || await failedBeforeProviderWork(db, run);
 }
 
+const stoppedRunOwesSave = (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId"
+  | "nativeIssueId" | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">) =>
+  run.nativeIssueId !== null && hasAcknowledgedNativeRunStopRequest(run) && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
+  && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
+
+/** Fork: whether this stopped native run's files are on its own sandbox only, with no rescue of them written down yet. The work below
+ * writes it down, or finds that nothing was changed. */
+export async function stoppedWriterOwesSave(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">): Promise<boolean> {
+  const [held] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), pendingCancelledWorkspace()));
+  return held !== undefined && stoppedRunOwesSave(held);
+}
+
 function pendingCancelledWorkspace() {
   return sql`${heartbeatRuns.runtimeMode} = 'native' AND ${heartbeatRuns.status} = 'cancelled'
     AND (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared' OR ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared')
@@ -534,9 +546,7 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
   type Entry = { id: string; companyId: string; dueAt: number };
   type Candidate = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId"
     | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">;
-  const eligible = (run: Candidate) => run.nativeIssueId !== null && hasAcknowledgedNativeRunStopRequest(run)
-    && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
-    && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
+  const eligible = (run: Candidate) => stoppedRunOwesSave(run);
   // A failed writer whose save was never recorded: the same files obligation, with no Stop.
   const eligibleFailedWriter = (run: Candidate) => failedWriterOwesSave(run);
   const scopeCondition = (scope?: CancelledWorkspacePreservationScope) => scope ? and(
