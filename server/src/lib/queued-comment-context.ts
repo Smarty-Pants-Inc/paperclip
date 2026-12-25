@@ -49,10 +49,13 @@ export function returnedWakeCardClose(payloadValue: unknown): Record<string, unk
 
 /**
  * Fork: a person gave the agent the task, or set its status so that the agent starts. That starts the agent by itself: when the messages
- * that go with it are all deleted before it begins, it still begins.
+ * that go with it are all deleted before it begins, it still begins. A request that waits behind a run loses its own reason to the word for
+ * that wait, and one that joined a waiting request never had the row: the saved context names every reason that went in.
  */
-export function startsWithoutMessages(reason: string | null | undefined): boolean {
-  return reason === "issue_assigned" || reason === "issue_status_changed";
+export function startsWithoutMessages(wake: { reason: string | null; payload: unknown }): boolean {
+  const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
+  return [wake.reason, context.wakeReason, ...(Array.isArray(context.wakeReasons) ? context.wakeReasons : [])]
+    .some(reason => reason === "issue_assigned" || reason === "issue_status_changed");
 }
 
 /**

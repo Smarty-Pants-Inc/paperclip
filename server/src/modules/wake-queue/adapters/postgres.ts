@@ -1630,6 +1630,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // wake instead of starting another one behind the receipt.
             sql`${agentWakeupRequests.payload} ->> 'interactionId' is null`,
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId' is null`,
+            // Fork: nor does a saved question on a document or a decision on an approval. It would end with the last message that
+            // joined it, when that message is deleted.
+            sql`${agentWakeupRequests.payload} ->> 'annotationCommentId' is null and ${agentWakeupRequests.payload} ->> 'approvalId' is null`,
             // A chat receipt a run gave back (a person's Stop, or a run's end: steered-wake-release.ts) never absorbs
             // another request: the chat's own owner admits it again with only its own message, so a request merged into
             // it would be left behind.

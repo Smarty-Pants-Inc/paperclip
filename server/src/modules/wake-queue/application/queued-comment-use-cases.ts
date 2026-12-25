@@ -353,7 +353,7 @@ function carriesCardClose(wake: QueuedCommentWakeRow, queueRun: QueuedCommentRun
  * assignment is saved only because of its message, so there it goes with the message. */
 function goesOnWithoutMessages(wake: QueuedCommentWakeRow): boolean {
   const wait = wake.payload.executionWait as { reason?: unknown } | null | undefined;
-  return startsWithoutMessages(wake.reason) && !(wake.status === "deferred_issue_execution" &&
+  return startsWithoutMessages(wake) && !(wake.status === "deferred_issue_execution" &&
     ["company.inactive", "agent.not_invokable", "budget.blocked"].includes(String(wait?.reason)));
 }
 
