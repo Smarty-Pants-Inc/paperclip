@@ -92,7 +92,7 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
-import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode, retryDeadlockVictim } from "../transient-lock-contention.js";
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
@@ -2264,7 +2264,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await retryDeadlockVictim(() => db.transaction(tx => fence(tx as unknown as Db)));
       } catch (error) {
         stopOwnership?.release();
         throw error;
