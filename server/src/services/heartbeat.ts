@@ -2819,12 +2819,17 @@ export function heartbeatService(
       delete context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
       delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
       if (providerTraceRequested) {
-        if (context.providerTraceRequestSource === "agent_debug_setting") {
+        const requestedBy = readNonEmptyString(context.providerTraceRequestedBy);
+        const fromSetting = context.providerTraceRequestSource === "agent_debug_setting";
+        // The route already audits immediate requests. Deferred wakes and
+        // automatic copies get their own run id without a route to log it.
+        const copied = run.invocationSource === "automation" && run.triggerDetail === "system" && run.retryOfRunId;
+        if (fromSetting || (requestedBy && (context.providerTraceRequestSource === "deferred_user" || copied))) {
           try {
             await logActivity(db, {
               companyId: run.companyId,
-              actorType: "system",
-              actorId: "system",
+              actorType: fromSetting ? "system" : "user",
+              actorId: fromSetting ? "system" : requestedBy!,
               agentId: run.agentId,
               runId: run.id,
               action: "provider_trace.capture_requested",
@@ -2832,7 +2837,7 @@ export function heartbeatService(
               entityId: run.id,
               details: {
                 mode: "raw",
-                source: "agent_debug_setting",
+                ...(fromSetting ? { source: "agent_debug_setting" } : {}),
                 retentionHours: 24,
                 maxBytes: 64 * 1024 * 1024,
               },
@@ -2852,9 +2857,7 @@ export function heartbeatService(
             provider:
               readNonEmptyString(parseObject(agent.adapterConfig).provider) ??
               agent.adapterType,
-            requestedBy:
-              readNonEmptyString(context.providerTraceRequestedBy) ??
-              "local-admin",
+            requestedBy: requestedBy ?? "local-admin",
           });
         } catch (error) {
           logger.warn(

@@ -2019,6 +2019,18 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // Keep the request as a unit. A comment can carry the agent's default, but
+  // cannot replace a person's request or lend it the default's attribution.
+  const personalTrace = [incoming, existing].find(context =>
+    parseObject(context.debug).providerTrace === "raw" &&
+    context.providerTraceRequestSource !== "agent_debug_setting" &&
+    readNonEmptyString(context.providerTraceRequestedBy),
+  );
+  if (personalTrace) {
+    merged.debug = { ...parseObject(merged.debug), providerTrace: "raw" };
+    merged.providerTraceRequestedBy = personalTrace.providerTraceRequestedBy;
+    merged.providerTraceRequestSource = personalTrace.providerTraceRequestSource;
+  }
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
