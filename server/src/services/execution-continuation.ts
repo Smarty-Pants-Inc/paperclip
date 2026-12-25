@@ -12,6 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { STORAGE_UNAVAILABLE_RETRY } from "../storage/storage-unavailable.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
@@ -455,10 +456,13 @@ export async function buildExecutionContinuation(input: {
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
   // Fork: a source run can name what waits for its own turn as well: a fallen run that carried the words of several people gave them all back.
   const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
+  const sourceOrigins = continuationOriginCommentIds(sourceRun?.context);
+  // The storage retry copies its source's origins. A message returned to the queue in between still waits for its own turn.
+  const storageRetry = input.context.wakeReason === STORAGE_UNAVAILABLE_RETRY.wakeReason && sourceRunId === input.context.retryOfRunId;
   const originCommentIds = [
     ...new Set([
-      ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context).filter(id => !waits(id)),
+      ...continuationOriginCommentIds(input.context).filter(id => !(storageRetry && waits(id) && sourceOrigins.includes(id))),
+      ...sourceOrigins.filter(id => !waits(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]

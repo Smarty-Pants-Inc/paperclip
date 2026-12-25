@@ -7,7 +7,7 @@ import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect } from "vitest";
-import { agents, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -109,6 +109,26 @@ describeEmbeddedPostgres("a start that fell before its turn, and then the save i
     expect(after.at(-1)!.thread).not.toBe(opened!.thread);
     if (!then.includes("once more")) expect(await t.heard(WORDS), await story()).toBe(1);
     expect((await t.holds()).filter(hold => hold.status === "active"), "nothing is left to do").toEqual([]);
+  }, 400_000);
+
+  boxIt("the storage retry leaves the waiting message for its turn and keeps the old sandbox out of the new conversation", async () => {
+    await asleep();
+    await t.close();
+    const first = await asleep(), [old] = t.boxes.keys();
+    await fallenStart();
+    await saveGone();
+    await until(() => answered(WORDS));
+    const runs = await t.runs(), last = runs.at(-1)!;
+    const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
+    expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS), await story()).toBe(1);
+    const next = leases.find(lease => lease.heartbeatRunId === last.id)?.providerLeaseId;
+    expect(next).toBeTruthy();
+    expect(next, await story()).not.toBe(old);
+    expect(leases.some(lease => lease.providerLeaseId === old &&
+      (lease.metadata?.reusableSandboxKeptAfterReplacement as { onlyCopy?: boolean } | undefined)?.onlyCopy)).toBe(true);
+    expect(t.cleanup).not.toContainEqual({ method: "environmentDestroyLease", providerLeaseId: old });
+    expect(runs.some(run => run.error?.includes("continuation_source_context_missing")), await story()).toBe(false);
   }, 400_000);
 
   boxIt("with a sound save the server still goes on in the same conversation", async () => {
