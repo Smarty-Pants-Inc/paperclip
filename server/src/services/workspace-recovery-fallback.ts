@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
@@ -329,7 +330,7 @@ async function quarantineRetainedRoot(db: Db, input: FallbackInput,
       if (isTransientLockContention(error) || error instanceof SandboxBeingStoppedError) throw error;
       const message = error instanceof Error ? error.message : "";
       const reason = /^remote_workspace_readonly_capture_failed: .*reason=([a-z_]+)/.exec(message)?.[1];
-      logger.warn({ err: error, runId: input.runId }, "Unverified retained files could not be read; continuing from the last save");
+      logger.warn({ ...boundedErrorFields(error), runId: input.runId }, "Unverified retained files could not be read; continuing from the last save");
       return unreadable(reason ?? sandboxProviderFailureLabel(error).label);
     }
     const hash = createHash("sha256");

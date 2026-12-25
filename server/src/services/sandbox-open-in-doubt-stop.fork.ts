@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { currentControllerProcess } from "./controller-process-identity.js";
@@ -25,6 +25,20 @@ export async function stopSandboxesOpenedInDoubt(db: Db, environmentRuntime: Pic
       const [other] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(ne(environmentLeases.id, fresh.id),
         eq(environmentLeases.provider, fresh.provider!), eq(environmentLeases.providerLeaseId, fresh.providerLeaseId!),
         or(inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]), sql`${environmentLeases.acquiredAt} > ${note.since}::timestamptz`))).limit(1);
+      // A start asks the provider to resume the sandbox before it can record its lease. Leave the stop due, after another pause.
+      if (!other && (fresh.issueId || fresh.executionWorkspaceId)) {
+        const [starting] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, fresh.companyId),
+          sql`(${heartbeatRuns.status} = 'running' or (${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is not null))`,
+          or(fresh.issueId ? or(eq(heartbeatRuns.issueId, fresh.issueId), eq(heartbeatRuns.nativeIssueId, fresh.issueId),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${fresh.issueId}`) : undefined,
+            fresh.executionWorkspaceId ? sql`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${fresh.executionWorkspaceId}` : undefined))).limit(1);
+        if (starting) {
+          await tx.update(environmentLeases).set({ updatedAt: new Date() }).where(and(
+            eq(environmentLeases.companyId, fresh.companyId), eq(environmentLeases.id, fresh.id)));
+          return null;
+        }
+      }
       const taken = other ? null : await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
         pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller });
       if (!taken) await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text` }).where(eq(environmentLeases.id, fresh.id));

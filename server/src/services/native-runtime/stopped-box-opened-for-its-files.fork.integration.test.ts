@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rename, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { buffer } from "node:stream/consumers";
+import { inspect } from "node:util";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
@@ -20,7 +21,9 @@ import { getStorageService } from "../../storage/index.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
-import { prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
+import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { hasConfirmedSandboxStopAndRetain, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
 type Call = (plugin: string, method: string, params: { providerLeaseId?: string; leaseStatus?: string; lease?: { providerLeaseId?: string } }, ...rest: unknown[]) => Promise<unknown>;
@@ -376,6 +379,66 @@ describeEmbeddedPostgres("a folder that is copied from a sandbox which the serve
     if (folder(next).providerLeaseId !== box) expect(asleep.has(box), "it is stopped once the provider does so again").toBe(true);
     expect((await leaseOf(failed.id)).metadata).not.toHaveProperty("sandboxOpenInDoubt");
   }, 600_000);
+
+  boxIt("the earlier receipt releases the run but does not confirm the sandbox stopped after the copy", async () => {
+    const failed = await failedStart(), box = folder(failed).providerLeaseId;
+    openOnceElsewhere();
+    refuses = method => method === "environmentStopLease";
+    expect(await settled(failed.id, "captured")).toMatchObject({ state: "captured" });
+    const owed = await leaseOf(failed.id);
+    expect(owed.metadata).toHaveProperty("sandboxOpenInDoubt");
+    expect(asleep.has(box)).toBe(false);
+    expect(hasRemoteTerminationReceipt(owed)).toBe(true);
+    expect(hasConfirmedSandboxStopAndRetain(owed)).toBe(false);
+    refuses = () => false;
+    await laterPasses();
+    expect(asleep.has(box)).toBe(true);
+    expect(hasConfirmedSandboxStopAndRetain(await leaseOf(failed.id))).toBe(true);
+  }, 600_000);
+
+  boxIt("leaves the provider's refusal text out of the warning about the copy", async () => {
+    const failed = await failedStart();
+    openOnceElsewhere();
+    const marker = "copy-refusal-detail";
+    refuses = method => {
+      if (method === "environmentResumeLease") throw refusal(marker + "x".repeat(4096));
+      return false;
+    };
+    expect(await settled(failed.id, "unreadable")).toMatchObject({ state: "unreadable" });
+    expect(unread).toBeGreaterThan(0);
+    expect(inspect(vi.mocked(logger.warn).mock.calls, { depth: null })).not.toContain(marker);
+  }, 600_000);
+
+  boxIt.each(shares === "true" ? ["this server", "another server"] : ["this server"])(
+    "leaves a sandbox alone while its next start awaits the resume reply, even on a sweep by %s", async where => {
+      await t.say("Check March.");
+      const [first] = await ended();
+      expect(first!.status).toBe("succeeded");
+      const server = where === "another server" ? await t.otherServer() : null;
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      const lease = await leaseOf(first!.id), box = lease.providerLeaseId!;
+      // A reusable sandbox with the earlier stop back on record and the later stop due.
+      const note = { since: new Date().toISOString(), stops: 0 };
+      await t.db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date(),
+        updatedAt: new Date(Date.now() - 120_000), metadata: { ...lease.metadata, sandboxOpenInDoubt: note,
+          remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: box, state: "stopped" }) } })
+        .where(eq(environmentLeases.id, lease.id));
+      let during: { stops: number; lease: typeof lease } | undefined, stops = 0;
+      t.provider.before = async (method, id) => {
+        if (id !== box) return;
+        if (method === "environmentStopLease") stops++;
+        if (method !== "environmentResumeLease" || during) return;
+        if (server) await server.sweep();
+        else await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        during = { stops, lease: await leaseOf(first!.id) };
+      };
+      await t.say("And April, please.");
+      const next = (await ended()).at(-1)!;
+      expect(during).toMatchObject({ stops: 0, lease: { status: "released", metadata: { sandboxOpenInDoubt: note } } });
+      expect(next.status).toBe("succeeded");
+      expect(folder(next).providerLeaseId).toBe(box);
+      expect(await t.heard("And April, please.")).toBe(1);
+    }, 600_000);
 
   boxIt("is not stopped after such an opening once another run has it", async () => {
     const failed = await failedStart(), box = folder(failed).providerLeaseId, other = (await t.runs())[0]!.id;
