@@ -5,16 +5,14 @@
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect, vi, type MockInstance } from "vitest";
-import { agentWakeupRequests, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { afterEach, beforeEach, expect } from "vitest";
+import { agentWakeupRequests, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { warmIdleCloseRetryTiming, warmNativeSessionHeldOnSandbox } from "./native-session-executor.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
-import { readReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
-import * as refusedSave from "./refused-save-box.fork.js";
 
 const WORDS = "Check April too.";
 type Conversation = "saved" | "only in the sandbox";
@@ -26,8 +24,7 @@ describeEmbeddedPostgres("a box whose finished turn could not be saved", () => {
   const retryMs = warmIdleCloseRetryTiming.retryMs;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   const retries: Array<() => void> = [];
-  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = retryMs; globalThis.setTimeout = real; retries.length = 0; looked?.mockRestore(); looked = undefined; await leave(); await t?.close(); });
-  let looked: MockInstance<typeof refusedSave.markThatCounts> | undefined;
+  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = retryMs; globalThis.setTimeout = real; retries.length = 0; await leave(); await t?.close(); });
   /** The next case advances the clock of the whole database. This one's task is over by then. */
   async function leave() {
     if (!t) return;
@@ -252,11 +249,22 @@ describeEmbeddedPostgres("a box whose finished turn could not be saved", () => {
     t.provider.refuse = () => false;
     await recoverFiles();
     expect(await recovered(second.id)).toBe(true);
-    // What such a start read: the mark, and no receipt yet. All it reads afterwards is the recovery's.
-    looked = vi.spyOn(refusedSave, "markThatCounts").mockImplementationOnce(async (_db, found) => readReplaceBeforeReuseMarker(found.metadata));
+    // Delay publication of the actual repair receipt until the provider gets the request for a new sandbox.
+    // The choice of sandbox reads the database itself, including the old mark, without that receipt.
+    const receipt = and(eq(workspaceOperations.companyId, t.companyId), eq(workspaceOperations.heartbeatRunId, second.id),
+      eq(workspaceOperations.phase, "workspace_recovery"));
+    const withheld = await t.db.update(workspaceOperations).set({ status: "running" })
+      .where(and(receipt, eq(workspaceOperations.status, "succeeded"))).returning({ id: workspaceOperations.id });
+    expect(withheld).toHaveLength(1);
+    let published = false;
+    t.provider.create = async () => {
+      await t.db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, withheld[0]!.id));
+      published = true;
+      return false;
+    };
     await t.say(WORDS, { refreshTools: true });
     const last = await answered();
-    expect(looked).toHaveBeenCalled();
+    expect(published).toBe(true);
     expect(t.boxes.size).toBe(2);
     expect(t.boxes.has(box)).toBe(true);
     expect(existsSync(note)).toBe(true);
