@@ -1728,7 +1728,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         for (const hold of await db.select({ runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions)
           .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId), stoppedInputWaits))) {
           const stopped = isUuidLike(hold.runId) ? await getRunExecutionWait(wake.companyId, hold.runId) : null;
-          if (!stopped) { await endStoppedInputWait(wake.companyId, issueId, hold.runId); continue; }
+          if (!stopped || stopped.agentId !== wake.agentId) {
+            await endStoppedInputWait(wake.companyId, issueId, hold.runId);
+            continue;
+          }
           await resumeRemoteStopComments(stopped, undefined, true).catch(err => {
             if (err instanceof PersistedExecutionWaitRefusal) return;
             scope.onError?.(err);

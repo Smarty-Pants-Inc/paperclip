@@ -39,6 +39,7 @@ import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import { userStopBoundaryAt } from "./run-cancellation.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { STOPPED_RUN_INPUT_WAITS_KEY } from "./stopped-run-input-waits.fork.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
@@ -348,12 +349,14 @@ const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
 async function messageFollowsStop(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
   const stoppedAt = userStopBoundaryAt(run);
   if (!stoppedAt || issue.assigneeAgentId !== run.agentId) return false;
-  const waiting = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).innerJoin(agents, eq(agents.id, agentWakeupRequests.agentId)).where(and(
+  const waiting = await tx.select({ payload: agentWakeupRequests.payload, runtimeConfig: agents.runtimeConfig })
+    .from(agentWakeupRequests).innerJoin(agents, eq(agents.id, agentWakeupRequests.agentId)).where(and(
     eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`, sql`${agents.status} not in ('paused', 'terminated', 'pending_approval')`,
     sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
     sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`));
+  if (!waiting[0] || !isHeartbeatWakeOnDemandEnabled(waiting[0])) return false;
   const ids = waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike);
   const said = ids.length ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, issue.companyId),
     eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt),
