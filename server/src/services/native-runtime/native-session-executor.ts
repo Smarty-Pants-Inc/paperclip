@@ -2456,15 +2456,33 @@ async function letGoWhenProvenGone(sessionId: string, entry: WarmNativeSession):
   if (!entry.askedCloses || entry.askedCloses.reading) return;
   entry.askedCloses.reading = true;
   try {
-    if (!await warmCloseFailureProvesOwnerGone(entry, entry.lastCloseFailure, undefined, false, false)
-      || warmNativeSessions.get(sessionId) !== entry || entry.busy) return;
-    if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
-    logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
-      "warm native session's Runner or sandbox is gone; released its owner");
-    forgetWarmNativeSession(sessionId, entry);
-    rememberProvenWarmOwnerClose(entry);
-    await recordProvenWarmOwnerClose(entry);
+    await letGoWhenDatabaseProves(sessionId, entry);
   } finally { if (entry.askedCloses) entry.askedCloses.reading = false; }
+}
+
+async function letGoWhenDatabaseProves(sessionId: string, entry: WarmNativeSession): Promise<boolean> {
+  if (!await warmCloseFailureProvesOwnerGone(entry, entry.lastCloseFailure, undefined, false, false)
+    || warmNativeSessions.get(sessionId) !== entry || entry.busy) return false;
+  if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+  logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
+    "warm native session's Runner or sandbox is gone; released its owner");
+  forgetWarmNativeSession(sessionId, entry);
+  rememberProvenWarmOwnerClose(entry);
+  await recordProvenWarmOwnerClose(entry);
+  return true;
+}
+
+/** Fork: a start goes on from an earlier save, behind the turn of this run (last-saved-turn.fork.ts). When this server still holds the
+ * session of that turn, because its close failed, it lets it go first, with the same proof as for a run on another server: it would
+ * take the start for a warm one. False: it can't be let go. */
+export async function letGoOfUnsavedWarmSession({ companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
+  for (const [sessionId, entry] of [...warmNativeSessions]) {
+    if (entry.companyId !== companyId || entry.runId !== runId) continue;
+    await closingWarmNativeSessions.get(sessionId)?.catch(() => undefined);
+    if (warmNativeSessions.get(sessionId) !== entry) continue;
+    if (!entry.failedCloses || entry.busy || entry.preparingRunId || !await letGoWhenDatabaseProves(sessionId, entry)) return false;
+  }
+  return true;
 }
 
 /** Fork: the runs that hold the conversations of the named runs here, when a close of theirs failed. A waiting run names the

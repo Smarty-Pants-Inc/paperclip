@@ -12,12 +12,13 @@ import { registerOwnershipReconciliationWork } from "../../services/native-runti
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { registerWorkspaceRecoveryWork } from "../../services/workspace-recovery-work.js";
 
-export async function startSharedServerWork(db: Db, heartbeat: ReturnType<typeof heartbeatService>, pluginWorkerManager: PluginWorkerManager, databaseUrl: string) {
-  const work = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: () => undefined });
+/** `shares`: false is a server that does its own work and hears nothing of another's. It has the same passes. */
+export async function startSharedServerWork(db: Db, heartbeat: ReturnType<typeof heartbeatService>, pluginWorkerManager: PluginWorkerManager, databaseUrl: string, shares = true) {
+  const work = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: shares, canRun: () => true, onError: () => undefined });
   const run = () => true, undo: (() => unknown)[] = [];
-  undo.push(registerNativeCommandTopics(db), ...[DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.nativeResultCommit]
+  if (shares) undo.push(registerNativeCommandTopics(db), ...[DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.nativeResultCommit]
     .map(topic => registerCrossProcessWorkTopic(db, topic, { roles: ["controller"] })));
-  undo.push(await startCrossProcessWork(db, databaseUrl, run));
+  if (shares) undo.push(await startCrossProcessWork(db, databaseUrl, run));
   await registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready;
   const passes = [
     registerEnvironmentCleanupWork(db, work, { canRun: run, minimumSpacingMs: 1_000,

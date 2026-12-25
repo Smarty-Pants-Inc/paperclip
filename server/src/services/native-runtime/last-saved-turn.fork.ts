@@ -25,10 +25,11 @@ import { historyStoreStaysAhead } from "./history-step-back.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
-import { retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { letGoOfUnsavedWarmSession, remoteRunnerStateDirectory, retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
+import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
-import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped } from "./ended-turn-unsaved.fork.js";
+import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped } from "./ended-turn-unsaved.fork.js";
 import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
@@ -50,7 +51,7 @@ async function copiesOfThisServer(profile: Record<string, unknown>): Promise<str
  * The last turn that is saved, in the store or on this server, when the newest one is not. Null: the newest turn is saved, or
  * nothing is, or the runs of this session leave it open.
  */
-export async function lastSavedTurn(db: Db, session: Session & { currentRunId: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean }):
+export async function lastSavedTurn(db: Db, session: Session & { currentRunId: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean; /** It failed: it is no answer. */ failed?: boolean }):
   Promise<{ savedRunId: string; missingRunIds: string[]; answers: number; from: "store" | "server" } | null> {
   const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -74,7 +75,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   if (missing.some(run => run.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(run.status)
     || run.leaseOwner !== null || run.recoveryState !== null && !(run.recoveryState === "blocked" && run.phase === "terminal_failure"))) return null;
   // An answered turn, or one that is known to be cut (crashedTurn below).
-  if (session.cut ? newest.resultId : newest.phase !== "committed" || !newest.resultId) return null;
+  if (!session.failed && (session.cut ? newest.resultId : newest.phase !== "committed" || !newest.resultId)) return null;
   // A session can have replaced its conversation since that save. The one that was given up on purpose stays given up.
   const conversation = (run: typeof newest) => record(record(run.profile).sessionCheckpoint).providerSessionId;
   if (typeof conversation(saved) !== "string" || conversation(saved) !== conversation(newest)) return null;
@@ -83,7 +84,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
     return null;
   }
   // A start that failed before it had a turn is one of the runs, not one of the answers.
-  return { savedRunId: saved.id, missingRunIds: missing.map(run => run.id), answers: missing.filter(run => run.resultId).length,
+  return { savedRunId: saved.id, missingRunIds: missing.map(run => run.id), answers: missing.filter(run => run.resultId && !(session.failed && run === newest)).length,
     from: saved.save !== null ? "store" : "server" };
 }
 
@@ -181,14 +182,17 @@ const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.inte
 /** Another agent can have worked on the task in between. */
 const NEWEST_RUNS_OF_TASK = 10;
 /**
- * Whether the start before this one was stopped before it had chosen a conversation, for example while it waited for the files of an ended
- * turn. It did nothing, so the message after it counts as an ordinary one, and nothing says that the turn before was given up.
+ * Whether nothing says yet that the turn before this start was given up, and it has to be looked at. The start before was stopped before
+ * it had chosen a conversation, for example while it waited for the files of an ended turn: it did nothing, so the message after it counts
+ * as an ordinary one. Or the turn before failed and could not be saved, and its sandbox was stopped: the server has settled that run.
  * Every start of a task with a conversation asks this, so it reads only the newest few, by the index on company, task and time.
  */
-export async function startBeforeWasStopped(db: Db, { companyId, agentId, issueId, runId }: { companyId: string; agentId: string; issueId: string; runId: string }): Promise<boolean> {
+export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId, runId, providerLeaseId }: { companyId: string; agentId: string; issueId: string; runId: string;
+  providerLeaseId: string | null }): Promise<boolean> {
   const newest = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))).orderBy(desc(heartbeatRuns.createdAt)).limit(NEWEST_RUNS_OF_TASK);
   const before = newest.find(run => run.agentId === agentId && run.id !== runId);
+  if (before?.status === "failed") return turnFailedUnsavedAndItsSandboxStopped(db, { companyId, issueId, runId: before.id, providerLeaseId });
   return before?.status === "cancelled" && before.sessionId === null;
 }
 
@@ -207,7 +211,8 @@ export async function startBeforeWasStopped(db: Db, { companyId, agentId, issueI
  *
  * A turn that somebody ended, for example by closing the task, and that is in no save, counts as a cut one, whatever its last event says.
  * Its sandbox did not stop by itself. Proof is this server's own receipt of the stop, and a look into the sandbox that finds nothing of
- * that conversation alive (ended-turn-unsaved.fork.ts). Without both a new conversation answers, as before.
+ * that conversation alive (ended-turn-unsaved.fork.ts). Without both a new conversation answers, as before. The same holds for a turn that
+ * failed and is in no save, because its Runner was out of reach when its session was closed, or nobody was left to close it.
  */
 export async function crashedTurn(db: Db, input: Session & { runId: string; context: Record<string, unknown>; lease: EnvironmentLease; environment: Environment;
   target: AdapterExecutionTarget | null | undefined; inspect?: Inspect; signal?: AbortSignal }): Promise<Awaited<ReturnType<typeof lastSavedTurn>> & { cutRunId: string; ended?: LastSavedTurnPin["ended"] } | "given_up" | "again" | null> {
@@ -231,7 +236,9 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const tries = await triesBehind(db, { companyId, agentId, issueId, turnRunId: cut.id });
   const stopped = { companyId, issueId, runId: cut.id, providerLeaseId: lease.providerLeaseId };
   const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }) || await onlyItsFilesCameLate(db, { ...stopped, sessionId });
-  const ended = !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
+  // Nor is a turn that failed, when its Runner has left nothing that a start can open.
+  const failed = !saved && cut.turn === "turn.failed" && await turnFailedUnsavedAndItsSandboxStopped(db, stopped) && await runnerLeftOpen(input.target, sessionId);
+  const ended = failed || !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
   // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again, and so is one after
   // a turn that somebody ended and that is in no save.
   const no = kept && (tries.length || ended) ? "given_up" as const : null;
@@ -245,13 +252,14 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   if (!cut.startedAt || !["failed", "interrupted", "timed_out", "cancelled"].includes(cut.status)) return no;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, cut.id)));
   if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no;
-  const found = await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true });
+  const found = await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true, failed });
   if (!found) return no;
   // The files first: a sandbox that still loads them answers the look only slowly.
   const nothingLeft = ended && await restartedWithEveryFile(input, Number.NaN, true) && await nothingLeftInSandbox(input.target, sessionId);
   // Without that proof only a turn that never ended is given up, when a restart cut it off, as before.
   if (!nothingLeft && (cut.turn !== "turn.started" || !await restartedWithEveryFile(input, Number(cut.turnBegan ?? Number.NaN)))) return no;
-  return { ...found, cutRunId: cut.id, ...(nothingLeft ? { ended: await howTurnWasEnded(db, companyId, cut.id) } : {}) };
+  if (failed && !await letGoOfUnsavedWarmSession({ companyId, runId: cut.id })) return no;
+  return { ...found, cutRunId: cut.id, ...(nothingLeft ? { ended: { ...await howTurnWasEnded(db, companyId, cut.id), ...(failed ? { failed } : {}) } } : {}) };
 }
 
 /** No start stands there that a person's Stop ended and of which nobody can say that it did nothing: what it left isn't opened. */
@@ -263,6 +271,13 @@ async function nothingUnknownBehind(db: Db, { companyId, agentId, issueId, sessi
 }
 
 const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_checkpoint_resume_refused", "runner_harness_state_mismatch"], MOST_TRIES = 2;
+
+/** The Runner's own state in the sandbox isn't one that a start can open: the Runner had not put it in order when it ended. No answer: nobody knows. */
+async function runnerLeftOpen(target: AdapterExecutionTarget | null | undefined, sessionId: string): Promise<boolean> {
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
+  const left = await inspectSandboxSessionRunner({ runner: target.runner, stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, sessionId) });
+  return left !== null && !(left.state?.lifecycle === "suspended" && left.state.settled);
+}
 
 /** The runs that already went back behind this turn. */
 async function triesBehind(db: Db, input: { companyId: string; agentId: string; issueId: string; turnRunId: string }) {
@@ -336,7 +351,8 @@ async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: st
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
-    message: pin.ended ? "The last turn was ended before it was finished, and it is in no save. The conversation goes on from the last saved turn." : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
+    message: pin.ended?.failed ? "The last turn failed, and it is in no save. The conversation goes on from the last saved turn."
+      : pin.ended ? "The last turn was ended before it was finished, and it is in no save. The conversation goes on from the last saved turn." : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
       : "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });
   return true;

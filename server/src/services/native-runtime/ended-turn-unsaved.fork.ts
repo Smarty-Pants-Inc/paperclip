@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { personStoppedTurn } from "../person-stop-result.js";
@@ -21,7 +21,26 @@ export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, {
       // The second way is a server's that began after the one that ended the turn had stopped: it takes the files over and settles the run.
       sql`(${nativeRunFinalizations.failureCode}, coalesce(${nativeRunFinalizations.recoveryState}, '')) in (('native_retry_cancelled', ''), ('native_continuation_requires_reconciliation', 'blocked'))`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "cancelled"))).limit(1);
-  if (!ended) return false;
+  return ended !== undefined && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
+}
+
+/**
+ * Fork: this run's turn failed, and it is in no save: the close of its session failed as well, or the server that held it is gone.
+ * Nobody works on the run any more, and this server has the provider's receipt that the sandbox was stopped then.
+ */
+export async function turnFailedUnsavedAndItsSandboxStopped(db: Pick<Db, "select">, { companyId, issueId, runId, providerLeaseId }: Scope & { providerLeaseId: string | null }): Promise<boolean> {
+  if (!providerLeaseId) return false;
+  const [failed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, companyId),
+      sql`${nativeRunFinalizations.phase} in ('committed', 'terminal_failure') and ${nativeRunFinalizations.leaseOwner} is null
+        and coalesce(${nativeRunFinalizations.recoveryState}, 'blocked') = 'blocked'`))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "failed"),
+      sql`not exists (select 1 from ${nativeHarnessBackups} saved where saved.company_id = ${companyId} and saved.run_id = ${runId})`)).limit(1);
+  return failed !== undefined && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
+}
+
+/** The receipt of the stop, for this very sandbox and every lease of the run. */
+async function itsSandboxStopped(db: Pick<Db, "select">, { companyId, runId, providerLeaseId }: { companyId: string; runId: string; providerLeaseId: string }): Promise<boolean> {
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
   return leases.length > 0 && leases.every(lease => lease.providerLeaseId === providerLeaseId && hasRemoteTerminationReceipt(lease));
 }

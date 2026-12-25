@@ -3926,7 +3926,7 @@ export function heartbeatService(
       const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
         ? await import("./native-runtime/last-saved-turn.fork.js") : null;
       if (lastSaved && acquired && issueId && cutSessionId && selectedEnvironmentForConfig && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId
-          || await lastSaved.startBeforeWasStopped(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id }))) {
+          || await lastSaved.turnBeforeWantsALook(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, providerLeaseId: acquired.providerLeaseId }))) {
         const { crashedTurn, goOnFromCrashedTurn } = lastSaved;
         const session = { companyId: agent.companyId, agentId: agent.id, issueId, sessionId: cutSessionId, runId: run.id };
         const { signal } = executionControl.controller;
