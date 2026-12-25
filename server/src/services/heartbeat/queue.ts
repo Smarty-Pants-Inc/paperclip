@@ -44,7 +44,7 @@ import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
-import { isRolledBackVictim, retryTransientLockContention } from "../transient-lock-contention.js";
+import { isRolledBackVictim, postgresErrorCode, retryTransientLockContention } from "../transient-lock-contention.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy, readReservedRuns } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
@@ -984,6 +984,11 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
 const CONVERSATION_COMMENT_KEY_PREFIX = "conversation-comment:";
 const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
 const WAKE_ADMISSION_ATTEMPTS = 5;
+/** Fork: after a try that met a busy row the next one waits outside, and then for no row longer than this: it holds the task's row
+ * meanwhile, and the person's next message needs that one to be saved. */
+const BUSY_ROW_BACKOFF_MS = 1_000, BUSY_ROW_WAIT_MS = 200;
+/** Fork: longer than all tries of an earlier message. One that never comes back must not keep the later ones. */
+const EARLIER_MESSAGE_WAIT_MS = 15_000;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
@@ -4690,15 +4695,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return {
       /** Whether one of the earlier messages was kept as a receipt instead. */
       async earlier() {
-        for (const one of before) if (one.again || own.again) await one.ended;
+        let timer: NodeJS.Timeout | undefined;
+        const enough = new Promise<"late">(resolve => { timer = setTimeout(resolve, EARLIER_MESSAGE_WAIT_MS, "late"); timer.unref(); });
+        for (const one of before) if ((one.again || own.again) && await Promise.race([one.ended, enough]) === "late" && all.includes(one)) {
+          // Whoever comes after this one doesn't wait for it any more either.
+          all.splice(all.indexOf(one), 1);
+          logger.warn({ agentId, issueId }, "an earlier message still has no wake; the later one no longer waits for it");
+        }
+        clearTimeout(timer);
         return before.some(one => one.kept);
       },
       triesAgain() { own.again = true; },
       kept() { own.kept = true; },
       end() {
         end();
-        all.splice(all.indexOf(own), 1);
-        if (!all.length) messageTurns.delete(key);
+        if (all.includes(own)) all.splice(all.indexOf(own), 1);
+        if (!all.length && messageTurns.get(key) === all) messageTurns.delete(key);
       },
     };
   }
@@ -4726,12 +4738,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       logger.warn({ err: error, agentId }, "a message whose wake was rolled back could not be saved");
       return false;
     });
+    let busy = false;
     const queued = retryTransientLockContention(async () => {
       // An earlier message that waits as a receipt is heard from there, and this one behind it.
-      if (await turn?.earlier() && await save()) return null;
+      if (turn && await turn.earlier() && await save()) return null;
       return enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined,
-        { requestedAt, tellWhenLost: true, saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
-    }, WAKE_ADMISSION_ATTEMPTS, { shouldRetry: (error) => isRolledBackVictim(error) && (turn?.triesAgain(), true) })
+        { requestedAt, tellWhenLost: true, ...(busy ? { rowWaitMs: BUSY_ROW_WAIT_MS } : {}), saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
+    }, WAKE_ADMISSION_ATTEMPTS, {
+      shouldRetry: (error) => { busy = postgresErrorCode(error) === "55P03"; return isRolledBackVictim(error) && (turn?.triesAgain(), true); },
+      backoffMs: attempt => busy ? BUSY_ROW_BACKOFF_MS : 100 * attempt,
+    })
       .catch(async (error) => {
         if (!isRolledBackVictim(error)) throw error;
         if (await save()) turn?.kept(); else {
@@ -4760,7 +4776,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { requestedAt?: Date; tellWhenLost?: boolean; saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    admission?: { requestedAt?: Date; tellWhenLost?: boolean; rowWaitMs?: number; saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
     const wakeRequestedAt = admission?.requestedAt ?? new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -5691,7 +5707,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
           companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
-          tellWhenLost: admission?.tellWhenLost === true && !receiptRequest && !executionWaitRequestId,
+          tellWhenLost: admission?.tellWhenLost === true && !receiptRequest && !executionWaitRequestId, rowWaitMs: admission?.rowWaitMs,
           async deferWhilePaused(tx, issue) {
             // This wake already passed preflight. Even the first message needs
             // a receipt: stranded-work recovery skips backlog and review tasks.

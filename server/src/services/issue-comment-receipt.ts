@@ -1,13 +1,15 @@
-import { retryDeadlockVictim } from "./transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueRelatedWorkSummary } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import type { issueReferenceService } from "./issue-references.js";
 
 type CommentReferences = Pick<ReturnType<typeof issueReferenceService>,
   "syncComment" | "listIssueReferenceSummary" | "diffIssueReferenceSummary">;
+const LATE_RECEIPT_ATTEMPTS = 8;
 type ReferenceDiff = ReturnType<CommentReferences["diffIssueReferenceSummary"]>;
 
 export async function completeIssueCommentReceipt(db: Db, references: CommentReferences, input: {
@@ -18,8 +20,7 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
   activity: (diff: ReferenceDiff) => LogActivityInput;
 }) {
   const publications: ActivityPublication[] = [];
-  // Fork: the comment is saved by now. A deadlock here must not tell the person that it isn't.
-  await retryDeadlockVictim(() => db.transaction(async tx => {
+  const save = () => db.transaction(async tx => {
     publications.length = 0;
     const connection = tx as unknown as Db;
     // Match task deletion and comment mutation: lock the task before its
@@ -50,6 +51,17 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
         details: { ...activity.details, commentId: input.commentId },
       }, publications);
     }
-  }));
-  for (const publication of publications) publishActivity(publication);
+  });
+  const publish = () => { for (const publication of publications) publishActivity(publication); };
+  // Fork: the comment is saved by now. A deadlock or a busy task here must not tell the person that it isn't.
+  try {
+    await retryTransientLockContention(save);
+  } catch (error) {
+    if (!isTransientLockContention(error)) throw error;
+    // The task stays busy for longer. The answer doesn't wait for it any more: its entry in the task's history follows.
+    void retryTransientLockContention(save, LATE_RECEIPT_ATTEMPTS, { backoffMs: attempt => 2_000 * attempt }).then(publish, late =>
+      logger.warn({ err: late, code: postgresErrorCode(late), issueId: input.issueId, commentId: input.commentId }, "a saved comment has no entry in the task's history"));
+    return;
+  }
+  publish();
 }

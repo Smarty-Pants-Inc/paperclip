@@ -159,13 +159,15 @@ export type IssueAdmissionTarget = {
   deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
   /** Fork: this wake has no receipt yet, and its caller tries again when the admission was rolled back whole. Any other caller hears null. */
   tellWhenLost?: boolean;
+  /** Fork: how long this admission waits at most for each row that it needs once it holds the task's. */
+  rowWaitMs?: number;
 };
 
 /**
  * Fork: a message can come after one that was written later: its own wake found a busy row and was tried again meanwhile. It then takes
  * its place in the order of writing. Waiting messages that stand in another order were put there on purpose: those stay, and it comes last.
  */
-async function stillInWrittenOrder(tx: IssueAdmissionDbTransaction, companyId: string, issueId: unknown, waiting: string[], merged: string[]): Promise<string[]> {
+async function stillInWrittenOrder(tx: Pick<IssueAdmissionDbTransaction, "select">, companyId: string, issueId: unknown, waiting: string[], merged: string[]): Promise<string[]> {
   if (!waiting.length || merged.length < 2 || typeof issueId !== "string" || !isUuidLike(issueId) || merged.every(id => waiting.includes(id))) return merged;
   const written = await inSavedOrder(tx, companyId, issueId, merged);
   return written.filter(id => waiting.includes(id)).every((id, at) => id === waiting[at]) ? written : merged;
@@ -1980,7 +1982,7 @@ export class FreshIssueAdmissionRollbackError extends Error {
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest, deferWhilePaused, tellWhenLost }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused, tellWhenLost, rowWaitMs }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -2006,6 +2008,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           return lockedIssue;
         };
         const issue = await lockIssue();
+        if (rowWaitMs) await tx.execute(sql`select set_config('lock_timeout', ${String(rowWaitMs)}, true)`);
         if (status === "paused") {
           // A temporary pause can win after preflight. Preserve the message
           // in this transaction, without authorizing a run or promoting a wake.

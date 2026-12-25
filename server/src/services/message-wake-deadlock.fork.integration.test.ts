@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases,
+  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases,
   heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -13,6 +13,9 @@ import { deliverConversationComments, undeliveredConversationComments } from "./
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { cancellationResultJson } from "./run-cancellation.js";
 import { heartbeatService } from "./heartbeat.js";
+import { completeIssueCommentReceipt } from "./issue-comment-receipt.js";
+import { issueReferenceService } from "./issue-references.js";
+import { issueService } from "./issues.js";
 import { applyOwnershipReportBackstops } from "./native-runtime/native-finalization-reconciler.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -191,13 +194,13 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     });
     const waiters = async () => (await db.execute<{ pid: number; since: string }>(sql`select pid, xact_start::text as since from pg_stat_activity
       where datname = current_database() and wait_event_type = 'Lock'`)).map(row => `${row.pid} ${row.since}`);
-    /** The first try gave up, and another one waits. */
+    /** The first try gave up. The later ones wait only for a moment each. */
     async function anotherTry() {
       let first: string | undefined;
       await expect.poll(async () => {
         const now = await waiters();
         first ??= now[0];
-        return Boolean(first && now.length && !now.includes(first));
+        return Boolean(first && !now.includes(first));
       }, { timeout: 20_000, interval: 20 }).toBe(true);
     }
     /** Both passes of a server over saved messages. */
@@ -334,6 +337,41 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
       expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 1, saved: [] });
     }, 60_000);
 
+    /** What the comment route does with a person's words before it answers: it saves them, and then their entry in the task's history. */
+    async function send(f: Fixture, body: string) {
+      const comment = await issueService(hurried).addComment(f.issueId, body, { userId: person }, { clientRequestId: randomUUID() });
+      await record(f, comment.id);
+    }
+    const record = (f: Fixture, commentId: string) => completeIssueCommentReceipt(hurried, issueReferenceService(hurried), { companyId: f.companyId, issueId: f.issueId, commentId,
+      activity: () => ({ companyId: f.companyId, actorType: "user", actorId: person, action: "issue.comment_added", entityType: "issue", entityId: f.issueId, details: {} }) });
+    const entries = async (f: Fixture) => (await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.comment_added")))).length;
+
+    it("doesn't keep the person's next messages from being saved while it is tried again", async () => {
+      const { f, commentId } = await on("in_progress"), answers: string[] = [];
+      let answer!: Promise<string>;
+      await whileHeld(f, async () => {
+        answer = wake(f, commentId, hurried).then(run => run ? "woken" : "kept for later", free);
+        await anotherTry();
+        // Several senders, so that one of them meets each later try from its beginning.
+        const until = Date.now() + 2_500;
+        await Promise.all([1, 2, 3].map(async sender => { while (Date.now() < until) answers.push(await send(f, `Message of ${sender}`).then(() => "saved", free)); }));
+      });
+      expect(new Set(answers)).toEqual(new Set(["saved"]));
+      expect(await entries(f)).toBe(answers.length);
+      await answer;
+    }, 60_000);
+
+    it("is answered as saved when the task's own row is busy after it was saved, and its entry in the history follows", async () => {
+      const { f, commentId } = await on("in_progress");
+      let answered = "";
+      await outside.transaction(async tx => {
+        await tx.execute(sql`select 1 from issues where id = ${f.issueId} for update`);
+        answered = await record(f, commentId).then(() => "saved", free);
+      });
+      expect(answered).toBe("saved");
+      await expect.poll(() => entries(f), { timeout: 30_000 }).toBe(1);
+    }, 60_000);
+
     it("keeps its receipt, without an error, when a saved message is offered again", async () => {
       const { f, commentId } = await on("in_progress");
       await refuse(1_000);
@@ -402,6 +440,25 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
       .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
     await wake(f, third!);
     expect(await read(f)).toEqual([{ messages: [fourth, first, second, third], last: third }]);
+  }, 60_000);
+
+  it("does not keep a later message for ever when it never comes back itself", async () => {
+    const f = await stoppedRun(), first = await comment(f), stuck = createDb(database.connectionString, { maxConnections: 4 });
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await refuse(1, first);
+      const answer = wake(f, first, stuck).then(() => "woken", error => String(error));
+      await expect.poll(async () => (await outside.execute<{ is_called: boolean }>(sql`select is_called from made_up_tries`))[0]!.is_called, { interval: 5 }).toBe(true);
+      // Its next try gets no connection as long as these are taken.
+      const taken = Promise.all([1, 2, 3, 4].map(() => stuck.transaction(async () => { await released; })));
+      const second = await comment(f);
+      expect((await wake(f, second))?.contextSnapshot?.wakeCommentIds).toEqual([second]);
+      release();
+      await taken;
+      expect(await answer).toBe("woken");
+      expect(await read(f)).toEqual([{ messages: [first, second], last: second }]);
+    } finally { release(); await stuck.$client.end(); }
   }, 60_000);
 
   it("is heard before a later one when both had to be saved", async () => {
