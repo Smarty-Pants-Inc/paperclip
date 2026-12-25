@@ -1,0 +1,136 @@
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createDb } from "@paperclipai/db";
+
+// Fork. The real server as its own process, with its own disposable database, driven through its HTTP routes.
+// A task's run succeeds without a comment, so the server owes the task one follow-up run. While the server is still
+// closing that run, the ownership pass judges the task's lock. It must leave the lock: the follow-up needs it.
+// Nothing is timed. The agent's process works until the test has locked `issue_documents`, which closing a run reads
+// (the task's summary) between the run's "succeeded" and its follow-up. The test lets go once the server's log says
+// that the pass has judged the lock.
+
+const repoRoot = path.resolve(import.meta.dirname, "../../..");
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      probe.close(() => resolve(typeof address === "object" && address ? address.port : 0));
+    });
+  });
+}
+
+async function until<T>(description: string, check: () => Promise<T | null | undefined | false>, timeoutMs = 180_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check().catch(() => null);
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${description}`);
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+}
+
+async function startServer() {
+  const work = mkdtempSync(path.join(os.tmpdir(), "paperclip-ownership-closing-run-"));
+  const home = path.join(work, "home"), tmp = path.join(work, "tmp"), instanceId = "ownership-closing-run";
+  mkdirSync(tmp, { recursive: true });
+  const config = path.join(home, "instances", instanceId, "config.json");
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const serverLog = path.join(work, "server.log");
+  const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"], {
+    cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")],
+    env: { ...process.env, NODE_ENV: "test", TMPDIR: tmp, PORT: String(port), PAPERCLIP_E2E_PORT: String(port), PAPERCLIP_HOME: home,
+      PAPERCLIP_INSTANCE_ID: instanceId, PAPERCLIP_CONFIG: config, PAPERCLIP_E2E_BUILD_UI: "0", SERVE_UI: "false",
+      PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false", PAPERCLIP_API_URL: base,
+      PAPERCLIP_BIND: "loopback", PAPERCLIP_TELEMETRY_DISABLED: "1" },
+  });
+  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+  let db: ReturnType<typeof createDb> | undefined;
+  const stop = async () => {
+    await db?.$client.end({ timeout: 0 }).catch(() => undefined);
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      try { process.kill(-child.pid, "SIGTERM"); } catch { /* already gone */ }
+      const kill = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ } }, 30_000);
+      await exited;
+      clearTimeout(kill);
+    }
+    try { execFileSync("chmod", ["-R", "u+rwX", work], { stdio: "ignore" }); } catch { /* removed below as far as it can be */ }
+    rmSync(work, { recursive: true, force: true });
+  };
+  const log = () => readFileSync(serverLog, "utf8");
+  try {
+    await until("the server's health route", async () => (await fetch(`${base}/api/health`)).ok, 300_000);
+    db = createDb((JSON.parse(readFileSync(config, "utf8")) as { database: { connectionString: string } }).database.connectionString);
+  } catch (error) {
+    const tail = (() => { try { return log().slice(-3_000); } catch { return ""; } })();
+    await stop();
+    throw new Error(`the server did not start: ${String(error)}\n${tail}`);
+  }
+  const req = async <T = any>(method: string, url: string, body?: unknown): Promise<T> => {
+    const res = await fetch(`${base}${url}`, { method, headers: { "content-type": "application/json", origin: base },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`${method} ${url} -> ${res.status} ${text.slice(0, 300)}`);
+    return (text ? JSON.parse(text) : null) as T;
+  };
+  return { db, req, log, stop, finishWork: path.join(work, "finish-work") };
+}
+
+describe("a run the server is still closing, on a real server process", () => {
+  let server: Awaited<ReturnType<typeof startServer>>;
+  beforeAll(async () => { server = await startServer(); }, 330_000);
+  afterAll(async () => { await server?.stop(); }, 60_000);
+
+  it("keeps its task's lock through an ownership pass, so the task gets its follow-up run", async () => {
+    const { db, req, log, finishWork } = server;
+    const company = await req("POST", "/api/companies", { name: "Made-up company" });
+    const agent = await req("POST", `/api/companies/${company.id}/agents`, { name: "Quiet worker", role: "engineer",
+      adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e",
+        `const t = setInterval(() => { if (require("node:fs").existsSync(${JSON.stringify(finishWork)})) clearInterval(t); }, 50)`] } });
+    const issue = await req("POST", `/api/companies/${company.id}/issues`, { title: "A task whose run says nothing", status: "todo",
+      assigneeAgentId: agent.id });
+    const runs = () => req<any[]>("GET", `/api/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`);
+    const run = await until("the agent's process", async () =>
+      (await runs()).find(row => row.status === "running" && row.processPid)) as { id: string };
+
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let held!: () => void;
+    const holding = new Promise<void>(resolve => { held = resolve; });
+    const hold = db.transaction(async tx => {
+      await tx.execute(sql`lock table issue_documents in access exclusive mode`);
+      held();
+      await released;
+    });
+    try {
+      await Promise.race([holding, hold]);
+      const judgedFrom = log().length;
+      writeFileSync(finishWork, "");
+      await until("the task's run to succeed", async () => (await runs()).some(row => row.id === run.id && row.status === "succeeded"));
+      // The pass logs its verdicts when they change: this lock's owner goes from alive to gone.
+      await until("the ownership pass to judge the lock", async () =>
+        /issue_execution_lock[^}]*"?gone"?: ?[1-9]/.test(log().slice(judgedFrom)));
+    } finally {
+      release();
+      await hold;
+    }
+
+    const closed = await until("the server to decide the follow-up", async () => {
+      const row = await req("GET", `/api/heartbeat-runs/${run.id}`);
+      return ["retry_queued", "retry_exhausted"].includes(row.issueCommentStatus) && row;
+    });
+    const actions = (await req<any[]>("GET", `/api/issues/${issue.id}/activity`)).map(row => row.action);
+    expect.soft(actions).not.toContain("issue.stale_lock_cleared");
+    expect(closed.issueCommentStatus).toBe("retry_queued");
+    const followUp = await until("the follow-up run", async () => (await runs()).find(row => row.retryOfRunId === run.id));
+    expect(followUp.contextSnapshot).toMatchObject({ issueId: issue.id, wakeReason: "missing_issue_comment" });
+  }, 420_000);
+});

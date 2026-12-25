@@ -10,6 +10,8 @@ import { StatusIcon } from "@/components/StatusIcon";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resolveTaskStatusPresentation, taskStatusIconProps, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 // Presentation-only memory. It contains no task text or authority, and prevents
 // revisiting a conversation from replaying its task-creation celebration.
@@ -136,7 +138,7 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, compact = false }:
   const content = <>
     {currentTask && !task.deleted ? <StatusIcon {...taskStatusIconProps(currentTask)} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
     <span className="min-w-0 flex-1">
-      <span className="block truncate text-sm font-medium">{task.title}</span>
+      <span className={cn("block truncate text-sm font-medium", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
       <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · {task.deleted ? "Deleted" : stateLabel}</span>
     </span>
     {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}

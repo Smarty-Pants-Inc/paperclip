@@ -1,19 +1,13 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolConnections } from "@paperclipai/db";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 
 /** What MCP negotiation learns about a server and saves on its connection. */
 export type McpNegotiationFields = {
   mcpProtocolVersion?: string;
   mcpSessionRequired?: true;
 };
-
-/** Matches the stored connection only while it still names the server a request went to. */
-export function storedUrlIsStill(connection: Pick<typeof toolConnections.$inferSelect, "config">) {
-  return typeof connection.config.url === "string"
-    ? sql`${toolConnections.config}->>'url' = ${connection.config.url}`
-    : sql`${toolConnections.config}->>'url' is null`;
-}
 
 /**
  * Save negotiated MCP fields without overwriting anything else. Only these keys
@@ -29,18 +23,23 @@ export async function saveMcpNegotiation(
 ): Promise<{ config: Record<string, unknown>; transportConfig: Record<string, unknown> } | null> {
   if (Object.keys(fields).length === 0) return null;
   const patch = JSON.stringify(fields);
-  const [row] = await db
-    .update(toolConnections)
-    .set({
-      config: sql`${toolConnections.config} || ${patch}::jsonb`,
-      transportConfig: sql`${toolConnections.transportConfig} || ${patch}::jsonb`,
-      updatedAt: new Date(),
-    })
-    .where(and(
-      eq(toolConnections.id, connection.id),
-      eq(toolConnections.companyId, connection.companyId),
-      storedUrlIsStill(connection),
-    ))
-    .returning({ config: toolConnections.config, transportConfig: toolConnections.transportConfig });
+  const negotiatedUrl = typeof connection.config.url === "string" ? connection.config.url : null;
+  const [row] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+    db
+      .update(toolConnections)
+      .set({
+        config: sql`${toolConnections.config} || ${patch}::jsonb`,
+        transportConfig: sql`${toolConnections.transportConfig} || ${patch}::jsonb`,
+        updatedAt: new Date(),
+      })
+      .where(and(
+        eq(toolConnections.id, connection.id),
+        eq(toolConnections.companyId, connection.companyId),
+        negotiatedUrl === null
+          ? sql`${toolConnections.config}->>'url' is null`
+          : sql`${toolConnections.config}->>'url' = ${negotiatedUrl}`,
+      ))
+      .returning({ config: toolConnections.config, transportConfig: toolConnections.transportConfig }),
+  );
   return row ?? null;
 }

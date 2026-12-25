@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_held_interrupted_preparation_idx" ON "heartbeat_runs" USING btree ("id") WHERE "heartbeat_runs"."status" in ('interrupted', 'failed') AND "heartbeat_runs"."runtime_mode" = 'legacy' AND "heartbeat_runs"."runtime_mode_resolved_at" IS NULL AND "heartbeat_runs"."execution_stage" = 'preparing';

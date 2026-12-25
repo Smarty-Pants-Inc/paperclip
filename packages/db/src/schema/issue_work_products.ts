@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   index,
@@ -15,7 +16,7 @@ import { issues } from "./issues.js";
 import { projects } from "./projects.js";
 import { workspaceRuntimeServices } from "./workspace_runtime_services.js";
 
-/** Unused. Kept for its stored values until a later cleanup. */
+/** Server-only signature of a pull-request registration; the registration trigger keeps or clears it. */
 export interface WorkProductRegistrationProvenance { source: "agent_jwt"; runId: string; agentId: string; issueId: string; canonicalUrl: string }
 
 export const issueWorkProducts = pgTable(
@@ -66,5 +67,11 @@ export const issueWorkProducts = pgTable(
       table.companyId,
       table.updatedAt,
     ),
+    // Bounded key: a URL of any valid length still indexes.
+    // Lookups add exact url equality.
+    companyPullRequestUrlHashIdx: index("issue_work_products_company_pr_url_hash_idx")
+      .on(table.companyId, sql`hashtextextended(${table.url}, 0)`)
+      .concurrently()
+      .where(sql`${table.type} = 'pull_request' AND ${table.url} IS NOT NULL`),
   }),
 );

@@ -1,5 +1,7 @@
+// Fork: optionally serve the signed-in live socket on the same test app.
+import { setupLiveEventsWebSocketServer } from "../../realtime/live-events-ws.js";
 import { hashPassword } from "better-auth/crypto";
-import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession } from "../../auth/better-auth.js";
+import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession, resolveBetterAuthSessionFromHeaders } from "../../auth/better-auth.js";
 import type { Config } from "../../config.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -28,6 +30,8 @@ export async function startRunnerApiTestServer(options: {
   authPublicBaseUrl?: string;
   humanSessions?: boolean;
   manualScheduledPosts?: boolean;
+  // Fork: opt in only for tests with real browser sessions.
+  liveEvents?: boolean;
   databaseUrl?: string;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "paperclip-api-eval-"));
@@ -67,6 +71,11 @@ export async function startRunnerApiTestServer(options: {
   if (!address || typeof address === "string") throw new Error("Missing eval listener");
   const apiUrl = `http://127.0.0.1:${address.port}`;
   setupRunnerPrpWebSocketServer(http);
+  // Fork: authenticate upgrades with the same Better Auth instance as HTTP.
+  const live = options.liveEvents && auth ? setupLiveEventsWebSocketServer(http, db, {
+    deploymentMode: "authenticated",
+    resolveSessionFromHeaders: headers => resolveBetterAuthSessionFromHeaders(auth, headers),
+  }) : undefined;
   return {
     databaseUrl: temporary.connectionString,
     db, root, apiUrl, storage,
@@ -219,6 +228,9 @@ export async function startRunnerApiTestServer(options: {
       };
     },
     async close() {
+      // Fork: close the live server and its ping timer.
+      for (const client of live?.clients ?? []) client.terminate();
+      live?.close();
       runnerPrpWebSocketInternals.resetForTests();
       await app.locals.paperclipShutdown();
       for (const socket of sockets) socket.destroy();

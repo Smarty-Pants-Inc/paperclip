@@ -1,3 +1,5 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import {
   emitChatChannelConnectedAfterCommit,
@@ -85,7 +87,12 @@ export type EmailActor = {
   userId?: string;
   agentId?: string;
   runId?: string;
+  /** Fork: for a read, the link thread the caller's run works on (AuthorizationActor). A send leaves it out: its digest holds the actor. */
+  linkThreadId?: string | null;
   localImplicit?: boolean;
+};
+export type EmailCredentialActor = EmailActor & {
+  requester: SupportSessionActor | null;
 };
 type Endpoint = typeof chatEndpoints.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -275,7 +282,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       .limit(1);
     if (!bound) await secrets.remove(id);
   }
-  async function vault(endpoint: Endpoint, key: string, value: string) {
+  async function vault(endpoint: Endpoint, key: string, value: string, requester: SupportSessionActor | null) {
+    assertSupportSessionMayMintCredentials(requester);
     const secret = await secrets.create(endpoint.companyId, {
       name: `AgentMail ${endpoint.id} ${key} ${randomUUID()}`,
       provider: "local_encrypted",
@@ -436,6 +444,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         agentId: actor.agentId,
         companyId,
         runId: actor.runId,
+        linkThreadId: actor.linkThreadId, // Fork: the caller's own, so a run that is over counts for nothing.
       },
       action: "issue:read",
       resource: { type: "issue", companyId, issueId },
@@ -641,8 +650,9 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
   async function setup(
     companyId: string,
     input: EmailEndpointSetupInput,
-    actor: EmailActor,
+    actor: EmailCredentialActor,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     await actor.managementContext?.reauthorize();
     const [agent] = await db
       .select()
@@ -665,7 +675,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         );
       const envs = environmentService(db);
       const local = await envs.ensureLocalEnvironment(companyId);
-      const managed = experimental.enableManagedSandboxOnly
+      const managed = managedSandboxRequired(experimental)
         ? await envs.findManagedSandboxEnvironment(companyId)
         : null;
       const selected = resolveExecutionWorkspaceEnvironmentId({
@@ -673,7 +683,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         instanceDefaultEnvironmentId:
           (await settings.get()).defaultEnvironmentId ?? null,
         localDefaultEnvironmentId: local.id,
-        managedSandboxOnly: experimental.enableManagedSandboxOnly,
+        managedSandboxOnly: managedSandboxRequired(experimental),
         managedSandboxEnvironmentId: managed?.id,
       });
       const environment = await envs.getById(selected.environmentId);
@@ -824,7 +834,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           actor,
           input.idempotencyKey,
         );
-      } else if (controlKey) await vault(endpoint, "controlKey", controlKey);
+      } else if (controlKey) await vault(endpoint, "controlKey", controlKey, actor.requester);
       if (!controlKey) throw badRequest("AgentMail API key required");
       const api = agentmailApi(controlKey, fetchImpl);
       const scope = await api.whoami();
@@ -872,7 +882,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         const key = await api.createInboxKey(inbox.inbox_id);
         try {
           await actor.managementContext?.reauthorize();
-          await vault(endpoint, "apiKey", key.api_key);
+          await vault(endpoint, "apiKey", key.api_key, actor.requester);
           await db
             .update(emailEndpoints)
             .set({ ownedApiKeyId: key.api_key_id })
@@ -884,7 +894,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           throw e;
         }
       } else if (scope.scope_type === "inbox")
-        await vault(endpoint, "apiKey", controlKey);
+        await vault(endpoint, "apiKey", controlKey, actor.requester);
       const runtimeScope = await agentmailApi(
         await credential(endpoint),
         fetchImpl,
@@ -903,7 +913,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         const webhook = await createWebhook({ ...endpoint, botExternalId: inbox.inbox_id }, api);
         try {
           await actor.managementContext?.reauthorize();
-          await vault(endpoint, "webhookSecret", webhook.secret);
+          await vault(endpoint, "webhookSecret", webhook.secret, actor.requester);
           await db
             .update(emailEndpoints)
             .set({ webhookId: webhook.webhook_id })
@@ -2611,8 +2621,9 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     id: string,
     apiKey: string,
     receiveMode: "websocket" | "webhook",
-    actor: EmailActor,
+    actor: EmailCredentialActor,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     await actor.managementContext?.reauthorize();
     const endpoint = await getEndpoint(id);
     if (endpoint.status === "archived" || !endpoint.botExternalId)
@@ -2635,7 +2646,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       if (preparedWebhook) {
         try {
           await actor.managementContext?.reauthorize();
-          await vault(endpoint, "webhookSecret", preparedWebhook.secret);
+          await vault(endpoint, "webhookSecret", preparedWebhook.secret, actor.requester);
           await db.update(emailEndpoints).set({ webhookId: preparedWebhook.webhook_id })
             .where(eq(emailEndpoints.endpointId, id));
         } catch (error) {

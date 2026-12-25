@@ -7,19 +7,24 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 type Theme = "light" | "dark";
+type ThemePreference = Theme | "system";
+const DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
 
 interface ThemeContextValue {
   theme: Theme;
-  setTheme: (theme: Theme) => void;
+  preference: ThemePreference;
+  setTheme: (theme: ThemePreference) => void;
   toggleTheme: () => void;
 }
 
 const THEME_STORAGE_KEY = DEVICE_STORAGE_KEYS.theme;
 const DARK_THEME_COLOR = "#18181b";
 const LIGHT_THEME_COLOR = "#ffffff";
+let themeFrame: number | undefined;
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
 function resolveThemeFromDocument(): Theme {
@@ -37,28 +42,46 @@ function hasStoredTheme(): boolean {
   }
 }
 
+export function refreshThemeColor() {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta instanceof HTMLMetaElement) {
+    const themed = getComputedStyle(root).getPropertyValue("--theme-color").trim();
+    const paper = uiRefresh ? getComputedStyle(root).getPropertyValue("--background").trim()
+      : (root.classList.contains("dark") ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
+    if (themed || paper) themeColorMeta.setAttribute("content", themed || paper);
+  }
+}
+
 function applyTheme(theme: Theme) {
   if (typeof document === "undefined") return;
   const isDark = theme === "dark";
   const root = document.documentElement;
+  if (uiRefresh && root.classList.contains("dark") !== isDark && typeof requestAnimationFrame === "function") {
+    root.dataset.themeSwitching = "";
+    if (themeFrame !== undefined) cancelAnimationFrame(themeFrame);
+    themeFrame = requestAnimationFrame(() => {
+      themeFrame = requestAnimationFrame(() => { delete root.dataset.themeSwitching; });
+    });
+  }
   root.classList.toggle("dark", isDark);
   root.style.colorScheme = isDark ? "dark" : "light";
-  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-  if (themeColorMeta instanceof HTMLMetaElement) {
-    themeColorMeta.setAttribute("content", isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
-  }
+  refreshThemeColor();
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(() => resolveThemeFromDocument());
-  // Track whether the user has explicitly chosen a theme. If false, the
-  // theme is being derived from the OS `prefers-color-scheme` and should
-  // follow OS-level changes mid-session without being persisted.
-  const [hasExplicitChoice, setHasExplicitChoice] = useState<boolean>(() => hasStoredTheme());
+  const [hasExplicitChoice, setHasExplicitChoice] = useState(hasStoredTheme);
+  const preference = hasExplicitChoice ? theme : "system";
 
-  const setTheme = useCallback((nextTheme: Theme) => {
-    setHasExplicitChoice(true);
-    setThemeState(nextTheme);
+  const setTheme = useCallback((nextTheme: ThemePreference) => {
+    setHasExplicitChoice(nextTheme !== "system");
+    if (nextTheme === "system") {
+      setThemeState(window.matchMedia?.(DARK_MEDIA_QUERY).matches ? "dark" : "light");
+    } else {
+      setThemeState(nextTheme);
+    }
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -68,20 +91,23 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     applyTheme(theme);
-    if (!hasExplicitChoice) return;
+  }, [theme]);
+
+  useEffect(() => {
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, theme);
+      if (preference === "system") localStorage.removeItem(THEME_STORAGE_KEY);
+      else localStorage.setItem(THEME_STORAGE_KEY, preference);
     } catch {
       // Ignore local storage write failures in restricted environments.
     }
-  }, [theme, hasExplicitChoice]);
+  }, [preference]);
 
   // When the user has not made an explicit choice, follow OS-level
   // `prefers-color-scheme` changes so the UI flips alongside the OS theme.
   useEffect(() => {
     if (hasExplicitChoice) return;
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const media = window.matchMedia(DARK_MEDIA_QUERY);
     const handleChange = (event: MediaQueryListEvent) => {
       setThemeState(event.matches ? "dark" : "light");
     };
@@ -89,13 +115,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => media.removeEventListener("change", handleChange);
   }, [hasExplicitChoice]);
 
-  const value = useMemo(
+  const value = useMemo<ThemeContextValue>(
     () => ({
       theme,
+      preference,
       setTheme,
       toggleTheme,
     }),
-    [theme, setTheme, toggleTheme],
+    [theme, preference, setTheme, toggleTheme],
   );
 
   return (

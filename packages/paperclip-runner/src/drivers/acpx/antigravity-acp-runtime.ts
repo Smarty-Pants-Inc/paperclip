@@ -11,6 +11,7 @@ import {
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
+import { agyVersion, assertAgyCreditsOff, assertSameAgy, checkAgySignIn } from "./agy-sign-in.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
 import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText } from "./antigravity-swarm-guard.js";
@@ -106,6 +107,14 @@ function replyConfirmsModel(reply: Json | undefined, requested: string): boolean
   return jsonRecord(jsonRecord(reply).models).currentModelId === requested;
 }
 
+function initialModelConfirmed(selections: Map<string, string>, opened: Json, requested: string): boolean {
+  const reportedModelId = jsonRecord(jsonRecord(opened).models).currentModelId;
+  const hasReportedModel = typeof reportedModelId === "string" && reportedModelId.length > 0;
+  if (hasReportedModel && reportedModelId !== requested) return false;
+  if (selections.has("model")) return confirmedModelMatches(selections, requested);
+  return hasReportedModel;
+}
+
 interface SavedAntigravitySession {
   sessionId: string;
   cwd: string;
@@ -128,11 +137,18 @@ async function readSavedSession(stateDirectory: string): Promise<SavedAntigravit
   }
 }
 
-async function writeSavedSession(stateDirectory: string, saved: SavedAntigravitySession): Promise<void> {
-  const target = join(stateDirectory, SESSION_RECORD_FILE);
+async function writeSavedSession(options: AcpxRuntimePortOpenOptions, saved: SavedAntigravitySession): Promise<void> {
+  const target = join(options.stateDirectory, SESSION_RECORD_FILE);
   const tmp = `${target}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(saved)}\n`, { mode: 0o600 });
-  await rename(tmp, target);
+  try {
+    await writeFile(tmp, `${JSON.stringify(saved)}\n`, { mode: 0o600, flush: !!options.agy });
+    await rename(tmp, target);
+  } catch {
+    // Managed credentials retain their existing best-effort behavior. Never prompt
+    // an operator-owned account without a pointer back to its conversation.
+    if (options.agy) throw new AntigravityAcpError("AGY_SESSION_POINTER_WRITE_FAILED",
+      "Could not save the Antigravity session pointer. Check the runner state directory before retrying.");
+  }
 }
 
 async function applyModelSelection(
@@ -168,10 +184,14 @@ async function applyModelSelection(
       const family = model.slice(0, cut);
       const level = model.slice(cut + 1);
       try {
-        const r1 = await connection.request("session/set_config_option", { sessionId, configId: "model", value: family }, timeoutMs);
-        mergeSelections(r1);
-        const r2 = await connection.request("session/set_config_option", { sessionId, configId: "thought_level", value: level }, timeoutMs);
-        mergeSelections(r2);
+        if (selections.get("model") !== family) {
+          const r1 = await connection.request("session/set_config_option", { sessionId, configId: "model", value: family }, timeoutMs);
+          mergeSelections(r1);
+        }
+        if (selections.get("thought_level") !== level) {
+          const r2 = await connection.request("session/set_config_option", { sessionId, configId: "thought_level", value: level }, timeoutMs);
+          mergeSelections(r2);
+        }
         await connection.drain();
         if (!confirmedModelMatches(selections, model)) {
           await waitForSelection(() => confirmedModelMatches(selections, model), readbackTimeoutMs);
@@ -191,7 +211,7 @@ async function applyModelSelection(
 }
 
 /**
- * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.19)
+ * Unified direct ACP runtime port for Google Antigravity (`agy acp`)
  * handling ordinary (non-swarm) turns on both local and Paperclip Cloud hosts.
  */
 export async function openAntigravityAcpRuntime(
@@ -213,10 +233,25 @@ export async function openAntigravityAcpRuntime(
   }
 
   options.assertWorkspaceHeld?.();
+  const bootStartedAtMs = performance.now();
+  const emitBootSpan = (name: string, startedAtMs: number) => {
+    options.onBootstrapSpan?.({
+      name,
+      startOffsetMs: Math.max(0, startedAtMs - bootStartedAtMs),
+      durationMs: Math.max(0, performance.now() - startedAtMs),
+    });
+  };
+  const { agy, command } = options;
+  const version = agy ? await checkAgySignIn(agy, options.signal, command) : ANTIGRAVITY_RUNTIME_VERSION;
+  options.signal?.throwIfAborted();
+  const spawnStartedAtMs = performance.now();
+  const savedSessionPromise = options.resumeIdentity !== undefined
+    ? readSavedSession(options.stateDirectory)
+    : null;
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
-  const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
+  const child = command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
   const connection = new AntigravityAcpConnection(child, {
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
@@ -297,7 +332,9 @@ export async function openAntigravityAcpRuntime(
   const hasApiKey = typeof options.launchEnvironment.GEMINI_API_KEY === "string" && options.launchEnvironment.GEMINI_API_KEY.trim().length > 0;
   try {
     await (dependencies.awaitProviderOwnership ?? awaitVerifiedAcpxProviderOwnership)(child);
+    emitBootSpan("acpx.spawn", spawnStartedAtMs);
     options.signal?.throwIfAborted();
+    const initializeStartedAtMs = performance.now();
     const initialized = await connection.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
@@ -305,8 +342,8 @@ export async function openAntigravityAcpRuntime(
     }, requestTimeoutMs);
     options.signal?.throwIfAborted();
     const info = jsonRecord(initialized.agentInfo);
-    if (info.name !== ANTIGRAVITY_CLI_AGENT_NAME || info.version !== ANTIGRAVITY_RUNTIME_VERSION) {
-      throw new AntigravityAcpError("ANTIGRAVITY_IDENTITY_MISMATCH", "Antigravity runtime did not report its pinned version.");
+    if (info.name !== ANTIGRAVITY_CLI_AGENT_NAME || info.version !== version) {
+      throw new AntigravityAcpError("ANTIGRAVITY_IDENTITY_MISMATCH", "Antigravity runtime did not report its admitted version.");
     }
     const appendCap = jsonRecord(jsonRecord(jsonRecord(jsonRecord(initialized.agentCapabilities)._meta).antigravity).systemPrompt).append;
     if (appendCap !== true) {
@@ -316,24 +353,27 @@ export async function openAntigravityAcpRuntime(
       await connection.request("authenticate", { methodId: "gemini-api-key" }, requestTimeoutMs);
       options.signal?.throwIfAborted();
     }
+    emitBootSpan("acpx.initialize", initializeStartedAtMs);
 
+    const sessionOpenStartedAtMs = performance.now();
     const sessionMeta = options.systemInstructions
       ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
       : undefined;
     let opened: Json;
+    let savedSession: SavedAntigravitySession | null = null;
     if (options.resumeIdentity !== undefined) {
-      const saved = await readSavedSession(options.stateDirectory);
-      if (!saved || saved.cwd !== options.cwd || saved.readOnly !== (options.readOnly === true)) {
+      savedSession = await savedSessionPromise!;
+      if (!savedSession || savedSession.cwd !== options.cwd || savedSession.readOnly !== (options.readOnly === true)) {
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation is missing or changed scope");
       }
       try {
         opened = await connection.request("session/resume", {
-          sessionId: saved.sessionId,
+          sessionId: savedSession.sessionId,
           cwd: options.cwd,
           mcpServers,
           ...(sessionMeta ? { _meta: sessionMeta } : {}),
         }, requestTimeoutMs);
-        sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : saved.sessionId;
+        sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : savedSession.sessionId;
       } catch (error) {
         if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
           throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
@@ -370,30 +410,44 @@ export async function openAntigravityAcpRuntime(
       );
     }
     if (options.readOnly === true) {
-      const modeReply = await connection.request("session/set_mode", { sessionId, modeId: "plan" }, requestTimeoutMs);
-      mergeSelections(modeReply);
-      await connection.drain();
-      const confirmedPlan = await waitForSelection(() => selections.get("mode") === "plan", readbackTimeoutMs);
-      if (!confirmedPlan || selections.get("mode") !== "plan") {
-        throw new AntigravityAcpError(
-          "ANTIGRAVITY_MODE_UNAVAILABLE",
-          "Antigravity could not enter read-only plan mode.",
-          "unknown",
-        );
+      if (selections.get("mode") !== "plan") {
+        const modeReply = await connection.request("session/set_mode", { sessionId, modeId: "plan" }, requestTimeoutMs);
+        mergeSelections(modeReply);
+        await connection.drain();
+        const confirmedPlan = await waitForSelection(() => selections.get("mode") === "plan", readbackTimeoutMs);
+        if (!confirmedPlan || selections.get("mode") !== "plan") {
+          throw new AntigravityAcpError(
+            "ANTIGRAVITY_MODE_UNAVAILABLE",
+            "Antigravity could not enter read-only plan mode.",
+            "unknown",
+          );
+        }
       }
       readOnlyModeBound = true;
     }
-    await applyModelSelection(
-      connection, sessionId, currentModel, requestTimeoutMs, readbackTimeoutMs,
-      selections, mergeSelections, waitForSelection,
-    );
+    if (!initialModelConfirmed(selections, opened, currentModel)) {
+      await applyModelSelection(
+        connection, sessionId, currentModel, requestTimeoutMs, readbackTimeoutMs,
+        selections, mergeSelections, waitForSelection,
+      );
+    }
     options.signal?.throwIfAborted();
-    await writeSavedSession(options.stateDirectory, {
+    const nextSavedSession: SavedAntigravitySession = {
       sessionId,
       cwd: options.cwd,
       model: currentModel,
       readOnly: options.readOnly === true,
-    }).catch(() => undefined);
+    };
+    const savedUnchanged =
+      savedSession !== null &&
+      savedSession.sessionId === nextSavedSession.sessionId &&
+      savedSession.cwd === nextSavedSession.cwd &&
+      savedSession.model === nextSavedSession.model &&
+      savedSession.readOnly === nextSavedSession.readOnly;
+    if (!savedUnchanged) {
+      await writeSavedSession(options, nextSavedSession);
+    }
+    emitBootSpan("acpx.session_open", sessionOpenStartedAtMs);
   } catch (error) {
     options.signal?.removeEventListener("abort", abortAdmission);
     const cleanup = retire();
@@ -404,8 +458,9 @@ export async function openAntigravityAcpRuntime(
 
   options.signal?.removeEventListener("abort", abortAdmission);
   const status: Json = {
-    antigravityVersion: ANTIGRAVITY_RUNTIME_VERSION,
+    antigravityVersion: version,
   };
+  let firstPrompt = true;
   let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
   let closed = false;
 
@@ -428,6 +483,10 @@ export async function openAntigravityAcpRuntime(
         if (Object.keys(breakdown).length > 0) streamedUsage = breakdown;
       }
       if (event.type === "text_delta" && event.stream === "output") transcript += event.text;
+      if (event.type === "tool_call" && update.name === "invoke_subagent") {
+        events.push({ ...event, paperclipToolDetail: { toolName: "invoke_subagent" } } as typeof event);
+        return;
+      }
       events.push(event);
     };
 
@@ -494,6 +553,15 @@ export async function openAntigravityAcpRuntime(
     const dispatch = input.dispatchJournal?.markReceived() ? input.dispatchJournal : null;
     let retireFailure: unknown;
     try {
+      if (agy) {
+        // A parked open may predate the hand update, even on its first prompt.
+        await assertSameAgy(agy);
+        if (firstPrompt) await agyVersion(agy, input.signal);
+        else await checkAgySignIn(agy, input.signal, command);
+        await assertAgyCreditsOff(agy.home, command);
+        if (cancelled || closed || input.signal?.aborted) return { status: "cancelled", stopReason: "cancelled" };
+        firstPrompt = false;
+      }
       if (modeDriftError) throw modeDriftError;
       dispatch?.markDispatched();
       const promptText = neutralizeOrdinaryAntigravityPrompt(input.text);
@@ -528,7 +596,12 @@ export async function openAntigravityAcpRuntime(
         input.onTerminalSessionFailure?.({
           category: refusal.kind === "authentication" ? "access" : "limit",
           title: refusal.message,
-          provider: { kind: refusal.kind, ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}), ...(refusal.status ? { status: refusal.status } : {}) },
+          provider: {
+            kind: refusal.kind,
+            ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}),
+            ...(refusal.status ? { status: refusal.status } : {}),
+            ...(refusal.retryAfterSeconds !== undefined ? { retryAfterSeconds: refusal.retryAfterSeconds } : {}),
+          },
         });
         return { status: "failed", error: { code: refusal.kind === "authentication" ? "ANTIGRAVITY_AUTH_REQUIRED" : "ANTIGRAVITY_PROVIDER_REFUSED", message: refusal.message, retryable: false } };
       }
@@ -560,6 +633,7 @@ export async function openAntigravityAcpRuntime(
   };
 
   return {
+    ...(agy ? { assertRunAttachment: () => assertSameAgy(agy) } : {}),
     async identity(): Promise<AcpxRuntimePortIdentity> {
       return {
         acpxRecordId: `antigravity-cli:${options.providerSessionKey}`,
@@ -583,13 +657,13 @@ export async function openAntigravityAcpRuntime(
         connection, sessionId, normalized, requestTimeoutMs, readbackTimeoutMs,
         selections, mergeSelections, waitForSelection,
       );
-      currentModel = normalized;
-      await writeSavedSession(options.stateDirectory, {
+      await writeSavedSession(options, {
         sessionId,
         cwd: options.cwd,
-        model: currentModel,
+        model: normalized,
         readOnly: options.readOnly === true,
-      }).catch(() => undefined);
+      });
+      currentModel = normalized;
     },
     startTurn(input: AcpxRuntimeTurnInput): AcpxRuntimeTurn {
       if (closed) throw new Error("The Antigravity session is closed");

@@ -11,7 +11,7 @@ import { agents, companies, heartbeatRunEvents, heartbeatRuns, nativeRunFinaliza
 import { createGitHubHarness } from "../../__tests__/chat-channels/github-harness.js";
 import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-review-harness.js";
 import { createChatChannelHarness } from "../../__tests__/chat-channels/harness.js";
-import { describeEmbeddedPostgres } from "../../__tests__/chat-channels/providers.js";
+import { describeEmbeddedPostgres, makeMessage, makeThread } from "../../__tests__/chat-channels/providers.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { fakeCodexAppServer, realProcessIt, stopOwnedProcessGroup, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { runnerPrpWebSocketInternals, setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
@@ -55,7 +55,11 @@ describeEmbeddedPostgres("GitHub review opening across a controller restart", ()
   const h = createChatChannelHarness();
   const { toolReplyFixture } = createGitHubReviewHarness(h, createGitHubHarness(h));
 
-  realProcessIt("finishes the submitted review turn through heartbeat recovery without reading GitHub again", async () => {
+  for (const [after, steered, statusWake] of [
+    ["", false, false],
+    [", after a GitHub follow-up was accepted into it", true, false],
+    [", after an accepted follow-up and a status wake that joined it", true, true],
+  ] as const) realProcessIt(`finishes the submitted review turn through heartbeat recovery without reading GitHub again${after}`, async () => {
     const db = h.db;
     const f = await toolReplyFixture("github:paperclipai/paperclip:418");
     const { companyId, agentId } = f.session;
@@ -104,7 +108,8 @@ describeEmbeddedPostgres("GitHub review opening across a controller restart", ()
         env: { CODEX_HOME: codexHome, OPENAI_API_KEY: "", CODEX_API_KEY: "" },
       }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
       heartbeat = heartbeatService(db, { runtimeEnv: {} });
-      const context = structuredClone(f.run.contextSnapshot!);
+      // As a chat wake is admitted: bound to its conversation, so a follow-up there can enter the active turn.
+      const context = { ...structuredClone(f.run.contextSnapshot!), chatConversationId: f.conversation.id };
       const wake = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "owner-user" });
       expect(wake).not.toBeNull();
@@ -145,6 +150,30 @@ describeEmbeddedPostgres("GitHub review opening across a controller restart", ()
       expect(input.task.prompt).toContain(opening);
       expect(JSON.stringify([submitted, first])).not.toContain(registered);
 
+      if (steered) {
+        // The follow-up arrives as GitHub delivers it, and the real heartbeat and runner take it into the active turn.
+        const live = heartbeat;
+        f.wakeup.mockImplementation((target, options) => live.wakeup(target, options));
+        await h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", trigger: "mention",
+          thread: makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:418" }).thread,
+          message: makeMessage({ id: "41802", text: "Also check the tests.", userId: "42", userName: "octocat", mentioned: true }) });
+        await waitForCondition("the follow-up to be accepted into the active turn", async () =>
+          Object.keys((await run()).resultJson?.queuedSteeringAcknowledgements ?? {}).length === 1, 20_000);
+      }
+      if (statusWake) {
+        // As the status decision committer wakes the assignee when an earlier run of the task settles.
+        const joined = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_status_changed",
+          payload: { issueId: f.conversation.issueId, mutation: "native_status_decision" }, requestedByActorType: "system",
+          contextSnapshot: { issueId: f.conversation.issueId, source: "native_status_decision", statusDecisionSource: "native_status_decision" } });
+        expect(joined?.id).toBe(id);
+      }
+      const steers = (await provider.requests()).filter(request => request.method === "turn/steer");
+      expect(steers).toHaveLength(steered ? 1 : 0);
+      const wakeCommentIds = (await run()).contextSnapshot!.wakeCommentIds;
+      expect(wakeCommentIds).toHaveLength(steered ? 2 : 1);
+      // Admitting the follow-up makes its own GitHub requests; recovery must add none.
+      const readsBeforeRestart = [...github];
+
       // No synthetic checkpoint or events: detach the first controller and lose its local runner.
       expect((await detachNativeSessionsForRestart([id])).detachedRunIds).toEqual([id]);
       await stopOwnedProcessGroup(submitted.processPid, scopedRunnerdStateRoot(input));
@@ -179,12 +208,13 @@ describeEmbeddedPostgres("GitHub review opening across a controller restart", ()
       expect(requests.filter(request => request.method === "thread/start")).toHaveLength(1);
       const resumes = requests.slice(first.length).filter(request => request.method === "thread/resume");
       expect(resumes.map(request => request.params?.threadId)).toEqual([turn.threadId]);
-      expect(requests.filter(request => request.method === "turn/start" || request.method === "turn/steer")).toEqual(starts);
+      expect(requests.filter(request => request.method === "turn/start" || request.method === "turn/steer")).toEqual([...starts, ...steers]);
       const wakeAfter = recovered.contextSnapshot!.paperclipWake as Record<string, unknown>;
+      expect(wakeAfter.commentIds).toEqual(wakeCommentIds);
       expect(wakeAfter.githubReviewOpening).toBe(opening);
       expect(recovered.runnerProfileJson!.nativeExecutionInput).toEqual(submitted.runnerProfileJson!.nativeExecutionInput);
       expect(await reads()).toEqual(calls);
-      expect(github).toEqual(firstReads);
+      expect(github).toEqual(readsBeforeRestart);
       const after = await events();
       expect(after.slice(0, before.length)).toEqual(before);
       expect(after.slice(before.length).map(event => event.eventType)).toEqual(expect.arrayContaining([

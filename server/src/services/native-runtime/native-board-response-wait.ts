@@ -1,6 +1,6 @@
 import { redactNativeReplyText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   approvals,
@@ -32,6 +32,30 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+const COMMENT_WAKE_REASONS = ["issue_commented", "issue_reopened_via_comment"];
+
+/** Match only the wake directly admitted for this run, not copied wake context.
+ * A wake that waited first is still that wake: promotion replaces its reason, and
+ * its own saved context keeps the comment reason. A message saved back to the
+ * task's queue (a handed-back one) has the source "issue". */
+export function directBoardWake(binding: Binding, requestId: string | typeof heartbeatRuns.wakeupRequestId) {
+  return and(
+    eq(agentWakeupRequests.id, requestId),
+    eq(agentWakeupRequests.companyId, binding.companyId),
+    eq(agentWakeupRequests.agentId, binding.agentId),
+    eq(agentWakeupRequests.runId, binding.runId),
+    inArray(agentWakeupRequests.source, ["automation", "issue"]),
+    or(
+      inArray(agentWakeupRequests.reason, COMMENT_WAKE_REASONS),
+      and(
+        eq(agentWakeupRequests.reason, "issue_execution_promoted"),
+        inArray(sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeReason'`, COMMENT_WAKE_REASONS),
+      ),
+    ),
+    eq(agentWakeupRequests.requestedByActorType, "user"),
+  );
 }
 
 /** A server-issued decision receipt, never a caller/context-supplied grant. */
@@ -73,18 +97,7 @@ export async function readNativeBoardResponseWaitOrigin(
       contract: completionContracts,
     })
     .from(heartbeatRuns)
-    .innerJoin(
-      agentWakeupRequests,
-      and(
-        eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
-        eq(agentWakeupRequests.companyId, binding.companyId),
-        eq(agentWakeupRequests.agentId, binding.agentId),
-        eq(agentWakeupRequests.runId, binding.runId),
-        eq(agentWakeupRequests.source, "automation"),
-        inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-      ),
-    )
+    .innerJoin(agentWakeupRequests, directBoardWake(binding, heartbeatRuns.wakeupRequestId))
     .innerJoin(
       nativeRunFinalizations,
       and(
@@ -203,17 +216,7 @@ export async function readNativeBoardResponseWaitSource(
   const wakeQuery = db
     .select()
     .from(agentWakeupRequests)
-    .where(
-      and(
-        eq(agentWakeupRequests.id, run.wakeupRequestId),
-        eq(agentWakeupRequests.companyId, binding.companyId),
-        eq(agentWakeupRequests.agentId, binding.agentId),
-        eq(agentWakeupRequests.runId, binding.runId),
-        eq(agentWakeupRequests.source, "automation"),
-        inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-      ),
-    )
+    .where(directBoardWake(binding, run.wakeupRequestId))
     .limit(1);
   const [wake] = await (locked
     ? wakeQuery.for("share", { noWait: true })
@@ -361,30 +364,7 @@ export async function readNativeBoardResponseWaitSource(
   )
     return null;
   // Presentation only: completed prose never changes the receipt or its authority.
-  const rows = accepted.result.turnId ? await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
-    .from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, binding.companyId),
-      eq(heartbeatRunEvents.runId, binding.runId),
-      eq(heartbeatRunEvents.agentId, binding.agentId),
-      eq(heartbeatRunEvents.eventType, "item.completed"),
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${binding.runId}`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${run.nativeSessionId}`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${accepted.result.turnId}`,
-      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
-      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
-    )).orderBy(desc(heartbeatRunEvents.seq)).limit(200) : [];
-  const proposedItemIds = completedPlanProposalIds(await db.select({ payload: heartbeatRunEvents.payload })
-    .from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, binding.companyId),
-      eq(heartbeatRunEvents.runId, binding.runId),
-      eq(heartbeatRunEvents.eventType, "plan.proposed"),
-    )).limit(200));
-  const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-    candidates: rows.flatMap(row => {
-      const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-      return candidate && !candidate.bounded ? [candidate] : [];
-    }),
-  });
+  const finalAgentMessage = await readBoundBoardFinal(db, binding, run.nativeSessionId, accepted.result.turnId);
   // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
   // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
   const sourceReplyText = !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
@@ -413,6 +393,33 @@ export async function readNativeBoardResponseWaitSource(
     replyText: redactNativeReplyText(sourceReplyText),
     sourceReplyText,
   };
+}
+
+export async function readBoundBoardFinal(db: Db, binding: Binding, nativeSessionId: string | null, turnId: string | null) {
+  const rows = turnId ? await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, binding.companyId),
+      eq(heartbeatRunEvents.runId, binding.runId),
+      eq(heartbeatRunEvents.agentId, binding.agentId),
+      eq(heartbeatRunEvents.eventType, "item.completed"),
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${binding.runId}`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${nativeSessionId}`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`,
+      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
+      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(200) : [];
+  const proposedItemIds = completedPlanProposalIds(await db.select({ payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, binding.companyId),
+      eq(heartbeatRunEvents.runId, binding.runId),
+      eq(heartbeatRunEvents.eventType, "plan.proposed"),
+    )).limit(200));
+  return selectHeartbeatRunFinalAgentMessage({
+    candidates: rows.flatMap(row => {
+      const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+      return candidate && !candidate.bounded ? [candidate] : [];
+    }),
+  });
 }
 
 /** Recovery suppresses only this exact applied passive wait, never another run. */

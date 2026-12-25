@@ -3,7 +3,7 @@ import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.j
 import type { NativeTurnControlCapabilities } from "../../contracts/types.js";
 import type { NativeRunRuntimeGrant } from "../../contracts/runtime-context.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { HarnessRuntimeRequestResolution, HarnessSession } from "../../contracts/harness-driver.js";
+import type { HarnessRuntimeRequestResolution, HarnessSession, PersistedHarnessProcessIdentity } from "../../contracts/harness-driver.js";
 import { githubCredentialEnvironment } from "../../github-credential-environment.js";
 import { redactCodexDiagnostic } from "./diagnostic-redaction.js";
 
@@ -135,6 +135,8 @@ export interface CodexAppServerTransport {
   /** True when this transport recovers a session only to stop it. */
   recoversForStop?(): boolean;
   processInfo?(): CodexTransportProcessInfo;
+  /** Provider process identity to retain in the durable session checkpoint. */
+  processEvidence?(): PersistedHarnessProcessIdentity | undefined;
   beginRunAttachment?(input: { runId: string }): boolean;
   attachRun?(input: {
     runId: string;

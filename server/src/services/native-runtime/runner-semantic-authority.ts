@@ -1,5 +1,7 @@
 import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { recordPersonScopedRead } from "../managed-ai-session-personal-use.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
+import { maskedProjection } from "../withheld-answers.js";
 import { isConversation } from "../agent-conversations.js";
 import {
   isLowTrustQuarantined,
@@ -91,6 +93,7 @@ export class PaperclipRunnerSemanticAuthority {
   readonly #binding: PaperclipRunnerSemanticBinding;
   readonly #dispatcher: PaperclipSemanticDispatcher;
   #fullContextSnapshot: { snapshot: NativeTaskContextSnapshot; scopeIssueIds: string[] } | null = null;
+  #personScopedReadRecorded = false;
 
   constructor(db: Db, binding: PaperclipRunnerSemanticBinding) {
     this.#db = db;
@@ -125,6 +128,12 @@ export class PaperclipRunnerSemanticAuthority {
     return {
       operationId,
       execute: async (invocation) => {
+        // Ours: every read here is answered as the run's responsible person, so the run is marked before it reads
+        // (managed-ai-session-personal-use.ts); once per authority.
+        if (!this.#personScopedReadRecorded) {
+          await recordPersonScopedRead(this.#db, { companyId: this.#binding.companyId, runId: this.#binding.runId, source: operationId });
+          this.#personScopedReadRecorded = true;
+        }
         const input = invocation.input;
         const cached = operationId === "get_task_context" && input.view === "full" && Number(input.offset) > 0 &&
           input.contextDigest === this.#fullContextSnapshot?.snapshot.contextDigest ? this.#fullContextSnapshot : null;
@@ -132,6 +141,7 @@ export class PaperclipRunnerSemanticAuthority {
         this.#assertActiveContext(context, true);
         switch (operationId) {
           case "get_task_context": {
+            const projection = await maskedProjection(this.#db, this.#binding);
             if (cached) {
               const permitted = await readableNativeTaskContextIssueIds(this.#db, this.#contextAccess(context), cached.scopeIssueIds);
               if (cached.scopeIssueIds.some(id => !permitted.has(id))) {
@@ -139,13 +149,13 @@ export class PaperclipRunnerSemanticAuthority {
                 return { value: { outcome: "failed", code: "paperclip_runner_context_access_revoked", retryable: false,
                   message: "Task context snapshot is no longer accessible. Start a new full context read." }, references: [] };
               }
-              return { value: jsonValue(pageNativeTaskContextSnapshot(cached.snapshot, input)),
+              return { value: jsonValue(pageNativeTaskContextSnapshot(cached.snapshot, input, projection.registryRevision)),
                 references: [{ kind: "task", id: context.issue.id }] };
             }
-            const taskContext = {
+            const taskContext = projection.value({
                 ...((input as Record<string, unknown>).view === "full"
                   ? await authorizedRunExecutionContinuation(this.#db, this.#contextAccess(context),
-                    context.run.contextSnapshot, this.#binding.issueId) : {}),
+                    context.run.contextSnapshot, this.#binding.issueId, this.#binding.runId) : {}),
                 company: { id: this.#binding.companyId },
                 actor: {
                   id: context.agent.id, name: context.agent.name, role: context.agent.role,
@@ -163,8 +173,8 @@ export class PaperclipRunnerSemanticAuthority {
                   executionRunId: context.issue.executionRunId,
                 },
                 run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
-            };
-            const snapshot = input.view === "full" ? prepareNativeTaskContextSnapshot(taskContext) : null;
+            });
+            const snapshot = input.view === "full" ? prepareNativeTaskContextSnapshot(taskContext, projection.registryRevision) : null;
             this.#fullContextSnapshot = snapshot && snapshot.byteSize <= NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES
               ? { snapshot, scopeIssueIds: [...new Set([this.#binding.issueId,
                 ...continuationReviewIssueIds(taskContext.executionContinuation)])] } : null;
@@ -200,15 +210,16 @@ export class PaperclipRunnerSemanticAuthority {
               issue: context.issue,
               actor: { actorType: "agent", actorId: context.agent.id, agentId: context.agent.id, runId: context.run.id },
             });
-            await recordTaskHistoryRead(this.#db, { companyId: this.#binding.companyId, agentId: this.#binding.agentId,
-              runId: this.#binding.runId, comments: rows }).catch(error =>
-              logger.warn({ err: error, runId: this.#binding.runId }, "could not record the task history a run read"));
-            const comments = rows.reverse().map(({ updatedAt: _updatedAt, ...row }) => {
+            const projection = await maskedProjection(this.#db, this.#binding);
+            const comments = projection.value(rows.reverse().map(({ updatedAt: _updatedAt, ...row }) => {
               const comment = isLowTrustQuarantined(readerSourceTrust)
                 ? row
                 : sanitizeQuarantinedCommentForHigherTrust(row);
               return { ...comment, body: fastResponseHistoryBody(comment) };
-            });
+            }));
+            await recordTaskHistoryRead(this.#db, { companyId: this.#binding.companyId, agentId: this.#binding.agentId,
+              runId: this.#binding.runId, comments: rows }).catch(error =>
+              logger.warn({ err: error, runId: this.#binding.runId }, "could not record the task history a run read"));
             const arrived = await commentsArrivedDuringRun(this.#db, { companyId: this.#binding.companyId,
               runId: this.#binding.runId, agentId: this.#binding.agentId, comments: rows }).catch(() => [] as string[]);
             return {

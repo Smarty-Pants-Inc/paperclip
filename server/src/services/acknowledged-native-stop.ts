@@ -54,6 +54,18 @@ export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unk
     (Boolean(startup) && typeof startup === "object" && !Array.isArray(startup));
 }
 
+/** What the caller of a Stop asked for, saved on the run by the Stop's first write. */
+export type RecordedStopRequest = {
+  reason: string; errorCode?: string; resultJson?: Record<string, unknown>; suppressImmediateRecovery?: boolean;
+  eventMessage?: string; eventPayload?: Record<string, unknown>;
+};
+
+/** Null for a Stop recorded without its request, as releases before this field did. */
+export function recordedStopRequest(run: { resultJson: Record<string, unknown> | null }): RecordedStopRequest | null {
+  const request = parseObject(parseObject(run.resultJson?.executionCancellation).request);
+  return typeof request.reason === "string" ? request as RecordedStopRequest : null;
+}
+
 export function recordedUserStopRequestSql() {
   const result = heartbeatRuns.resultJson;
   return sql`(coalesce(${result}->>'cancelledByActorType', '') = 'user'
@@ -64,6 +76,47 @@ export function recordedUserStopRequestSql() {
 
 export function hasAcknowledgedNativeLifecycleStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
   return isAgentLifecycleStopRecord(run.resultJson) && hasAcknowledgedNativeRunStopReceipt(run);
+}
+
+/** Control-plane cancellation of a GitHub review run superseded by a newer push. */
+export function hasAcknowledgedNativeGitHubSupersessionStopIntent(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0] & { errorCode?: string | null },
+): boolean {
+  const result = parseObject(run.resultJson);
+  const cancellation = parseObject(result.cancellation);
+  const initiator = parseObject(cancellation.initiator);
+  const startup = parseObject(result.startupCancellation);
+  return initiator.type === "system" &&
+    cancellation.source === "control_plane" &&
+    cancellation.expected === true &&
+    (run.errorCode === "github_review_superseded" || startup.errorCode === "github_review_superseded") &&
+    hasAcknowledgedNativeRunStopReceipt(run);
+}
+
+/**
+ * Postgres-safe predicate mirroring `hasAcknowledgedNativeGitHubSupersessionStopIntent`.
+ * Every sub-clause avoids NULL propagation so `not(...)` evaluates to strict boolean.
+ */
+export function acknowledgedNativeGitHubSupersessionStopSql() {
+  const result = heartbeatRuns.resultJson;
+  return sql`(coalesce(${result}->'cancellation'->'initiator'->>'type', '') = 'system'
+    and coalesce(${result}->'cancellation'->>'source', '') = 'control_plane'
+    and coalesce(jsonb_typeof(${result}->'cancellation'->'expected'), '') = 'boolean'
+    and coalesce(${result}->'cancellation'->>'expected', '') = 'true'
+    and (coalesce(${heartbeatRuns.errorCode}, '') = 'github_review_superseded'
+      or coalesce(${result}->'startupCancellation'->>'errorCode', '') = 'github_review_superseded')
+    and coalesce(${result}->'nativeCancellation'->>'schema', '') = 'paperclip.native-cancellation.v1'
+    and coalesce(${result}->'nativeCancellation'->>'runId', '') = ${heartbeatRuns.id}::text
+    and coalesce(${result}->'nativeCancellation'->>'companyId', '') = ${heartbeatRuns.companyId}::text
+    and coalesce(${heartbeatRuns.nativeIssueId}::text, '') <> ''
+    and coalesce(${result}->'nativeCancellation'->>'issueId', '') = coalesce(${heartbeatRuns.nativeIssueId}::text, '')
+    and coalesce(${result}->'nativeCancellation'->>'scope', '') = 'run'
+    and coalesce(${result}->'nativeCancellation'->>'reasonCode', '') = 'cancellation_run_only'
+    and coalesce(${result}->'nativeCancellation'->>'dispatchState', '') = 'acknowledged'
+    and coalesce(jsonb_typeof(${result}->'nativeCancellation'->'dispatched'), '') = 'boolean'
+    and coalesce(${result}->'nativeCancellation'->>'dispatched', '') = 'true'
+    and coalesce(${result}->'nativeCancellation'->>'intentAuditId', '') <> ''
+    and coalesce(${result}->'nativeCancellation'->>'acknowledgementAuditId', '') <> '')`;
 }
 
 /** An intentional handoff retains task state and deferred work for its successor. */

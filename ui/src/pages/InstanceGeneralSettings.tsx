@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { UI_THEMES, applyUiThemeToDocument, offeredUiTheme } from "@/lib/ui-themes";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
 import {
@@ -11,7 +12,7 @@ import { LogOut, SlidersHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -19,6 +20,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -46,6 +48,13 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
   });
+  const healthView = useQueryView(healthQuery);
+  const isWaitingForSettings =
+    generalQuery.isLoading ||
+    !isQueryViewSettled(generalView.kind) ||
+    healthQuery.isLoading ||
+    !isQueryViewSettled(healthView.kind);
+  usePageContentReady(!isWaitingForSettings);
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,
@@ -53,9 +62,11 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       setActionError(null);
       signOutMutation.reset();
     },
-    onSuccess: async () => {
+    onSuccess: async (general, patch) => {
       setActionError(null);
       signOutMutation.reset();
+      // The server's answer, not the button, decides the look: an operator default can outlast a reset.
+      if ("uiTheme" in patch) applyUiThemeToDocument(offeredUiTheme(general.uiTheme));
       await queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings });
     },
     onError: (error) => {
@@ -63,7 +74,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     },
   });
 
-  if (generalQuery.isLoading || generalView.kind === "reconnecting" || healthQuery.isLoading) {
+  if (isWaitingForSettings) {
     return <div className="text-sm text-muted-foreground">Loading general settings...</div>;
   }
 
@@ -88,6 +99,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
+  const showUiTheme = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.uiTheme");
+  const uiTheme = offeredUiTheme(generalQuery.data?.uiTheme);
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
@@ -151,6 +164,35 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
               label="Bootstrap invite"
               value={healthQuery.data?.bootstrapInviteActive ? "Active" : "None"}
             />
+          </div>
+        </div>
+      </section>
+      )}
+
+      {showUiTheme && (
+      <section>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Theme</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              The colours and fonts everyone sees on this instance. Default is the server's own choice. Other open pages change at their next load.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {[{ id: null as string | null, label: "Default" }, ...UI_THEMES].map((option) => (
+              <button
+                key={option.id ?? "~default"}
+                type="button"
+                disabled={updateGeneralMutation.isPending}
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                  uiTheme === option.id ? "border-foreground bg-accent text-foreground" : "border-border bg-background hover:bg-accent/50",
+                )}
+                onClick={() => updateGeneralMutation.mutate({ uiTheme: option.id })}
+              >
+                <div className="text-sm font-medium">{option.label}</div>
+              </button>
+            ))}
           </div>
         </div>
       </section>

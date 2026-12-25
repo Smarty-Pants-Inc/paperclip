@@ -132,11 +132,15 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
   const message = error ?? (endpoint.setup?.slackManagerError ? setupError(endpoint.setup.slackManagerError) : null) ?? ((choicesView.kind === "error") ? "Couldn't load your Slack workspaces. Try again." : registration?.errorCode ? setupError(registration.errorCode) : null);
   const resolvedAgent = agent ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName };
   const connectingLabel = slackConnectingLabel({ busy, needsAuthorization, creating });
+  const choicesFailed = choicesView.kind === "error";
+  // Retry stays beside its message, never in the footer. A background refresh can bring the workspaces
+  // back at any moment, and a press meant for Retry must not land on the action that connects one.
+  const retry = <Button variant="link" className="h-auto p-0 align-baseline font-medium" disabled={busy || choices.isFetching} onClick={() => void choices.refetch()}>Retry</Button>;
   return <div className="space-y-5">
     {authorizationWindow.fallback}
-    {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
+    {message && <p role="alert" className="text-sm text-destructive">{message}{choicesFailed && <>{" "}{retry}</>}</p>}
     {busy || choices.isPending || creating ? <SlackConnectingCard agent={resolvedAgent} label={connectingLabel} />
-      : !choices.data?.managedAvailable ? <p className="text-sm">Managed Slack setup is unavailable. Try again later.</p>
+      : !choices.data?.managedAvailable ? <p className="text-sm">Managed Slack setup is unavailable. Try again later.{!choicesFailed && <>{" "}{retry}</>}</p>
       : reconnectWorkspace || workspaces.length === 0 ? null : <Card className="mx-auto flex w-full max-w-md flex-col items-center gap-6 px-8 py-10 text-center">
         <div className="flex items-center justify-center gap-4">
           <div className={cn("flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40", ANALYTICS_MASK_CLASS)}>
@@ -165,9 +169,9 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
       <label className="flex items-center gap-2"><Checkbox checked={confirmed} onCheckedChange={value => setConfirmed(value === true)} disabled={busy} />I checked Slack and no app was created. Create a new app.</label>
     </div>}
     <SetupWizardFooter onSaveExit={onSaveExit} disabled={busy}>
-      {(choicesView.kind === "error") || !choices.isPending && !choices.data?.managedAvailable ? <Button disabled={busy || choices.isFetching} onClick={() => void choices.refetch()}>Retry</Button> : <Button disabled={busy || disabled || creating || choices.isPending || !choices.data?.managedAvailable || (workspaces.length > 1 && !grantId && !reconnectWorkspace) || (uncertain && !confirmed)} onClick={() => void run(connect)}>
+      <Button disabled={busy || disabled || creating || choices.isPending || choicesFailed || !choices.data?.managedAvailable || (workspaces.length > 1 && !grantId && !reconnectWorkspace) || (uncertain && !confirmed)} onClick={() => void run(connect)}>
         {busy && <Loader2 className="size-4 animate-spin" />}{reconnectWorkspace ? "Reconnect Slack workspace" : registration?.status === "credentials_saved" && registration.errorCode === "slack_configuration_incomplete" ? "Retry connecting" : registration?.appId ? "Continue in Slack" : "Continue"}
-      </Button>}
+      </Button>
     </SetupWizardFooter>
   </div>;
 }

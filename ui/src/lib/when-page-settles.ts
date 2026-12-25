@@ -43,7 +43,9 @@ export function whenPageSettles(queryClient: QueryClient, start: () => void) {
       return;
     }
     if (queryClient.isFetching() > 0) {
-      add(queryClient.getQueryCache().subscribe(() => {
+      add(queryClient.getQueryCache().subscribe(event => {
+        // Observer changes cannot finish a fetch. Avoid scanning every query on each render.
+        if (event.type !== "updated" && event.type !== "removed") return;
         // Wait two frames after queries drain so React can commit and paint
         // newly loaded page sections (and register their warmup sources) before
         // idle work fires.

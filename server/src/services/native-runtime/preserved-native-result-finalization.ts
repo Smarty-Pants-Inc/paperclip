@@ -31,7 +31,8 @@ export type PreservedNativeResultFinalization = {
 export function preservedResultHasStop(result: Record<string, unknown> | null) {
   if (!result) return false;
   const cancellation = result.cancellation as { source?: unknown } | undefined;
-  return result.nativeCancellation != null || typeof result.cancelledByUserId === "string"
+  const personStop = result.personStop as { requestedAt?: unknown } | undefined;
+  return personStop?.requestedAt !== undefined || result.nativeCancellation != null || typeof result.cancelledByUserId === "string"
     || ["user", "board", "agent"].includes(String(result.cancelledByActorType ?? result.interruptedByActorType))
     || result.reassignmentStopRequested === true || ["operator", "queued_message"].includes(String(cancellation?.source));
 }

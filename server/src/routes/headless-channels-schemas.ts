@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   and,
   asc,
@@ -47,6 +48,7 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
@@ -65,7 +67,8 @@ import {
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
-import { listIssueDependencyReadinessMap } from "../services/issues.js";
+import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -100,6 +103,7 @@ import {
   resolveProjectReference,
   serializeCommentView,
   touchChannelsLastActivity,
+  tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -210,6 +214,22 @@ function isRestrictedBoardKeyRequest(req: Request): boolean {
   );
 }
 
+/**
+ * The canonical comment route takes a UUID as the request id. A client that
+ * sends a readable id keeps its retry safety: the id is carried over as a UUID
+ * derived from it, so the same id always names the same saved comment.
+ */
+function canonicalClientRequestId(readableId: string): string {
+  const bytes = createHash("sha256")
+    .update(`issue-comment-client-request-id:${readableId}`)
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function headlessChannelsSchemasRoutes(
   db: Db,
   opts?: {
@@ -225,12 +245,23 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/channels",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
+      const prefix =
+        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
+      const fastActor = tryResolveFastBoardReadActor(req, companyId, {
+        deploymentMode,
+        requiredAction: "read",
+      });
+      if (fastActor) {
+        const items = await listChannels(db, companyId, fastActor, prefix, {
+          verifyCompanyExists: true,
+        });
+        res.json({ items });
+        return;
+      }
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
-      const prefix =
-        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
       const items = await listChannels(db, companyId, actor, prefix);
       res.json({ items });
     },
@@ -549,10 +580,6 @@ export function headlessChannelsSchemasRoutes(
         req.body && typeof req.body === "object"
           ? (req.body as Record<string, unknown>)
           : {};
-      const hasNonUuidClientRequestId =
-        typeof b.clientRequestId === "string" &&
-        b.clientRequestId.trim().length > 0 &&
-        !isUuidLike(b.clientRequestId.trim());
       const hasHeadlessBody =
         b.labels !== undefined ||
         b.blocks !== undefined ||
@@ -561,8 +588,7 @@ export function headlessChannelsSchemasRoutes(
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
         b.idempotencyKey !== undefined ||
-        (b.text !== undefined && b.body === undefined) ||
-        hasNonUuidClientRequestId;
+        (b.text !== undefined && b.body === undefined);
       const hasCanonicalOnlyBody =
         b.kvLabels !== undefined ||
         b.schemaBlocks !== undefined ||
@@ -578,6 +604,20 @@ export function headlessChannelsSchemasRoutes(
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
       const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
+      // The route is chosen by what the request asks for, never by the shape of
+      // its request id. A comment that goes to the canonical route is judged
+      // there, including whom it wakes, so a readable id is handed over as a UUID.
+      const handToCanonicalRoute = () => {
+        if (
+          typeof b.clientRequestId === "string" &&
+          b.clientRequestId.trim().length > 0 &&
+          !isUuidLike(b.clientRequestId.trim())
+        ) {
+          b.clientRequestId = canonicalClientRequestId(b.clientRequestId.trim());
+        }
+        next();
+      };
+
       let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
         targetIssue = await resolveIssueCommentTarget(
@@ -585,7 +625,7 @@ export function headlessChannelsSchemasRoutes(
           req.params.id as string,
         );
       } catch {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -595,7 +635,7 @@ export function headlessChannelsSchemasRoutes(
           (!hasCanonicalOnlyBody && targetIssue.channelId !== null));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
       if (!isHeadless && !isRestrictedKey) {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -611,7 +651,7 @@ export function headlessChannelsSchemasRoutes(
         actor,
       );
       if (!isHeadless) {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -690,10 +730,13 @@ export function headlessChannelsSchemasRoutes(
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
-      const needsSerializedThreadCheck =
-        Boolean(clientRequestId) || afterCursor !== undefined;
+      // A peer message is run-authored even when sent through the headless API.
+      // Keep it on the ordinary comment service's transaction and privacy fences.
+      const peerAgentId = targetIssue.conversationAgentId && actor.agentId !== targetIssue.conversationAgentId
+        ? actor.agentId : null;
+      if (peerAgentId && b.onBehalfOfUserId != null) throw forbidden("Comment attribution is server-owned");
 
-      if (!needsSerializedThreadCheck) {
+      if (!peerAgentId && !clientRequestId && afterCursor === undefined) {
         const coalesced = await executeCoalescedHeadlessComment(
           db,
           targetIssue.companyId,
@@ -717,13 +760,15 @@ export function headlessChannelsSchemasRoutes(
       let committedEvent: BoardEventView | null = null;
 
       const txResult = await db.transaction(async (tx) => {
-        if (needsSerializedThreadCheck) {
-          await tx
-            .select({ id: issues.id })
-            .from(issues)
-            .where(eq(issues.id, targetIssue.id))
-            .for("update");
+        if (peerAgentId) {
+          // Match addComment's lock order, including when a cursor or request key needs the issue row first.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${targetIssue.companyId}`}, 0))`);
         }
+        await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.id, targetIssue.id), eq(issues.companyId, targetIssue.companyId)))
+          .for("update");
 
         if (clientRequestId) {
           const [existing] = await tx
@@ -781,7 +826,16 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
-        const [inserted] = await tx
+        const inserted = peerAgentId ? {
+          ...await issueService(db).addComment(targetIssue.id, bodyText, {
+            agentId: peerAgentId, runId: req.actor.runId, onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+          }, {
+            headlessPeerComment: { id: mintTimeOrderedUuid(now.getTime()), actorProfile: actor.actorProfile, noSync: Boolean(b.internal) },
+            clientRequestId: clientRequestId ?? undefined, kvLabels: mergedKvLabels, schemaBlocks: validatedBlocks,
+            createdAt: now,
+          }, tx),
+          noSync: Boolean(b.internal),
+        } : await tx
           .insert(issueComments)
           .values({
             id: mintTimeOrderedUuid(now.getTime()),
@@ -812,16 +866,13 @@ export function headlessChannelsSchemasRoutes(
             noSync: issueComments.noSync,
             createdAt: issueComments.createdAt,
             xid: sql<string>`pg_current_xact_id()::text`,
-          });
+          }).then(([row]) => row);
 
-        if (inserted?.xid) {
+        if (inserted && "xid" in inserted) {
           primeDatabaseWorkTransactionId(tx, inserted.xid);
+          // addComment already touches the issue for peer messages.
+          await tx.update(issues).set({ updatedAt: now }).where(eq(issues.id, targetIssue.id));
         }
-
-        await tx
-          .update(issues)
-          .set({ updatedAt: now })
-          .where(eq(issues.id, targetIssue.id));
 
         if (inserted && !actor.agentId) {
           await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
@@ -844,6 +895,7 @@ export function headlessChannelsSchemasRoutes(
                 : (actor.userId ?? "local-board"),
             agentId: actor.agentId,
             issueId: targetIssue.id,
+            runId: peerAgentId ? req.actor.runId : null,
             responsibleUserIdOverride: actor.responsibleUserId,
             action: "issue.comment_added",
             entityType: "issue",
@@ -870,7 +922,7 @@ export function headlessChannelsSchemasRoutes(
           actor,
           payload: {
             commentId: inserted!.id,
-            body: bodyText.slice(0, 4000),
+            body: inserted!.body.slice(0, 4000),
             blocks: validatedBlocks,
             labels: mergedKvLabels,
             internal: Boolean(b.internal),
@@ -947,6 +999,7 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
+      if (b.visibility === "private") assertNewPrivateRootAllowed("task");
       let labelPatch: Record<string, string> | undefined;
       if (b.labels !== undefined || b.kvLabels !== undefined) {
         labelPatch = validateWritableKvLabelsOrThrow({
@@ -1064,6 +1117,10 @@ export function headlessChannelsSchemasRoutes(
       const committedEvents: BoardEventView[] = [];
 
       const updatedView = await db.transaction(async (tx) => {
+        // A move must read its project under the same lock as an ordinary edit.
+        if (nextProjectId && newPrivateRootsDisabled()) {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${targetIssue.companyId}`}, 0))`);
+        }
         const [locked] = await tx
           .select()
           .from(issues)
@@ -1167,6 +1224,8 @@ export function headlessChannelsSchemasRoutes(
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();
+          // Fork: named by its caller, as in the issue PATCH; its next change is then a replaced title, not a provisional one.
+          updates.titleNeedsGeneration = false;
         }
         if (b.description !== undefined) {
           updates.description =
@@ -1183,6 +1242,13 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
+        // Fork: so is a replaced title.
+        if ((locked.channelId && locked.visibility !== "private" && saved!.visibility === "private")
+          || replacedTitleIsWithdrawn(locked, saved!.title)) {
+          await recordTaskContentWithdrawn(tx, { companyId: locked.companyId, issueIds: [saved!.id] });
+        }
 
         if (locked.channelId) {
           await tx

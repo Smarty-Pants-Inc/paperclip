@@ -267,6 +267,7 @@ function configuredAwsSecretsManagerDescriptor() {
     supportsManagedValues: true,
     supportsExternalReferences: true,
     supportsExternalValueWrites: true,
+    listsRemoteSecrets: true,
     configured: canLoadAwsSecretsManagerConfig(),
   };
 }
@@ -871,6 +872,17 @@ function awsProviderSafeMessage(code: SecretProviderClientErrorCode): string {
     default:
       return "AWS Secrets Manager request failed.";
   }
+}
+
+export function readAwsSecretsManagerOutage(error: unknown): { message: string; operation: string } | null {
+  if (
+    error instanceof SecretProviderClientError &&
+    error.provider === "aws_secrets_manager" &&
+    error.code === "provider_unavailable"
+  ) {
+    return { message: awsProviderSafeMessage("provider_unavailable"), operation: error.operation };
+  }
+  return null;
 }
 
 function normalizeAwsError(operation: string, error: unknown): never {

@@ -6,6 +6,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
@@ -193,7 +194,7 @@ async function taskResult(tx: Connection, task: Issue) {
  * This permits a reporting turn without reopening Done or reviving cancellation. */
 export async function isCompletedOnboardingHandoffWake(db: Connection, input: {
   companyId: string; issueId: string; agentId: string; reason: string | null;
-  contextSnapshot: Record<string, unknown>;
+  contextSnapshot: { completedChildIssueId?: unknown };
 }) {
   if (input.reason !== "issue_children_completed" || typeof input.contextSnapshot.completedChildIssueId !== "string") return false;
   const [source] = await db.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
@@ -204,26 +205,42 @@ export async function isCompletedOnboardingHandoffWake(db: Connection, input: {
     children.every(child => ["done", "cancelled"].includes(child.status));
 }
 
+type HandoffReader = { companyId: string; agentId: string; runId: string };
+type HandoffTask = { id: string; status: string; statusVersion?: number | null };
+
+/** A comment read counts only in the originating chat turn while this completion is still owed. */
+export async function recordHandoffCommentRead(db: Db, input: HandoffReader & { task: HandoffTask }) {
+  const { task } = input;
+  if (task.status !== "done" || typeof task.statusVersion !== "number") return;
+  const [owed] = await db.select({ taskId: handoffs.taskId }).from(handoffs)
+    .innerJoin(deliveries, and(eq(deliveries.companyId, handoffs.companyId), eq(deliveries.taskId, handoffs.taskId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, handoffs.companyId), eq(heartbeatRuns.agentId, handoffs.agentId),
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "running"),
+      sql`${boundRunIssueIdSql()} = ${handoffs.conversationId}::text`,
+      sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${handoffs.sessionGeneration})`))
+    .where(and(eq(handoffs.taskId, task.id), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId),
+      inArray(deliveries.status, [...pending]), lte(deliveries.statusVersion, task.statusVersion))).limit(1);
+  if (owed) await appendCompletedHandoffReads(db, input, [task]);
+}
+
 /** Records that the conversation agent read a handed-off task in its done state. The
  * completion turn uses this to recognize a completion that an earlier reply reported. */
-export async function recordCompletedHandoffRead(db: Db, input: {
-  companyId: string; agentId: string; runId: string;
-  task: { id: string; status: string; statusVersion?: number | null };
-}) {
+export async function recordCompletedHandoffRead(db: Db, input: HandoffReader & { task: HandoffTask }) {
   await recordCompletedHandoffReads(db, { ...input, tasks: [input.task] });
 }
 
 /** One lookup and one event append statement for a batch; payloads stay compatible with single reads. */
-export async function recordCompletedHandoffReads(db: Db, input: {
-  companyId: string; agentId: string; runId: string;
-  tasks: ReadonlyArray<{ id: string; status: string; statusVersion?: number | null }>;
-}) {
+export async function recordCompletedHandoffReads(db: Db, input: HandoffReader & { tasks: readonly HandoffTask[] }) {
   const completed = input.tasks.filter(task => task.status === "done" && typeof task.statusVersion === "number");
   if (!completed.length) return;
   const rows = await db.select({ taskId: handoffs.taskId }).from(handoffs)
     .where(and(inArray(handoffs.taskId, completed.map(task => task.id)), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId)));
   const matching = new Set(rows.map(row => row.taskId));
-  await appendHeartbeatRunEventBatch(db, completed.filter(task => matching.has(task.id)).map(task => ({
+  await appendCompletedHandoffReads(db, input, completed.filter(task => matching.has(task.id)));
+}
+
+async function appendCompletedHandoffReads(db: Db, input: HandoffReader, tasks: readonly HandoffTask[]) {
+  await appendHeartbeatRunEventBatch(db, tasks.map(task => ({
     companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: COMPLETED_HANDOFF_READ_EVENT, stream: "system", level: "info",
     payload: { taskId: task.id, statusVersion: task.statusVersion },
@@ -239,10 +256,15 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
   // version, so any done read at or after this version belongs to this completion,
   // including after an owner change that advanced the version while still done.
   const readThisCompletion = sql`exists (select 1 from ${heartbeatRunEvents} handoff_read
+    join ${heartbeatRuns} answer_run on answer_run.company_id = handoff_read.company_id and answer_run.id = handoff_read.run_id
     where handoff_read.company_id = ${handoff.companyId} and handoff_read.run_id = ${issueComments.createdByRunId}
       and handoff_read.event_type = ${COMPLETED_HANDOFF_READ_EVENT} and handoff_read.payload->>'taskId' = ${task.id}
       and (handoff_read.payload->>'statusVersion')::bigint >= ${delivery.statusVersion}
-      and handoff_read.created_at <= ${issueComments.createdAt})`;
+      and handoff_read.created_at <= ${issueComments.createdAt}
+      -- A progress link is not a report. A later reply from the same run can still report the task.
+      and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
+        then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
+        where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = ${issueComments.id}::text))`;
   const replies = await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
     eq(issueComments.companyId, handoff.companyId), eq(issueComments.issueId, handoff.conversationId),
     eq(issueComments.authorAgentId, handoff.agentId), isNull(issueComments.deletedAt),

@@ -592,6 +592,80 @@ fn send_runtime_elicitation(state: &FakeState) -> io::Result<()> {
     }))
 }
 
+/// The run-event coalescing twin (synthetic): a reasoning item, a progress
+/// message of 600 fragments, a command with two empty updates, and
+/// a message whose credential-shaped token is split across two deltas. The same
+/// stream runs with the runner's coalescing off and on.
+fn send_twin_stream(state: &FakeState, turn_id: &str) -> io::Result<()> {
+    let item = |method: &str, item: Value| {
+        send(json!({"method": method, "params": {
+            "threadId": state.thread_id, "turnId": turn_id, "item": item}}))
+    };
+    let delta = |method: &str, item_id: &str, text: &str| {
+        send(json!({"method": method, "params": {
+            "threadId": state.thread_id, "turnId": turn_id, "itemId": item_id,
+            "delta": text, "summaryIndex": 0}}))
+    };
+    item(
+        "item/started",
+        json!({"id": "twin-reasoning", "type": "reasoning", "summary": [], "content": []}),
+    )?;
+    let mut reasoning = String::new();
+    for index in 0..600 {
+        let text = format!("reasoning part {index:04} / ");
+        delta("item/reasoning/summaryTextDelta", "twin-reasoning", &text)?;
+        reasoning.push_str(&text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-reasoning", "type": "reasoning", "summary": [reasoning], "content": []}),
+    )?;
+    item(
+        "item/started",
+        json!({"id": "twin-progress", "type": "agentMessage", "phase": "commentary", "text": ""}),
+    )?;
+    let mut progress = String::new();
+    for index in 0..600 {
+        let text = format!("w{index} 再開\n");
+        delta("item/agentMessage/delta", "twin-progress", &text)?;
+        progress.push_str(&text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-progress", "type": "agentMessage", "phase": "commentary", "text": progress}),
+    )?;
+    let command = |status: &str, output: &str| {
+        json!({"id": "twin-command", "type": "commandExecution",
+        "command": "make check", "status": status, "aggregatedOutput": output})
+    };
+    item("item/started", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", "checked\n"))?;
+    let mut completed = command("completed", "checked\n");
+    completed["exitCode"] = json!(0);
+    item("item/completed", completed)?;
+    item(
+        "item/started",
+        json!({"id": "twin-secret", "type": "agentMessage", "phase": "commentary", "text": ""}),
+    )?;
+    let mut secret = String::new();
+    // The first text is handed alone; the split credential then falls inside one merged delta in twin B.
+    for text in [
+        "note: ",
+        "using key sk-abcdef",
+        "ghijklmnopqrstu0123 for the check, ",
+        "then token sk-zyxwvutsrqponmlk9876 once. ",
+    ] {
+        delta("item/agentMessage/delta", "twin-secret", text)?;
+        secret.push_str(text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-secret", "type": "agentMessage", "phase": "commentary", "text": secret}),
+    )
+}
+
 fn send_structured_activity(state: &FakeState) -> io::Result<()> {
     let turn_id = state.active_turn_id.as_deref().unwrap_or("provider-turn-1");
     send(json!({
@@ -776,6 +850,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .transpose()?;
     let resume_chat_result = argument(&args, "--resume-chat-result-file");
+    let mut wake_comment_pages = 1;
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -990,6 +1065,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut turn_start_count = 0_u64;
     let mut interrupt_count = 0_u64;
     let mut delayed_interrupt_terminal_scheduled = false;
+    // A real Codex app-server that resumes a thread whose turn was in flight
+    // when the previous process died reports that turn active in its history,
+    // then interrupts it: no live task in this process owns the turn.
+    let interrupt_restored_turn_after_history = args
+        .iter()
+        .any(|value| value == "--interrupt-restored-turn-after-history");
+    let mut restored_turn_interrupt_pending = false;
     let mut answered_questions = 0u8;
     let mut replayed_completed_tool_calls = 0_u64;
     let mut rejected_helper_requests = 0_u8;
@@ -1171,10 +1253,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(Value::as_str)
                 .ok_or("wake comments response omitted content")?;
             let page: Value = serde_json::from_str(text)?;
-            if message.pointer("/result/success") != Some(&json!(true))
-                || page.get("complete") != Some(&json!(true))
-            {
-                return Err("expected one complete page of wake comments".into());
+            if message.pointer("/result/success") != Some(&json!(true)) {
+                return Err("expected a page of wake comments".into());
+            }
+            // Two long messages can need more than one page; read on as the tool's description asks.
+            if page.get("complete") != Some(&json!(true)) {
+                let cursor = page
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .ok_or("an incomplete page of wake comments omitted its cursor")?;
+                wake_comment_pages += 1;
+                send(json!({
+                    "id": "wake-comments-request", "method": "item/tool/call",
+                    "params": { "threadId": state.thread_id, "turnId": state.active_turn_id,
+                        "callId": format!("wake-comments-call-{wake_comment_pages}"), "tool": "read_current_wake_comments",
+                        "arguments": { "cursor": cursor } }
+                }))?;
+                continue;
             }
             log_call(call_log.as_deref(), "wake-comments:complete")?;
             let turn_id = state
@@ -1507,6 +1602,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("thread/resume omitted the durable completion contract".into());
                 }
+                restored_turn_interrupt_pending =
+                    interrupt_restored_turn_after_history && state.active_turn_id.is_some();
                 let unowned_turn_marker = state_path.with_file_name("resume-unowned-turn");
                 if resume_unowned_turn_when_marked && unowned_turn_marker.exists() {
                     state.active_turn_id = Some("provider-turn-unowned".to_owned());
@@ -1530,6 +1627,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if descendant_notifications {
                     // Restoration must retain lineage without a replay of thread/started.
+                    send(json!({"method": "item/completed", "params": {
+                        "threadId": "descendant-299", "turnId": "child-turn",
+                        "item": {
+                            "id": "restored-child-answer",
+                            "type": "agentMessage",
+                            "phase": "final_answer",
+                            "text": "restored descendant-299 result"
+                        }
+                    }}))?;
                     send(json!({"method": "turn/completed", "params": {
                         "threadId": "descendant-299", "turnId": "child-turn", "status": "completed"
                     }}))?;
@@ -1598,6 +1704,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .collect::<Vec<_>>();
                 send(json!({"id": id, "result": {"data": turns, "nextCursor": null}}))?;
+                if restored_turn_interrupt_pending && state.active_turn_id.is_some() {
+                    restored_turn_interrupt_pending = false;
+                    finish_turn(&state_path, &mut state, "interrupted")?;
+                }
             }
             "thread/read" => {
                 if let Some(path) = argument(&args, "--cursor-cloud-terminal-file") {
@@ -2133,6 +2243,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }}),
                     )?;
                     continue;
+                }
+                if args.iter().any(|value| value == "--stream-twin") {
+                    send_twin_stream(&state, &provider_turn_id)?;
                 }
                 if args.iter().any(|value| value == "--quiet-helper-turn") {
                     send(json!({"method":"item/completed","params":{

@@ -8,6 +8,43 @@ type Binding = Pick<Lease, "id" | "companyId" | "environmentId" | "executionWork
 const outgoingKey = "reusableLeaseSuccessor";
 const incomingKey = "reusableLeasePredecessor";
 
+/** Serialize a holder scan through dispatch with inserts for that allocation.
+ * Row locks alone cannot exclude a new lease id, even in another environment. */
+export async function lockLeaseAllocation(tx: Pick<Db, "execute">, key: {
+  companyId: string; provider?: string | null; providerLeaseId?: string | null;
+}, mode: "wait" | "try" = "wait") {
+  if (!key.provider || !key.providerLeaseId) return false;
+  const allocation = sql`hashtextextended(jsonb_build_array(
+    'environment-allocation'::text, ${key.companyId}::uuid, ${key.provider}::text, ${key.providerLeaseId}::text
+  )::text, 0)`;
+  if (mode === "try") {
+    const [row] = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(${allocation}) as acquired`);
+    return row?.acquired === true;
+  }
+  await tx.execute(sql`select pg_advisory_xact_lock(${allocation})`);
+  return true;
+}
+
+/** Run `write`: a lease transaction that takes the environment row and then calls `lockAllocation`.
+ * Its first attempt never waits for the allocation with the environment row held. A busy allocation
+ * (a retired attachment holds it through dispatch) rolls that attempt back; the caller waits for the
+ * allocation alone and writes once more, taking both locks in the same order. A writer for another
+ * allocation in the same environment is then never held behind this one. */
+export async function withLeaseAllocation<T>(db: Pick<Db, "transaction">, key: {
+  companyId: string; provider?: string | null; providerLeaseId?: string | null;
+}, write: (lockAllocation: (tx: Pick<Db, "execute">) => Promise<void>) => Promise<T>): Promise<T> {
+  const busy = new Error("environment_lease_allocation_busy");
+  try {
+    return await write(async tx => {
+      if (key.provider && key.providerLeaseId && !await lockLeaseAllocation(tx, key, "try")) throw busy;
+    });
+  } catch (error) {
+    if (error !== busy) throw error;
+  }
+  await db.transaction(tx => lockLeaseAllocation(tx, key));
+  return write(async tx => { await lockLeaseAllocation(tx, key); });
+}
+
 export function withoutReusableLeaseHandoff(metadata: Record<string, unknown> | null | undefined) {
   if (metadata == null) return null;
   const result = { ...metadata };
@@ -108,4 +145,66 @@ export async function supersedeReusableSandboxLease(db: Db, lease: Lease, input:
     sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
   )).returning({ id: environmentLeases.id });
   return Boolean(claimed);
+}
+
+/** Resolve the latest retained owner along one verified reusable-lease chain on a physical task.
+ * When `describe` replaces the newest successor lease in place, that successor leaves
+ * `resumeFrom` and drops its handoff markers while earlier leases on `resumeFrom` keep theirs.
+ */
+export async function resolveReusableLeaseChainLatest<T extends { id: string }>(
+  db: Db,
+  input: { companyId: string; provider: string; resumeFrom: string },
+  owned: T[],
+): Promise<T[] | null> {
+  const history = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.provider, input.provider),
+    eq(environmentLeases.providerLeaseId, input.resumeFrom),
+  ));
+  const historyIds = new Set(history.map(row => row.id));
+  const terminalTips = history.filter(row => !Object.hasOwn(row.metadata ?? {}, "reusableLeaseSuccessor"));
+  let tip: Lease | undefined;
+  let predecessors: Lease[] | null = null;
+  if (terminalTips.length === 1) {
+    tip = terminalTips[0]!;
+    predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
+  } else if (terminalTips.length === 0) {
+    const departed = history.filter(row => {
+      const outgoing = row.metadata?.reusableLeaseSuccessor as Record<string, unknown> | undefined;
+      return outgoing && typeof outgoing === "object" && !Array.isArray(outgoing)
+        && typeof outgoing.successorLeaseId === "string" && !historyIds.has(outgoing.successorLeaseId);
+    });
+    if (departed.length === 1) {
+      const candidate = departed[0]!;
+      const outgoing = candidate.metadata!.reusableLeaseSuccessor as Record<string, unknown>;
+      const [successor] = typeof outgoing.successorRunId === "string"
+        ? await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.id, String(outgoing.successorLeaseId)),
+        )).limit(1)
+        : [];
+      const matchesDepartedSuccessor = successor && successor.provider === input.provider
+        && successor.providerLeaseId !== input.resumeFrom
+        && successor.heartbeatRunId === outgoing.successorRunId
+        && candidate.status === "expired" && candidate.cleanupStatus === "success"
+        && candidate.leasePolicy === "reuse_by_environment"
+        && outgoing.schema === "paperclip.reusable-lease-handoff.v1"
+        && outgoing.previousLeaseId === candidate.id
+        && outgoing.previousRunId === candidate.heartbeatRunId
+        && outgoing.companyId === input.companyId
+        && outgoing.provider === input.provider
+        && outgoing.providerLeaseId === input.resumeFrom
+        && candidate.releasedAt?.getTime() === successor.acquiredAt.getTime()
+        && candidate.acquiredAt.getTime() <= successor.acquiredAt.getTime();
+      if (matchesDepartedSuccessor) {
+        const { reusableLeaseSuccessor: _outgoing, ...rest } = candidate.metadata ?? {};
+        tip = { ...candidate, metadata: rest };
+        predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
+      }
+    }
+  }
+  if (!tip || !predecessors) return null;
+  const byId = new Map(owned.map(row => [row.id, row]));
+  const latest = [tip, ...predecessors].map(row => byId.get(row.id)).find(Boolean);
+  return latest ? [latest] : null;
 }

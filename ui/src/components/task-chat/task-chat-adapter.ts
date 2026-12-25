@@ -7,7 +7,7 @@
  * the baseline live thread renders the author-typed message history + optimistic
  * echo, which is the core legibility win.
  */
-import type { Agent } from "@paperclipai/shared";
+import type { AvatarAgent } from "../AgentAvatar";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { resolveCommentAttribution } from "@/lib/comment-attribution";
 import { isUnrecoveredFilesNotice } from "./adjacent-errors";
@@ -18,8 +18,16 @@ import type { TaskChatAuthorKind, TaskChatItem, TaskChatMessageItem } from "./ta
 
 const LEGACY_RECOVERY_MARKER_WINDOW_MS = 15 * 60_000;
 
+const PRIMARY_AGENT_LINK_STATE_LABELS = {
+  not_confirmed: "not confirmed",
+  delivered: "delivered",
+  refused: "refused",
+  cancelled: "cancelled",
+  undelivered: "undelivered",
+} as const;
+
 export interface TaskChatAdapterContext {
-  agentMap?: Map<string, Agent>;
+  agentMap?: ReadonlyMap<string, AvatarAgent & { icon?: string | null }>;
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   currentUserId?: string | null;
@@ -87,6 +95,17 @@ export function isConversationSessionStartComment(
   );
 }
 
+/** The reason the server wrote into a "New session" notice: its "Conversation" section's "Reason" row. */
+function sessionStartReason(comment: IssueChatComment): string | null {
+  for (const section of comment.metadata?.sections ?? []) {
+    if (section.title !== "Conversation") continue;
+    for (const row of section.rows) {
+      if (row.type === "key_value" && row.label === "Reason" && row.value.trim()) return row.value.trim();
+    }
+  }
+  return null;
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
@@ -116,11 +135,13 @@ export function commentsToTaskChatItems(
     if (comment.deletedAt) continue;
     if (isConversationSessionStartComment(comment)) {
       const resetAt = comment.authorType === "user" ? comment.conversationAnchorAt : null;
+      const reason = comment.authorType === "system" ? sessionStartReason(comment) : null;
+      const started = `This reply started a new conversation: the agent does not have the earlier one in front of it.${reason ? ` Reason: ${reason}.` : ""}`;
       items.push({ id: comment.id, kind: "marker", variant: "session_start", label: "New session",
         detail: comment.authorType === "system"
           ? lostFilesSessions.has(comment.id)
-            ? "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace."
-            : "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here."
+            ? `${started} Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace.`
+            : `${started} Your earlier messages are still here.`
           : "Earlier messages and files are still available.", createdAtIso: new Date(resetAt ?? comment.createdAt).toISOString() });
       continue;
     }
@@ -153,6 +174,13 @@ export function commentsToTaskChatItems(
         issueAssigneeAgentId: ctx.issueAssigneeAgentId,
         resolveUserLabel: (userId) => ctx.userLabelMap?.get(userId),
       })?.userName;
+      // A message over the person's link: from their own primary agent in another company (an agent's word, never
+      // the person's), or this primary agent's own copy with where it stands.
+      const linkMessage = comment.metadata?.primaryAgentLink;
+      if (linkMessage?.direction === "inbound") authorName = "Your primary agent in another company";
+      else if (linkMessage?.direction === "outbound" && linkMessage.state) {
+        authorName = `${authorName} · ${PRIMARY_AGENT_LINK_STATE_LABELS[linkMessage.state]}`;
+      }
     } else if (kind === "human") {
       authorName = humanAuthor!.authorName;
     }
@@ -194,6 +222,8 @@ export function commentsToTaskChatItems(
       ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
+      ...(kind === "human" && comment.metadata?.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
+      ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,
@@ -216,4 +246,74 @@ export function commentsToTaskChatItems(
     });
   }
   return items;
+}
+
+function continuationAt(item: TaskChatItem | undefined) {
+  const turn = item?.kind === "turn" && item.standaloneHeader ? item : undefined;
+  const reply = item?.kind === "message" ? item : turn?.finalResponse;
+  if (!reply || reply.author !== "agent" || reply.origin === "fast_response" ||
+      reply.chatMessage || reply.optimistic || reply.interstitial || !reply.text.trim() ||
+      turn?.summary.failed || reply.attachedTurn?.summary.failed) return;
+  return {
+    reply, turn,
+    runId: reply.sourceRunId ?? turn?.sourceRunId,
+    authorId: reply.agent?.id ?? turn?.agent?.id,
+  };
+}
+
+export function groupFastReplies(
+  items: TaskChatItem[],
+  comments: ReadonlyMap<string, IssueChatComment>,
+  { tailRunId, tailAgentId, initialRunId }: {
+    tailRunId?: string | null;
+    tailAgentId?: string | null;
+    initialRunId?: string;
+  } = {},
+) {
+  let grouped: TaskChatItem[] | undefined;
+  let tailOpening: string | undefined;
+  for (let i = 0; i < items.length; i++) {
+    const receipt = items[i];
+    if (receipt.kind !== "message" || receipt.origin !== "fast_response" || !receipt.text.trim()) continue;
+    const agentId = receipt.agent?.id;
+    if (!agentId || receipt.author !== "agent") continue;
+    const next = items[i + 1];
+    let current = continuationAt(next);
+    const runId = next ? current?.runId : tailRunId;
+    const authorId = next ? current?.authorId : tailAgentId;
+    if (!runId || authorId !== agentId) continue;
+
+    const sourceId = comments.get(receipt.id)?.fastResponseSourceCommentId;
+    const previous = items[i - 1];
+    if (sourceId === null) {
+      if (runId !== initialRunId || (i !== 0 && !(i === 1 && previous.kind === "brief"))) continue;
+    } else if (
+      !sourceId || previous?.kind !== "message" || previous.author !== "human" ||
+      previous.id !== sourceId || comments.get(sourceId)?.consumedByRunId !== runId
+    ) continue;
+
+    grouped ??= items.slice();
+    grouped[i] = { ...receipt, hasContinuation: true };
+    const opening = [receipt.text];
+    if (!current) tailOpening = receipt.text;
+    while (current) {
+      const { reply, turn } = current;
+      const following = continuationAt(items[i + 2]);
+      const more = following?.runId === runId && following.authorId === agentId;
+      const continuation = {
+        ...reply,
+        fastReplyText: more ? receipt.text : opening.join("\n\n"),
+        ...(more ? { hasContinuation: true } : {}),
+      };
+      grouped[++i] = turn ? { ...turn, finalResponse: continuation } : continuation;
+      if (!more) break;
+      opening.push(reply.text);
+      current = following;
+    }
+  }
+  return { items: grouped ?? items, tailOpening };
+}
+
+export function replyCopyText(item: TaskChatMessageItem) {
+  return item.fastReplyText ? `${item.fastReplyText}\n\n${item.text}` : item.text;
 }

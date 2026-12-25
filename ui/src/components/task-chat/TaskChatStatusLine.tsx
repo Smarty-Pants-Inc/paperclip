@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -39,7 +39,6 @@ const activityLabels: Readonly<Record<string, string>> = {
   "Confirming execution": "Working",
   "Checking recovery": "Working",
   "Queued": "Starting",
-  "Waiting to start": "Starting",
   "Preparing run": "Preparing the workspace",
   "Workspace ready": "Connecting to the model",
   "Conversation ready": "Connecting to the model",
@@ -66,13 +65,15 @@ function slotWaitLabel(queue: ExecutionAgentQueue): string {
 
 /** Wording only. The caller uses the existing Stop signal for visibility;
  * this component neither infers a retry nor changes execution authority. */
-export function taskChatLineState({ status, execution, activityLabel, items, stopping, reconnecting }: {
+export function taskChatLineState({ status, execution, activityLabel, items, stopping, reconnecting, startupLabel }: {
   status: string;
   execution?: ExecutionProjection | null;
   activityLabel?: string;
   items: readonly TaskChatItem[];
   stopping: boolean;
   reconnecting: boolean;
+  /** The run's startup step in words (run-startup-stage.ts), given only before the agent's turn starts. */
+  startupLabel?: string | null;
 }): TaskChatLineState {
   const clean = (label: string) => label.replace(/[.…]+$/, "");
   const normalize = (label: string) => activityLabels[clean(label)] ?? clean(label);
@@ -84,6 +85,8 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   }
   if (reconnecting) return { label: "Reconnecting", working: true };
   const parsedLabel = taskChatActivityLabel(items);
+  // Until the stream shows work, the run's startup step names the wait instead of 'Starting' or 'Working'.
+  if (!parsedLabel && startupLabel) return { label: startupLabel, working: true };
   const label = activityLabel === "Running a tool"
     ? parsedLabel ?? "Using a tool"
     : activityLabel ? normalize(activityLabel)
@@ -114,10 +117,11 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName, waitAction }: {
   state: TaskChatLineState;
+  waitAction?: ReactNode;
   clockKey: string;
-  clockScope?: "run" | "turn";
+  clockScope?: "run" | "turn" | "provider wait";
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */
@@ -133,9 +137,10 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
+    <span role="status" aria-live="polite" aria-atomic="true" className={waitAction ? "shrink-0 whitespace-nowrap" : "min-w-0 truncate"} title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
+    {waitAction}
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"
       aria-label={`Elapsed ${clockScope} time`}>
       {duration}

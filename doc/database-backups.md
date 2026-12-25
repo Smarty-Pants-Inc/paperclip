@@ -61,19 +61,14 @@ Environment overrides:
   conversion runs automatically in bounded batches, outside turn preparation.
   Existing external packages remain readable with the override. See
   [package storage and acquisition](skill-package-storage.md).
-- `PAPERCLIP_SKILL_VERSION_RETENTION_KEEP=<count>` sets how many of the newest
-  materialized versions of each skill stay on disk (see
-  [Skill Version Snapshot Retention](skills-and-teams-catalog.md#skill-version-snapshot-retention)). The default is `0`. A negative, empty, or non-numeric value
-  falls back to the default.
-- `PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES=<minutes>` sets how long a
-  materialized skill version stays after its last use. The default is `60`. A
-  negative, empty, or non-numeric value falls back to the default.
 - `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS=<days>` sets how long an issue
-  stays closed before the failover backups of its native sessions expire (see
+  stays closed before local failover copies can expire (see
   `doc/recoverable-disk-cleanup.md`). The default is `7` and the minimum is `1`. A
   negative, empty, or non-numeric value falls back to the default.
   Expiry is off unless `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED=true`, and
   `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN=true` only reports candidates.
+  Durable harness backup retention always reports without changing stored objects,
+  task sessions or artifact references, even when local expiry is enabled.
   A resumed session restores its failover backup from durable storage before the
   provider starts. Each read has a five-minute idle limit instead of a short total
   limit: a large or slow backup keeps restoring while bytes flow. A read that makes

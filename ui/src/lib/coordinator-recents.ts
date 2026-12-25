@@ -1,4 +1,5 @@
 import type { Agent, Issue, Project } from "@paperclipai/shared";
+import { agentChatPinKey, projectPinKey, taskPinKey } from "./navigation-pin-keys";
 import { parseRecentActivityTimestamp, type RecentTaskEntry } from "./recent-tasks";
 
 export interface CoordinatorProjectVisits {
@@ -35,7 +36,8 @@ export function buildCoordinatorRecents({
   projects,
   projectVisits,
   scope,
-  excludeAgentIds = [],
+  pinnedKeys,
+  excludeAgentIds,
 }: {
   agents: readonly Agent[];
   chats: readonly Pick<Issue, "id" | "conversationAgentId" | "updatedAt">[];
@@ -43,20 +45,26 @@ export function buildCoordinatorRecents({
   projects: readonly Project[];
   projectVisits: CoordinatorProjectVisits;
   scope: string;
-  /** Agents already shown elsewhere in the sidebar (the person's own main agent). */
-  excludeAgentIds?: readonly string[];
+  pinnedKeys?: ReadonlySet<string>;
+  /** Primary agents already shown in the sidebar. */
+  excludeAgentIds?: ReadonlySet<string>;
 }): CoordinatorRecentItem[] {
   const roster = new Map(agents.map(agent => [agent.id, agent]));
-  const taskRows: CoordinatorRecentItem[] = recentTasks.map(task => ({
-    kind: "task",
-    id: task.id,
-    time: task.recordedAt,
-    task,
-  }));
+  const taskRows: CoordinatorRecentItem[] = [];
+  for (const task of recentTasks) {
+    if (pinnedKeys?.has(taskPinKey(task.companyId, task.id))) continue;
+    taskRows.push({
+      kind: "task",
+      id: task.id,
+      time: task.recordedAt,
+      task,
+    });
+  }
   const chatRows: CoordinatorRecentItem[] = [];
   for (const chat of chats) {
     const agent = chat.conversationAgentId ? roster.get(chat.conversationAgentId) : null;
-    if (!agent || excludeAgentIds.includes(agent.id)) continue;
+    if (!agent || excludeAgentIds?.has(agent.id)) continue;
+    if (pinnedKeys?.has(agentChatPinKey(agent.companyId, agent.id))) continue;
     chatRows.push({
       kind: "chat",
       id: chat.id,
@@ -68,6 +76,7 @@ export function buildCoordinatorRecents({
   if (projectVisits.scope === scope) {
     for (const project of projects) {
       if (!Object.prototype.hasOwnProperty.call(projectVisits.entries, project.id)) continue;
+      if (pinnedKeys?.has(projectPinKey(project))) continue;
       const recordedTime = projectVisits.entries[project.id]!;
       const updatedTime = parseRecentActivityTimestamp(project.updatedAt);
       projectRows.push({

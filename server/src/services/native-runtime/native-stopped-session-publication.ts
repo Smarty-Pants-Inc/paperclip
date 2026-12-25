@@ -5,6 +5,7 @@ import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-sessi
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { taskSessionLinkReplaceable, type NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { sharedAudienceSessionParams } from "../managed-ai-session-personal-use.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 
 export type StoppedSessionOutcome = "published" | "stop_unproven" | "turn_unsettled" | "turn_not_started"
@@ -88,7 +89,8 @@ export async function publishStoppedNativeSession(db: Db, runId: string,
     if (!row.goalSourceId?.endsWith(`:${runId}`) || !await taskSessionLinkReplaceable(tx, row.lastRunId, {
       companyId, agentId: run.agentId, issueId, runId, startedAt: run.startedAt })) return "superseded";
     await tx.update(agentTaskSessions).set({
-      sessionParamsJson: { ...context.sessionParamsJson, sessionId: session.sessionId },
+      sessionParamsJson: await sharedAudienceSessionParams(tx, { ...context.sessionParamsJson, sessionId: session.sessionId },
+        context.sharedAudience, { companyId, runId }),
       sessionDisplayId: session.displayId, lastRunId: runId, lastError: null, updatedAt: new Date(),
     }).where(eq(agentTaskSessions.id, row.id));
     return "published";

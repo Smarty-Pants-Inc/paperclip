@@ -4,6 +4,7 @@ import { companySecrets, companySecretVersions, companySecretProposals, connecti
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { assertCredentialDestination, CONNECTION_SECRET_KEY_PREFIX } from "./connection-credential-destination.js";
 import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
 export { connectionCredentialConfigPath } from "@paperclipai/shared";
@@ -143,6 +144,13 @@ export async function writeConnectionCredential(
         ? await vault.rotateCurrentUserSecretValue(input.companyId, input.ownerUserId, existing.id,
           { value: input.value, preserveAiSessionEpoch: input.preserveOAuthIdentity }, input.actor)
         : await vault.rotate(existing.id, { value: input.value, preserveAiSessionEpoch: input.preserveOAuthIdentity }, input.actor);
+      if (!input.ownerUserId && !existing.systemPurpose && isConnectionOAuthTokenPath(input.configPath)) {
+        // A release without the label may have created this token mid-deploy.
+        await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
+          eq(companySecrets.id, existing.id), eq(companySecrets.companyId, input.companyId), isNull(companySecrets.systemPurpose),
+        ));
+        return { secret: { ...secret, systemPurpose: "connection_oauth" }, created: false, definitionId: null };
+      }
       return { secret, created: false, definitionId: null };
     }
     // Re-entering a credential is fresh consent. Replace a legacy company
@@ -150,14 +158,11 @@ export async function writeConnectionCredential(
   }
   const metadata = {
     name: `${input.connectionName} ${input.label} ${randomUUID().slice(0, 8)}`,
-    key: `tool_app.${randomUUID()}.${input.configPath.replace(/[^a-z0-9_:-]+/gi, "_")}`,
+    key: `${CONNECTION_SECRET_KEY_PREFIX}${randomUUID()}.${input.configPath.replace(/[^a-z0-9_:-]+/gi, "_")}`,
     provider: "local_encrypted" as const,
     description: `Credential for ${input.connectionName} (${input.configPath}).`,
   };
   if (!input.ownerUserId) {
-    // A company sign-in token is the connection's alone from the start: its
-    // system purpose keeps it from being bound or read without a binding, with
-    // no ref needed, so no later write of the connection's refs can free it.
     const secret = isConnectionOAuthTokenPath(input.configPath)
       ? await vault.createSystemSecret(input.companyId, { ...metadata, value: input.value }, "connection_oauth", input.actor ?? undefined)
       : await vault.create(input.companyId, { ...metadata, value: input.value }, input.actor);
@@ -236,11 +241,14 @@ export async function validateConnectionGrantSecretOwnership(db: Pick<Db, "selec
 /** The same owner/declaration checks apply during setup, testing and execution. */
 export async function resolveConnectionGrantSecret(
   db: CredentialDb,
-  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
+  connection: typeof toolConnections.$inferSelect,
   grant: Pick<typeof connectionGrants.$inferSelect, "id" | "companyId" | "connectionId" | "kind" | "subjectUserId">,
   ref: ToolCredentialSecretRef,
   context: ConsumerContext,
+  /** "provider": the caller sends the credential to a fixed provider address, never to the connection's own. */
+  destination: "connection" | "provider" = "connection",
 ) {
+  if (destination === "connection") await assertCredentialDestination(db, connection);
   const secret = await validateConnectionGrantSecretOwnership(db, connection, grant, ref);
   const personal = grant.kind === "user";
   const accessContext = { ...context, consumerType: "tool_connection" as const, consumerId: connection.id,

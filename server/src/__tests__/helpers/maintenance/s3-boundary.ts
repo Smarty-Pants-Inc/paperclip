@@ -38,7 +38,8 @@ export function createMaintenanceS3Boundary() {
           res.setHeader('content-type', 'application/xml'); reply(412, '<Error><Code>PreconditionFailed</Code></Error>'); return;
         }
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
-        if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
+        // Besides its parts, a run log saves two to four small proofs of what it has already copied.
+        if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 4096) throw new Error('S3 fixture storage bound exceeded');
         const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream') };
         objects.set(key, object); res.setHeader('ETag', object.etag); reply(200); return;
       }

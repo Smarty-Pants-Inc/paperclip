@@ -123,10 +123,21 @@ change count too. Attaching an asset converts its reservation to actual stored
 bytes; deleting the asset frees that capacity. Small binary snapshots also need
 storage admission. Ordinary inline text/JSON and existing-asset pages do not.
 
+Saved responses to non-GET requests and saved app tool results go under
+`runner-api/keep/`. They still count toward the company quota, but Paperclip
+never evicts them to make room. If evicting eligible GET snapshots cannot free
+enough space, a new capture returns `api_response_company_storage_limit`.
+
 Operators can set `PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES` to a positive
 safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or
 unlimited setting is accepted. This quota covers API snapshots, not all company
 attachments. Storage capacity and backend limits still apply.
+
+By default, Paperclip can evict older eligible snapshots to make room. Set
+`PAPERCLIP_RUNNER_API_CAPTURE_EVICTION=off` to refuse new captures with
+`api_response_company_storage_limit` instead if the reservation would exceed
+that quota. Deletions already marked for cleanup still run. Unset the variable
+or use any value other than `off` to keep the default behavior.
 
 Handled pre-storage failures release the company reservation after temporary
 file cleanup, but retain the run's charge against retry loops. After a metadata
@@ -142,7 +153,13 @@ Temporary files are removed on success or failure. Long captures revalidate the
 active run at least every MiB or at the next chunk after one second, and again
 before returning the snapshot. Stopping the run stops its download.
 
-To inspect saved text without creating another artifact, call its authorized
+When a reply only previews its text, its `guidance` says how to read the rest. If
+the run is offered `download_artifact`, and the reply carries a `sha256` and at
+most 10 MiB, the guidance names one download first and pages second. Otherwise it
+names pages only. It never names pages for a binary asset, which has none. One download replaces hundreds of page reads, and each page read
+is a nested tool call that counts toward the run's limits.
+
+To read a part of saved text without creating another artifact, call its authorized
 content operation with `responseText`:
 
 ```json
@@ -175,9 +192,41 @@ only the requested window, with at most two extra bytes for UTF-8/EOF handling.
 The client validates `Content-Range`, the total size, and the received byte count;
 it rejects unsupported or inconsistent ranges instead of downloading the whole
 asset for every page. Other GET routes are fetched once in full to create the
-snapshot, so use the returned asset for subsequent pages. S3 uses streamed
+snapshot, so use the returned asset for subsequent pages. A caller that instead
+repeats its original GET with a later `offsetBytes` gets its page from that
+snapshot too; see [Repeated reads in one run](#repeated-reads-in-one-run). S3 uses streamed
 multipart uploads for large snapshots. Asset sizes are stored as PostgreSQL
 `bigint`, preserving the existing numeric API shape.
+
+### Repeated reads in one run
+
+The server remembers, per run, which GET answers it saved. This saves work in two cases:
+
+- **A later page.** The same operation, path and query with `offsetBytes` above 0
+  is cut from the file that the run saved. There is no new request to the route, no
+  new file and no new reservation. The reply names the same artifact as the first
+  page, `savedAt` gives the time when the file was saved, and `guidance` says how to
+  get the current state. So all pages belong to one state.
+- **The same bytes again.** A fresh read whose size, SHA-256 and content type equal
+  a file that the run saved names that file. First the server reads the stored file
+  whole and compares its SHA-256. If the file is missing or damaged, or cannot be
+  checked within 10 seconds, the answer is saved as a new file. Otherwise nothing is
+  uploaded, and the company reservation is given back. The run is still charged for the read, because the
+  server made the whole answer again. Files under `runner-api/keep/` are compared
+  only with each other.
+
+`offsetBytes: 0`, or no `responseText`, always reads fresh and replaces what the
+run remembered for that request. Each saved page goes through the asset content
+route, which checks access again. The server checks the received bytes against
+digests taken when the file was saved. If the file is missing, damaged or refused,
+the page comes from a fresh read and not as an error.
+
+The memory holds at most 128 requests and 128 files. It belongs to one run on one
+server process and ends with the run. Another run, agent or company never uses it.
+After a move to another process it is empty. If the run begins to act for another
+responsible user, earlier answers are not used. Credential-bearing responses are
+never remembered, because they are never saved. A run that may not read saved
+files directly does not get pages from them either.
 
 ### Verified artifact installation
 

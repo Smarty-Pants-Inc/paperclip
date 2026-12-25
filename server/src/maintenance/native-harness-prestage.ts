@@ -1,3 +1,5 @@
+// First: the 1Password provider's token leaves the environment before this program starts any process.
+import "../secrets/onepassword-token-startup.js";
 import { closeRegisteredClients, createDb } from "@paperclipai/db";
 import { loadConfig } from "../config.js";
 import { cloudRuntimeConfigService } from "../services/cloud-runtime-config.js";

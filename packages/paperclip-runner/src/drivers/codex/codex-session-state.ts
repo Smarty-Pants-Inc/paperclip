@@ -1,6 +1,7 @@
 import { type CodexUsageBaseline, codexRunUsage } from "./codex-usage-baseline.js";
 import type { ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
+import type { CodexSubagentMetadata } from "../../provider-events.js";
 import type {
   HarnessRuntimeRequest,
   HarnessSessionRecoveryOptions,
@@ -18,7 +19,7 @@ import {
   harnessRuntimeRequestOutcome,
 } from "../../contracts/harness-driver.js";
 import type { CodexTaskEnvelope } from "../../contracts/codex.js";
-import { NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
+import { NativeSessionProtocolIntegrityError, type NativeNotificationTransportFailureCode } from "../../contracts/native-session-backend.js";
 import {
   validatePrpStructuredRunResult,
   type PrpEvent,
@@ -172,6 +173,7 @@ export abstract class CodexSessionState {
   protocolFailed = false;
   protocolFailureCode: string | null = null;
   protocolFailureMessage: string | null = null;
+  protocolFailureTransportCode: NativeNotificationTransportFailureCode | null = null;
   protocolIntegrityFailure: NativeSessionProtocolIntegrityError | null = null;
   terminal = false;
   dispositionOnlyRecoveryAvailable = false;
@@ -225,6 +227,11 @@ export abstract class CodexSessionState {
   readonly pendingRuntimeRequestMap = new Map<string, PendingRuntimeRequest>();
   notificationIdentityDiagnostics = 0;
   readonly lineageByThread = new Map<string, HarnessThreadLineageEntry>();
+  readonly descendantThreadIds = new Set<string>();
+  readonly descendantOwnerTurnByThread = new Map<string, string>();
+  readonly descendantOwnerTurnByChildTurn = new Map<string, string>();
+  readonly restoredUnownedDescendants = new Set<string>();
+  readonly codexSubagents = new Map<string, CodexSubagentMetadata>();
   currentGoal: HarnessThreadGoal | null = null;
   interruptQueued = false;
   steerSequence = 0;
@@ -253,6 +260,7 @@ export abstract class CodexSessionState {
     lostAcceptedTurnId?: string | null;
     stalePendingRuntimeRequests?: HarnessRuntimeRequest[];
     lineage?: HarnessThreadLineageEntry[];
+    descendantOwnerTurns?: Record<string, string>;
     goal?: HarnessThreadGoal | null;
     sourceSequence: number;
     now: () => Date;
@@ -340,6 +348,35 @@ export abstract class CodexSessionState {
     }
     if (this.activeTurnId && this.terminalTurns.has(this.activeTurnId)) {
       this.activeTurnId = null;
+    }
+    if (input.descendantOwnerTurns) {
+      for (const [childId, ownerTurnId] of Object.entries(input.descendantOwnerTurns)) {
+        if (
+          childId.length === 0 ||
+          childId.length > 240 ||
+          childId === input.opened.threadId ||
+          typeof ownerTurnId !== "string" ||
+          ownerTurnId.length === 0 ||
+          ownerTurnId.length > 240 ||
+          this.descendantOwnerTurnByThread.size >= 4_096
+        ) {
+          continue;
+        }
+        this.descendantThreadIds.add(childId);
+        this.descendantOwnerTurnByThread.set(childId, ownerTurnId);
+      }
+    }
+    if (input.resumed) {
+      for (const threadId of this.lineageByThread.keys()) {
+        if (threadId === input.opened.threadId || this.descendantOwnerTurnByThread.has(threadId)) {
+          continue;
+        }
+        if (this.activeTurnId !== null && this.terminalTurns.size === 0) {
+          this.descendantOwnerTurnByThread.set(threadId, this.activeTurnId);
+        } else {
+          this.restoredUnownedDescendants.add(threadId);
+        }
+      }
     }
     this.awaitingProviderTurn = input.awaitingProviderTurn === true && this.activeTurnId === null
       && this.result === null && this.terminalTurns.size > 0;
@@ -541,6 +578,7 @@ export abstract class CodexSessionState {
     this.protocolFailed = true;
     this.protocolFailureCode = this.protocolIntegrityFailure.code;
     this.protocolFailureMessage = this.protocolIntegrityFailure.message;
+    this.protocolFailureTransportCode = null;
     this.terminal = true;
     this.result = null;
     this.resultFingerprint = null;
@@ -554,16 +592,18 @@ export abstract class CodexSessionState {
     // The owning runtime still performs and awaits exact transport cleanup.
   }
 
-  failProtocol(code: string, message: string): void {
+  failProtocol(code: string, message: string, transportCode: NativeNotificationTransportFailureCode | null = null): void {
     if (this.protocolFailed) return;
     this.protocolFailed = true;
     this.protocolFailureCode = code;
     this.protocolFailureMessage = redactCodexDiagnostic(message);
+    this.protocolFailureTransportCode = transportCode;
     this.cancelPendingRequests("protocol_failed");
     this.emit("session.failed", {
       code,
       message: redactCodexDiagnostic(message),
       recoverable: false,
+      ...(transportCode ? { transportCode } : {}),
     });
     if (!this.terminal && this.activeTurnId !== null) {
       const turnId = this.activeTurnId;
