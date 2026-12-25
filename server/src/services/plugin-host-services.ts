@@ -3146,7 +3146,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         await assertPluginMayWriteConversation(issue);
-        await documents.deleteIssueDocument(params.issueId, params.key);
+        const removed = await documents.deleteIssueDocument(params.issueId, params.key);
         await logPluginActivity({
           companyId,
           action: "issue.document_deleted",
@@ -3157,6 +3157,10 @@ export function buildHostServices(
             documentKey: params.key,
           },
         });
+        const expired = removed ? await interactions.expireStaleRequestConfirmationsForIssueDocument(issue,
+          { id: removed.id, key: removed.key, latestRevisionId: null, latestRevisionNumber: null }, {}) : [];
+        for (const card of expired) await logPluginActivity({ companyId, action: "issue.thread_interaction_expired", entityType: "issue", entityId: issue.id,
+          details: { identifier: issue.identifier, interactionId: card.id, interactionKind: card.kind, interactionStatus: card.status, source: "issue.document_deleted", result: card.result ?? null } });
       },
     },
 
