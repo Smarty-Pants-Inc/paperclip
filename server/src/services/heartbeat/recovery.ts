@@ -1,5 +1,5 @@
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
-import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, reusableSandboxProtected, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
@@ -2142,7 +2142,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // Fork: a replaced box can be in use again since it was handed to this cleanup.
       if (!opts?.environmentRetry && reusableSandboxRetired(lease) && await handBackReplacedSandboxInUse(db, lease, claimed)) return;
       if (environment && !opts?.environmentRetry && !hasStopOnlyCleanup(lease)
-        && reusableSandboxKeptAfterReplacement(lease) && !reusableSandboxRetired(lease)) {
+        && reusableSandboxProtected(lease) && !reusableSandboxRetired(lease)) {
         await environmentsSvc.releaseLease(row.id, "retained", { expectedPendingCleanupAttemptId: claimed, cleanupStatus: "success" });
         return;
       }

@@ -4,8 +4,8 @@ import type { EnvironmentLease } from "@paperclipai/shared";
 
 export const REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY = "reusableSandboxKeptAfterReplacement";
 
-/** Fork: a Retry ordered the stop of this outdated sandbox and leaves it with its disk. Unlike the stop order, this stays on the
- * lease after the confirmation. The next Retry marks it as kept, and no other run removes it before that. */
+/** A stop ordered by Retry protects the disk even before a replacement commits. Unlike a replacement
+ * marker, it still permits resuming a matching sandbox once the provider confirms the stop. */
 export const STOPPED_BY_RETRY_KEY = "stoppedByRetry";
 
 export function reusableSandboxKeptAfterReplacement(lease: Pick<EnvironmentLease, "metadata">): boolean {
@@ -13,10 +13,22 @@ export function reusableSandboxKeptAfterReplacement(lease: Pick<EnvironmentLease
   return typeof marker === "object" && marker !== null && !Array.isArray(marker);
 }
 
+export function stoppedByRetry(lease: Pick<EnvironmentLease, "metadata">): boolean {
+  return lease.metadata?.[STOPPED_BY_RETRY_KEY] !== undefined;
+}
+
+export function reusableSandboxProtected(lease: Pick<EnvironmentLease, "metadata">): boolean {
+  return stoppedByRetry(lease) || reusableSandboxKeptAfterReplacement(lease);
+}
+
+export function reusableSandboxUnprotectedSql() {
+  return sql`not coalesce(${environmentLeases.metadata} ?| array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, ${STOPPED_BY_RETRY_KEY}], false)`;
+}
+
 // Fork: cleanup is not task use. Read the marker on the row being written,
 // not a possibly older copy selected before the replacement committed.
 export function cleanupLastUsedAt(now: Date) {
-  return sql`case when ${reusableSandboxNotKeptAfterReplacementSql()} then ${now.toISOString()}::timestamptz
+  return sql`case when ${reusableSandboxUnprotectedSql()} then ${now.toISOString()}::timestamptz
     else ${environmentLeases.lastUsedAt} end`;
 }
 

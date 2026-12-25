@@ -336,7 +336,7 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { reusableSandboxRetired, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxProtected, reusableSandboxRetired, reusableSandboxUnprotectedSql, stoppedByRetry, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
@@ -2500,7 +2500,6 @@ function createSandboxEnvironmentDriver(
           const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
           return !row || await warmSessionBackupOwed(db, row, { earlierRuns: true });
         };
-        const stoppedByRetry = (lease: Pick<EnvironmentLease, "metadata">) => lease.metadata?.[STOPPED_BY_RETRY_KEY] !== undefined;
         // Stop it here, with its disk, unless somebody took it since it was listed.
         const orderStop = async (lease: EnvironmentLease, statuses: string[]) => {
           const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
@@ -2986,7 +2985,7 @@ function createSandboxEnvironmentDriver(
                 // Each spared one too, or the next message would destroy it. A sandbox that this run goes on in gets no mark.
                 for (const lease of sparedLeases) if (!await keepReplacedReusableSandboxLease({ ...mark, lease, canStop: canStop(lease) })) return false;
                 if (providerLease || !reusableLease || (replacementReason !== "resume_failed" && replacementPlan !== "keep")) return true;
-                return replacementPlan === "keep" ? keepReplacedReusableSandboxLease({ ...mark, lease: reusableLease, canStop: canStop(reusableLease) })
+                return replacementPlan === "keep" || stoppedByRetry(reusableLease) ? keepReplacedReusableSandboxLease({ ...mark, lease: reusableLease, canStop: canStop(reusableLease) })
                   : retireReplacedReusableSandboxLease({ ...mark, lease: reusableLease });
               }
             : undefined,
@@ -4105,6 +4104,7 @@ function createSandboxEnvironmentDriver(
     // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
     const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
       .where(and(eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id)));
+    if (stoppedByRetry(input.lease) || (stored && stoppedByRetry(stored))) return null;
     if (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored))) {
       // Fork: only a retired predecessor's own outstanding cleanup may finish.
       // A kept box, a completed stop or a stale claim never authorizes a destroy.
@@ -5214,6 +5214,7 @@ export function environmentRuntimeService(
     /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
     operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
+    if (!input.releasesKeptSandbox && reusableSandboxProtected(input.leaseRow)) return null;
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
     if (!input.operatorDiscard
       && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
@@ -5240,7 +5241,8 @@ export function environmentRuntimeService(
       updatedAt: now,
       metadata: sql`(case when jsonb_typeof(${environmentLeases.metadata}) = 'object'
         then ${environmentLeases.metadata} else '{}'::jsonb end - 'remoteExecutionTermination'
-        - ${input.releasesKeptSandbox ? REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY : ""}::text)
+        - ${input.releasesKeptSandbox ? REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY : ""}::text
+        - ${input.releasesKeptSandbox ? STOPPED_BY_RETRY_KEY : ""}::text)
         || ${JSON.stringify({ pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
           pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller,
           ...pluginDestroy })}::jsonb`,
@@ -5252,7 +5254,7 @@ export function environmentRuntimeService(
         : input.anyLeasePolicy ? undefined : eq(environmentLeases.leasePolicy, "reuse_by_environment"),
       eq(environmentLeases.status, input.leaseRow.status),
       input.scopeCondition,
-      input.releasesKeptSandbox ? undefined : reusableSandboxNotKeptAfterReplacementSql(),
+      input.releasesKeptSandbox ? undefined : reusableSandboxUnprotectedSql(),
       sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
 
 

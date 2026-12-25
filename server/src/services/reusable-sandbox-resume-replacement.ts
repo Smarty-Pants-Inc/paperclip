@@ -15,7 +15,7 @@ import { nativeHarnessBackupKeyOpens, nativeHarnessBackupProvenUnusable, verifyR
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxUnprotectedSql, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -380,11 +380,13 @@ function predecessor(lease: EnvironmentLease, companyId: string) {
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId!));
 }
 
-async function markOnly(db: Db, lease: EnvironmentLease, companyId: string, marker: Record<string, unknown>) {
+async function markOnly(db: Db, lease: EnvironmentLease, companyId: string, marker: Record<string, unknown>, retiring = false) {
   // Preserve any earlier marker, especially a keep that forbids destruction.
   const [marked] = await db.update(environmentLeases).set({
     metadata: sql`${JSON.stringify(marker)}::jsonb || coalesce(${environmentLeases.metadata}, '{}'::jsonb)`,
-  }).where(predecessor(lease, companyId)).returning({ id: environmentLeases.id });
+  }).where(and(predecessor(lease, companyId),
+    retiring ? sql`not coalesce(${environmentLeases.metadata} ? ${STOPPED_BY_RETRY_KEY}, false)` : undefined,
+  )).returning({ id: environmentLeases.id });
   return Boolean(marked);
 }
 
@@ -422,7 +424,7 @@ export async function retireReplacedReusableSandboxLease(input: {
       else '{}'::jsonb end`,
   }).where(and(
     predecessor(lease, input.companyId),
-    reusableSandboxNotKeptAfterReplacementSql(),
+    reusableSandboxUnprotectedSql(),
     inArray(environmentLeases.status, ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
@@ -432,7 +434,8 @@ export async function retireReplacedReusableSandboxLease(input: {
         AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
     )`,
   )).returning({ id: environmentLeases.id }), { companyId: input.companyId, runId: lease.heartbeatRunId ?? undefined });
-  return Boolean(claimed) || markOnly(db, lease, input.companyId, marker);
+  // A concurrent Retry may already have protected this disk. Never add a retire marker over its stop.
+  return Boolean(claimed) || markOnly(db, lease, input.companyId, marker, true);
 }
 
 export async function keepReplacedReusableSandboxLease(input: {
