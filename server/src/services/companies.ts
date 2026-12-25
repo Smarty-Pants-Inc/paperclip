@@ -11,7 +11,6 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { deleteCompany } from "./company-deletion.js";
-import { recordUnsetGoogleSignInCreditsOff } from "./ai-billing-policy.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -432,10 +431,21 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           if (nextLogoAsset.companyId !== existing.id) {
             throw unprocessable("Logo asset must belong to the same company");
           }
+          const normalizedLogoContentType = (nextLogoAsset.contentType || "").split(";")[0]!.trim().toLowerCase();
+          const allowedLogoTypes = new Set([
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/webp",
+            "image/gif",
+            "image/svg+xml",
+          ]);
+          if (!allowedLogoTypes.has(normalizedLogoContentType)) {
+            throw unprocessable(`Unsupported logo image content type: ${normalizedLogoContentType || "unknown"}`);
+          }
         }
 
         const renamedPrefix = await resolveRenamedIssuePrefix(tx, id, companyPatch);
-        if (companyPatch.aiBillingPolicy === "subscription_only") await recordUnsetGoogleSignInCreditsOff(tx, id);
 
         if (companyPatch.status !== undefined && companyPatch.status !== existing.status) {
           if(willReactivate)await notifyMuseContactVerification(tx,{companyId:id});

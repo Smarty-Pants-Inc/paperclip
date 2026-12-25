@@ -381,7 +381,6 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         } finally {
           await state.publishingSpanBatches;
         }
-        if (finalizeOptions?.leaveOpen) return { bytes: null, sha256: null, compressed: false };
         state.writer = await state.journal.close(state.writer, publicationSignal(state));
         const bytes = state.writer.head.end;
         if (finalizeOptions?.computeDigest === false)
@@ -426,15 +425,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         state.releaseUploadDemand();
       }
     },
-    async closedSourceCursor(handle, bytes, signal) {
-      const head = (await journal(handle.logRef, "interactive").head(signal, bytes))?.head;
-      return head?.closed && !head.deleted && head.end === bytes ? head.sourceCursor : null;
-    },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
       const { requireSealedBytes } = opts;
       const store = journal(handle.logRef, opts.priority ?? "interactive"),
-        snapshot = await store.head(opts.signal, requireSealedBytes ?? opts.recordedBytes) ?? (requireSealedBytes === undefined ? writers.get(handle)?.writer : undefined);
+        snapshot = await store.head(opts.signal) ?? (requireSealedBytes === undefined ? writers.get(handle)?.writer : undefined);
       if (!snapshot || snapshot.head.deleted ||
           (requireSealedBytes !== undefined && (!snapshot.head.closed || snapshot.head.end !== requireSealedBytes))) {
         throw notFound("Run log not found");

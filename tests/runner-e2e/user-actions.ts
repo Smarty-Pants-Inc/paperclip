@@ -95,14 +95,7 @@ export async function createTaskThroughUi(input: {
     await expect(titleInput).toBeVisible();
     await titleInput.fill(input.title);
   } else if (await titleInput.isVisible()) await titleInput.fill(input.title);
-  // The composer paints a lightweight textarea and swaps in the rich editor
-  // once its chunk loads (on focus or idle). `fill` focuses, then inserts text
-  // in a second step; a swap between the two drops the prompt and leaves
-  // "Create task" disabled. Focus starts the upgrade; fill only after it lands.
-  const promptEditor = dialog.getByRole("textbox", { name: "editable markdown", exact: true });
-  await promptEditor.focus();
-  await expect(dialog.getByTestId("lazy-markdown-editor-fallback")).toHaveCount(0, { timeout: 20_000 });
-  await fillTaskPrompt(promptEditor, input.prompt);
+  await fillTaskPrompt(dialog.getByRole("textbox", { name: "editable markdown", exact: true }), input.prompt);
   if (input.workMode !== "standard") {
     await dialog.getByRole("button", { name: "Add to composer", exact: true }).click();
     await input.page.getByTestId(input.workMode === "planning" ? "composer-add-plan" : "composer-add-ask").click();

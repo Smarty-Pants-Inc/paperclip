@@ -14,7 +14,6 @@ import { columnPlaceholder, preparedStatements } from "./prepared-statements.js"
 import { runSecretRedactionVersionSql } from "./run-secret-redaction.js";
 import { NATIVE_PUBLIC_PROGRESS_PHASE, nativeChatProgressPolicy, nativeProgressBaseEligible, nativeProgressEventEligible } from "./chat-native-progress-policy.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
-import { fixedLimit, pinnedColumn } from "./prepared-pins.js";
 
 type SafeNativeChatProgressCandidate = {
   eventId: number;
@@ -71,11 +70,11 @@ export function nativeProgressPageQuery(db: Db, bind: NativeProgressPageBinding)
       ),
     )
     .orderBy(desc(heartbeatRunEvents.seq))
-    .limit(fixedLimit(1))
+    .limit(1)
     .as("safe_native_progress_latest_event");
   return db
       .select({
-        eventId: pinnedColumn("chat.native-progress-page", latestEvent.id),
+        eventId: latestEvent.id,
         eventSeq: latestEvent.seq,
         eventType: latestEvent.eventType,
         eventCreatedAt: sql<string>`${latestEvent.createdAt}::text`,

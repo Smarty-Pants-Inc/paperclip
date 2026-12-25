@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,7 +15,6 @@ import {
   acceptPlan, expectRefused, freePort, hold, installReporter, installWriter, requestLog, signUp, startServerProcess,
   STARTUP_DEADLINE_MS, untilDatabase, waitForBlocker, withFailures, type Api, type ServerProcess,
 } from "./helpers/private-work-switch.js";
-import { removeTestHome } from "./remove-test-home.js";
 
 type Reply = Awaited<ReturnType<Api>>;
 type Draft = { title: string; status: string; visibility?: string; projectId?: string; assigneeAgentId?: string; channel?: string;
@@ -236,7 +235,7 @@ describe("private work across concurrent requests and restarts", () => {
     await server?.stop();
     desk.close();
     await database?.cleanup();
-    if (home) removeTestHome(home); // Skill folders in it are sealed read-only.
+    if (home) await rm(home, { recursive: true, force: true });
   }, 60_000);
 
   // Send in the specified order and wait for both requests to reach the contested write, not for elapsed time.

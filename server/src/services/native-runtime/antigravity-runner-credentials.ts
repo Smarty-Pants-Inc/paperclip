@@ -59,20 +59,15 @@ export function antigravityAccountDigest(email: string): string {
   return createHash("sha256").update(`paperclip.antigravity-account.v1:${email.trim().toLowerCase()}`, "utf8").digest("hex");
 }
 
-/** Read the explicit paid-credit setting from the prepared Antigravity home, if valid. */
-export async function readAntigravityPaidCreditsSetting(home: string): Promise<boolean | undefined> {
+/** Read the connection's paid-credit setting from the prepared Antigravity home (defaults to true). */
+export async function readAntigravityUsePaidCredits(home: string): Promise<boolean> {
   try {
     const raw = await readLocalAiCredentialFile(join(home, "antigravity-acp", "settings.json"));
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    return typeof parsed?.usePaidCredits === "boolean" ? parsed.usePaidCredits : undefined;
+    return parsed?.usePaidCredits !== false;
   } catch {
-    return undefined;
+    return true;
   }
-}
-
-/** Read the connection's paid-credit setting; missing or invalid means OFF (fail closed). */
-export async function readAntigravityUsePaidCredits(home: string): Promise<boolean> {
-  return (await readAntigravityPaidCreditsSetting(home)) === true;
 }
 
 /** Only explicit run credentials may enter Antigravity's isolated runtime. */
@@ -127,10 +122,10 @@ export async function prepareAntigravityRunnerCredentials(input: {
   } catch {
     throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
   }
-  const paidCreditsSetting = await readAntigravityPaidCreditsSetting(home);
+  const usePaidCredits = await readAntigravityUsePaidCredits(home);
   if (input.remote) {
-    if (paidCreditsSetting !== undefined) {
-      const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: paidCreditsSetting });
+    if (usePaidCredits === false) {
+      const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
       if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
       environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
     } else {
@@ -145,7 +140,7 @@ export async function prepareAntigravityRunnerCredentials(input: {
   const facts = readGeneratedAntigravitySwarmCredentialFacts({
     swarmChannel: antigravitySwarmChannel(),
     ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}),
-    ...(paidCreditsSetting !== undefined ? { usePaidCredits: paidCreditsSetting } : {}),
+    ...(usePaidCredits === false ? { usePaidCredits: false } : {}),
   });
   if (!facts) throw new Error("Antigravity swarm credential facts do not match the sidecar contract");
   environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
