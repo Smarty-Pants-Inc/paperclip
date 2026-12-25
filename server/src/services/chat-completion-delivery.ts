@@ -1,7 +1,7 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
@@ -546,6 +546,16 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), lte(deliveries.nextAttemptAt, new Date())))
       .returning().then(rows => rows[0]);
     if (!claimed) return;
+    const key = `chat-completion:${id}:${claimed.attempts}`;
+    const sameClaim = and(eq(deliveries.id, id), eq(deliveries.companyId, claimed.companyId),
+      inArray(deliveries.status, [...pending]), eq(deliveries.statusVersion, claimed.statusVersion),
+      eq(deliveries.attempts, claimed.attempts), eq(deliveries.nextAttemptAt, claimed.nextAttemptAt),
+      gt(deliveries.nextAttemptAt, sql`clock_timestamp()`),
+      claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
+    // A refused wake and a run refused before dispatch both give back the number. Only the worker
+    // that wrote the delivery can release its key, in the same transaction.
+    const releaseKey = (tx: Tx) => tx.update(agentWakeupRequests).set({ idempotencyKey: null }).where(and(
+      eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
     try {
       const row = await loadAudience(db, id);
       if (!row || !current(row)) {
@@ -553,7 +563,6 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       }
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, row.handoff.agentId), eq(agents.companyId, claimed.companyId)));
       if (!agent || ["paused", "terminated"].includes(agent.status)) return;
-      const key = `chat-completion:${id}:${claimed.attempts}`;
       const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
       const runId = claimed.targetRunId ?? wakes.find(w => w.runId)?.runId;
       if (runId) {
@@ -583,28 +592,18 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         }
         const heldForFiles = await cancelledForFileRecovery(db, run);
         const advanced = await db.transaction(async tx => {
-
-
           const [task] = await tx.select({ status: issues.status }).from(issues)
             .where(and(eq(issues.id, claimed.taskId), eq(issues.companyId, claimed.companyId))).for("update");
           if (task?.status !== "done") return false;
-          const sameClaim = and(eq(deliveries.id, id), eq(deliveries.companyId, claimed.companyId),
-            inArray(deliveries.status, [...pending]), eq(deliveries.statusVersion, claimed.statusVersion),
-            eq(deliveries.attempts, claimed.attempts),
-            eq(deliveries.nextAttemptAt, claimed.nextAttemptAt),
-            claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
           if (!latest) return false;
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-          // The next wake takes the same number: the refused run's wake gives its key back.
-          if (heldForFiles) await tx.update(agentWakeupRequests).set({ idempotencyKey: null }).where(and(
-            eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
           const updated = await tx.update(deliveries).set({ status: !heldForFiles && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
             attempts: claimed.attempts + (heldForFiles ? 0 : 1), targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
+          if (heldForFiles && updated.length) await releaseKey(tx);
           return updated.length > 0;
         });
-
 
         if (advanced && (heldForFiles || claimed.attempts + 1 < MAX_ATTEMPTS)) await deliver(id);
         return;
@@ -622,17 +621,18 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       }
       if (wakes.some(w => ["queued", "claimed", "deferred_issue_execution", "coalesced"].includes(w.status))) return;
       if (wakes.length) {
-        // Terminal receipts must advance the key; reusing them collides forever.
+        // Ordinary terminal receipts advance the attempt. A save refusal reuses the same number.
         const dailyCap = wakes.some(w => w.reason?.startsWith("heartbeat.daily_"));
         const heldForFiles = wakes.some(refusedForFileRecovery);
-        // The next wake takes the same number: this one gives its key back.
-        if (heldForFiles) await db.update(agentWakeupRequests).set({ idempotencyKey: null }).where(inArray(agentWakeupRequests.id, wakes.map(w => w.id)));
         const next = new Date(Date.now() + LEASE_MS);
         if (dailyCap) next.setUTCHours(24, 0, 0, 0);
-        await db.update(deliveries).set({ attempts: claimed.attempts + (heldForFiles ? 0 : 1), targetRunId: null,
-          status: !dailyCap && !heldForFiles && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
-          nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
-          .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
+        await db.transaction(async tx => {
+          const updated = await tx.update(deliveries).set({ attempts: claimed.attempts + (heldForFiles ? 0 : 1), targetRunId: null,
+            status: !dailyCap && !heldForFiles && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+            nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
+            .where(sameClaim).returning({ id: deliveries.id });
+          if (heldForFiles && updated.length) await releaseKey(tx);
+        });
         return;
       }
       // One undispatched head per conversation. Its turn absorbs the remaining
@@ -674,11 +674,11 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), sql`${deliveries.targetRunId} is null`));
     } catch (error) {
       const receipts = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-        .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, `chat-completion:${id}:${claimed.attempts}`)));
+        .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
       await db.update(deliveries).set({ error: error instanceof Error ? error.message : String(error),
         ...(receipts.length ? {} : { attempts: claimed.attempts + 1,
           status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" as const : "pending" as const }) })
-        .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
+        .where(sameClaim);
     }
   }
   async function sweepPending(scope?: { companyId: string; taskId: string }) {

@@ -6,6 +6,8 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { preservedResultHasStop } from "./native-runtime/preserved-native-result-finalization.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { preDispatchExecutionWaitPredicate } from "./pre-dispatch-execution-wait.js";
+import { noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES } from "./native-runtime/saved-work-under-way.fork.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
@@ -50,9 +52,28 @@ async function readPreservedResult(db: Db, companyId: string, runId: string, loc
   return { coordinator, issue, run, result, recovery, intent, generationId };
 }
 
-// Fork: admission and finalization must agree on which attempts overtake a result.
-// Do not count only successful runs: a cancelled start also closes this generation. A run that a hold refused before its start
-// doesn't: it was queued while the files were still being saved, did nothing and took nothing over.
+/** Dispatch checks the issue from the run context under the same issue lock as recovery. A turn still in line
+ * from before the save hold cannot pass that gate until the result commits. Count later admissions, even if a
+ * replacement hold was created afterwards. An unrelated or already released hold proves nothing. */
+function queuedBeforeSaveHold(companyId: string, issueId: string, sourceRunId: string) {
+  return and(
+    eq(heartbeatRuns.status, "queued"),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    or(isNull(heartbeatRuns.issueId), eq(heartbeatRuns.issueId, issueId)),
+    noRetainedExecutionPredicate(),
+    sql`${heartbeatRuns.createdAt} < (
+      select min(${issueRecoveryActions.createdAt}) from ${issueRecoveryActions}
+      where ${issueRecoveryActions.companyId} = ${companyId} and ${issueRecoveryActions.sourceIssueId} = ${issueId}
+        and ${issueRecoveryActions.evidence}->>'runId' = ${sourceRunId}
+        and ${inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES])}
+      having bool_or(${issueRecoveryActions.status} in ('active', 'escalated')
+        and ${issueRecoveryActions.evidence}#>'{executionReconciliation,workspaceReconstruction}' is null)
+    )`,
+  )!;
+}
+
+// Fork: admission and finalization must agree. A cancelled start counts, but a verified refusal before dispatch
+// and an unstarted turn still behind the same save hold do not.
 export async function newerResultAttempt(db: Db, companyId: string, issueId: string,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">) {
   const [newer] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
@@ -60,6 +81,7 @@ export async function newerResultAttempt(db: Db, companyId: string, issueId: str
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
     gte(heartbeatRuns.createdAt, run.createdAt), not(preDispatchExecutionWaitPredicate()),
+    sql`(${queuedBeforeSaveHold(companyId, issueId, run.id)}) is not true`,
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return newer;
 }

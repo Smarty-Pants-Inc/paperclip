@@ -274,6 +274,178 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
       .where(eq(chatCompletionDeliveries.taskId, early!)))[0], seen).toMatchObject({ status: "delivered", attempts: 4 });
   }), 240_000);
 
+  const deliveryFor = async (taskId: string) => (await t.db.select().from(chatCompletionDeliveries)
+    .where(and(eq(chatCompletionDeliveries.companyId, t.companyId), eq(chatCompletionDeliveries.taskId, taskId))))[0]!;
+
+  // Leave the run in line across the last save attempt and the recovery. Drive recovery without the result worker
+  // so dispatch can deterministically see either side of the commit.
+  async function wakeDuringSave(wake: () => Promise<string>) {
+    await startServer({ fileWorker: false });
+    let id: string | undefined;
+    const held = await failedSave(undefined, async () => {
+      if (id || (await coordinator((await t.runs())[1]!.id)).phase !== "retryable_failure") return;
+      closeProcessRunAdmission();
+      id = await wake();
+    });
+    await stopServer();
+    expect(id, "the wake came between attempts").toBeDefined();
+    return { ...held, id: id! };
+  }
+
+  async function finishRecovery() {
+    await expect.poll(async () => { await recoverNow(); return recovery(); }, { timeout: 60_000 }).toBe("complete");
+  }
+
+  async function commitResult(runId: string) {
+    await startServer();
+    await expect.poll(async () => (await coordinator(runId)).phase, { timeout: 60_000 }).toBe("committed");
+  }
+
+  boxIt.each(["recovery", "commit"])("a report still in line when dispatch opens after %s", stage => onTask("chat", async () => {
+    const { first, second, id } = await wakeDuringSave(async () => {
+      const taskId = await reportOwed(4);
+      await sweep("chat");
+      return taskId;
+    });
+    const queued = (await t.runs())[2]!;
+    expect(queued, await report()).toMatchObject({ status: "queued", startedAt: null });
+    await finishRecovery();
+    expect((await t.runs())[2]).toMatchObject({ id: queued.id, status: "queued", startedAt: null });
+    expect(await deliveryFor(id)).toMatchObject({ attempts: 4, targetRunId: queued.id });
+    if (stage === "commit") await commitResult(second.id);
+    resetProcessRunAdmissionForTests();
+    await t.drain();
+    if (stage === "recovery") {
+      expect((await t.runs())[2], await report()).toMatchObject({
+        status: "cancelled", startedAt: null, errorCode: "execution_reconciliation_required",
+      });
+      await commitResult(second.id);
+    }
+    await passes("chat", 3);
+    const turns = (await t.runs()).slice(2).filter(run => run.status !== "cancelled");
+    expect(turns, await report()).toMatchObject([{ status: "succeeded", nativeSessionId: first.nativeSessionId }]);
+    if (stage === "commit") expect(turns[0]!.id).toBe(queued.id);
+    expect(await deliveryFor(id)).toMatchObject({ status: "delivered", attempts: 4, targetRunId: turns[0]!.id });
+    expect((await coordinator(second.id)).recoveryHistory.filter(entry => entry.kind === "preserved_result_finalization")).toHaveLength(1);
+    expect(t.boxes.size).toBe(1);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect((await issue()).status).not.toBe("blocked");
+  }), 240_000);
+
+  boxIt("a person's message in line before the save hold", () => onTask("chat", async () => {
+    const words = "What happened in June?";
+    const { second, id } = await wakeDuringSave(async () => (await t.say(words)).id);
+    // The chat saves the person's message as a deferred wake, not a newer attempt.
+    const wakes = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId));
+    expect(wakes.find(wake => wake.payload?.commentId === id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await finishRecovery();
+    resetProcessRunAdmissionForTests();
+    await t.drain();
+    expect(await t.heard(words)).toBe(0);
+    await commitResult(second.id);
+    await expect.poll(() => t.heard(words), { timeout: 60_000 }).toBe(1);
+    await t.drain();
+    expect(await t.heard(words), await report()).toBe(1);
+  }), 240_000);
+
+  boxIt("a person's run admitted past the save hold still overtakes the result", () => onTask("chat", async () => {
+    const gap = inTheGap(async () => {
+      // As with a server without the extended hold: admit a real message after the files have been saved.
+      closeProcessRunAdmission();
+      const hold = eq(issueRecoveryActions.id, (await t.holds()).find(h => h.status === "active")!.id);
+      await t.db.update(issueRecoveryActions).set({ status: "cancelled" }).where(hold);
+      try { await t.say("What happened in June?"); }
+      finally { await t.db.update(issueRecoveryActions).set({ status: "active" }).where(hold); }
+    });
+    const { second } = await failedSave();
+    await startServer();
+    await gap;
+    await expect.poll(recovery, { timeout: 60_000 }).toBe("complete");
+    expect((await t.runs())[2], await report()).toMatchObject({ status: "queued", startedAt: null });
+    expect(await issue()).toMatchObject({ executionRunId: null, checkoutRunId: null });
+    expect((await coordinator(second.id)).phase).toBe("terminal_failure");
+    expect((await coordinator(second.id)).recoveryHistory.some(entry => entry.kind === "preserved_result_finalization")).toBe(false);
+  }), 240_000);
+
+  async function refusedReport() {
+    await startServer({ fileWorker: false });
+    const { second } = await failedSave(undefined, async () => undefined);
+    const taskId = await reportOwed(4);
+    await sweep("chat");
+    const key = `chat-completion:${(await deliveryFor(taskId)).id}:4`;
+    const receipt = async () => (await t.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.idempotencyKey, key))))[0];
+    expect(await receipt()).toMatchObject({ status: "skipped", runId: null, payload: { executionWait: { savedWorkUnderWay: true } } });
+    await stopServer();
+    await commitResult(second.id);
+    return { taskId, receipt };
+  }
+
+  boxIt("a refused report keeps its key and last try if the delivery write fails", () => onTask("chat", async () => {
+    const { taskId, receipt } = await refusedReport();
+    const refused = await receipt();
+    await t.db.execute(sql`create function refuse_count() returns trigger language plpgsql as $$
+      begin raise exception 'deadlock detected' using errcode = '40P01'; end $$`);
+    await t.db.execute(sql`create trigger refuse_count before update of error on chat_completion_deliveries
+      for each row when (new.error = 'execution_reconciliation_required') execute function refuse_count()`);
+    try { await sweep("chat"); }
+    finally { await t.db.execute(sql`drop trigger refuse_count on chat_completion_deliveries`); }
+    expect.soft((await receipt())?.id).toBe(refused!.id);
+    expect.soft(await deliveryFor(taskId)).toMatchObject({ status: "pending", attempts: 4 });
+    await passes("chat", 3);
+    expect(await deliveryFor(taskId)).toMatchObject({ status: "delivered", attempts: 4 });
+  }), 240_000);
+
+  boxIt("an expired worker cannot detach a refused report from the replacement turn", () => onTask("chat", async () => {
+    const { taskId } = await refusedReport();
+    // A stops before taking the delivery row lock. Only A wins the first advisory lock: B can account for the
+    // same receipt and submit both reports while A is still waiting.
+    await t.db.execute(sql`create function hold_first_count() returns trigger language plpgsql as $$ begin
+      if pg_try_advisory_xact_lock(4101) then perform pg_advisory_xact_lock(4102); end if; return null; end $$`);
+    await t.db.execute(sql`create trigger hold_first_count before update of attempts on chat_completion_deliveries
+      for each statement execute function hold_first_count()`);
+    const nextPass = async () => {
+      await t.db.update(chatCompletionDeliveries).set({ nextAttemptAt: new Date() }).where(eq(chatCompletionDeliveries.taskId, taskId));
+      await chatCompletionDeliveryService(t.db, t.heartbeat as never).sweepPending({ companyId: t.companyId, taskId });
+    };
+    let old: Promise<void> | undefined;
+    let sibling!: string;
+    await t.hold("answer");
+    try {
+      const before = await t.db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(4102)`);
+        old = nextPass();
+        await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+          and not granted and objid = 4102`)).length, { timeout: 60_000 }).toBe(1);
+        sibling = await reportOwed();
+        // If A has already returned the key, B can submit the turn on its first pass. Otherwise B must
+        // account for the receipt first. Do not touch the lease again once the turn owns the report.
+        await nextPass();
+        if (!(await deliveryFor(taskId)).targetRunId) await nextPass();
+        await t.heartbeat.resumeQueuedRuns();
+        await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(3);
+        const bound = await deliveryFor(taskId);
+        expect(bound).toMatchObject({ status: "queued", attempts: 4, targetRunId: (await t.runs())[2]!.id });
+        expect((await deliveryFor(sibling)).targetRunId).toBe(bound.targetRunId);
+        return bound;
+      });
+      await old;
+      expect.soft(await deliveryFor(taskId)).toEqual(before);
+    } finally {
+      await t.release("answer");
+      await old;
+      await t.db.execute(sql`drop trigger hold_first_count on chat_completion_deliveries`);
+    }
+    await t.drain();
+    await passes("chat", 3);
+    const delivered = await deliveryFor(taskId);
+    expect(delivered).toMatchObject({ status: "delivered", attempts: 4 });
+    expect(await deliveryFor(sibling)).toMatchObject({ status: "delivered", targetRunId: delivered.targetRunId,
+      responseCommentId: delivered.responseCommentId });
+    expect(await t.turns()).toHaveLength(3);
+  }), 240_000);
+
   // Under the older storage the run after a recovery can fail while it opens the box, also when no wake came in the gap. So that
   // run stays queued here: these cases show that the first result counts and that the wake leads to exactly one run.
   boxIt.each(["chat", "task"] as const)("%s, older storage", kind => onTask(kind, async () => {
