@@ -4,9 +4,9 @@
 // queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model are stand-ins.
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
-import { afterAll, expect } from "vitest";
-import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { and, asc, eq, sql, inArray } from "drizzle-orm";
+import { afterAll, expect, afterEach } from "vitest";
+import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
@@ -20,6 +20,12 @@ const WORDS = "Please go on.";
 describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
+  // The cases share a database. Some minutes later the server takes up a task that a case left open, in the sandbox of another case.
+  afterEach(async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    await db.update(issues).set({ status: "cancelled" });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
+  });
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";

@@ -192,5 +192,6 @@
   "server/src/services/native-runtime/crash-start-owed.fork.integration.test.ts",
   "server/src/services/native-runtime/killed-while-uploading.fork.integration.test.ts",
   "server/src/services/native-runtime/lost-save-after-fallen-start.fork.integration.test.ts",
-  "server/src/services/native-runtime/stopped-turn-never-ends.fork.integration.test.ts"
+  "server/src/services/native-runtime/stopped-turn-never-ends.fork.integration.test.ts",
+  "server/src/services/native-runtime/unread-save-comparison.fork.integration.test.ts"
 ]
