@@ -11,7 +11,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import supertest from "supertest";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -110,6 +110,13 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expect.poll(async () => (await runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId })).length, { timeout: 15_000 }).toBe(1);
     for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
   }
+  /** The sandbox of a session that can't be closed is held for five minutes, and the next try waits for that. Here they are over. */
+  async function endHold() {
+    await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(jsonb_set(${environmentLeases.metadata}, '{warmCloseOwed,since}',
+      to_jsonb(now() - interval '1 hour')), '{releaseDeferral,retryAt}', to_jsonb(now() - interval '1 second'))` })
+      .where(sql`${environmentLeases.issueId} = ${t.issueId} and ${environmentLeases.metadata} ? 'warmCloseOwed'`);
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+  }
   async function round() {
     const last = (await t.runs()).at(-1)!, later = new Date(Date.now() + 60 * 60_000);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
@@ -117,6 +124,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await t.heartbeat.recoverNativeRunsAfterRestart(new Date());
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
+    await endHold();
     await settleUnrecoverableExecutions(t.db, later);
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     await t.heartbeat.promoteDueScheduledRetries(later);
@@ -154,10 +162,10 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     // A person's Retry, and then a message: each is a try at once.
     let tried = asked;
     await board("retry", { observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
-    await expect.poll(async () => { await t.drain(); return asked; }, { timeout: 20_000, message: "a Retry is a try at once" }).toBeGreaterThan(tried);
+    await expect.poll(async () => { await endHold(); await t.drain(); return asked; }, { timeout: 20_000, message: "a Retry is a try at once" }).toBeGreaterThan(tried);
     tried = asked;
     await board("comments", { body: "Are you there?" });
-    await expect.poll(async () => { await t.drain(); return asked; }, { timeout: 20_000, message: "a message is a try at once" }).toBeGreaterThan(tried);
+    await expect.poll(async () => { await endHold(); await t.drain(); return asked; }, { timeout: 20_000, message: "a message is a try at once" }).toBeGreaterThan(tried);
     for (let n = 0; n < 2; n++) await round();
     const runs = await story("WAITING"), failed = (await t.runs()).filter(run => run.status === "failed");
     expect(asked, "the save was asked for").toBeGreaterThan(1);
