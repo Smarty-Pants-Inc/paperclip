@@ -93,6 +93,7 @@ import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progr
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { compactWorkLabel } from "@/components/task-chat/TaskChatRunnerTimeline";
+import { WaitBeforeWriting17 } from "./StopCard17.fork";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
 import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./task-chat/adjacent-errors";
@@ -6106,7 +6107,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A person-stopped older run must not hide Retry for a later ordinary message.
   const blockedCapabilityIsCurrent = latestRun && props.interruption?.observedRunId === latestRun.id &&
     (!latestUserComment || toMs(latestUserComment.createdAt) <= toMs(blockedNoticeRun?.finishedAt ?? latestRun.createdAt));
-  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
+  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode taskStatus={issueStatus}
     presentation={!retryAllowed || blockedCapabilityIsCurrent ? props.interruption : null}
     observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
     issueId={issueId ?? undefined}
@@ -6119,7 +6120,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A non-retryable receipt uses the same full-width explanation/action layout
   // as the page notice, not the compact summary's single-Retry action slot.
   const refusedReceiptNotice = noticeOwnedRunId && retryRefusedRunIds.has(noticeOwnedRunId) && props.interruption?.state === "failed" && props.interruption.failure
-    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
+    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice taskStatus={issueStatus}
         presentation={props.interruption} observedResultJson={linkedRunMetaById.get(noticeOwnedRunId)?.resultJson}
         canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
         conversationMode={conversationMode} /> } : undefined;
@@ -7271,6 +7272,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onRowActions={conversationMode ? setQueuedRowActions : undefined}
                         /> : null}
                       </Suspense>
+                      <WaitBeforeWriting17 />
                       <div className="relative z-10">
                         <TaskChatComposer
                           composerRef={composerRef}
