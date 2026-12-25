@@ -37,6 +37,20 @@ describe("saved-work recovery stop time", () => {
     expect(status(), "as before elsewhere").toContain("Preparing your reply…");
   });
 
+  it("asks nobody for a message while theirs waits: the files are recovered and the next reply is on its way", async () => {
+    const words = "Saved work recovered. Send a message to continue.";
+    const blocker = (savedMessageCount: number): ExecutionBlocker => ({ recoveryActionId: "action-1", runId: "run-1", agentId: "agent-1",
+      cause: "native_continuation_requires_reconciliation", nextAction: words, runStatus: "cancelled", canContinue: false, canRetry: false, savedMessageCount,
+      workspaceRecovery: { status: "recovered", stage: "saving_receipts", canRetry: false, message: words } });
+    const afterInterrupt = { conversationMode: true, observedStatus: "cancelled", observedErrorCode: "operator_interrupted",
+      presentation: { ...pausedConversation, state: "working", observedRunStatus: "cancelled" },
+      queuedMessageWait: { reason: "interrupt_handoff", message: "Sending your messages." } } as const;
+    await render({ ...afterInterrupt, blocker: blocker(1) });
+    expect(status()).toMatch(/^Saved work recovered\.\s*Preparing your reply…$/);
+    await render({ ...afterInterrupt, queuedMessageWait: undefined, blocker: blocker(0) });
+    expect(status(), "with none waiting it still says what to do").toContain("Send a message to continue.");
+  });
+
   it("names when the retry window ends while files are recovered for a required repair", async () => {
     const waitUntil = inMinutes(20);
     await render({ blocker: recovering(waitUntil, { workspaceRepairRequired: true }) });
