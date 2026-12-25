@@ -94,17 +94,18 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const claimedByAnother = chain.some(saved => saved && saved.manifestSha256 === claimed && saved.normalizedSessionId !== input.normalizedSessionId);
     // Fork: a warm close can publish its final save after its box has been
     // handed over. The stopped follower inherited the earlier stamp, not the
-    // final one. Only its own undelivered attach permits reading the direct
-    // predecessor's current publication on that exact handoff.
+    // final one. It inherited none when no save had finished before the box
+    // changed hands. Only its own undelivered attach permits reading the
+    // direct predecessor's current publication on that exact handoff.
     const previous = predecessors[0];
-    if (stamp && stamp.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
-        lease.issueId && previous.issueId === lease.issueId && stamp.normalizedSessionId === input.normalizedSessionId &&
-        stamp.runnerInstanceId === input.manifest.runnerInstanceId
+    if (stamp?.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
+        lease.issueId && previous.issueId === lease.issueId &&
+        (!stamp || stamp.normalizedSessionId === input.normalizedSessionId && stamp.runnerInstanceId === input.manifest.runnerInstanceId)
         // Also when the follower's box was given up since: its end is confirmed as well, and the proof below is the same.
         && (destroyed || obsoleteStopped || await settledRestoreHoldRetiresSource(db, lease))) {
       const final = readNativeHarnessBackupStamp(previous.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
-      if (!final || final.sessionScopeSha256 !== stamp.sessionScopeSha256 || final.manifestSha256 !== input.manifestSha256 ||
-          Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)) return false;
+      if (!final || final.manifestSha256 !== input.manifestSha256 || (stamp && (final.sessionScopeSha256 !== stamp.sessionScopeSha256 ||
+          Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)))) return false;
       const { preTurnFailure } = await import("./pre-turn-session.js");
       const proof = await preTurnFailure(db, { companyId: input.companyId, issueId: lease.issueId, runId: lease.heartbeatRunId });
       if (!proof || !("retiredLeases" in proof) || proof.inherited !== previous.heartbeatRunId ||
