@@ -5,6 +5,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { lockQueuedStopWakes, recordRetirementRetryStop, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
 import { logActivity } from "../activity-log.js";
 import type { heartbeatService } from "../heartbeat.js";
+import { retryDeadlockVictim } from "../transient-lock-contention.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { cancellationIntentId } from "./native-cancellation-request.js";
@@ -146,7 +147,8 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
 
 export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt: string; userId: string | null; requestId: string | null }) {
   const issueId = existing.nativeIssueId ?? existing.issueId ?? object(existing.contextSnapshot).issueId;
-  return db.transaction(async (tx): Promise<PersonStopAdmission> => {
+  // Fork: as in the Stop route, a start that holds the run's message and wants the run can make this the victim of a deadlock.
+  return retryDeadlockVictim(() => db.transaction(async (tx): Promise<PersonStopAdmission> => {
     const [task] = typeof issueId === "string" ? await tx.select({ id: issues.id, executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update") : [];
     // Issue, then its queued wakes, then the run: a hand-back below never waits for a wake while it holds the run.
@@ -209,7 +211,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     await tx.insert(personStopReceipts).values({ runId: run.id })
       .onConflictDoNothing({ target: personStopReceipts.runId });
     return { kind: "no_op" };
-  });
+  }));
 }
 
 /** null: the owner could not confirm the interrupt, the routed form of a failed local interrupt;

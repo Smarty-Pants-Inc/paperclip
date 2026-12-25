@@ -1,3 +1,4 @@
+import { stopCrashStart } from "../services/native-runtime/crash-start-stopped.fork.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -102,6 +103,7 @@ import { activityLog, agents as agentsTable, chatConversations, companies, heart
 import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
+import { retryDeadlockVictim } from "../services/transient-lock-contention.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
 import { sha256Digest } from "../services/feedback-redaction.js";
@@ -8370,6 +8372,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const provider = asRecord(asRecord(asRecord(existing.runnerProfileJson)?.nativeExecutionInput)?.provider);
     const preparing = existing.status === "running" && existing.runtimeMode === "legacy" && !existing.runtimeModeResolvedAt && existing.executionStage === "preparing" && claimedAdapterType(existing) === "paperclip_runner" && asRecord(existing.runnerProfileJson)?.nativeExecutionInput == null;
     const agent = preparing ? await svc.getById(existing.agentId) : null;
+    // Fork: this run fell while it opened the conversation, and the server still owes the task a start in it. Stop ends that.
+    if (existing.status === "failed") await stopCrashStart(db, existing, { userId: req.actor.userId ?? null, pressedAt });
     // Setup may have failed before this request even read the run. Stop still
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
@@ -8519,7 +8523,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+      // Fork: a start can hold the run's message and want the run, which this holds as it takes the message. PostgreSQL then ends one of the two.
+      return retryDeadlockVictim(() => settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId));
     }
     function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
       return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;
