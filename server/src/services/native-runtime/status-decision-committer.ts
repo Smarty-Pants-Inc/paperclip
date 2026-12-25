@@ -1,6 +1,3 @@
-import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
-import { redactCurrentUserText } from "../../log-redaction.js";
-import { instanceSettingsService } from "../instance-settings.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
@@ -50,13 +47,11 @@ import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
   agents,
-  companies,
   approvals,
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
-  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -70,6 +65,7 @@ import {
 import {
   heldByAnotherRun,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  NATIVE_RESPONSE_WAKE_WAITING_REASON,
   REVIEW_DETAILS_MAX_CHARS,
   REVIEW_PROMPT_MAX_CHARS,
   type NativeGovernanceGate,
@@ -81,6 +77,8 @@ import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from ".
 import {
   readNativeBoardResponseWaitSource,
   readNativeBoardResponseWaitOrigin,
+  readNativeCarriedMessageReply,
+  unpostedBoardReply,
   type NativeBoardResponseWaitOrigin,
   type NativeBoardResponseWaitSource,
 } from "./native-board-response-wait.js";
@@ -633,19 +631,6 @@ async function validateGovernanceGate(
     .then((rows) => rows[0] ?? null);
   if (!approval) throw new Error("native_governance_gate_resolved");
   return approval.id;
-}
-
-/** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
- * name censored as configured (issues.ts addComment). */
-async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
-  const linked = mayContainInventedHostLink(body)
-    ? relativizeInventedHostLinks(body, {
-      companyPrefix: await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId))
-        .then(rows => rows[0]?.issuePrefix ?? null),
-      ownOrigin: instancePublicOrigin(),
-    })
-    : body;
-  return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
 }
 
 /** An effect carries the result's words to a wake, a task or a person: masked as
@@ -2592,27 +2577,13 @@ export async function commitNativeStatusDecision(input: {
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
-    if (boardResponseWait && reasonCode === "board_response_waiting") {
-      // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
-      // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
-      // compared as addComment stored it, after the same link and name changes.
-      // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
-      const storedAnswer = await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText);
-      const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
-        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-        eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
-        eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
-        isNull(issueComments.deletedAt),
-      ))).find(comment => comment.body === storedAnswer);
-      // The answer and passive-wait receipt commit together. In particular,
-      // no chat presentation authorization is supplied: this is Board-only.
-      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
-        input.issueId,
-        boardResponseWait.replyText,
-        { agentId: boardResponseWait.source.agentId, runId: input.runId },
-        undefined,
-        tx,
-      );
+    if (originRun?.agentId && (reasonCode === "board_response_waiting" || reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON)) {
+      const binding = { companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: originRun.agentId };
+      const db = tx as unknown as Db;
+      const reply = reasonCode === "board_response_waiting" ? boardResponseWait : await readNativeCarriedMessageReply(db, binding);
+      const text = reply && await unpostedBoardReply(db, binding, reply);
+      // Commit with the wait, without granting chat presentation authority.
+      if (text) await issueService(db).addComment(input.issueId, text, { agentId: binding.agentId, runId: input.runId }, undefined, tx);
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done" &&

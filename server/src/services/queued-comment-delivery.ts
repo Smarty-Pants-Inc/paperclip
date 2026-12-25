@@ -286,7 +286,7 @@ function arrivedAfterSql(companyId: string | SQLWrapper, startedAt: SQLWrapper) 
 /** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the
  * run was working counts: the run found it in its task history and handled it there. A request the run
  * started with, or one saved before it, is answered by a reply, never by being cited. */
-function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
+export function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
   return sql`exists (select 1 from ${heartbeatRunEvents} handled
         where handled.company_id = ${companyId} and handled.run_id = ${runId}
           and handled.event_type = 'run.result.accepted'
@@ -307,10 +307,14 @@ function taskHistoryReadRevisionSql(companyId: string | SQLWrapper, runId: SQLWr
 }
 
 /** The same run read the current comment revision and its accepted result cited it. */
-export function readAndCitedCommentSql(run: Pick<typeof heartbeatRuns, "id" | "companyId" | "finishedAt">) {
-  return sql`(${run.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})
-    and exists (select 1 from ${heartbeatRunEvents} history_read
-      where ${taskHistoryReadRevisionSql(run.companyId, run.id)})
+export function readAndCitedCommentSql(run: Pick<typeof heartbeatRuns, "id" | "companyId" | "finishedAt">, beforeSeq?: number) {
+  // The Board commits before finished_at is written. Its final answer is the earlier, stricter cutoff:
+  // the same revision must have been read before that event, not merely before the end of the run.
+  const cutoff = beforeSeq === undefined
+    ? sql`${run.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`
+    : sql`history_read.seq < ${beforeSeq}`;
+  return sql`(exists (select 1 from ${heartbeatRunEvents} history_read
+      where ${taskHistoryReadRevisionSql(run.companyId, run.id)} and ${cutoff})
     and ${acceptedResultCitesCommentSql(run.companyId, run.id)})`;
 }
 
