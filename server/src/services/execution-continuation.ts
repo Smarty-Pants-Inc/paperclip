@@ -26,7 +26,7 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
 import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
-import { historyExclusions } from "./native-runtime/crash-start-waiting.fork.js";
+import { historyExclusions, type HistoryExclusions } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -369,8 +369,8 @@ export async function buildExecutionContinuation(input: {
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   // A check before admission has no run yet. At dispatch use one history boundary for the turn and its hand-over.
-  const left = input.runId ? await historyExclusions(db, { companyId, issueId, agentId: input.agentId, runId: input.runId,
-    leavesWaitingMessages: input.context.leavesWaitingMessages === true }) : new Set<string>();
+  const left: HistoryExclusions = input.runId ? await historyExclusions(db, { companyId, issueId, agentId: input.agentId, runId: input.runId,
+    leavesWaitingMessages: input.context.leavesWaitingMessages === true, taken: input.context.parkedInputTaken }) : new Set<string>();
   input.onHistoryExclusions?.(left);
   const allRows = await db
     .select()
@@ -461,10 +461,11 @@ export async function buildExecutionContinuation(input: {
   const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
   const sourceOrigins = continuationOriginCommentIds(sourceRun?.context);
   // The storage retry copies its source's origins. A message returned to the queue in between still waits for its own turn.
+  // A person's new message can join that retry and give it another reason. What it copied and still waits is left out then too.
   const storageRetry = input.context.wakeReason === STORAGE_UNAVAILABLE_RETRY.wakeReason && sourceRunId === input.context.retryOfRunId;
   const originCommentIds = [
     ...new Set([
-      ...continuationOriginCommentIds(input.context).filter(id => !(storageRetry && waits(id) && sourceOrigins.includes(id))),
+      ...continuationOriginCommentIds(input.context).filter(id => !((storageRetry || left.waiting?.has(id)) && waits(id) && sourceOrigins.includes(id))),
       ...sourceOrigins.filter(id => !waits(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
