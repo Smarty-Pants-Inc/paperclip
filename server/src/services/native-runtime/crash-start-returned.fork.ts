@@ -81,7 +81,10 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
       if (wake.type !== "user" || wake.key?.startsWith("chat-inbound:") || !queuedCommentIdsFromWakePayload(wake.payload).length && wake.payload?.mutation !== "interaction"
         || wake.payload?.crashStartReturned === scope.id || await held(wake.person, new Date(wake.at))
         || await stoppersWordsAmong(tx as unknown as Db, scope, issueId, wake.person, queuedCommentIdsFromWakePayload(wake.payload))) continue;
+      // A later message can be promoted directly on release, without passing through fresh-issue-run.
+      // Keep the history boundary on the waiting message itself for either road.
       await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...wake.payload, crashStartReturned: scope.id,
+        _paperclipWakeContext: { ...(wake.payload?._paperclipWakeContext as Record<string, unknown> | undefined), leavesWaitingMessages: true },
         executionWait: run.status === "cancelled" ? { ...executionWait, message: STOPPED_BY_OTHER_TEXT } : executionWait } }).where(eq(agentWakeupRequests.id, wake.id));
       going = true;
     }
