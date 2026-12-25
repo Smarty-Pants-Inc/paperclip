@@ -14,17 +14,20 @@ export function isTransientLockContention(error: unknown): boolean {
   return code !== null && TRANSIENT_LOCK_CONTENTION_CODES.has(code);
 }
 
-const rolledBack = new WeakSet<object>();
+const rolledBack = new WeakMap<object, { nothingKept?: boolean }>();
 /** Fork: names an error that ended a whole transaction before its commit, so that a caller further out can tell it from the
  * same error of a later step, whose work is already saved. */
-export function markRolledBack(error: unknown): void {
-  if (error && typeof error === "object") rolledBack.add(error);
+export function markRolledBack(error: unknown, how: { nothingKept?: boolean } = {}): void {
+  if (error && typeof error === "object") rolledBack.set(error, how);
 }
 
-/** Fork: PostgreSQL chose the marked transaction as the victim of a deadlock or a serialization conflict. */
+/** Fork: PostgreSQL chose the marked transaction as the victim of a deadlock or a serialization conflict, or a row it needed
+ * stayed busy for longer than it may wait, or the admission itself took everything back. */
 export function isRolledBackVictim(error: unknown): boolean {
+  const marked = error && typeof error === "object" ? rolledBack.get(error) : undefined;
+  if (!marked) return false;
   const code = postgresErrorCode(error);
-  return (code === "40P01" || code === "40001") && rolledBack.has(error as object);
+  return code === "40P01" || code === "40001" || marked.nothingKept === true;
 }
 
 /** Replay a COMPLETE transaction once, only when PostgreSQL proves it rolled

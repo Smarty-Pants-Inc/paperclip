@@ -4665,7 +4665,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const agent = await getAgent(agentId);
     if (!agent) return false;
     const saved = await retryTransientLockContention(() => saveUndeliveredUserComments(db, { companyId: agent.companyId, issueId, agentId, commentIds,
-      allowedStatuses: ["todo", "in_progress", "in_review", "blocked", "done"], requestedByActorId: opts.requestedByActorId,
+      allowedStatuses: ["backlog", "todo", "in_progress", "in_review", "blocked", "done"], requestedByActorId: opts.requestedByActorId,
       requestedAt, executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."), reopenAgentClosedDone: true }));
     if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: agent.companyId, trigger: "reconciler_backstop", issueId }));
     return saved !== null;
@@ -4686,11 +4686,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: PostgreSQL can end the admission as the victim of a deadlock, for example against a write that settles the run a
     // person has just stopped. It rolled back whole, so ask again from the caller's own input; what an attempt changed in
     // memory is gone with it, but the wake keeps its time. A later step's error is never repeated: its wake is saved already.
+    // The same when a row it needed stayed busy, for example the ended run's while its session is put away.
     const requestedAt = new Date();
     const queued = retryTransientLockContention(() => enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined,
-      { requestedAt, saved: () => { unsavedWakeAdmissions.delete(unsaved); } }), WAKE_ADMISSION_ATTEMPTS, { shouldRetry: isRolledBackVictim })
+      { requestedAt, tellWhenLost: true, saved: () => { unsavedWakeAdmissions.delete(unsaved); } }), WAKE_ADMISSION_ATTEMPTS, { shouldRetry: isRolledBackVictim })
       .catch(async (error) => {
-        if (!isRolledBackVictim(error) || !await saveUnheardMessage(agentId, opts, requestedAt)) throw error;
+        if (!isRolledBackVictim(error)) throw error;
+        if (!await saveUnheardMessage(agentId, opts, requestedAt)) {
+          logger.error({ err: error, agentId, reason: opts.reason, issueId: opts.payload?.issueId ?? opts.contextSnapshot?.issueId },
+            "a wake lost every try and is not kept here");
+          throw error;
+        }
         logger.warn({ err: error, agentId }, "a person's message lost every try to wake its agent; it is saved and sent later");
         return null;
       });
@@ -4712,7 +4718,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { requestedAt?: Date; saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    admission?: { requestedAt?: Date; tellWhenLost?: boolean; saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
     const wakeRequestedAt = admission?.requestedAt ?? new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -5643,6 +5649,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
           companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
+          tellWhenLost: admission?.tellWhenLost === true && !receiptRequest && !executionWaitRequestId,
           async deferWhilePaused(tx, issue) {
             // This wake already passed preflight. Even the first message needs
             // a receipt: stranded-work recovery skips backlog and review tasks.

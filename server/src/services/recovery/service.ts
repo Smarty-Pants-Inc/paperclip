@@ -617,6 +617,9 @@ type RecoveryWakeupOptions = {
 type RecoveryWakeup = (
   agentId: string,
   opts?: RecoveryWakeupOptions,
+  executionWaitRequestId?: undefined,
+  savedInteractionOrigin?: undefined,
+  admission?: { tellWhenLost?: boolean },
 ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
 
 type ResolvedDependencyWakeBackstopSource =
@@ -5672,7 +5675,8 @@ export function recoveryService(
           }
         }
         {
-          if (await deliverConversationComments(db, issue, deps.enqueueWakeup,
+          // Fork: null would read as delivered, also when a busy row rolled the wake back.
+          if (await deliverConversationComments(db, issue, (agentId, options) => deps.enqueueWakeup(agentId, options, undefined, undefined, { tellWhenLost: true }),
             { onDeferredDeadline: opts?.onDeferredDeadline }) === "deferred") {
             result.skipped += 1;
             continue;

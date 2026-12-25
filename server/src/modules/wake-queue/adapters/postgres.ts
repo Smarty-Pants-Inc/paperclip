@@ -156,6 +156,8 @@ export type IssueAdmissionTarget = {
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
   deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
+  /** Fork: this wake has no receipt yet, and its caller tries again when the admission was rolled back whole. Any other caller hears null. */
+  tellWhenLost?: boolean;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -1961,7 +1963,7 @@ export class FreshIssueAdmissionRollbackError extends Error {
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused, tellWhenLost }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -2059,8 +2061,10 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         });
       }));
     } catch (error) {
-      if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
-      markRolledBack(error);
+      // A busy row, or a continuation that could not be made: nothing of the wake is kept, also not what was saved for it on the way.
+      const nothingKept = isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError;
+      if (nothingKept && !tellWhenLost) return null;
+      markRolledBack(error, { nothingKept });
       throw error;
     }
   };
