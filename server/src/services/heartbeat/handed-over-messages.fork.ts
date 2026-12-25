@@ -54,7 +54,8 @@ export async function handedOverMessageIds(db: Db, input: { issueId: string; age
   const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
     eq(issueComments.issueId, input.issueId), inArray(issueComments.id, waited), eq(issueComments.authorUserId, input.personId),
     isNull(issueComments.deletedAt),
-    // A Stop withdraws these messages even from the requests of earlier owners, which still name them.
+    // A Stop withdraws these messages from earlier owners' requests, unless their author asked for them again.
+    // Compare with the press, not the end of the run: stopping it can take a while.
     sql`not exists (select 1 from ${heartbeatRuns} stopped
       where stopped.company_id = ${issueComments.companyId} and stopped.created_at >= ${issueComments.createdAt}
         and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = ${input.issueId}
@@ -62,7 +63,14 @@ export async function handedOverMessageIds(db: Db, input: { issueId: string; age
           or (stopped.result_json ? 'startupCancellation' and stopped.result_json#>'{startupCancellation,budgetEnforcement}' is null
             and coalesce(stopped.result_json#>>'{cancellation,initiator,type}', 'user') = 'user'))
         and (stopped.context_snapshot->'wakeCommentIds' ? ${issueComments.id}::text
-          or stopped.context_snapshot->'handedOverCommentIds' ? ${issueComments.id}::text))`));
+          or stopped.context_snapshot->'handedOverCommentIds' ? ${issueComments.id}::text)
+        and not exists (select 1 from ${agentWakeupRequests} again
+          where again.company_id = stopped.company_id and again.payload->>'issueId' = ${input.issueId}
+            and again.requested_by_actor_type = 'user' and again.requested_by_actor_id = ${input.personId}
+            and again.requested_at > coalesce((stopped.result_json#>>'{personStop,requestedAt}')::timestamptz,
+              (stopped.result_json#>>'{startupCancellation,requestedAt}')::timestamptz,
+              (stopped.result_json#>>'{cancellation,recordedAt}')::timestamptz, stopped.finished_at, stopped.created_at)
+            and again.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text))`));
   const agents = await db.selectDistinct({ id: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`, eq(heartbeatRuns.nativeIssueId, input.issueId))));
   // The waiting list can be reordered by hand. The comment lookup filters it, never sorts it.
