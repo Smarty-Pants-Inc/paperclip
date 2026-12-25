@@ -2,16 +2,18 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { afterEach, expect } from "vitest";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
 import { fakeCodexAppServer, nativeRestartFixture, processAlive, waitForCondition } from "./native-restart.js";
+import { joinSplitServers } from "./split-server.fork.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { attentionService } from "../../services/attention.js";
+import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { closeWarmNativeSessionsForEnvironment, idleWarmNativeSessionOwners } from "../../services/native-runtime/native-session-executor.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
@@ -22,15 +24,19 @@ import { models } from "@paperclipai/adapter-codex-local";
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing";
-type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "opening-three" | "opening-four" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
 export function piConversationFixture(externalRunner?: ExternalRunner) {
   const fixture = nativeRestartFixture();
+  // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+  let leave: (() => Promise<void>) | null = null;
+  afterEach(async () => { await leave?.(); leave = null; });
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
+    if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), mode = join(root, "mode"), turns = join(root, "turns"), asked = join(root, "asked-models"), refusal = join(root, "refusal.json"), inputs = join(root, "inputs");
@@ -92,6 +98,8 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(join(root, "request-order"))}, JSON.stringify(JSON.stringify(params.input ?? []).match(/(?:Earlier|Latest) request from the user, message [a-f0-9-]+:/g) ?? []) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-off-note"))}, String(Number(JSON.stringify(params.input ?? []).includes('was cut off before it finished'))) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-turn"))}, String(JSON.stringify(params.input ?? []).split('The last turn was cut short and may already have taken action.').length - 1) + '\\n');
+    // The provider got the turn and ended before it accepted it.
+    if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-turn') { child.stdin.end(); process.exit(1); }
   }
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
@@ -157,7 +165,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
-      const review = edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
+      const review = edits.everyTurnLeavesOpen || edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: review ? "needs_review" : "done",
         summary: "March checked.",
         completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
@@ -198,7 +206,7 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     const edits: { /** The provider refuses every text sent to this model, and answers on any other. */ refusedModel?: string; holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
-      beforeResume?: (execution: NativeExecutionInput) => Promise<void> } = {};
+      beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -309,14 +317,26 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
-    if (duringCrash === "opening") {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
-        body: "Check the violet ledger" }).returning();
-      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    const writers = ["opening", "opening-two", "opening-three", "opening-four"].indexOf(duringCrash ?? "") + 1;
+    if (writers) {
+      const say = async (person: string, body: string) => {
+        const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body }).returning();
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      };
+      // The run that crashes carries the words of several persons: the others write before it starts.
+      t.edits.holdClaim = writers > 1;
+      await say(owner, "Check the violet ledger");
+      for (let writer = 2; writer <= writers; writer++) {
+        const other = randomUUID();
+        await db.insert(authUsers).values({ id: other, name: "Second", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", status: "active", membershipRole: "admin" });
+        await say(other, "Check the orange ledger");
+      }
+      t.edits.holdClaim = false;
     }
-    const [, crashed] = compaction || duringCrash === "opening" ? await drain() : await wake();
+    const [, crashed] = compaction || duringCrash?.startsWith("opening") ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     if (firstFault === "policy") {
