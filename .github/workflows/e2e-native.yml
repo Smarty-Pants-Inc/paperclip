@@ -261,7 +261,13 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: |
+          set -uo pipefail
+          out=$PWD/tests/e2e/test-results/step; mkdir -p $out; new=$PWD; old=$(dirname $PWD)/old-tree
+          git fetch -q --depth=1 origin a66f47ed3f807e7daf9fea7c963598eadc183518 && cp -al $new $old && (cd $old && git checkout -q -f --detach a66f47ed3f807e7daf9fea7c963598eadc183518) || { echo OLD TREE NOT LAID; exit 1; }
+          echo "OLD $(git -C $old rev-parse --short HEAD) NEW $(git rev-parse --short HEAD) lockfiles alike: $(cmp -s $old/pnpm-lock.yaml $new/pnpm-lock.yaml && echo yes || echo NO)"; ok=0
+          for i in $(seq 2); do echo "ROUND $i"; LONG=6 KINDS=atwork,atwork2,atwork3,during,during2,short DRAIN=1 timeout 1500 node .github/step-kit/step.mjs $old $new $((4600+100*i)) $out/$i 2>&1 | cut -c1-900 | tee $out/$i.txt; grep -q "STEP ROUND PASS" $out/$i.txt && ok=$((ok+1)); done
+          echo "STEP ROUNDS PASSED $ok OF 2"; [ $ok = 2 ]
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
