@@ -6,7 +6,7 @@ import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-s
 
 /** Admission denied by an existing hold is not a provider attempt. Require the
  * dispatcher's receipt and absence of execution authority, resources and events. */
-function preDispatchExecutionWaitPredicate() {
+export function preDispatchExecutionWaitPredicate() {
   return sql`coalesce(
     ${heartbeatRuns.runtimeMode} = 'legacy' AND ${heartbeatRuns.status} = 'cancelled'
     AND ${heartbeatRuns.finishedAt} IS NOT NULL
