@@ -3,6 +3,7 @@ import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { closedPlace } from "./new-private-root.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -177,6 +178,8 @@ const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
 const SCHEDULE_AUTHOR_ACCESS_LOST = "author_access_lost";
 /** An occurrence whose author is gone (both author ids null, as when a purged agent's id is nulled): decided as nobody. */
 const SCHEDULE_AUTHOR_MISSING = "author_missing";
+/** An occurrence for a channel whose default project is closed to new tasks. */
+const SCHEDULE_PROJECT_CLOSED = "project_closed";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -1928,7 +1931,9 @@ export function createScheduledBoardPostsWorker(
 
             // The same recheck for a channel target, which creates a thread or task (or posts) as the author: an author
             // that is nobody, or whose access to the channel cannot be proven, cancels the series at this occurrence.
-            const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
+            const channelRefusal = !ch ? null
+              : await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode)
+                ?? (await closedPlace(tx, row.companyId, { projectIds: [ch.defaultProjectId] }) ? SCHEDULE_PROJECT_CLOSED : null);
             if (channelRefusal) {
               await refuseOccurrence(tx, row, now, channelRefusal);
               continue;

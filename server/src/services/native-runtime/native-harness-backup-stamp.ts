@@ -196,6 +196,18 @@ function backupCandidates(stamp: NativeHarnessBackupStamp) {
   return !root || !isRealDirectory(root) ? [] : ["current", "previous"].map(name => resolve(root, "failover-backups", name));
 }
 
+/** Fork: the run whose turn is the last one in this save, by this server's own copy of it. Null: there is none here, or it does not say. */
+export function runOfSaveOnThisServer(stamp: NativeHarnessBackupStamp): string | null {
+  for (const candidate of backupCandidates(stamp)) {
+    try {
+      if (!matchingBackupDirectories(candidate, stamp)) continue;
+      const { runId } = JSON.parse(readFileSync(resolve(candidate, "runner", "runner-state.json"), "utf8"));
+      if (typeof runId === "string") return runId;
+    } catch {}
+  }
+  return null;
+}
+
 export function verifyNativeHarnessBackupStamp(value: unknown, expectedProviderLeaseId: string): boolean {
   const stamp = readNativeHarnessBackupStamp(value, expectedProviderLeaseId);
   if (!stamp) return false;

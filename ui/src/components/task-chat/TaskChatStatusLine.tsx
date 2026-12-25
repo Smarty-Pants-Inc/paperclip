@@ -135,8 +135,9 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
-      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
+    <span role="status" aria-live="polite" aria-atomic="true" className="@container min-w-0 flex-1 truncate" title={state.label}>
+      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
+        ? <span aria-hidden="true" className="task-chat-status-band"><span data-label={state.label} /></span> : null}</span>
     </span>
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"
       aria-label={`Elapsed ${clockScope} time`}>

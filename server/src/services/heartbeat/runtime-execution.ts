@@ -1,3 +1,4 @@
+import { personStoppedTurn } from "../person-stop-result.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -915,6 +916,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               admitReplacementRunnerLaunch: input.control.admitReplacementRunnerLaunch,
               admitFreshRunnerLaunch: input.control.admitFreshRunnerLaunch,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
+              cancelStoppedTurn: async stoppedAt => {
+                const stopped = await input.services.getRun(run.id);
+                if (stopped?.status !== "running" || !personStoppedTurn(stopped.resultJson)) return;
+                await input.services.cancelRunInternal(run.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user",
+                  cancelledByUserId: (stopped.resultJson?.personStop as { userId?: string | null }).userId ?? null, turnStoppedAt: stoppedAt.toISOString() } });
+              },
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:

@@ -84,6 +84,10 @@ export function registerGitHubTerminalResponseWork(
       .leftJoinLateral(latestIssueRun, sql`true`)
       .where(and(sql`${chatActions.kind} = 'github_response_comment'`, sql`${chatActions.status} = 'processed'`,
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
+        // Implied by the condition below. It is the predicate of
+        // chat_actions_github_response_open_idx, so finished requests are not read.
+        sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true'
+          or (coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false' and ${chatActions.result}->>'versionAt' is not null))`,
         sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
           -- A status notice settled the request before its latest run of it started,
           -- and no failed revisit asked to wait.

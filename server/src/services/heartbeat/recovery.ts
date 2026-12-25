@@ -1,3 +1,4 @@
+import { replacedBoxAwaitsSave } from "../native-runtime/obsolete-box-owner.fork.js";
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
@@ -2125,6 +2126,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // refill every sweep page ahead of ready higher-attempt leases. This
         // consumes no finite retry attempt.
         await deferPendingCleanupLease(row.id, deferMs);
+        return;
+      }
+
+      // Fork: a replaced box is not taken down before the warm session in it is closed, which saves it.
+      if (!manualRetry && !hasStopOnlyCleanup(lease) && reusableSandboxRetired(lease) && await replacedBoxAwaitsSave(db, lease)) {
+        await deferPendingCleanupLease(row.id, Math.min(deferMs, 30_000));
         return;
       }
 
