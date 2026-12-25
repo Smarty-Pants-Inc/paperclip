@@ -168,11 +168,42 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
   }
 
   const clear = { status: "in_progress", blockedAt: null, execution: null, checkout: null, holds: [] };
+  it.each([
+    { phase: "terminal_failure", owner: "native-cleanup", hold: false },
+    { phase: "retryable_failure", owner: null, hold: false },
+    { phase: "observed", owner: "resume", hold: false },
+    { phase: "observed", owner: null, hold: true },
+  ])("release preserves the existing coordinator: %j", async ({ phase, owner, hold }) => {
+    const { db } = h;
+    const { companyId, issueId, runId, workerId } = await seed();
+    const scope = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
+    const [before] = await db.update(nativeRunFinalizations).set({
+      phase, attempt: owner ? 2 : 0, controllerGeneration: owner ? 2 : 0,
+      leaseOwner: owner === "resume" ? `${randomUUID()}:resume:${randomUUID()}` : owner && `${owner}:${randomUUID()}`,
+      leaseExpiresAt: owner ? new Date(Date.now() + 60_000) : null, controlDeadlineAt: new Date(Date.now() + 90_000),
+    }).where(scope).returning();
+    if (hold) await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
+      ownerType: "system", returnOwnerAgentId: workerId, status: "active", fingerprint: `native-continuation:${runId}`,
+      evidence: { runId }, nextAction: "Verify the previous execution.",
+    });
+    await releaseFor(db, companyId, issueId)({ companyId, runId, now: new Date() });
+    expect(await db.select().from(nativeRunFinalizations).where(scope)).toEqual([before]);
+    expect(await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))))
+      .toEqual(hold ? [{ status: "active" }] : []);
+  });
+
   it.each(receipts)("leaves no card and admits a later blocker wake: $name", async stop => {
     const { companyId, workerId, userId, other, issueId, runId, heartbeat, settle, wakes } = await seed(stop);
     const { released, settled } = await settle();
     expect.soft(released).toEqual(clear);
     expect.soft(settled).toEqual(clear);
+    if (!stop.dispatched) {
+      expect(await h.db.select().from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId))))
+        .toMatchObject([{ phase: "terminal_failure", failureCode: "native_retry_cancelled", leaseOwner: null }]);
+    }
     for (const viewer of [userId, other]) {
       for (const view of ["mine", "company"] as const) {
         const feed = await attentionService(h.db).list(companyId, { userId: viewer, view });
@@ -361,7 +392,7 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
 
   // A message saved after the Stop. The run's release goes through it once. After that, only the server's regular pass does.
   async function messageAfterEmptyStop(lease?: "active" | "pending_cleanup", behindSettledHold = false, withdrawn = false,
-    stopProven?: "by the recovery" | "by the provider") {
+    stopProven?: "by the recovery" | "by the provider", claim?: "first" | "resume") {
     const { db } = h;
     const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat, settle } = await seed();
     await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
@@ -398,6 +429,12 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
         _paperclipWakeContext: { issueId, taskId: issueId, commentId, wakeCommentId: commentId,
           wakeCommentIds: [...earlier, commentId], source: "issue.comment", wakeReason: "issue_commented" } },
     }).returning();
+    const coordinator = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
+    if (claim) await db.update(nativeRunFinalizations).set({
+      leaseOwner: claim === "first" ? `${randomUUID()}:${randomUUID()}` : `${randomUUID()}:resume:${randomUUID()}`,
+      attempt: claim === "first" ? 1 : 2, controllerGeneration: claim === "first" ? 1 : 2,
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+    }).where(coordinator);
     const released = (await settle()).released;
     const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id))))[0]!;
@@ -428,8 +465,25 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     const setStatus = (status: string) => issueService(db).update(issueId, { status, actorUserId: userId });
     const settleLease = () => db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
-    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt, callback, serverPass, setStatus, settleLease, writtenBeforeStop, started, heartbeat };
+    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt,
+      callback, serverPass, setStatus, settleLease, writtenBeforeStop, started, heartbeat, coordinator, companyId };
   }
+
+  it.each(["first", "resume"] as const)("the worker starts one message only after a lost %s claim expires", async claim => {
+    const { db } = h;
+    const t = await messageAfterEmptyStop(undefined, false, false, undefined, claim);
+    const [owner] = await db.select().from(nativeRunFinalizations).where(t.coordinator);
+    expect(owner!.leaseOwner).toBeTruthy();
+    const deadlines: number[] = [];
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId, requestId: (await t.receipt()).id,
+      onDeferredDeadline: at => deadlines.push(at), onError: error => { throw error; } });
+    expect(await t.started()).toBe(0);
+    expect(await db.select().from(nativeRunFinalizations).where(t.coordinator)).toEqual([owner]);
+    expect.soft(deadlines).toContain(owner!.leaseExpiresAt!.getTime());
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1000) }).where(t.coordinator);
+    expect(await t.serverPass(true)).toBe(1);
+    expect(await t.serverPass()).toBe(1);
+  });
 
   it.each(["active", "pending_cleanup"] as const)("a message saved after the Stop waits while the stopped run's environment is %s, then starts once", async lease => {
     const t = await messageAfterEmptyStop(lease);
@@ -698,7 +752,7 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
     const other = who === "other";
     const ordinary = await followUp(null, other);
     expect(ordinary).toEqual({ sameConversation: true, resumed: true, sameThread: true, reset: false, explicit: false, newSession: false });
-    for (const stop of [{}, { stamped: true }, { deadline: true }]) {
+    for (const stop of [{}, { stamped: true }]) {
       expect.soft(await followUp(stop, other)).toEqual(ordinary);
     }
   }, 300_000);
@@ -718,7 +772,6 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
     ["goes on", "the task was already done when its Stop was settled", {}], ["goes on", "the hold of its unconfirmed Stop is settled", { deadline: true }],
     ["goes on", "only its files were held, and they are saved", { stamped: true }], ["goes on", "the message waited until its files were saved", { stamped: true }],
     ["begins anew", "its work shows only after the Stop, and nothing is held", {}],
-    ["begins anew", "its work shows only after its unconfirmed Stop was found empty", { deadline: true }],
     ["begins anew", "its work shows only after its files were saved", { stamped: true }],
   ] as const)(`the next message after a stopped start %s when %s (${servers})`, async (what, when, stop) => {
     const t = await stopped(stop, shared), { db, companyId, issueId, agentId, person } = t, runId = t.run.id;

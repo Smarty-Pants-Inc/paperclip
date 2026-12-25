@@ -3,7 +3,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinaliza
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
-import { PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
+import { nativeRunOnlyWaitedForPredecessor, PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 
@@ -68,11 +68,14 @@ async function retriesUnderItsOwnClaim(db: Pick<Db, "select">, run: { id: string
  * it runs out, up to a minute. So the claim is given back once the run is closed as stopped, and only if it is still exactly the one
  * under which that executor ended and the run asked for no Runner.
  */
-export async function giveBackClaimOfStoppedStart(db: Db, run: { id: string; companyId: string }, claim: { leaseOwner: string; attempt: number }): Promise<boolean> {
+export async function giveBackClaimOfStoppedStart(db: Db, run: { id: string; companyId: string },
+  claim: { leaseOwner: string; attempt: number; waitedForSave?: true }): Promise<boolean> {
   const scope = { companyId: run.companyId, runId: run.id };
   const [closed] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-  if (closed?.status !== "cancelled" || !await nativeRunAskedForNoRunner(db, scope)) return false;
+  if (closed?.status !== "cancelled") return false;
+  const noLaunch = claim.waitedForSave ? nativeRunOnlyWaitedForPredecessor : nativeRunAskedForNoRunner;
+  if (!await noLaunch(db, scope)) return false;
   const given = await writeExecutionControl(db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
     phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
     leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null, updatedAt: new Date(),

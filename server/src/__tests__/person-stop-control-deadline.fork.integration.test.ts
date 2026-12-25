@@ -1,12 +1,10 @@
-// Ours (fork). A person's run-only Stop that was never acknowledged, on a run
-// with no provider or Runner evidence, must not block the task when the 60 s
-// control deadline ends the run.
+// A control deadline is not an acknowledgement of the requested Stop.
 import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
+  activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments,
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
@@ -15,7 +13,6 @@ import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../services/execution-
 import { attentionService } from "../services/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
-import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-dependency-wakeups.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
 
 type StopCase = {
@@ -30,7 +27,7 @@ type StopCase = {
 describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the control deadline ends the run", () => {
   const h = createAttentionServiceHarness();
 
-  async function seed(options: StopCase) {
+  async function seed(options: StopCase, now = new Date()) {
     const { db } = h;
     const { companyId, workerId } = await h.seedCompany(`S${randomUUID().slice(0, 5).toUpperCase()}`);
     await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" } })
@@ -40,10 +37,10 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       await db.insert(authUsers).values({ id, name, email: `${id}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: "owner" });
     }
-    const issueId = await h.insertIssue({ companyId, identifier: `STP-${randomUUID().slice(0, 6)}`, title: "Stopped task",
+    const startedAt = new Date(now.getTime() - 10_000);
+    const issueId = await h.insertIssue({ companyId, createdAt: startedAt, identifier: `STP-${randomUUID().slice(0, 6)}`, title: "Stopped task",
       status: "in_progress", assigneeAgentId: workerId, responsibleUserId: presser });
     const runId = randomUUID(), intentAuditId = randomUUID();
-    const startedAt = new Date(Date.now() - 10_000);
     const actor = options.actor;
     const cancelledBy = actor === "user" ? { cancelledByActorType: "user", cancelledByUserId: presser }
       : actor === "agent" ? { cancelledByActorType: "agent", cancelledByAgentId: manager } : {};
@@ -52,7 +49,7 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       : { source: "control_plane" as const, expected: true, initiator: { type: "system" as const }, reason: "Cancelled", recordedAt: startedAt.toISOString() };
     const resultJson = {
       ...cancelledBy,
-      cancellation,
+      cancellation: { ...cancellation, recordedAt: startedAt.toISOString() },
       startupCancellation: { requestedAt: startedAt.toISOString(), errorCode: "cancelled", beforeNativeSelection: false },
       executionCancellation: { state: "requested", requestedAt: startedAt.toISOString() },
       nativeCancellation: {
@@ -65,9 +62,9 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
     };
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", errorCode: null, error: null,
-      startedAt, finishedAt: null, responsibleUserId: presser, runnerInstanceId: randomUUID(),
+      createdAt: startedAt, startedAt, finishedAt: null, responsibleUserId: presser, runnerInstanceId: randomUUID(),
       nextEventSeq: (options.events?.length ?? 0) + 1, contextSnapshot: { issueId }, resultJson,
-      executionControlDeadlineAt: new Date(Date.now() - 1_000) });
+      executionControlDeadlineAt: new Date(now.getTime() - 1_000) });
     if (options.audited !== false) await db.insert(activityLog).values({ id: intentAuditId, companyId, runId, agentId: workerId,
       actorType: "system", actorId: "native-session-cancellation", action: "native.cancellation_intent_recorded",
       entityType: "heartbeat_run", entityId: runId, details: { scope: "run", reasonCode: "cancellation_run_only" } });
@@ -111,66 +108,86 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
     return { fixture: f, afterDeadline, settled };
   }
 
-  it("leaves the task in progress with no active hold and no card when the control deadline ends it", async () => {
-    const { afterDeadline, settled } = await runCase({ actor: "user" });
-    expect(afterDeadline).toMatchObject({
-      runStatus: "failed", errorCode: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED,
-      status: "in_progress", cards: [],
-    });
-    expect(settled).toMatchObject({
-      runStatus: "failed", errorCode: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED,
-      status: "in_progress", activeHolds: [], cards: [],
-    });
+  const held = (userId: string) => ({
+    runStatus: "failed", errorCode: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED,
+    status: "blocked", activeHolds: [],
+    holds: [{ status: "resolved", outcome: "blocked", ownerType: "board", cause: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED }],
+    cards: [{ sourceKind: "blocker_attention", audience: { kind: "user", userId } }],
+  });
+
+  it("does not restart stopped work when nobody writes after the deadline", async () => {
+    const { db } = h;
+    // Let the real assigned-work sweep see a failure past its settling window.
+    const deadline = new Date(Date.now() - 11 * 60_000);
+    const f = await seed({ actor: "user" }, deadline);
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
+      .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.workerId)));
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: f.workerId, requestedByActorType: "user", requestedByActorId: f.presser,
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned", status: "claimed", runId: f.runId,
+      payload: { issueId: f.issueId }, requestedAt: new Date(deadline.getTime() - 10_000),
+    }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, contextSnapshot: { issueId: f.issueId,
+      taskId: f.issueId, wakeReason: "issue_assigned" }, runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    await reconcileAbandonedExecutionControl(db, deadline);
+    // The lost controller would normally close the original request.
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: deadline }).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.id, wake!.id)));
+    await settleUnrecoverableExecutions(db, new Date());
+    const heartbeat = heartbeatService(db);
+    const scope = { companyId: f.companyId, issueId: f.issueId };
+    await heartbeat.reconcileStrandedAssignedIssues(scope);
+    await heartbeat.checkAssignedWorkInvariant(scope);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.workerId), ne(heartbeatRuns.id, f.runId)))).toEqual([]);
+    expect(await snapshot(f)).toMatchObject(held(f.presser));
   }, 60_000);
 
-  it.each(["issue_blockers_resolved", "issue_commented"] as const)(
-    "starts nothing on its own and queues exactly one run on a later %s wake", async reason => {
-      // Observe the durable handoff to the next controller, before any provider can consume it.
-      closeProcessRunAdmission();
-      try {
-        const { db } = h;
-        const heartbeat = heartbeatService(db);
-        const { fixture: { companyId, issueId, workerId, presser, runId }, settled } = await runCase({ actor: "user" });
-        const successors = () => db.select({ status: heartbeatRuns.status, wake: heartbeatRuns.wakeupRequestId,
-          context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), ne(heartbeatRuns.id, runId)));
-        const wakes = () => db.select({ id: agentWakeupRequests.id, reason: agentWakeupRequests.reason })
-          .from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-        const recover = async () => {
-          await settleUnrecoverableExecutions(db, new Date());
-          await heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: error => { throw error; } });
-        };
-
-        expect.soft(settled).toMatchObject({ status: "in_progress", activeHolds: [], cards: [] });
-        await recover();
-        expect(await successors()).toEqual([]);
-        expect(await wakes()).toEqual([]);
-
-        const context = { issueId, taskId: issueId, wakeReason: reason };
-        if (reason === "issue_blockers_resolved") {
-          const [blocker] = await db.insert(issues).values({ companyId, title: "Dependency", status: "done",
-            completedAt: new Date() }).returning();
-          await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
-          await heartbeat.wakeup(workerId, { source: "automation", triggerDetail: "system", reason,
-            requestedByActorType: "system", allowRunCoalescing: false,
-            idempotencyKey: buildIssueBlockersResolvedWakeIdempotencyKey({ dependentIssueId: issueId, resolvedBlockerIssueId: blocker.id }),
-            payload: { issueId, resolvedBlockerIssueId: blocker.id }, contextSnapshot: { ...context, resolvedBlockerIssueId: blocker.id } });
-        } else {
-          const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
-            authorUserId: presser, body: "Please continue." }).returning();
-          await heartbeat.wakeup(workerId, { source: "automation", triggerDetail: "system", reason,
-            requestedByActorType: "user", requestedByActorId: presser, payload: { issueId, commentId: comment.id, mutation: "comment" },
-            contextSnapshot: { ...context, commentId: comment.id, wakeCommentId: comment.id, source: "issue.comment" } });
-        }
-        await recover();
-        const requests = await wakes();
-        expect(requests).toMatchObject([{ reason }]);
-        expect(await successors()).toMatchObject([{ status: "queued", wake: requests[0].id, context }]);
-      } finally {
-        resetProcessRunAdmissionForTests();
+  it.each([
+    ["before", null], ["before", "pending_cleanup"], ["after", null], ["after", "active"], ["after", "pending_cleanup"],
+  ] as const)("keeps a message written %s the deadline with lease %s", async (when, lease) => {
+    const { db } = h, f = await seed({ actor: "user" });
+    if (lease) {
+      const [environment] = await db.insert(environments).values({ name: `sandbox-${f.runId}`, driver: "sandbox" }).returning();
+      await db.insert(environmentLeases).values({
+        companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId, environmentId: environment!.id,
+        provider: "sandbox-test", providerLeaseId: `box-${f.runId}`, status: lease,
+        releasedAt: lease === "active" ? null : new Date(), cleanupStatus: lease === "active" ? null : "failed",
+      });
+    }
+    closeProcessRunAdmission();
+    try {
+      const { companyId, issueId, workerId, presser, runId } = f;
+      const heartbeat = heartbeatService(db);
+      if (when === "after") await reconcileAbandonedExecutionControl(db);
+      const [comment] = await db.insert(issueComments).values({
+        companyId, issueId, authorType: "user", authorUserId: presser, body: "Check the revision.",
+      }).returning();
+      const commentId = comment!.id;
+      await heartbeat.wakeup(workerId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: presser, payload: { issueId, commentId, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeReason: "issue_commented", source: "issue.comment" } });
+      const receipts = () => db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
+        runId: agentWakeupRequests.runId, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, workerId)));
+      const [saved] = await receipts();
+      expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { commentId } });
+      if (when === "before") await reconcileAbandonedExecutionControl(db);
+      for (let pass = 0; pass < 2; pass++) {
+        await settleUnrecoverableExecutions(db, new Date());
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: error => { throw error; } });
       }
-    }, 60_000,
-  );
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId), ne(heartbeatRuns.id, runId)))).toEqual([]);
+      expect(await receipts()).toMatchObject([{ id: saved!.id, status: "deferred_issue_execution", runId: null, payload: { commentId } }]);
+      expect(await snapshot(f)).toMatchObject(held(presser));
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  }, 60_000);
 
   const providerWorkEvents = [
     "harness.ready", "session.started", "session.resumed", "session.updated", "turn.started",

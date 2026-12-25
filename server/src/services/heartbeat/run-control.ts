@@ -1129,10 +1129,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!unsettled) await db.transaction(tx => wakeStoppingAgentLifecycle(tx as unknown as Db, input.agentId));
   }
 
-  async function clearExpiredNativeFinalizationOwner(runId: string, companyId: string) {
+  async function clearExpiredNativeFinalizationOwner(runId: string, companyId: string,
+    start?: { issueId: string; leaseOwner: string; attempt: number }) {
     const cleared = await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
       .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
-        isNotNull(nativeRunFinalizations.leaseOwner), lte(nativeRunFinalizations.leaseExpiresAt, new Date()),
+        isNotNull(nativeRunFinalizations.leaseOwner), lte(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+        start ? and(eq(nativeRunFinalizations.issueId, start.issueId), eq(nativeRunFinalizations.phase, "observed"),
+          eq(nativeRunFinalizations.leaseOwner, start.leaseOwner), eq(nativeRunFinalizations.attempt, start.attempt)) : undefined,
         isNull(nativeRunFinalizations.resultId),
         sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId}
           and ${heartbeatRuns.companyId} = ${companyId} and ${heartbeatRuns.status} = 'cancelled')`))
@@ -1724,6 +1727,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const stoppedStart = blocker ? null : await resumableStartupStop(db, wake.companyId, issueId, wake.agentId);
       const sourceId = blocker?.runId ?? stoppedStart;
       if (!sourceId || !isUuidLike(sourceId)) continue;
+      // Without a sandbox there may be no cleanup pass to retire a lost startup claim.
+      // The receipt worker must keep the deadline even if nobody writes again.
+      if (stoppedStart && !activeRunExecutions.has(stoppedStart)) {
+        const [claim] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, attempt: nativeRunFinalizations.attempt,
+          expires: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations).where(and(
+          eq(nativeRunFinalizations.companyId, wake.companyId), eq(nativeRunFinalizations.runId, stoppedStart),
+          eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.phase, "observed"),
+          isNull(nativeRunFinalizations.resultId), isNotNull(nativeRunFinalizations.leaseOwner)));
+        if (claim?.leaseOwner && claim.expires && !await clearExpiredNativeFinalizationOwner(stoppedStart, wake.companyId,
+          { issueId, leaseOwner: claim.leaseOwner, attempt: claim.attempt })) {
+          scope.onDeferredDeadline?.(claim.expires.getTime());
+          continue;
+        }
+      }
       // The time of the Stop is only in the whole record. It decides which messages came after it.
       const run = stoppedStart ? await getRun(stoppedStart) : await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;

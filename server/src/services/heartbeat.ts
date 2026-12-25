@@ -4913,8 +4913,8 @@ export function heartbeatService(
             "Recovered durable native run cancellation",
             { nativeStopRecovery: { exitedBeforeDispatch: askedForNoRunner || !nativeDispatchMayHaveStarted(), askedForNoRunner } },
           );
-          // Fork: what kept the folder from being recorded above was this start's own claim. Without it the teardown below is due.
-          if (err.claim && await giveBackClaimOfStoppedStart(db, run, err.claim)) nativeOwnershipHeld = false;
+          // A waiter returns its own claim, not the previous turn's ownership of the save.
+          if (err.claim && await giveBackClaimOfStoppedStart(db, run, err.claim) && !err.claim.waitedForSave) nativeOwnershipHeld = false;
           return;
         }
         if (err instanceof NativeSessionResumeScheduledError) {

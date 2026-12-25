@@ -15,6 +15,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
@@ -169,8 +170,15 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     saved();
     await draining;
     await expect.poll(() => owner(run.id), { timeout: 60_000 }).toBeNull();
-    // The server's own passes come by meanwhile. None of them may start a run or ask anybody.
-    await new Promise(resolve => setTimeout(resolve, 5_000));
+    const scope = { companyId: t.companyId, issueId: t.issueId };
+    for (let pass = 0; pass < 2; pass++) {
+      await t.heartbeat.reapOrphanedRuns();
+      await settleUnrecoverableExecutions(t.db, new Date());
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId, onError: error => { throw error; } });
+      await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+      await t.heartbeat.checkAssignedWorkInvariant(scope);
+      await t.heartbeat.drainActiveRunExecutions();
+    }
     const [task] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId));
     expect.soft(task!.status).toBe("in_progress");
     expect.soft(await t.db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
