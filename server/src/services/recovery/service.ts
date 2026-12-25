@@ -74,6 +74,7 @@ import {
   STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE,
 } from "./stranded-succeeded-in-progress.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { nativeConclusionUntil } from "./native-conclusion.fork.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
@@ -1557,14 +1558,21 @@ export function recoveryService(
     return { consecutive, latestFinishedAt };
   }
 
-  /** When a terminal legacy run's executor is still finishing it, the time to
-   * look again; null when nothing settles it any more. In this process that is
-   * a live execution; another process proves it with its unexpired controller
-   * lease, which it clears once settlement (retry scheduling, claim release)
-   * is done. This process's own lease without a live execution is stale. */
+  /** When a terminal run's executor is still finishing it, the time to look
+   * again; null when nothing settles it any more. In this process that is a
+   * live execution. Another process proves it for a legacy run with its
+   * unexpired controller lease, which it clears once settlement (retry
+   * scheduling, claim release) is done. This process's own lease without a
+   * live execution is stale. Fork: for a native run, see
+   * nativeConclusionUntil. */
   async function terminalRunSettlingUntil(companyId: string, runId: string,
     known?: { runtimeMode?: string | null; controllerBootId?: string | null }): Promise<Date | null> {
     if (deps.liveRunExecutions?.has(runId)) return new Date(Date.now() + 30_000);
+    // Fork: a native run names its owner on its finalization, not on the run.
+    if (known?.runtimeMode === undefined || known.runtimeMode === "native") {
+      const until = await nativeConclusionUntil(db, { companyId, runId, ownExecutionsKnown: deps.liveRunExecutions !== undefined });
+      if (until || known?.runtimeMode === "native") return until;
+    }
     if (known?.runtimeMode !== undefined && (known.runtimeMode !== "legacy" || !known.controllerBootId
       || known.controllerBootId === legacyControllerBootId)) return null;
     const [run] = supportsPreparedStatements(db)
