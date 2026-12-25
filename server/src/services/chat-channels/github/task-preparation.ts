@@ -1,3 +1,5 @@
+import { enqueueGitHubReviewCheck } from "../../chat-github-checks.js";
+import { publishedGitHubAssessmentForHead } from "./review-check-state.js";
 import { notifyGitHubReviewProjection } from "./review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./review-check-work.js";
 import { agents, chatDeliveries, chatGitHubReviews } from "@paperclipai/db";
@@ -46,11 +48,18 @@ export async function retainGitHubReviewReceipt(taskTx: DbOrTransaction, endpoin
           await notifyGitHubReviewChecks(taskTx, { companyId: endpoint.companyId, endpointId: endpoint.id,
             repositoryId: githubAutomatic.context.repositoryId, number: githubAutomatic.context.pullNumber });
           await notifyGitHubReviewProjection(taskTx, { companyId: endpoint.companyId, endpointId: endpoint.id });
-          await taskTx.insert(chatGitHubReviews).values({
+          const [receipt] = await taskTx.insert(chatGitHubReviews).values({
             companyId: endpoint.companyId, endpointId: endpoint.id, issueId: issueId,
             repositoryId: githubAutomatic.context.repositoryId, repository: githubAutomatic.context.repository,
             pullNumber: githubAutomatic.context.pullNumber, headSha: githubAutomatic.context.headSha,
             deliveryId: deliveryId, configurationRevision: githubAutomatic.revision,
             policySnapshot: githubAutomatic.policy, event: githubAutomatic.context, state: "queued",
-          }).onConflictDoNothing();
+          }).onConflictDoNothing().returning({ id: chatGitHubReviews.id });
+          const event = githubAutomatic.context;
+          // A marker restarting an ended first attempt owns a new pending check.
+          // Never expose it before its receipt or over a published assessment.
+          if (receipt && event.event === "reassess" && !await publishedGitHubAssessmentForHead(taskTx, {
+            companyId: endpoint.companyId, endpointId: endpoint.id, issueId,
+            repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha,
+          })) await enqueueGitHubReviewCheck(taskTx, endpoint, event, true, "automatic_review");
 }

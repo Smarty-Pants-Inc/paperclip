@@ -1,5 +1,5 @@
 import { GitHubWakeLabelRefreshRequired, samePullLabelTarget, type GitHubWakeLabelCheck } from "./wake-authority.fork.js";
-export { assertGitHubWakePullHead, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "./wake-authority.fork.js";
+export { assertGitHubWakePullHead, GitHubCompanyPaused, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "./wake-authority.fork.js";
 import { githubAutomaticAdmission } from "../../chat-github-events.js";
 import type { Db } from "@paperclipai/db";
 import { githubResponseCommentService } from "../../chat-github-response-comments.js";

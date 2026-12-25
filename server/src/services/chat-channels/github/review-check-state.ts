@@ -5,7 +5,9 @@ import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatEn
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
+import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 import { PROVIDER_POLICY_REFUSAL } from "../../native-runtime/native-provider-failure.js";
+import { GITHUB_REVIEW_SWEEP_GRACE_MS, isReassessment, reviewWakeState } from "./review-sweep.js";
 import { closedBeforeRun, closedInboundWakeQuery } from "./response-run-state.js";
 import { preparedStatement, preparedStatements } from "../../prepared-statements.js";
 
@@ -18,7 +20,7 @@ const RETRY_CHAIN_LIMIT = 16;
 /** Fork: how many of the task's runs since the review's first are read for the review's own. What goes on from it comes soon after it. */
 const TASK_RUNS_LIMIT = 200;
 
-const publishedAssessmentCandidatesStatements = preparedStatements((db, shape: PublishedAssessmentShape) =>
+const publishedAssessmentCandidatesStatements = preparedStatements((db: DbOrTransaction, shape: PublishedAssessmentShape) =>
   db
     .select()
     .from(chatGitHubReviews)
@@ -45,7 +47,7 @@ const publishedAssessmentCandidatesStatements = preparedStatements((db, shape: P
     .prepare(`github_review_check_published_candidates_${shape}`),
 );
 
-const assessmentPublicationStatement = preparedStatement((db) =>
+const assessmentPublicationStatement = preparedStatement((db: DbOrTransaction) =>
   db
     .select({ id: chatActions.id })
     .from(chatActions)
@@ -69,6 +71,8 @@ const reviewCheckSourceStatement = preparedStatement((db) =>
       resource: chatEndpointResources,
       configuration: chatGitHubConfigurations.configuration,
       companyPrefix: companies.issuePrefix,
+      withinClaimGrace: sql<boolean>`${sql.placeholder("actionCreatedAt")}::timestamptz >
+        clock_timestamp() - ${`${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`}::interval`,
     })
     .from(chatEndpoints)
     .innerJoin(companies, eq(companies.id, chatEndpoints.companyId))
@@ -90,7 +94,7 @@ const reviewCheckSourceStatement = preparedStatement((db) =>
     .prepare("github_review_check_source"),
 );
 
-const latestReviewStatement = preparedStatement((db) =>
+export const latestReviewStatement = preparedStatement((db) =>
   db
     .select()
     .from(chatGitHubReviews)
@@ -112,6 +116,7 @@ const runByIdStatement = preparedStatement((db) =>
   db
     .select({
       id: heartbeatRuns.id,
+      createdAt: heartbeatRuns.createdAt,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
       finishedAt: heartbeatRuns.finishedAt,
@@ -241,7 +246,7 @@ const deliveryCommentsStatement = preparedStatement((db) =>
 
 const wakeCommentRunStatement = preparedStatement((db) =>
   db
-    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
       errorCode: heartbeatRuns.errorCode, finishedAt: heartbeatRuns.finishedAt })
     .from(heartbeatRuns)
     .where(
@@ -277,7 +282,7 @@ export function githubPublicationActionKey(issueId: string, operation: string, k
 }
 
 export async function publishedGitHubAssessmentForHead(
-  db: Db,
+  db: DbOrTransaction,
   target: {
     companyId: string;
     endpointId: string;
@@ -319,12 +324,41 @@ export async function publishedGitHubAssessmentForHead(
   return null;
 }
 
+/** A rider can lack a primary comment match. Conversely, a later retry
+ * can carry the same comment under a different wake before it binds. */
+export async function githubReviewWakeRun(db: Db, target: {
+  companyId: string; endpointId: string; agentId: string; deliveryId: string;
+}, linked: Awaited<ReturnType<typeof reviewWakeState>>["run"]) {
+  const commentIds = [...new Set((await deliveryCommentsStatement(db).execute(target)).map(link => link.commentId!))];
+  if (!commentIds.length) return linked;
+  const [run] = await wakeCommentRunStatement(db).execute({
+    companyId: target.companyId, agentId: target.agentId, commentIds,
+  });
+  return run && (!linked || run.createdAt > linked.createdAt) ? run : linked;
+}
+
+/** Marker admission and the sweep of an author request share the check's decision gap.
+ * Look only at this receipt's run, not a later run on the task. */
+export async function reviewRecoveryPending(db: Db, endpoint: EndpointRow, review: typeof chatGitHubReviews.$inferSelect) {
+  const { companyId, issueId } = review;
+  const target = { companyId, issueId, endpointId: endpoint.id, agentId: endpoint.assignedAgentId };
+  const wake = !review.runId && isUuidLike(review.deliveryId)
+    ? await reviewWakeState(db, endpoint, review.deliveryId) : undefined;
+  if (wake?.retryPending) return true;
+  const run = review.runId
+    ? (await runByIdStatement(db).execute({ ...target, runId: review.runId }))[0]
+    : await githubReviewWakeRun(db, { ...target, deliveryId: review.event.deliveryId }, wake?.run);
+  return !!run && (["running", "queued", "scheduled_retry"].includes(run.status) ||
+    !!await liveRetryOfReviewRun(db, companyId, issueId, run));
+}
+
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await reviewCheckSourceStatement(db).execute({
     endpointId: action.endpointId,
     companyId: action.companyId,
     repository: event.repository,
+    actionCreatedAt: action.createdAt.toISOString(),
   });
   if (
     !source ||
@@ -339,17 +373,19 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await latestReviewStatement(db).execute({
+  const head = {
     companyId: action.companyId,
     endpointId: action.endpointId,
     repositoryId: event.repositoryId,
     pullNumber: event.pullNumber,
     headSha: event.headSha,
-  });
+  };
+  const [review] = await latestReviewStatement(db).execute(head);
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
+  const authorRequest = review && isReassessment(review.event);
   const isDiscussionCorrection =
     review && (review.event.event === "mention" || review.event.event === "comment");
-  if (isDiscussionCorrection) {
+  if (review && (authorRequest || isDiscussionCorrection)) {
     const published = await publishedGitHubAssessmentForHead(db, {
       companyId: action.companyId,
       endpointId: action.endpointId,
@@ -357,9 +393,40 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       pullNumber: event.pullNumber,
       headSha: event.headSha,
       issueId: review.issueId,
-      excludeRunId: review.runId ?? undefined,
+      // A steer can share the published turn. Keep the existing exclusion
+      // for ordinary discussion, not for the author's proof request.
+      excludeRunId: authorRequest ? undefined : review.runId ?? undefined,
     });
     if (published) return { disposition: "assessment_owns_check" as const, reviewId: published.id };
+  }
+  // An older or refused action must not publish or bind a run on behalf
+  // of a restart. Likewise a marker action cannot bind a later reopen.
+  if (review && review.event.deliveryId !== event.deliveryId) {
+    if (event.event === "reassess") return { disposition: "superseded" as const };
+    if (authorRequest) {
+      if (!action.payload.admitted) return { disposition: "superseded" as const };
+      // An ordinary check can precede even its delivery. Read that delivery
+      // before its receipt, then compare owners after seeing the receipt:
+      // it may have committed since we read the marker above.
+      const [delivery] = await deliveryStateStatement(db).execute({ ...head, deliveryId: event.deliveryId });
+      if (delivery) {
+        const [receipt] = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
+          eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.endpointId, action.endpointId),
+          eq(chatGitHubReviews.deliveryId, delivery.id),
+        )).limit(1);
+        if (receipt) {
+          const [newest] = await latestReviewStatement(db).execute(head);
+          if (newest?.event.deliveryId !== event.deliveryId) return { disposition: "superseded" as const };
+        } else if (["processed", "filtered", "failed"].includes(delivery.state)) {
+          return { disposition: "superseded" as const };
+        }
+      } else if (!source.withinClaimGrace) {
+        // Admission can stop between saving the check and saving its delivery.
+        // Only a missing delivery expires; an open one can still take ownership.
+        return { disposition: "superseded" as const };
+      }
+      return { disposition: "awaiting_receipt" as const };
+    }
   }
   const boundRun = review?.runId
     ? (await runByIdStatement(db).execute({
@@ -367,30 +434,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         issueId: review.issueId, agentId: source.endpoint.assignedAgentId,
       }))[0]
     : undefined;
-  let run = boundRun ? { id: boundRun.id, status: boundRun.status,
-    errorCode: boundRun.errorCode, finishedAt: boundRun.finishedAt } : undefined;
-  if (review && !run) {
-    // Read the delivery's few comments first. A join lets the planner walk
-    // the agent's whole run history by creation time; a known comment list
-    // uses the wake-comment index, and no comment means no run to find.
-    // A review the review sweep started again has a request of its own. An
-    // older check of the same head reads that request's run, so it never
-    // binds the first attempt's ended run to the new attempt.
-    const reviewDeliveryId: unknown = review.event?.deliveryId;
-    const sweptAgain = typeof reviewDeliveryId === "string" && reviewDeliveryId.startsWith("review-sweep:");
-    const commentIds = [...new Set((await deliveryCommentsStatement(db).execute({
-      companyId: action.companyId,
-      endpointId: action.endpointId,
-      deliveryId: sweptAgain ? reviewDeliveryId : event.deliveryId,
-    })).map(link => link.commentId!))];
-    if (commentIds.length) {
-      [run] = await wakeCommentRunStatement(db).execute({
-        companyId: action.companyId,
-        agentId: source.endpoint.assignedAgentId,
-        commentIds,
-      });
-    }
-  }
+  const wake = authorRequest && review && !boundRun && isUuidLike(review.deliveryId)
+    ? await reviewWakeState(db, source.endpoint, review.deliveryId) : undefined;
+  const owner = review?.event.deliveryId;
+  const sweptAgain = typeof owner === "string" && owner.startsWith("review-sweep:");
+  const run = boundRun ?? (review ? await githubReviewWakeRun(db, {
+    companyId: action.companyId, endpointId: action.endpointId, agentId: source.endpoint.assignedAgentId,
+    deliveryId: sweptAgain ? owner : event.deliveryId,
+  }, wake?.run) : undefined);
   // Fork: follow the retry for display only. The worker saves run.id on the
   // review; only the review tools may bind a new attempt to its own verdict.
   const retry = review && run ? await liveRetryOfReviewRun(db, action.companyId, review.issueId, run) : undefined;
@@ -422,7 +473,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  const terminal = Boolean(skipped) ||
+  const terminal = Boolean(skipped) || (!run && !!wake?.endedWithoutRun) ||
     !retry && !!run &&
     [
       "succeeded",
@@ -453,5 +504,5 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const refused = state === "error" && !!review && !!run
     && (await runsOfReview(db, action.companyId, review.issueId, run.id))[0]?.reason === PROVIDER_POLICY_REFUSAL;
   return { disposition: "publish" as const, source, review, run, terminal, state, status, refused,
-    retryDecisionPending: retry === "deciding" };
+    retryDecisionPending: retry === "deciding" || !!wake?.retryPending };
 }

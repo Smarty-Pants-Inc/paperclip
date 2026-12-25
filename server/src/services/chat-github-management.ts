@@ -33,6 +33,7 @@ import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } f
 import { toolAccessService } from "./tool-access.js";
 import { logActivity } from "./activity-log.js";
 import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notifications.js";
+import { reviewHistory } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewSweep } from "./chat-channels/configuration-work-notifications.js";
 import { githubBotRequest } from "./chat-github-client.js";
 import { environmentService } from "./environments.js";
@@ -883,11 +884,12 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         eq(chatGitHubReviews.id, reviewId),
       ));
       if (!review) throw notFound("This review was not found in this connection");
-      return { ...review, modelEvidence: await githubReviewModelEvidence(db, review) };
+      const [projected] = await reviewHistory(db, bot, [review]);
+      return { ...projected, modelEvidence: await githubReviewModelEvidence(db, review) };
     },
     reviews: async (endpointId: string) => {
       const bot = await endpoint(endpointId);
-      return db
+      const rows = await db
         .select()
         .from(chatGitHubReviews)
         .where(
@@ -898,6 +900,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         )
         .orderBy(desc(chatGitHubReviews.createdAt))
         .limit(100);
+      return reviewHistory(db, bot, rows);
     },
   };
 }

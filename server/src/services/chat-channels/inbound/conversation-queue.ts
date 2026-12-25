@@ -301,6 +301,7 @@ const nextInboundDeliveryAtStatement = preparedStatement((db) =>
     .prepare("chat_inbound_next_delivery_at"),
 );
 type ConversationDeliveryQueueOptions = {
+  gateGitHubReassessment: (endpoint: EndpointRow, delivery: DeliveryRow) => Promise<"process" | "retry" | "filtered">;
   DELIVERY_DRAIN_LIMIT: number;
   DELIVERY_LEASE_TTL_MS: number;
   discordRootThreadPending: ReturnType<typeof createDiscordRootThreads>["discordRootThreadPending"];
@@ -760,6 +761,16 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
 
         const live = liveInboundMessages.get(delivery.id);
         try {
+          if (endpoint.provider === "github") {
+            const decision = await options.gateGitHubReassessment(endpoint, delivery);
+            // Don't reschedule the fast path in a tight loop on a transport
+            // failure. The durable worker owns the next attempt.
+            if (decision === "retry" || !leaseOwned) return false;
+            if (decision === "filtered") {
+              liveInboundMessages.delete(delivery.id);
+              continue;
+            }
+          }
           if (
             delivery.eventKind === "message_updated" ||
             delivery.eventKind === "message_deleted" ||

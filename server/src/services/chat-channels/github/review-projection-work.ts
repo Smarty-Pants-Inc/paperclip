@@ -1,11 +1,37 @@
-import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { FINISHED_RUN_STATUSES } from "./response-run-state.js";
+import { reviewWakeStates } from "./review-sweep.js";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
 
 type Scope = { companyId: string; endpointId: string };
 type Entry = Scope & { id: string; dueAt: number };
+
+// A correction has no lifecycle check to advance its local history row.
+// Resolve the status at read time, without changing a receipt or writing to GitHub.
+export async function reviewHistory(db: Db, endpoint: { companyId: string; id: string },
+  rows: (typeof chatGitHubReviews.$inferSelect)[]) {
+  const pending = rows.filter(row => !row.assessment && (row.state === "running" || row.state === "queued")
+    && (row.event?.event === "edited" || row.event?.event === "reassess"));
+  if (!pending.length) return rows;
+  const wake = await reviewWakeStates(db, endpoint,
+    pending.filter(row => !row.runId && isUuidLike(row.deliveryId)).map(row => row.deliveryId));
+  const runIds = pending.flatMap(row => row.runId ? [row.runId] : []);
+  const bound = runIds.length ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, endpoint.companyId), inArray(heartbeatRuns.id, runIds))) : [];
+  const statuses = new Map(bound.map(run => [run.id, run.status]));
+  const history = new Map(pending.map(row => {
+    const state = wake(row.deliveryId);
+    const status = row.runId ? statuses.get(row.runId) : state.run?.status;
+    if (status && (FINISHED_RUN_STATUSES as readonly string[]).includes(status))
+      return [row.id, status === "succeeded" ? "incomplete" : "error"] as const;
+    return [row.id, !row.runId && state.endedWithoutRun ? "error" : row.state] as const;
+  }));
+  return rows.map(row => ({ ...row, state: history.get(row.id) ?? row.state }));
+}
 
 export async function notifyGitHubReviewProjection(tx: object, scope: Scope) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewProjection, JSON.stringify(scope));

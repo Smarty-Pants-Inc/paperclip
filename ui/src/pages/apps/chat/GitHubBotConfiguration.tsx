@@ -4,7 +4,9 @@ import { useQuery } from "@tanstack/react-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
   DEFAULT_GITHUB_REVIEW_CHECK_NAME,
+  GITHUB_AUTOMATIC_REVIEW_EVENTS,
   GITHUB_REVIEW_EVENTS,
+  DEFAULT_GITHUB_REVIEW_PROMPTS,
   resolveGitHubReviewCheckName,
   type GitHubChatConfiguration,
   type GitHubReviewPolicy,
@@ -63,6 +65,8 @@ const eventLabels = {
   synchronize: "Updated commits",
   reopened: "Reopened",
   ready_for_review: "Ready for review",
+  edited: "Description edited by author",
+  reassess: "Reassessment requested by author",
   mention: "Mention",
   comment: "Follow-up comment",
 };
@@ -334,7 +338,7 @@ export function GitHubPolicyEditor({
               value={
                 prompt === "issue_opened"
                   ? (policy.issueOpenedInstructions ?? "")
-                  : policy.prompts[prompt]
+                  : (policy.prompts[prompt] ?? DEFAULT_GITHUB_REVIEW_PROMPTS[prompt])
               }
               onChange={(value) =>
                 prompt === "issue_opened"
@@ -389,7 +393,7 @@ export function GitHubPolicyEditor({
               className="grid gap-x-6 gap-y-3 sm:grid-cols-2"
               aria-label="Automatic events"
             >
-              {GITHUB_REVIEW_EVENTS.slice(0, 4).map((event) => (
+              {GITHUB_AUTOMATIC_REVIEW_EVENTS.map((event) => (
                 <Label
                   key={event}
                   className="flex cursor-pointer items-center gap-3 text-sm font-normal"

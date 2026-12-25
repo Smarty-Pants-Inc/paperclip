@@ -19,6 +19,8 @@ type PullLabelTarget = {
 type CurrentPullLabels = { target: PullLabelTarget; labels: string[] };
 export type GitHubWakeLabelCheck = "refresh_if_denied" | CurrentPullLabels;
 
+export class GitHubCompanyPaused extends Error {}
+
 export class GitHubWakeLabelRefreshRequired extends Error {
   constructor(readonly target: PullLabelTarget) {
     super("GitHub wake needs current pull request labels");
@@ -29,7 +31,7 @@ export async function readCurrentGitHubWakeLabels(db: Db, fetchImpl: typeof fetc
   target: PullLabelTarget): Promise<CurrentPullLabels> {
   const [company] = await db.select({ status: companies.status }).from(companies)
     .where(eq(companies.id, target.companyId));
-  if (company?.status === "paused") throw new Error("GitHub wake is waiting for the company to resume");
+  if (company?.status === "paused") throw new GitHubCompanyPaused("GitHub wake is waiting for the company to resume");
   if (company?.status !== "active") throw chatWakeAuthorityDenied("automatic_policy");
 
   const github = await githubBotRepositoryClient(db, target.companyId, target.endpointId, target.repositoryId, fetchImpl);

@@ -1,6 +1,7 @@
 import { notifyGitHubReviewProjection, repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
+import type { DbOrTransaction } from "./chat-channels/runtime-types.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
 import {
   GitHubPublicationLeaseLost,
@@ -34,6 +35,56 @@ export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
 
+export async function enqueueGitHubReviewCheck(
+  tx: DbOrTransaction,
+  endpoint: typeof chatEndpoints.$inferSelect,
+  event: GitHubReviewEventContext,
+  admitted: boolean,
+  reason: string,
+) {
+  const [config] = await tx
+    .select()
+    .from(chatGitHubConfigurations)
+    .where(and(eq(chatGitHubConfigurations.companyId, endpoint.companyId), eq(chatGitHubConfigurations.endpointId, endpoint.id)));
+  if (!config?.configuration.toolsEnabled) return;
+  const policy = {
+    ...config.configuration.defaults,
+    ...config.configuration.repositories[event.repositoryId],
+  };
+  if (policy.ratingThreshold === null && !admitted) return;
+  // The label rules say which pull requests this bot reviews at all. One
+  // outside them gets no check, which GitHub would show as not passing,
+  // whichever reason refused it: an earlier rule can give the reason.
+  if (!admitted && (policy.requiredLabels.some(label => !event.labels.includes(label)) ||
+    policy.excludedLabels.some(label => event.labels.includes(label)))) return;
+  // GitHub does not merge a draft, and marking it ready sends a new event
+  // that is admitted on its own. A refused draft gets no check.
+  if (event.draft && !admitted) return;
+  const checkName = resolveGitHubReviewCheckName(policy.checkName);
+  await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
+    repositoryId: event.repositoryId, number: event.pullNumber });
+  await tx
+    .insert(chatActions)
+    .values({
+      companyId: endpoint.companyId,
+      endpointId: endpoint.id,
+      kind: "github_review_check",
+      providerActionId: `github-check:${event.deliveryId}`,
+      payload: {
+        version: 1,
+        event,
+        admitted,
+        reason,
+        checkName,
+        runtimeGeneration:
+          (endpoint.setup as { runtimeGeneration?: number })
+            .runtimeGeneration ?? 0,
+      },
+      status: "received",
+    })
+    .onConflictDoNothing();
+}
+
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
 export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
@@ -43,49 +94,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     admitted: boolean,
     reason: string,
   ) {
-    const [config] = await db
-      .select()
-      .from(chatGitHubConfigurations)
-      .where(eq(chatGitHubConfigurations.endpointId, endpoint.id));
-    if (!config?.configuration.toolsEnabled) return;
-    const policy = {
-      ...config.configuration.defaults,
-      ...config.configuration.repositories[event.repositoryId],
-    };
-    if (policy.ratingThreshold === null && !admitted) return;
-    // The label rules say which pull requests this bot reviews at all. One
-    // outside them gets no check, which GitHub would show as not passing,
-    // whichever reason refused it: an earlier rule can give the reason.
-    if (!admitted && (policy.requiredLabels.some(label => !event.labels.includes(label)) ||
-      policy.excludedLabels.some(label => event.labels.includes(label)))) return;
-    // GitHub does not merge a draft, and marking it ready sends a new event
-    // that is admitted on its own. A refused draft gets no check.
-    if (event.draft && !admitted) return;
-    const checkName = resolveGitHubReviewCheckName(policy.checkName);
-    await db.transaction(async tx => {
-      await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
-        repositoryId: event.repositoryId, number: event.pullNumber });
-      await tx
-        .insert(chatActions)
-        .values({
-          companyId: endpoint.companyId,
-          endpointId: endpoint.id,
-          kind: "github_review_check",
-          providerActionId: `github-check:${event.deliveryId}`,
-          payload: {
-            version: 1,
-            event,
-            admitted,
-            reason,
-            checkName,
-            runtimeGeneration:
-              (endpoint.setup as { runtimeGeneration?: number })
-                .runtimeGeneration ?? 0,
-          },
-          status: "received",
-        })
-        .onConflictDoNothing();
-    });
+    // A retry can create a run: row via the manual fallback in reviewForHead.
+    // Only the original receipt transaction may queue a marker restart check.
+    if (event.event === "edited" || event.event === "reassess") return;
+    await db.transaction(tx => enqueueGitHubReviewCheck(tx, endpoint, event, admitted, reason));
   }
   async function dispatch(id: string, canContinue = () => true) {
     if (!canContinue()) return;
@@ -124,6 +136,16 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
         let attempts = Number(fresh.result?.attempts ?? 0);
         try {
           const currentState = await githubReviewCheckState(db, fresh);
+          if (currentState.disposition === "awaiting_receipt") {
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ status: "received",
+                result: { ...fresh.result, code: currentState.disposition,
+                  retryAt: new Date(Date.now() + GITHUB_REVIEW_CHECK_HEAD_POLL_MS).toISOString() },
+                updatedAt: new Date(),
+              }).where(eq(chatActions.id, id));
+            });
+            return;
+          }
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
@@ -278,7 +300,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   .update(chatGitHubReviews)
                   .set({
                     state,
-                    runId: run?.id ?? review.runId,
+                    // A review tool can bind the restart during the provider write.
+                    runId: review.event.event === "edited" || review.event.event === "reassess"
+                      ? sql`coalesce(${chatGitHubReviews.runId}, ${run?.id ?? null}::uuid)`
+                      : run?.id ?? review.runId,
                     checkId: String(posted.id),
                     checkUrl: posted.html_url,
                     ...(terminal

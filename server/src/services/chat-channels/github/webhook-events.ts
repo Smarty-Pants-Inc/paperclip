@@ -6,7 +6,9 @@ import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
 import { claimGitHubReviewRequest, githubReviewSweepDelivery } from "./review-sweep.js";
-import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { githubBotRepositoryClient } from "../../chat-github-client.js";
+import { isReassessment, reassessmentDetails, reassessmentRefusal } from "./reassessment.js";
+import { githubReassessmentTrigger, githubMarkerReviewEvent, githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
@@ -39,7 +41,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       responsible_user_unavailable: "The member responsible for automatic tasks is unavailable.",
       repository_disabled: "Destination is not enabled in Paperclip",
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
-      fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
+      ...reassessmentDetails,
       head_already_assessed: "This commit already has an assessment, so marking the pull request ready starts no second review. Mention the bot to request a new one.",
       review_in_progress: "A review of this commit, started again by the review sweep, is already queued or running, so this event starts no second one.",
     };
@@ -57,10 +59,13 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     });
   }
   async function handleGitHubWebhookEvent(endpoint: EndpointRow, request: Request, endpointRuntime: ChatEndpointRuntime, runtimeContext: RuntimeContext): Promise<Response | null> {
+    const type = request.headers.get("x-github-event") ?? "";
+    const deliveryId = request.headers.get("x-github-delivery") ?? "";
+    const payload = await request.clone().json();
     const mention = githubExplicitMentionEvent(
-      request.headers.get("x-github-event") ?? "",
-      await request.clone().json(),
-      request.headers.get("x-github-delivery") ?? "",
+      type,
+      payload,
+      deliveryId,
       endpoint.botUsername,
     );
     // When the event states the head, a fork head is refused here. An
@@ -123,14 +128,37 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       await processMessage(endpoint, thread, message, "mention", true, `https://github.com/${event.repository}/issues/${event.issueNumber}`, { ...runtimeContext, endpointRuntime }, undefined, null, false);
       return new Response("accepted", { status: 202 });
     }
-    if (request.headers.get("x-github-event") === "pull_request") {
-      const event = githubAutomaticReviewEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
-      if (!event) return new Response("ignored", { status: 200 });
-      return await startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext)
-        ? new Response("accepted", { status: 202 })
-        : new Response("ignored", { status: 200 });
+    const trigger = githubReassessmentTrigger(type, payload, deliveryId);
+    let event: GitHubReviewEventContext | null;
+    if (trigger) {
+      if (trigger.sender.login.toLowerCase() === endpoint.botUsername?.toLowerCase()) return new Response("ignored");
+      if (trigger.sender.id !== trigger.author.id) {
+        await recordGitHubAutomaticSkip(endpoint, deliveryId, trigger.kind, "reassess_not_author", runtimeContext);
+        return new Response("ignored");
+      }
+      if (trigger.kind === "edited") event = trigger.event;
+      else {
+        const github = await githubBotRepositoryClient(db, endpoint.companyId, endpoint.id, trigger.repository.id, fetchImpl);
+        const pull = await github(`/repos/${trigger.repository.full_name}/pulls/${trigger.number}`);
+        event = githubMarkerReviewEvent(trigger, pull, deliveryId);
+        if (!event) {
+          await recordGitHubAutomaticSkip(endpoint, deliveryId, trigger.kind, "reassess_head_mismatch", runtimeContext);
+          return new Response("ignored");
+        }
+      }
+      const reason = await reassessmentRefusal(db, endpoint, event);
+      if (reason) {
+        await recordGitHubAutomaticSkip(endpoint, deliveryId, trigger.kind, reason, runtimeContext);
+        return new Response("ignored");
+      }
+    } else {
+      if (type !== "pull_request") return null;
+      event = githubAutomaticReviewEvent(payload, deliveryId);
+      if (!event) return new Response("ignored");
     }
-    return null;
+    return await startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext)
+      ? new Response("accepted", { status: 202 })
+      : new Response("ignored");
   }
   /**
    * The path of an automatic pull request review: admission, the review check,
@@ -155,7 +183,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "review_in_progress", runtimeContext);
       return false;
     }
-    if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
+    if (admission && !isReassessment(event)) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
     if (!admission?.allowed) {
       await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);
       return false;

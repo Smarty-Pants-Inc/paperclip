@@ -54,7 +54,9 @@ import { createGitHubWebhookScope, githubWebhookCanRecoverRevokedInstallation } 
 import { createGitHubWebhookAuthentication, retryableGitHubWebhookResponse } from "./chat-channels/github/webhook-authentication.js";
 import { createSlackWebhookCallbacks } from "./chat-channels/slack/webhook-callbacks.js";
 import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events.js";
+import { gateGitHubReassessment } from "./chat-channels/github/reassessment.js";
 import { githubReviewSweep } from "./chat-channels/github/review-sweep.js";
+import { reviewRecoveryPending } from "./chat-channels/github/review-check-state.js";
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
@@ -362,6 +364,8 @@ export interface ChatChannelServiceOptions {
    * the agent's box). The server turns this on in app.ts.
    */
   githubPullHeadCheck?: boolean;
+  /** Fixed window from the first same-head request. Defaults to 60 seconds. */
+  githubReassessmentWindowMs?: number;
   /**
    * Provider webhooks await only the durable ingress write, then finish task
    * processing outside the provider response budget. Tests may leave this off
@@ -678,6 +682,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const backgroundMessageTasks = new Set<Promise<void>>();
   const scheduledConversationDrains = new Map<string, number>();
+  const pendingDrainDelays = new Set<() => void>();
   const liveInboundMessages = new Map<string, LiveInboundMessage>();
   const discordGatewayOwnerships = new Map<string, DiscordGatewayOwnership>();
   const discordGatewayStopTasks = new Set<Promise<void>>();
@@ -776,7 +781,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           if (target === undefined) return;
           const remaining = target - Date.now();
           if (remaining > 0) {
-            await new Promise((resolve) => setTimeout(resolve, remaining));
+            // This is only a fast path. A restart must not join the full
+            // delay: the durable queue already owns the delivery deadline.
+            await new Promise<void>(resolve => {
+              const finish = () => {
+                clearTimeout(timer);
+                pendingDrainDelays.delete(finish);
+                resolve();
+              };
+              const timer = setTimeout(finish, remaining);
+              pendingDrainDelays.add(finish);
+            });
             continue;
           }
           const shouldContinue = await drainConversationDeliveries(
@@ -1076,7 +1091,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
   const { handleGitHubWebhookEvent, startGitHubAutomaticReview } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
   // The review sweep starts a missed review on the path a pull_request delivery takes.
-  const githubReviewSweeper = githubReviewSweep(db, { fetchImpl, start: async (endpoint, event) => {
+  const githubReviewSweeper = githubReviewSweep(db, { fetchImpl, recoveryPending: reviewRecoveryPending, start: async (endpoint, event) => {
     const endpointRuntime = await runtimeFor(endpoint);
     const runtimeContext = runtimeContexts.get(endpointRuntime as object);
     return runtimeContext ? startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext) : false;
@@ -1825,7 +1840,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         scheduleConversationDrain(
           endpoint.id,
           thread.id,
-          scheduledAt ?? Date.now(),
+          Math.max(scheduledAt ?? Date.now(), candidate.nextAttemptAt?.getTime() ?? 0),
         );
       }
       return;
@@ -3910,7 +3925,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     get githubWizardOrigin() { return options.githubWizardOrigin; },
   });
   const { prepareInboundEnvelope } = createInboundEnvelope(db, { runtimeFor, sanitizeFilename, githubManualMessages, githubAutomaticMessages, githubIssueMessages });
-  const { admitInboundMessage } = createInboundAdmission(db, { runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS });
+  const { admitInboundMessage } = createInboundAdmission(db, { githubReassessmentWindowMs: options.githubReassessmentWindowMs, runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS });
   const { admitMessageResource } = createMessageResourceAdmission(db, { ensureResource });
   const messageLifecycle = createChatMessageLifecycle(db, {
     DELIVERY_PROCESSING_STALE_MS, ORPHAN_FOLLOW_UP_GRACE_MS, ORPHAN_FOLLOW_UP_MAX_ATTEMPTS,
@@ -3922,6 +3937,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { recordLifecycleDelivery, processLifecycleDelivery, conversationForThread } = messageLifecycle;
   const conversationDeliveryQueue = createChatConversationDeliveryQueue(db, {
+    gateGitHubReassessment: (endpoint, delivery) => gateGitHubReassessment(db, fetchImpl, endpoint, delivery),
     DELIVERY_DRAIN_LIMIT, DELIVERY_LEASE_TTL_MS, discordRootThreadPending, reconcileDiscordRootThread,
     durableExternalThreadIdentity, liveInboundMessages, processInboundWakeup, processLifecycleDelivery, processMessage,
     redactError, runtimeContexts, runtimeFor, settleRejectedInboundWakeups, sanitizeFilename,
@@ -4111,6 +4127,7 @@ return {
     getIssueBindingWithEndpointAuth: (companyId: string, issueId: string) => getExternalChannelBindingWithEndpointAuth(db, companyId, issueId),
     shutdown: async () => {
       shuttingDown = true;
+      for (const finish of pendingDrainDelays) finish();
       unregisterPhotonRemoval();
       await Promise.allSettled(pendingFailedRetries());
       unregisterDeferredWakeOwner();

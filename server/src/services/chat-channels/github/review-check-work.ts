@@ -109,8 +109,10 @@ export function registerGitHubReviewCheckWork(
     if (action.status === "received" && readState) {
       const current = await githubReviewCheckState(db, action);
       // Fork: even an already-queued check must enter the short recovery schedule.
-      if (current.disposition !== "publish" || current.state !== action.result?.state ||
-          (current.retryDecisionPending && !action.result?.retryDecisionPending)) dueAt = 0;
+      if (current.disposition === "awaiting_receipt") {
+        if (action.result?.code !== current.disposition) dueAt = 0;
+      } else if (current.disposition !== "publish" || action.result?.code === "awaiting_receipt" ||
+          current.state !== action.result?.state || (current.retryDecisionPending && !action.result?.retryDecisionPending)) dueAt = 0;
     }
     if (row.leaseExpiresAt) dueAt = Math.max(dueAt, Date.parse(row.leaseExpiresAt));
     return { id: action.id, companyId: action.companyId, endpointId: action.endpointId,

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { GITHUB_REVIEW_EVENTS } from "../types/chat-github.js";
+import { DEFAULT_GITHUB_REVIEW_PROMPTS, GITHUB_REVIEW_EVENTS } from "../types/chat-github.js";
 
 export const githubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/);
 export const githubCommitSchema = z
@@ -13,6 +13,8 @@ const prompts = z
     synchronize: z.string().max(12000),
     reopened: z.string().max(12000),
     ready_for_review: z.string().max(12000),
+    edited: z.string().max(12000).default(DEFAULT_GITHUB_REVIEW_PROMPTS.edited),
+    reassess: z.string().max(12000).default(DEFAULT_GITHUB_REVIEW_PROMPTS.reassess),
     mention: z.string().max(12000),
     comment: z.string().max(12000),
   })

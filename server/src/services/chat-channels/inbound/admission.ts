@@ -7,6 +7,7 @@ import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
+import { isReassessment, reassessmentDeadline } from "../github/reassessment.js";
 import { deliveryContentWasRedacted } from "./delivery-ledger.js";
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, InboundRuntimeContext } from "../runtime-types.js";
@@ -69,6 +70,7 @@ type InboundAdmissionOptions = {
   renewDiscordGatewayOwnershipForMessageAdmission: (tx: DbTransaction, endpointId: string, context: InboundRuntimeContext) => Promise<{ kind: "owned"; expiresAt: Date; ownership: DiscordGatewayOwnership } | { kind: "lost"; ownership: DiscordGatewayOwnership | null }>;
   ensureResource: (endpoint: EndpointRow, thread: Thread, enableForSetup: boolean, database?: DbOrTransaction) => Promise<typeof chatEndpointResources.$inferSelect>;
   DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: number;
+  githubReassessmentWindowMs?: number;
 };
 export function createInboundAdmission(db: Db, options: InboundAdmissionOptions) {
   const { runtimeGeneration, credentialFingerprint, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
@@ -259,6 +261,9 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
             .then((rows) => rows[0] ?? null)
         : null;
       if (!admittedDeliveryId) {
+        const deadline = accepting && githubAutomatic && isReassessment(githubAutomatic.context)
+          ? await reassessmentDeadline(tx, endpoint, githubAutomatic.context, options.githubReassessmentWindowMs)
+          : null;
         await notifyChatDeliveryWork(tx);
         const [delivery] = await tx
           .insert(chatDeliveries)
@@ -288,9 +293,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
                 ? new Date(
                     Date.now() + DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS,
                   )
-                : accepting && scheduledAt
-                  ? new Date(scheduledAt)
-                  : null,
+                : deadline ?? (accepting && scheduledAt ? new Date(scheduledAt) : null),
             redactedError:
               accepting && deferDrainUntilFollowup
                 ? "Waiting for Discord thread creation confirmation"

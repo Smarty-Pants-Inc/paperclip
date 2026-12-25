@@ -212,7 +212,55 @@ export function githubAutomaticReviewEvent(
 ): GitHubReviewEventContext | null {
   const parsed = payloadSchema.safeParse(payload);
   if (!parsed.success) return null;
-  const { data } = parsed;
+  return reviewContext(parsed.data, deliveryId);
+}
+
+const bodyEdit = payloadSchema.extend({
+  action: z.literal("edited"),
+  changes: z.object({ body: z.object({}) }),
+});
+const markerComment = z.object({
+  action: z.literal("created"),
+  repository: payloadSchema.shape.repository,
+  sender: person,
+  issue: z.object({ number: z.number().int().positive(), user: person, pull_request: z.object({}) }),
+  comment: z.object({ body: z.string() }),
+});
+
+/** Explicit mentions have already been handled. Never treat a comment edit as a request. */
+export function githubReassessmentTrigger(type: string, payload: unknown, deliveryId: string) {
+  if (type === "pull_request") {
+    const parsed = bodyEdit.safeParse(payload);
+    if (!parsed.success) return null;
+    const event = reviewContext(parsed.data, deliveryId);
+    return { kind: "edited" as const, sender: event.sender, author: event.author, event };
+  }
+  if (type !== "issue_comment") return null;
+  const parsed = markerComment.safeParse(payload);
+  if (!parsed.success) return null;
+  const { sender, repository, issue, comment } = parsed.data;
+  const match = /^<!--[ \t]+paperclip-review: reassess ([a-fA-F0-9]{40}) -->[ \t]*$/m.exec(comment.body);
+  if (!match) return null;
+  return { kind: "reassess" as const, sender, repository, author: issue.user, number: issue.number,
+    headSha: match[1].toLowerCase() };
+}
+
+export function githubMarkerReviewEvent(trigger: Extract<NonNullable<ReturnType<typeof githubReassessmentTrigger>>,
+  { kind: "reassess" }>, pull: unknown, deliveryId: string) {
+  const live = payloadSchema.shape.pull_request.extend({
+    state: z.literal("open"),
+    base: payloadSchema.shape.pull_request.shape.base.extend({ repo: payloadSchema.shape.repository }),
+  }).safeParse(pull);
+  if (!live.success || live.data.number !== trigger.number || live.data.base.repo.id !== trigger.repository.id ||
+      live.data.base.repo.full_name.toLowerCase() !== trigger.repository.full_name.toLowerCase() ||
+      live.data.user.id !== trigger.sender.id || live.data.head.sha !== trigger.headSha) return null;
+  return reviewContext({ action: "reassess", pull_request: live.data,
+    sender: trigger.sender, repository: trigger.repository }, deliveryId);
+}
+
+function reviewContext(data: Omit<z.output<typeof payloadSchema>, "action"> & {
+  action: GitHubReviewEventContext["event"];
+}, deliveryId: string): GitHubReviewEventContext {
   const pr = data.pull_request;
   return {
     event: data.action,
@@ -221,7 +269,8 @@ export function githubAutomaticReviewEvent(
     repository: data.repository.full_name.toLowerCase(),
     pullNumber: pr.number,
     title: pr.title,
-    body: (pr.body ?? "").slice(0, 24000),
+    // A proof update carries only a request to fetch the live material.
+    body: data.action === "edited" || data.action === "reassess" ? "" : (pr.body ?? "").slice(0, 24000),
     baseSha: pr.base.sha,
     headSha: pr.head.sha,
     ...(pr.head.repo === undefined ? {} : { headRepository: headRepositoryName(pr.head.repo) }),

@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   agentWakeupRequests,
   chatActions,
@@ -17,6 +18,7 @@ import { githubAutomaticAdmission, githubAutomaticReviewEvent, githubPreviousAss
 import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
+import { canonicalExecutionUuid } from "../../execution-identity.js";
 import { FINISHED_RUN_STATUSES } from "./response-run-state.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
@@ -90,7 +92,7 @@ export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_D
 const repositoryPath = (repository: string) => `/repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
 
 /** A run of the task that is live or queued, or a wake or retry the task still waits on. */
-async function taskBusy(db: DbOrTransaction, companyId: string, issueId: string) {
+export async function taskBusy(db: DbOrTransaction, companyId: string, issueId: string) {
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, [...LIVE_RUN_STATUSES]),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
@@ -109,8 +111,17 @@ async function taskBusy(db: DbOrTransaction, companyId: string, issueId: string)
   return Boolean(action);
 }
 
-/** The review's own run, or the task's first run after the review was admitted, has ended. */
-async function reviewRunEnded(db: DbOrTransaction, review: typeof chatGitHubReviews.$inferSelect) {
+export function isReassessment(event: GitHubReviewEventContext) {
+  return event.event === "edited" || event.event === "reassess";
+}
+
+/** Ordinary sweeps use only a bound run or a run since admission. */
+export async function reviewRunEnded(db: DbOrTransaction, review: typeof chatGitHubReviews.$inferSelect,
+  followWake = isReassessment(review.event)) {
+  if (followWake && !review.runId && isUuidLike(review.deliveryId)) {
+    const { run } = await reviewWakeState(db, { companyId: review.companyId, id: review.endpointId }, review.deliveryId);
+    if (run) return (FINISHED_RUN_STATUSES as readonly string[]).includes(run.status);
+  }
   const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, review.companyId),
     review.runId ? eq(heartbeatRuns.id, review.runId) : and(
@@ -132,35 +143,84 @@ export const githubReviewSweepDelivery = (deliveryId: string) => deliveryId.star
  * can no longer start one. A wake with a receipt waits while the receipt is
  * queued, deferred or claimed; every other receipt status (skipped for any
  * reason, silent or not, cancelled, failed, completed or coalesced) is an end,
- * and only a run it names keeps the request going. A wake with no receipt ends
+ * unless the receipt joined a retry that has not settled. A wake with no receipt ends
  * when its action failed before one was made (its delivery rejected, its work
  * refused or its receipt in conflict); while it is preparing, issued or
  * processing it has not ended. With no wake yet, the request has not ended.
  * The id is an inbound delivery's; callers check that first.
  */
-async function wakeEndedWithoutRun(db: DbOrTransaction, endpoint: EndpointRow, deliveryId: string) {
-  const wakes = await db.select({ action: chatActions.status, receiptId: agentWakeupRequests.id,
-    receipt: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+export async function wakeEndedWithoutRun(db: DbOrTransaction, endpoint: EndpointRow, deliveryId: string, followWake: boolean) {
+  const wake = await reviewWakeState(db, endpoint, deliveryId);
+  return followWake ? wake.endedWithoutRun : wake.ownWakeEndedWithoutRun;
+}
+
+/** A rider need not be the run's primary wake comment. Its own durable
+ * receipt names the run, not the time the reviewer read the update. */
+export async function reviewWakeState(db: DbOrTransaction, endpoint: Pick<EndpointRow, "companyId" | "id">, deliveryId: string) {
+  return (await reviewWakeStates(db, endpoint, [deliveryId]))(deliveryId);
+}
+
+/** One read for the pending receipts on a history page or a head. */
+export async function reviewWakeStates(db: DbOrTransaction, endpoint: Pick<EndpointRow, "companyId" | "id">, ids: string[]) {
+  // Read the rider and its current owner in one snapshot. Failed chat retries
+  // release their inputs *after* the parent failure commits. Between those
+  // writes the child still belongs to that retry, not to an idle task.
+  const parent = alias(agentWakeupRequests, "review_parent_wake");
+  const retry = alias(chatActions, "review_parent_retry");
+  const owner = canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`);
+  const joined = eq(agentWakeupRequests.status, "coalesced");
+  const wakes = ids.length ? await db.select({ deliveryId: chatActions.deliveryId, action: chatActions.status, receiptId: agentWakeupRequests.id,
+    receipt: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+    parentStatus: parent.status, parentRunId: parent.runId,
+    settling: sql<boolean>`${retry.status} in ('issued', 'processing') or
+      (${retry.status} in ('failed', 'cancelled') and ${retry.payload}->>'taskRetryIntentId' is not null
+       and ${retry.result}->>'taskRetryInputReconciled' is distinct from 'true')`,
+    steering: sql<boolean>`${agentWakeupRequests.payload}->'githubSteering' is not null`,
+    run: { id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode, finishedAt: heartbeatRuns.finishedAt } })
     .from(chatActions).leftJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
       eq(agentWakeupRequests.id, chatActions.id)))
+    .leftJoin(parent, and(joined, eq(parent.id, owner), eq(parent.companyId, chatActions.companyId),
+      eq(parent.agentId, agentWakeupRequests.agentId)))
+    .leftJoin(retry, and(joined, eq(retry.id, owner), eq(retry.kind, "failed_run_retry"),
+      eq(retry.companyId, chatActions.companyId), eq(retry.endpointId, chatActions.endpointId)))
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, chatActions.companyId),
+      eq(heartbeatRuns.agentId, agentWakeupRequests.agentId), eq(heartbeatRuns.id, sql`coalesce(${agentWakeupRequests.runId}, ${parent.runId})`)))
     .where(and(eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
-      eq(chatActions.deliveryId, deliveryId), eq(chatActions.kind, "inbound_wakeup")));
-  return wakes.length > 0 && wakes.every(wake => wake.receiptId
-    ? !wake.runId && !(PENDING_WAKE_STATUSES as readonly string[]).includes(wake.receipt!)
-    : wake.action === "failed");
+      inArray(chatActions.deliveryId, ids), eq(chatActions.kind, "inbound_wakeup")))
+    .orderBy(desc(chatActions.createdAt), desc(chatActions.id)) : [];
+  const byDelivery = new Map<string, typeof wakes>();
+  for (const wake of wakes) {
+    if (!wake.deliveryId) continue;
+    const group = byDelivery.get(wake.deliveryId) ?? [];
+    group.push(wake);
+    byDelivery.set(wake.deliveryId, group);
+  }
+  return (deliveryId: string) => {
+    const rows = byDelivery.get(deliveryId) ?? [];
+    const linked = rows.find(wake => wake.run);
+    const retryPending = rows.some(wake => !wake.runId && !wake.parentRunId &&
+      (wake.settling || (PENDING_WAKE_STATUSES as readonly string[]).includes(wake.parentStatus!)));
+    const ownWakeEndedWithoutRun = rows.length > 0 && rows.every(wake => wake.receiptId
+      ? !wake.runId && !(PENDING_WAKE_STATUSES as readonly string[]).includes(wake.receipt!)
+      : wake.action === "failed");
+    const endedWithoutRun = ownWakeEndedWithoutRun && !retryPending && !rows.some(wake => wake.parentRunId);
+    return { ownWakeEndedWithoutRun, endedWithoutRun, retryPending, run: linked?.run ?? undefined,
+      steering: rows.some(wake => wake.steering) };
+  };
 }
 
 /**
  * A request still owns its head: it has no assessment, and its review is
- * still to run, running or waited on; or it was made less than the grace
- * period ago and its delivery has not yet made a review nor ended without one.
+ * still to run, running or waited on. An ordinary claim without a review
+ * expires after the grace period even if its delivery is still open.
  * A review keyed by its inbound delivery's id whose wakes all ended with no run
  * can no longer start one, so it holds the head only while its task has other
  * work live or waiting. A review keyed by a run (a retry or manual row,
  * run:<run>:<head>) has no inbound wake: its run decides, as for any review.
  */
 async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
-  request: { payload: Record<string, unknown>; fresh: boolean }) {
+  request: { payload: Record<string, unknown>; fresh: boolean }, admittingMarker: boolean) {
   const deliveryId = String(request.payload.deliveryId);
   const reviews = await db.select().from(chatGitHubReviews).where(and(
     eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id),
@@ -169,9 +229,10 @@ async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
   if (reviews.some(review => review.assessment)) return false;
   const latest = reviews.at(-1);
   if (latest) {
-    if (isUuidLike(latest.deliveryId) && await wakeEndedWithoutRun(db, endpoint, latest.deliveryId))
+    const followWake = admittingMarker || isReassessment(latest.event);
+    if (isUuidLike(latest.deliveryId) && await wakeEndedWithoutRun(db, endpoint, latest.deliveryId, followWake))
       return taskBusy(db, endpoint.companyId, latest.issueId);
-    return !await reviewRunEnded(db, latest) || await taskBusy(db, endpoint.companyId, latest.issueId);
+    return !await reviewRunEnded(db, latest, followWake) || await taskBusy(db, endpoint.companyId, latest.issueId);
   }
   const [delivery] = await db.select({ state: chatDeliveries.state }).from(chatDeliveries).where(and(
     eq(chatDeliveries.companyId, endpoint.companyId), eq(chatDeliveries.endpointId, endpoint.id),
@@ -182,7 +243,18 @@ async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
 }
 
 /** The requests for this head from the other path: deliveries for a sweep attempt, the sweep for a delivery. */
-async function otherPathRequestLive(db: DbOrTransaction, endpoint: EndpointRow, event: GitHubReviewEventContext) {
+export async function otherPathRequestLive(db: DbOrTransaction, endpoint: EndpointRow, event: GitHubReviewEventContext) {
+  // Only a conflict involving an author request outlasts the ordinary grace period.
+  const context = sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'`;
+  const [open] = await db.select({ id: chatDeliveries.id }).from(chatDeliveries).where(and(
+    eq(chatDeliveries.companyId, endpoint.companyId), eq(chatDeliveries.endpointId, endpoint.id),
+    inArray(chatDeliveries.state, ["received", "retry", "processing"]),
+    isReassessment(event) ? undefined : sql`${context}->>'event' in ('edited', 'reassess')`,
+    sql`${context}->>'repositoryId' = ${event.repositoryId} and ${context}->>'pullNumber' = ${String(event.pullNumber)}
+      and ${context}->>'headSha' = ${event.headSha}`,
+    sql`(${context}->>'deliveryId' like ${SWEEP_DELIVERY_PREFIX + "%"}) <> ${githubReviewSweepDelivery(event.deliveryId)}`,
+  )).limit(1);
+  if (open) return true;
   const requests = await db.select({ payload: chatActions.payload,
     // Made within the grace period, by database time.
     fresh: sql<boolean>`${chatActions.createdAt} > clock_timestamp() - ${`${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`}::interval`,
@@ -194,7 +266,7 @@ async function otherPathRequestLive(db: DbOrTransaction, endpoint: EndpointRow, 
     sql`${chatActions.payload}->>'headSha' = ${event.headSha}`,
     sql`(${chatActions.payload}->>'sweep')::boolean is distinct from ${githubReviewSweepDelivery(event.deliveryId)}`,
   )).orderBy(desc(chatActions.createdAt)).limit(GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS + 10);
-  for (const request of requests) if (await reviewRequestLive(db, endpoint, request)) return true;
+  for (const request of requests) if (await reviewRequestLive(db, endpoint, request, event.event === "reassess")) return true;
   return false;
 }
 
@@ -230,7 +302,11 @@ export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, ev
  * a `synchronize` delivery takes, at most three times per head. It leaves alone
  * every head pushed before its first pass over the endpoint or over 48 hours ago.
  */
-export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; start: Start }) {
+export function githubReviewSweep(db: Db, options: {
+  fetchImpl: typeof fetch;
+  start: Start;
+  recoveryPending: (db: Db, endpoint: EndpointRow, review: typeof chatGitHubReviews.$inferSelect) => Promise<boolean>;
+}) {
   /** When this process first saw each admitted head. After a restart a head's grace begins again. */
   const firstSeen = new Map<string, number>();
   /**
@@ -354,6 +430,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     // A delivery's review request for this head is still on its way.
     if (await otherPathRequestLive(db, endpoint, { ...event, deliveryId: prefix })) return null;
     const latest = reviews.at(-1);
+    if (latest && isReassessment(latest.event) && await options.recoveryPending(db, endpoint, latest)) return null;
     if (latest && await reviewRunEnded(db, latest)) return { reason: "run_ended" as const, ...attempt };
     const key = `${endpoint.id}:${prefix}`;
     const seen = firstSeen.get(key) ?? Math.min(now, await firstDeliveryAt(endpoint, event) ?? now);

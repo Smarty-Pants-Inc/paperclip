@@ -145,6 +145,32 @@ Opened, reopened, ready-for-review, and updated-commit events are independently
 configurable. Draft and bot-authored PRs are excluded by default. Settings can
 be overridden per enabled repository.
 
+Two optional events let the PR author update evidence without pushing code.
+**Description edited by author** (`edited`) requests another review of a commit
+with a published, complete assessment. **Reassessment requested by author**
+(`reassess`) also lets the author restart a review that ended without a result:
+post a new PR comment with `<!-- paperclip-review: reassess FULL_SHA -->` on
+its own line, replacing `FULL_SHA` with the current 40-character head SHA.
+Both are off by default and follow the repository's automatic review policy.
+Paperclip waits 60 seconds from the first request, checks the head again,
+combines requests covered by the same review and admits at most three per
+head. An admitted request counts even if its wake ends without a run. When
+Paperclip cannot tell whether a reviewer saw a later edit, it admits the edit
+if the limit allows. Other messages in the main PR thread may wait behind
+the window and any retries of the pull read. A restart keeps the deadline.
+A permanent failure or eight failed attempts to read the pull request
+free the queue. A company pause spends no read attempt. A marker cannot
+compete with a first review still awaiting recovery. If a restart loses
+its run, its check stays open while recovery decides or a retry is live.
+Closing the task alone does not end the check. If the restart's wake is
+skipped because the task closed, the check ends when it sees that outcome.
+Other ends without a run report an unfinished review once this request
+has no retry pending. Unrelated work does not hold the check open.
+If the new run ends without a submission,
+the review history shows its outcome but the previous assessment still
+controls the GitHub check. A new submission, even an incomplete one,
+can replace it.
+
 **New GitHub issues** is a separate opt-in automatic event, disabled on existing
 and new connections until selected. It uses the same repository, author,
 linked-member or sponsored-guest, responsible-member, and label restrictions as
