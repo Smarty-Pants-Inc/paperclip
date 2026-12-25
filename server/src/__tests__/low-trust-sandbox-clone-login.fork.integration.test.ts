@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -13,7 +13,7 @@ import {
 } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { LOW_TRUST_REVIEW_PRESET, readRemoteWorkspaceAuthority, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
 import express from "express";
 import { symbols } from "pino";
 import request from "supertest";
@@ -49,8 +49,8 @@ const SECOND = "acme/second-repo";
 /** What every login that GitHub made here looks like, as it is and as Git sends it. */
 const ANY_MADE_LOGIN = ["ghs_made_up", Buffer.from("x-access-token:ghs_made_up").toString("base64").slice(0, 32)];
 const REFUSED = { status: 422, details: { code: "low_trust_clone_login_refused" } };
-const USED_SANDBOX = "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept because it holds work that is not saved. "
-  + "If a retry does not help, use a new task for this repository.";
+const USED_SANDBOX = "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept: it holds work that can't go on in a new one yet, "
+  + "such as an unsaved turn or another open task's session. If a retry does not help, use a new task for this repository.";
 /** An agent command that leaves a program in the sandbox, which looks for logins and writes "found" when it sees one. */
 const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ ! -e $SANDBOX/watching ]; do sleep 0.1; done";
 
@@ -508,15 +508,17 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
 
   /** Turns of one task as the heartbeat takes them: reserve the workspace, get a sandbox, clone into it, run the agent, save, let go. */
   async function taskTurns(seeded: Run, input: { oneRunnerPerTurn?: boolean } = {}) {
-    const { companyId, agentId } = seeded;
-    const { heartbeat, environmentId, projectId, taskId: issueId, commands, directory } = await sandboxedWorker(seeded, { reuseLease: true, ...input });
+    const { companyId } = seeded;
+    const { heartbeat, environmentId, projectId, taskId, commands, directory } = await sandboxedWorker(seeded, { reuseLease: true, ...input });
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers }), workspaces = executionWorkspaceService(db);
     const orchestrator = environmentRunOrchestrator(db, { pluginWorkerManager: workers, environmentRuntime: runtime });
-    const boundTo = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionWorkspaceId;
+    const boundTo = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!.executionWorkspaceId;
     const turn = async (input: { agent?: string; further?: string[]; late?: string; keepSandbox?: true; stopBeforeSave?: "sandbox lost" | "sandbox kept";
       /** The turn runs in a Runner. Its session is never saved, or only before the run's last turn, or only an earlier session is. */
-      leavesSession?: "never saved" | "saved midway" | "an earlier one saved" | "saved whole"; endsWhilePreparing?: true }) => {
-      const runId = randomUUID(), end = (status: "succeeded" | "failed") =>
+      leavesSession?: "never saved" | "saved midway" | "an earlier one saved" | "saved whole"; endsWhilePreparing?: true;
+      /** The session that the turn goes on in, another task in the same folder, another agent. */
+      session?: string; task?: string; agentId?: string }) => {
+      const issueId = input.task ?? taskId, agentId = input.agentId ?? seeded.agentId, runId = randomUUID(), end = (status: "succeeded" | "failed") =>
         db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
         responsibleUserId: seeded.userId, contextSnapshot: { issueId } });
@@ -525,8 +527,8 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
         id: `further-${index}`, relativePath: `.paperclip-repositories/further-${index}`, repoUrl: `https://github.com/${name}`, ref: "main" })) };
       try {
         const reserved = await reserveRemoteWorkspace({ db, companyId, issueId, runId, agentId, environmentId, projectId, projectWorkspaceId: null,
-          existingWorkspaceId: await boundTo(), source });
-        const unusedSandboxOnly = !input.keepSandbox && await lowTrustCloneNeedsUnusedSandbox(db, { workspace: reserved, source, runId });
+          existingWorkspaceId: await boundTo(issueId), source });
+        const unusedSandboxOnly = !input.keepSandbox && await lowTrustCloneNeedsUnusedSandbox(db, { workspace: reserved, source, runId, issueId, agentId });
         const run = { companyId, issueId, heartbeatRunId: runId, adapterType: "paperclip_runner" };
         const { environment, lease } = await orchestrator.acquireForRun({ ...run, agentId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(),
           persistedExecutionWorkspace: reserved as never, executionWorkspaceSettings: null, unusedSandboxOnly });
@@ -538,7 +540,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
         }
         if (input.leavesSession && input.leavesSession !== "never saved") {
           // A save that this server can read, as the Runner's own save leaves it.
-          const normalizedSessionId = randomUUID(), completedAt = new Date(Date.now() + 1).toISOString(), runnerInstanceId = randomUUID();
+          const normalizedSessionId = input.session ?? randomUUID(), completedAt = new Date(Date.now() + 1).toISOString(), runnerInstanceId = randomUUID();
           const sessionScopeSha256 = createHash("sha256").update(normalizedSessionId).digest("hex"), content = "a saved session\n";
           const backup = path.join(root, "runner-state", sessionScopeSha256, "failover-backups", "current");
           await mkdir(path.join(backup, "runner"), { recursive: true });
@@ -583,7 +585,10 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
         await runtime.releaseRunLeases(runId);
       }
     };
-    return { turn, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
+    /** A second task of the project that works in the first one's folder. */
+    const secondTask = async () => (await db.insert(issues).values({ companyId, projectId, title: "Second task", status: "in_progress", assigneeAgentId: seeded.agentId,
+      responsibleUserId: seeded.userId, executionWorkspaceId: await boundTo(taskId), executionWorkspacePreference: "reuse_existing" }).returning())[0]!.id;
+    return { turn, taskId, secondTask, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
       commands,
       /** The object of the task's last save goes from the store, as when somebody deletes it there. */
       loseLastSave: async () => {
@@ -658,12 +663,99 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
     const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
-    await turn({ agent: "true", leavesSession: "saved whole" });
+    const session = randomUUID();
+    await turn({ agent: "true", leavesSession: "saved whole", session });
     await addToProject(SECOND);
-    await turn({ agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND] });
+    // A run that ends before its Runner took the session over is no reason to remove the old one. The next run that works is.
+    await turn({ agent: "true", further: [SECOND] });
+    const boxes = await clones();
+    expect(new Set(boxes).size).toBe(2);
+    expect((await kept()).sort()).toEqual([...boxes].sort());
+    await turn({ agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND], leavesSession: "saved whole", session });
+    expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it("removes the old sandbox also when the store can't be read while the clean-up runs", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "true", leavesSession: "saved whole", session });
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole", session });
+    const saves = path.join(root, "runner-state"), away = `${saves}-away`;
+    await rename(saves, away);
+    try { await kept(); } finally { await rename(away, saves); }
+    expect(await kept()).toEqual((await clones()).slice(1));
+  }, 120_000);
+
+  it.each([["one Runner per turn", true], ["a warm Runner", false]] as const)(
+    "keeps the sandbox with another task's unsaved turn, whatever the last session there has saved: %s", async (_label, oneRunnerPerTurn) => {
+      const seeded = await seedRun({ trust: "low" });
+      await addTwoSharedApps(seeded);
+      const { turn, clones, kept, addToProject, secondTask, taskId } = await taskTurns(seeded, { oneRunnerPerTurn });
+      await turn({ agent: "echo turn > $HOME/only-copy", leavesSession: "never saved" });
+      const [used] = await clones(), task = await secondTask();
+      await turn({ task, agent: "test -e $HOME/only-copy", leavesSession: "saved whole" });
+      await addToProject(SECOND);
+      const needsClone = { task, agent: "true", further: [SECOND] };
+      await expect(turn(needsClone)).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+      // Not when the first task is done either: its turn is still nowhere else.
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+      await expect(turn(needsClone)).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+      expect(await kept()).toEqual([used]);
+      expect(await readFile(path.join(used!, "home", "only-copy"), "utf8")).toBe("turn\n");
+      expect(github.live.size).toBe(0);
+    }, 120_000);
+
+  it("stays in a sandbox where another open task's session goes on, and leaves it once that task is done", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject, secondTask, taskId } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+    await turn({ agent: "true", leavesSession: "saved whole" });
+    const [used] = await clones(), task = await secondTask(), session = randomUUID();
+    await turn({ task, agent: "true", leavesSession: "saved whole", session });
+    await addToProject(SECOND);
+    const needsClone = { task, agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND], leavesSession: "saved whole" as const, session };
+    await expect(turn(needsClone)).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    expect(await kept()).toEqual([used]);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    await turn(needsClone);
     const boxes = await clones();
     expect(new Set(boxes).size).toBe(2);
     expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it("stays in a sandbox whose last session was another task's, until its own session is the last one there again", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject, secondTask, taskId } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    const own = { agent: "true", leavesSession: "saved whole" as const, session };
+    await turn(own);
+    await turn({ task: await secondTask(), agent: "true", leavesSession: "saved whole" });
+    await db.update(issues).set({ status: "done" }).where(and(eq(issues.companyId, seeded.companyId), ne(issues.id, taskId)));
+    await addToProject(SECOND);
+    // A restore in a new sandbox takes the last save of the old one alone, and that is the other session's.
+    await expect(turn({ ...own, further: [SECOND] })).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    await turn(own);
+    await turn({ ...own, further: [SECOND] });
+    const boxes = await clones();
+    expect(new Set(boxes).size).toBe(2);
+    expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it("does not leave the agent's own older sandbox with an unsaved turn when the task comes back from another agent", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+    await turn({ agent: "echo turn > $HOME/only-copy", leavesSession: "never saved" });
+    const [own] = await clones(), [first] = await db.select().from(agents).where(eq(agents.id, seeded.agentId));
+    const [other] = await db.insert(agents).values({ ...first!, id: randomUUID(), name: "Second worker" }).returning();
+    await turn({ agentId: other!.id, agent: "test ! -e $HOME/only-copy", leavesSession: "saved whole" });
+    await addToProject(SECOND);
+    await expect(turn({ agent: "true", further: [SECOND] })).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    // Without that clone the agent goes on where its turn is.
+    await turn({ agent: "test -e $HOME/only-copy" });
+    expect(await kept()).toContain(own);
   }, 120_000);
 
   it("keeps the sandbox whose saved folder is missing in the store, with the file that is only there", async () => {

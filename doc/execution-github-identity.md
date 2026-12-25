@@ -117,19 +117,26 @@ does not change the usual choice of sandbox. The controller checks the boundary,
 list and sandbox again before issuing a login.
 
 The task stays in its sandbox if its files are unsaved or the saved folder is
-missing from storage. It also stays if any run that used that sandbox did
-provider work after the last session save the server can read, or did any such
-work with no readable save. This includes a later session, a Runner that lives
-for only one turn, and work before a run that took over but did nothing.
+missing from storage. It also stays while that sandbox can hold the only copy of
+a turn. Tasks that share a folder share its sandbox, so each session that worked
+there is judged by its own last save, never by another session's. A session
+without a save counts as unsaved once it has recorded a turn. The task's own
+session must also have a save that the server can read, and it must be the last
+save of that sandbox, because only that one can be restored elsewhere. The same questions go to
+every other sandbox that the agent has for the folder, such as its older one
+after the task was with another agent. And a sandbox stays while a session of
+another open task goes on in it.
 The controller first gives a warm Runner a chance to save. If the sandbox must
 stay, a clone needing a login is refused. Retry after the work is saved, or use
 a new task for that repository.
 
 Otherwise the task can continue with its saved folder and session in a new
-sandbox. The old one stays through restore and until the new sandbox's final
-workspace save. A missing save during the move does not authorize removal.
-Cleanup respects file holds and waits if the old run or another lease uses
-the sandbox again.
+sandbox. The old one stays through restore, until the agent has worked in the
+new sandbox and that work is saved; this can be a later run's save. A missing
+save during the move does not authorize removal. Before each removal the
+controller asks again, in the database alone, whether a turn is unsaved. Cleanup
+respects file holds and waits if the old run or another lease uses the sandbox
+again. A sandbox that cannot go this way goes with its task.
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
 

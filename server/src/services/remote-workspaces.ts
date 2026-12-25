@@ -15,7 +15,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
-import { clonePredecessors, currentSandboxHolder, retireClonePredecessors, sandboxHasUnsavedTurns, sandboxWasUsed } from "./unused-sandbox.js";
+import { clonePredecessors, currentSandboxHolder, retireClonePredecessors, sandboxMustStay, sandboxWasUsed } from "./unused-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -698,8 +698,9 @@ async function savedFolderPresent(db: Db, workspace: Workspace, snapshotId: stri
 
 /** Placement only. The clone still checks both permissions and the actual
  * sandbox immediately before obtaining a login. */
-export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace: Workspace | null; source: RemoteWorkspaceSource; runId: string }) {
-  const { workspace, source, runId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace: Workspace | null; source: RemoteWorkspaceSource; runId: string;
+  issueId: string | null; agentId: string }) {
+  const { workspace, source, runId, issueId, agentId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata);
   if (authority?.dirty) return false;
   const pending = (source.repositories ?? [])
     .filter(repo => !workspace || !authority?.snapshotId || !isSavedWorkspaceRepository(workspace, authority, repo))
@@ -711,18 +712,26 @@ export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace
   if (!workspace || !authority?.location) return true;
   if (authority.snapshotId && !await savedFolderPresent(db, workspace, authority.snapshotId)) return false;
 
-  const location = authority.location;
-  const { warmSessionBackupOwed } = await import("./environment-runtime.js");
-  const unsaved = async () => {
-    const lease = await currentSandboxHolder(db, workspace.companyId, location);
-    return lease && (await warmSessionBackupOwed(db, lease, { earlierRuns: true }) || await sandboxHasUnsavedTurns(db, lease));
-  };
-  if (await unsaved()) {
+  // The run leaves the sandbox with the folder, and every other one that this agent has for it: after the task was with
+  // another agent, its own older one. Each has to be free to go.
+  const { environmentId, leaseId } = authority.location;
+  const { listReusableSandboxLeaseCandidates } = await import("./environment-runtime.js");
+  const own = await listReusableSandboxLeaseCandidates(db, { companyId: workspace.companyId, environmentId, executionWorkspaceId: workspace.id,
+    issueId, agentId, heartbeatRunId: runId });
+  const left = new Map([authority.location, ...own.map(lease => ({ environmentId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId! }))]
+    .map(location => [location.providerLeaseId, location]));
+  for (const location of left.values()) {
+    const mustStay = async () => {
+      const lease = await currentSandboxHolder(db, workspace.companyId, location);
+      return lease ? sandboxMustStay(db, lease, { runId, issueId }) : null;
+    };
+    if (!await mustStay()) continue;
     const { closeWarmNativeSessionsForEnvironment } = await import("./native-runtime/native-session-executor.js");
-    await closeWarmNativeSessionsForEnvironment({ environmentId: location.environmentId, providerLeaseId: location.providerLeaseId,
+    await closeWarmNativeSessionsForEnvironment({ environmentId, providerLeaseId: location.providerLeaseId,
       db, forceStopUnsettled: false, reason: "the task's next run clones a repository in a new sandbox" }).catch(() => undefined);
-    if (await unsaved()) {
-      logger.warn({ runId, leaseId: location.leaseId }, "kept a sandbox with unsaved turns; a clone there gets no login");
+    const reason = await mustStay();
+    if (reason) {
+      logger.warn({ runId, leaseId: location.leaseId, folderLeaseId: leaseId, reason }, "kept a task's sandbox; a clone there gets no login");
       return false;
     }
   }
@@ -731,8 +740,8 @@ export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace
 
 async function assertUnusedSandbox({ db, lease, runId }: { db: Db; lease: EnvironmentLease; runId: string }) {
   if (await sandboxWasUsed(db, lease, runId)) throw unprocessable(
-    "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept because it holds work that is not saved. "
-    + "If a retry does not help, use a new task for this repository.", { retryable: true });
+    "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept: it holds work that can't go on in a new one yet, "
+    + "such as an unsaved turn or another open task's session. If a retry does not help, use a new task for this repository.", { retryable: true });
 }
 
 export async function prepareRemoteWorkspace(input: {
