@@ -1,0 +1,68 @@
+name: Review sign
+
+# Sets the check `review` on the head of each open pull request into fix-line or future-line. review-sign.mjs says when it
+# passes: after Paperclip Review, for some changes after the second reader too, and at once for a pull request that takes
+# back exactly the newest landing. In every other case the check says what is missing.
+#
+# It starts when a review starts or ends, and when "Review start" on the lines has seen a new head, a move to another
+# branch, a new title or a landing. GitHub blocks `pull_request_target` in public repositories by default, so it isn't used:
+# https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target
+#
+# It runs the script as it stands on `master`, and only asks GitHub's API. No file of a pull request is fetched or run.
+#
+# There are two ways to sign, as in count-sign.yml. The repository variable CI_REVIEW_SIGNER chooses:
+#   not set   a commit status, with GitHub's own token
+#   app       a check run of the App whose client ID is in CI_COUNT_APP_CLIENT_ID. It can't sign yet: that
+#             takes a job of its own with `id-token: write`, and a policy of the App. Until then the job is red and signs nothing.
+on:
+  check_run:
+    types: [created, completed]
+  workflow_run:
+    workflows: [Review start]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Read the reviews and sign
+    # The Apps are those of the two reviews. By the name, a check that this workflow signs doesn't start it again.
+    if: >-
+      (github.event_name == 'check_run' && startsWith(github.event.check_run.name, 'Paperclip Review') &&
+      contains(fromJSON('[6092669, 6340618]'), github.event.check_run.app.id)) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.display_title != 'Nothing to sign')
+    # One head at a time. It stands here and not above, because there a skipped event would push a waiting one out.
+    concurrency:
+      group: review-sign-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    env:
+      # The one place that says who signs, and under which name.
+      SIGN_BY: ${{ vars.CI_REVIEW_SIGNER == 'app' && 'app' || 'status' }}
+      SIGN_NAME: ${{ vars.CI_REVIEW_CONTEXT || 'review-trial' }}
+    steps:
+      # If the App can't sign in, the job ends here and nothing is signed: never with the other token instead.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: env.SIGN_BY == 'app'
+        id: app
+        with:
+          client-id: ${{ vars.CI_COUNT_APP_CLIENT_ID }}
+          permission-checks: write # for this repository only
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }} # for these events the newest commit on `master`
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Read and sign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }} # it only writes the check
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/review-sign.mjs
