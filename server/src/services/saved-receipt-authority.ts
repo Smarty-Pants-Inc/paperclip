@@ -175,6 +175,8 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
     sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
   ));
   for (const run of stops) {
+    // Fork: "answer this message now" ends a reply for the message that was chosen. It is no Stop for the others: they keep their place.
+    if (recordedUserStop(run)?.source === "queued_message" && !run.resultJson.personStop) continue;
     // Fork: with `by`, a Stop holds back only the words of the person who pressed it.
     const own = by ? personStopPressedAt(run, by) : null, stopper = recordedUserStop(run)?.initiator.id ?? parseObject(run.resultJson.personStop).userId;
     if (own !== null && Number.isFinite(own)) { if (cutoff.getTime() > own) continue; return false; }
