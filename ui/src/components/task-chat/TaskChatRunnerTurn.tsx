@@ -500,7 +500,7 @@ function RunnerTurnContent({
   // that one click shows the work and the fold closes again, as an answered run's does.
   // The compact read holds a reply's notes but none of its tools or thoughts: the marks stand in for those.
   const workRead = timelineRows.some(row => row.kind === "activity_phase" && row.items.some(item => item.kind === "tool" ||
-    item.kind === "thinking" || item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution"));
+    item.kind === "thinking" || item.kind === "protocol" && item.surface === "provider_activity" && (failed || item.family === "tool_execution")));
   // Once a failed reply's work is read it is drawn unfolded, as on the open page.
   const failedWorkDisclosure = terminal && (failed && !workRead || workHistory?.withoutAnswer === true) && !personStopped &&
     !carriesTaskCards && Boolean(workHistory?.label) &&

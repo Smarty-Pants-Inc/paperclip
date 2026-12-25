@@ -1,4 +1,5 @@
 import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
+import { useTaskChatExpansion } from "./expansion-state";
 import { groupImageResources } from "./image-resources";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { useState, type ReactNode } from "react";
@@ -87,12 +88,15 @@ export function TaskChatTurn(props: TaskChatTurnProps) {
 
 function SavedWork({ item, completed }: { item: TaskChatTurnItem; completed: boolean }) {
   const rows = useTaskChatCompactWork(item.workHistory, item.settled && completed);
+  // Inspection replaces this shell with a runner turn. Both read the turn's open state.
+  const [expanded, onExpandedChange] = useTaskChatExpansion(`${item.id}:work`, false);
   const history = item.workHistory;
   if (!history) return null;
   if (!rows) return history.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
     history={history} renderChild={() => null} /> : null;
   return rows.length ? <div className="flex min-w-0 flex-col gap-2">
-    {rows.map(row => <TaskChatCompactWorkRow key={row.id} row={row} turnId={item.id} history={history} />)}
+    {rows.map(row => <TaskChatCompactWorkRow key={row.id} row={row} turnId={item.id} history={history}
+      expanded={item.summary.failed ? expanded : undefined} onExpandedChange={onExpandedChange} />)}
   </div> : null;
 }
 

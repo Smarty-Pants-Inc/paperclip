@@ -35,14 +35,6 @@ function commandLabel(count: number, name?: string | null) {
 /** A note the agent wrote between its steps: the full read starts a new fold there. */
 export const isWorkNote = (mark: RunWorkMark) => mark.kind === "progress" && mark.name === null;
 
-/** A failed reply's groups are named by the open page's own summary. */
-function failedWorkLabel(marks: readonly RunWorkMark[]) {
-  const work = marks.flatMap((mark): object[] => mark.kind === "tool" ? [{ kind: "tool", name: mark.name ?? "", status: "completed" }]
-    : mark.kind === "check" ? [{ kind: "protocol", surface: "provider_activity", family: "verification", status: "completed", details: [] }]
-    : []) as Activity[];
-  return work.length ? completedActivitySummary(work).label : undefined;
-}
-
 export function compactWorkLabel(marks: readonly RunWorkMark[] | undefined, start = -Infinity, end = Infinity) {
   // A compaction divides the work, and an earlier answer is the agent's reply: neither is work of its own.
   return workLabel(marks?.filter(mark => mark.kind !== "compaction" && mark.kind !== "answer" &&
@@ -53,6 +45,10 @@ function workLabel(work: readonly RunWorkMark[] | undefined) {
   if (!work?.length) return undefined;
   const tools = work.filter(mark => mark.kind === "tool");
   return tools.length ? commandLabel(tools.length, tools[0].name) : work.some(mark => mark.kind === "check") ? "Ran checks" : "Activity";
+}
+
+function markSeq(mark: RunWorkMark) {
+  return "eventSeq" in mark ? mark.eventSeq : undefined;
 }
 
 function spanAnchor(eventSeq: number | undefined, fallback: string) {
@@ -79,10 +75,12 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
     // A succeeded reply with no thought or note keeps its one disclosure, which also draws compaction dividers.
     if (!thoughts.length && (compact.marks.some(mark => mark.kind === "compaction") ||
       !compact.failed && !compact.marks.some(isWorkNote))) return undefined;
-    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction" && mark.kind !== "answer");
+    // A folded or unread thought still counts as work when it has no inline row.
+    const marks = compact.marks.filter(mark => mark.kind !== "compaction" && mark.kind !== "answer" &&
+      (mark.kind !== "reasoning" || (compact.failed && !thoughts.length)));
     // A failed reply leaves out a note that its saved reply repeats, so only its shown notes start a group.
     const breaks = (compact.failed ? notes : []).map(atMs => ({ kind: "note" as const, atMs, eventSeq: undefined }));
-    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts, ...breaks]
+    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: markSeq(mark) })), ...thoughts, ...breaks]
       .filter(row => row.atMs >= compact.startMs && row.atMs < compact.endMs)
       // Older previews have no cursor; keep their timestamp order and reasoning-first ties.
       .sort((a, b) => a.atMs - b.atMs || (a.eventSeq ?? Infinity) - (b.eventSeq ?? Infinity));
@@ -91,13 +89,13 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
     const flush = (beforeThought = false) => {
       // A note with no work of its own is read as words before a thought, and in a failed reply.
       const wordsOnly = span.every(isWorkNote) && (beforeThought || compact.failed);
-      const label = wordsOnly ? undefined : compact.failed ? failedWorkLabel(span) : workLabel(span);
+      const label = wordsOnly ? undefined : compact.failed ? completedActivitySummary(span).label : workLabel(span);
       const first = span[0];
       if (!label || !first) { span = []; return; }
       // As in the full fold, the first tool anchors inspection even if other work leads the span.
       const inspect = span.find(mark => mark.kind === "tool") ?? first;
-      const anchor = spanAnchor(inspect.eventSeq, `time:${Date.parse(inspect.at)}`);
-      rows.push({ id: `work:${anchor}`, kind: "work", atMs: Date.parse(first.at), eventSeq: first.eventSeq, anchor, label });
+      const anchor = spanAnchor(markSeq(inspect), `time:${Date.parse(inspect.at)}`);
+      rows.push({ id: `work:${anchor}`, kind: "work", atMs: Date.parse(first.at), eventSeq: markSeq(first), anchor, label });
       span = [];
     };
     for (const entry of ordered) {
@@ -110,7 +108,8 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       span.push(entry.mark);
     }
     flush();
-    return rows;
+    // Only a pending read suppresses the ordinary disclosure with an empty list.
+    return rows.length ? rows : undefined;
   }, [compact, reasoning, pending, inline, notes.join()]);
 }
 
