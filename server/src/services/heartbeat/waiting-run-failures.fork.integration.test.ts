@@ -91,11 +91,12 @@ describe("the line of waiting runs at dispatch", () => {
   }, 60_000);
 
   it.each([
-    ["first place", userId, false], ["first place", "other", false],
-    ["ordinary place", userId, true], ["ordinary place", "other", true],
-  ] as const)("%s: critical goes first only for a different person (second request by %s)", async (_place, author, ordinary) => {
+    ["switch off", userId, undefined],
+    ["first place", userId, "true"], ["first place", "other", "true"],
+    ["ordinary place", userId, "true"], ["ordinary place", "other", "true"],
+  ] as const)("%s: the newer critical task goes first (second request by %s)", async (place, author, setting) => {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "1");
-    vi.stubEnv("PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE", setting);
     const { wake, companyId, agentId } = await worker();
     for (const id of [userId, "other"]) {
       const [own] = await db.insert(agents).values({ companyId, name: id, status: "idle", adapterType: "process" }).returning();
@@ -106,7 +107,7 @@ describe("the line of waiting runs at dispatch", () => {
         assigneeAgentId: agentId, responsibleUserId: createdByUserId }).returning();
       return wake(task!.id, createdByUserId);
     };
-    if (ordinary) {
+    if (place === "ordinary place") {
       // The next place after a priority start goes to the line, even when only this worker waits.
       const prior = await ask(userId, "medium");
       await heartbeat.resumeQueuedRunsAfterDrain();
@@ -120,7 +121,7 @@ describe("the line of waiting runs at dispatch", () => {
     const started = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.id, [first, second])).orderBy(asc(heartbeatRuns.startedAt));
     await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.companyId, companyId));
     expect(started[0]!.startedAt).not.toBeNull();
-    expect(started[0]!.id).toBe(author === userId ? first : second);
+    expect(started[0]!.id).toBe(second);
   }, 60_000);
 
   // Read the serialized lines, not the arguments to the logger.
