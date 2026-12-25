@@ -40,6 +40,24 @@ vi.mock("../services/person-answer-start.fork.js", async load => {
   return { ...real, startsLikeMessage: async (...input: Parameters<typeof real.startsLikeMessage>) => { const seen = await real.startsLikeMessage(...input); await between.look?.(input[0]); return seen; } };
 });
 
+// The provider that has no sandbox to give: a start waits for its word, and then it says no, as often as it is told to.
+const sandboxes = vi.hoisted(() => ({ asked: 0, refuses: 0, says: null as null | Promise<void> }));
+vi.mock("../services/environment-run-orchestrator.js", async load => {
+  const real = await load<typeof import("../services/environment-run-orchestrator.js")>();
+  const { EnvironmentProviderUnavailableError } = await import("../services/environment-provider-unavailable-error.js");
+  return { ...real, environmentRunOrchestrator: (...input: Parameters<typeof real.environmentRunOrchestrator>) => {
+    const orchestrator = real.environmentRunOrchestrator(...input);
+    return { ...orchestrator, acquireForRun: async (...order: Parameters<typeof orchestrator.acquireForRun>) => {
+      if (sandboxes.refuses > 0 || sandboxes.says) { sandboxes.asked++; await sandboxes.says; }
+      if (sandboxes.refuses > 0) {
+        sandboxes.refuses--;
+        throw new EnvironmentProviderUnavailableError({ environmentName: "Sandboxes", driver: "sandbox", evidence: { httpStatus: 503 }, cause: new Error("no sandbox") });
+      }
+      return orchestrator.acquireForRun(...order);
+    } };
+  } };
+});
+
 type Turn = {
   number: number; runId: string; opening: string;
   /** Words before a tool call (commentary) or the answer at the end (final, naming the messages put in since the last one). */
@@ -192,7 +210,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   beforeEach(async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", undefined);
-    turns = []; how = "a script"; refused = 0;
+    turns = []; how = "a script"; refused = 0; sandboxes.asked = 0;
     const url = environment.current.temporary.connectionString;
     db = createDb(url, { maxConnections: 12 }) as typeof db;
     await provisionProcessWorkClaims(db);
@@ -222,7 +240,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       await db.$client.end();
     };
   }, 60_000);
-  afterEach(async () => { between.look = null; resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
+  afterEach(async () => { between.look = null; sandboxes.refuses = 0; sandboxes.says = null; resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
 
   /** The person at the page, through the real routes. */
   const person = () => {
@@ -817,6 +835,50 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     await waitForCondition("the third turn's reply", async () => (await f.replies()).length > 2, 60_000);
     expect(turns.map(turn => turn.opening.includes(`"interactionId":"${card!.id}"`))).toEqual([false, true, false]);
     expect(await f.waiting()).toBe(0);
+  }, 150_000);
+
+  it.each([["gets one", 0, false], ["gets one at the second try", 1, false], ["gets none, and the person stops it", 9, true]] as const)(
+    "a card is answered while the run for a later message waits for a sandbox, and that run %s: the answer is heard, once, never beside another run, and nobody says that the card is open", async (_what, refuses, stop) => {
+    const f = await chat();
+    script = async turn => {
+      if (turn.number === 1) { await turn.card("questions", "Which colour?"); await turn.final("Beans go in the north bed."); return; }
+      await turn.final(`Answer ${turn.number}.`);
+    };
+    await f.send("Where do the beans go?");
+    await f.settled();
+    const [card] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    await closeIdleWarmNativeSessionsForRestart();
+    const word = Promise.withResolvers<void>(); sandboxes.says = word.promise; sandboxes.refuses = refuses;
+    const message = await f.send("And the peas?");
+    await waitForCondition("the run to wait for a sandbox", () => sandboxes.asked === 1, 30_000);
+    const open = async () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`));
+    let most = 0, watching = true;
+    const watch = (async () => { while (watching) { most = Math.max(most, (await open()).length); await new Promise(resolve => setTimeout(resolve, 50)); } })();
+    const heard = (words: string) => turns.slice(1).filter(turn => turn.opening.includes(words)).length, blue = `"interactionId":"${card!.id}"`;
+    /** The time to the next try is over at once. */
+    const tries = async () => { for (const end = Date.now() + 40_000; Date.now() < end;) {
+      const rows = await open();
+      if (!rows.length && heartbeat.getTaskDrainStatus().quiescent) { await new Promise(resolve => setTimeout(resolve, 1_500)); if (!(await open()).length) return; }
+      if (rows.some(row => row.status === "scheduled_retry")) {
+        await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+        await heartbeat.promoteDueScheduledRetries(); await heartbeat.resumeQueuedRuns();
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    } };
+    try {
+      await f.answer(card!.id);
+      expect({ runs: (await open()).length, waiting: await f.waiting() }).toEqual({ runs: 1, waiting: 1 });
+      if (stop) { const stopped = await person().post(`/api/heartbeat-runs/${(await open())[0]!.id}/cancel`).send({}); expect(stopped.status, JSON.stringify(stopped.body)).toBeLessThan(300); }
+      word.resolve(); sandboxes.says = null;
+      await tries();
+      sandboxes.refuses = 0;
+      if (!heard(blue)) { await f.send("Are you there?"); await tries(); }
+      expect({ most, answer: heard(blue), message: stop ? 1 : heard("And the peas?"), waiting: await f.waiting(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, stop ? [] : [message]) })
+        .toEqual({ most: 1, answer: 1, message: 1, waiting: 0, unanswered: [] });
+      // The turn before the answer's own knows of it.
+      const told = turns.map(turn => turn.opening.includes("already answered this card") && turn.opening.includes("Which colour?"));
+      expect(stop ? told.slice(0, 1) : told).toEqual(stop ? [false] : [false, true, false]);
+    } finally { watching = false; await watch; }
   }, 150_000);
 
   it("on a task a question still stops the turn at once", async () => {

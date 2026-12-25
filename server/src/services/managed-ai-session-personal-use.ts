@@ -184,6 +184,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
   "finishedCalls", // Fork: names of the calls that this task's own refused turns had finished (native-provider-failure-evidence.ts).
+  "answersOnTheWay", // Fork: titles of this agent's own cards in the task whose answer comes with the next turn (answers-not-brought.fork.ts).
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "savedFolderNotice", // Fork: which of the task's own repositories its new folder has (remote-workspace-missing-save.fork.ts).
   "questionResponse",
