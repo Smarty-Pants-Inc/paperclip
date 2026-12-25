@@ -22,7 +22,7 @@ const reasons = {
   harness_probe_unexpected_output: "The execution test did not return the expected response. Run the agent test in Configuration to inspect the failed checks.",
   harness_test_interrupted: "The execution test keeps stopping before it finishes, so this agent cannot start yet. Your AI account was not checked. Paperclip will keep trying automatically. To try sooner, choose Retry now.",
   runner_revision_mismatch: "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
-  test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration.",
+  test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration. Paperclip will retry automatically.",
   required_plugin_unavailable: "A required plugin is unavailable. Check the plugin's status in Settings. Paperclip will retry automatically.",
   invalid_lifecycle_result: "A required plugin returned an invalid result. Check the plugin's status in Settings. Paperclip will retry automatically.",
 } as const;
@@ -84,8 +84,7 @@ export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error
   const code = lifecycleFailureCode(error) ?? "";
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
     && (readAiConnectionConfigurationFailure(error) !== null || context.phase === "verifying"
-      && (configurationFailures.has(code) || lifecycleEnvironmentCheck(error) === "environment_target_unsupported"
-        || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
+      && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
 }
 
 export function lifecycleFailureCode(error: unknown): string | undefined {
@@ -123,8 +122,6 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
   const check = lifecycleEnvironmentCheck(error);
   // Only known checks add words; any other check code is kept on the operation, not shown.
   const why = check && Object.hasOwn(environmentChecks, check) ? `${environmentChecks[check as keyof typeof environmentChecks]} ` : "";
-  const next = lifecycleVerificationNeedsRetry(context, error)
-    ? " Automatic verification is paused. Update Configuration or choose Retry now."
-    : code === "test_environment_unavailable" ? " Paperclip will retry automatically." : "";
-  return `${step} failed. ${why}${reason}${next}`;
+  return `${step} failed. ${why}${reason}${lifecycleVerificationNeedsRetry(context, error)
+    ? " Automatic verification is paused. Update Configuration or choose Retry now." : ""}`;
 }

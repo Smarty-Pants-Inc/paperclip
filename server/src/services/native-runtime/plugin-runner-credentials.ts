@@ -13,7 +13,7 @@ import {
   readGeneratedAntigravitySwarmCredentialFacts,
   sanitizeAntigravityCredential,
 } from "../../vendor/paperclip-runner/index.js";
-import { readAntigravityPaidCreditsSetting } from "./antigravity-runner-credentials.js";
+import { readAntigravityUsePaidCredits } from "./antigravity-runner-credentials.js";
 
 const ANTIGRAVITY_SIGN_IN_ENV = "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET";
 
@@ -109,10 +109,10 @@ export async function preparePluginRunnerCredentials(input: {
         } catch {
           throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
         }
-        const usePaidCredits = await readAntigravityPaidCreditsSetting(realHome);
+        const usePaidCredits = await readAntigravityUsePaidCredits(realHome);
         let content = authJson;
-        if (usePaidCredits !== undefined) {
-          const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits });
+        if (usePaidCredits === false) {
+          const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
           if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
           content = JSON.stringify({ ...JSON.parse(authJson) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
         }

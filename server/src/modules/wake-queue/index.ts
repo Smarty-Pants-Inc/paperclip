@@ -13,7 +13,6 @@ import {
 } from "./adapters/postgres.js";
 import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./adapters/queued-comment-postgres.js";
 import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
-import { settleLateSteers } from "./adapters/late-steering-receipt.fork.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import { releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
@@ -47,7 +46,7 @@ export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry, returnedWakeCardClose } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
 export { closeConversationResetHold, readBoardQueuedComments };
-export { createQueuedCommentSteeringAdapter, localSteeringOwnerId, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
+export { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
 export { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
 export { QUEUED_MESSAGE_DISCARD_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON } from "./domain/values.js";
 export { waitedOnSettledHoldSql } from "./adapters/postgres.js";
@@ -129,9 +128,6 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       return outcome;
     },
     releaseIssueExecution: async (input: Parameters<ReturnType<typeof createReleaseIssueExecution>>[0]) => {
-      // Fork: a message this run has, whose receipt nobody waited for, gets no run of its own.
-      try { await settleLateSteers(db, { companyId: input.companyId, runId: input.runId }); }
-      catch (error) { logger.warn({ error, runId: input.runId }, "could not settle late steering receipts"); }
       // A run that ends owes its acknowledged steered messages a reply: any that no reply covers get their cancelled wake back before the drain promotes the next one.
       try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: input.runId, now: input.now }); }
       catch (error) { logger.warn({ error, runId: input.runId }, "could not release uncovered steered wakes"); }

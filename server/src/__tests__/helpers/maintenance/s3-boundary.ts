@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void> }) {
+export function createMaintenanceS3Boundary() {
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
@@ -22,22 +22,7 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         res.setHeader('content-type', 'application/xml');
         reply(200, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${keys.map(key => `<Contents><Key>${xml(key)}</Key><Size>${objects.get(key)!.bytes.length}</Size></Contents>`).join('')}</ListBucketResult>`); return;
       }
-      // Retention lists unfinished uploads and deletes every version. This small-object bucket
-      // has no multipart uploads and only the null version of each live key.
-      if (options?.workspaceSnapshots && !key && req.method === 'GET' && url.searchParams.has('uploads')
-        && [...url.searchParams.keys()].every(name => ['uploads', 'prefix', 'max-uploads', 'x-id'].includes(name))) {
-        res.setHeader('content-type', 'application/xml');
-        reply(200, '<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'); return;
-      }
-      if (options?.workspaceSnapshots && !key && req.method === 'GET' && url.searchParams.has('versions')
-        && [...url.searchParams.keys()].every(name => ['versions', 'prefix', 'max-keys', 'x-id'].includes(name))) {
-        const keys = [...objects.keys()].filter(key => key.startsWith(url.searchParams.get('prefix') ?? '')).sort();
-        if (keys.length > Math.min(1000, Number(url.searchParams.get('max-keys') ?? 1000))) throw new Error('Listing exceeds bounded single-page fixture');
-        res.setHeader('content-type', 'application/xml');
-        reply(200, `<ListVersionsResult><IsTruncated>false</IsTruncated>${keys.map(key => `<Version><Key>${xml(key)}</Key><VersionId>null</VersionId></Version>`).join('')}</ListVersionsResult>`); return;
-      }
-      const nullVersion = options?.workspaceSnapshots && req.method === 'DELETE' && url.searchParams.get('versionId') === 'null';
-      if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !(nullVersion && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
+      if (!key || [...url.searchParams.keys()].some(key => key !== 'x-id')) throw new Error('Unknown S3 fixture operation/query');
       if (req.method === 'PUT') {
         const chunks: Buffer[] = []; let length = 0;
         for await (const chunk of req) { length += chunk.length; if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
@@ -59,21 +44,10 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
-      if (req.method === 'GET') await options?.beforeGet?.(key);
       const object = objects.get(key);
       if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
-      if (req.headers.range && !options?.workspaceSnapshots) throw new Error('Range is outside this small-object fixture contract');
-      res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType);
-      if (req.headers.range) {
-        const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
-        if (!range || req.method !== 'GET') throw new Error('Unknown S3 fixture range');
-        const start = Number(range[1]), end = Math.min(Number(range[2]), object.bytes.length - 1);
-        if (start > end) { reply(416); return; }
-        res.setHeader('content-range', `bytes ${start}-${end}/${object.bytes.length}`);
-        res.setHeader('content-length', end - start + 1);
-        reply(206, object.bytes.subarray(start, end + 1)); return;
-      }
-      res.setHeader('content-length', object.bytes.length);
+      if (req.headers.range) throw new Error('Range is outside this small-object fixture contract');
+      res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType); res.setHeader('content-length', object.bytes.length);
       reply(200, req.method === 'GET' ? object.bytes : undefined);
     } catch (error) {
       errors.push(`${req.method} ${url.pathname + url.search}: ${error instanceof Error ? error.message : String(error)}`);

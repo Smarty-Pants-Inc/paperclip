@@ -12,6 +12,7 @@ import {
 import {
   aiConnectionMetadataSchema,
   aiProviderPluginAppDefinition,
+  aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
   aiProviderRoutingSchema,
   aiProviderRuntimeResultSchema,
@@ -24,8 +25,8 @@ import {
   type AiProviderRuntimeRequest,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
-import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
+import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
   createAiProviderCatalogReader,
@@ -38,27 +39,12 @@ import {
   verifyCachedManagedConnection,
   type AiProviderCatalogCacheOptions,
 } from "./ai-provider-catalog-cache.js";
-import {
-  createAiProviderFastResponseResolver,
-  isFastResponseExpiresAtValid,
-  parseAiProviderManifestDescriptor as parseManifestDescriptor,
-  validateFastResponseHeaders,
-  validatePluginAiBaseUrl,
-  type ResolveFastResponseRuntimeOptions,
-  type ResolvedPluginFastResponseRuntime,
-} from "./ai-provider-plugin-fast-response.js";
-import type { ManagedConfigEnv } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export {
   invalidateAiProviderCatalogCache,
   invalidateManagedConnectionCache,
-  isFastResponseExpiresAtValid,
   resetAiProviderPluginCachesForTest,
-  validateFastResponseHeaders,
-  validatePluginAiBaseUrl,
-  type ResolveFastResponseRuntimeOptions,
-  type ResolvedPluginFastResponseRuntime,
 };
 
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
@@ -85,23 +71,45 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
   });
 }
 
+export function validatePluginAiBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw unprocessable("The AI provider plugin returned an invalid endpoint URL.");
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw unprocessable("The AI provider plugin endpoint URL must not contain credentials, query parameters, or fragments.");
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw unprocessable("The AI provider plugin endpoint URL must use HTTPS (or loopback HTTP for local development).");
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+function parseManifestDescriptor(manifest: {
+  capabilities?: readonly string[];
+  aiProvider?: unknown;
+} | null | undefined): AiProviderPluginDescriptor | null {
+  if (!manifest?.capabilities?.includes("ai.providers.provide") || !manifest.aiProvider) {
+    return null;
+  }
+  const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
+  return parsed.success ? parsed.data : null;
+}
+
 export function aiProviderPluginService(
   db: Db,
   workerManager?: PluginWorkerManager,
   options?: {
     prepareTimeoutMs?: number;
-    fastResponseTimeoutMs?: number;
     catalogCache?: AiProviderCatalogCacheOptions;
-    env?: ManagedConfigEnv;
   },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
   const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
-  const { hasFastResponseRuntimeProvider, resolveFastResponseRuntime } =
-    createAiProviderFastResponseResolver(db, workerManager, {
-      fastResponseTimeoutMs: options?.fastResponseTimeoutMs,
-      env: options?.env,
-    });
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
     const descriptor = parseManifestDescriptor(plugin?.manifestJson);
@@ -448,7 +456,7 @@ export function aiProviderPluginService(
         await ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
-          { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
+          { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
           "Failed to auto-enable managed AI provider connection for company",
         );
       }
@@ -474,7 +482,7 @@ export function aiProviderPluginService(
         await ensureManagedConnection(company.id, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
-          { companyId: company.id, pluginKey, ...boundedErrorFields(error) },
+          { companyId: company.id, pluginKey, err: error instanceof Error ? error.message : String(error) },
           "Failed to auto-enable managed AI provider connection for company",
         );
       }
@@ -588,7 +596,7 @@ export function aiProviderPluginService(
           if (ensured) candidatesByPluginKey.set(plugin.pluginKey, [ensured]);
         } catch (error) {
           logger.warn(
-            { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
+            { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
             "Failed to resolve managed AI provider connection",
           );
         }
@@ -642,7 +650,7 @@ export function aiProviderPluginService(
                 if (candidates.length > 0) candidatesByPluginKey.set(pluginKey, candidates);
               }
             } catch (error) {
-              logger.warn({ companyId, ...boundedErrorFields(error) }, "Failed to resolve managed AI provider connection");
+              logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
             }
           })()
         : Promise.resolve(),
@@ -694,7 +702,7 @@ export function aiProviderPluginService(
         return accessible ? { ...entry.summary, managedConnection: accessible } : entry.summary;
       });
     } catch (error) {
-      logger.warn({ companyId, ...boundedErrorFields(error) }, "Failed to resolve managed AI provider connection");
+      logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
       return prepared.map((entry) => entry.summary);
     }
   }
@@ -971,7 +979,5 @@ export function aiProviderPluginService(
     revokeAllForPlugin,
     readConnectionPluginKey,
     isPluginReady,
-    hasFastResponseRuntimeProvider,
-    resolveFastResponseRuntime,
   };
 }
