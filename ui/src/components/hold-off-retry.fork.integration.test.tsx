@@ -75,7 +75,7 @@ describe("build 17: hold off instead of Retry", () => {
     act(() => root.render(<RetryQuestion />));
     const press = (name: string) => act(() => { [...document.querySelectorAll("button")].find(button => button.textContent === name)!.click(); });
     act(() => askBeforeRetry(go, cancel));
-    expect(document.body.textContent).toContain("This can begin a new conversation. Really?");
+    expect(document.body.textContent).toContain("Retry can make your agent forget this conversation. Retry anyway?");
     expect(go).not.toHaveBeenCalled();
     press("Cancel");
     expect([go.mock.calls.length, cancel.mock.calls.length]).toEqual([0, 1]);

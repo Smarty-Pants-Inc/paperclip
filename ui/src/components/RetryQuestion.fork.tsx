@@ -20,7 +20,7 @@ export function RetryQuestion() {
   const close = (answer?: () => void) => { setAsked(null); answer?.(); };
   return <AlertDialog open={asked !== null} onOpenChange={open => { if (!open && asked) close(asked.cancel); }}>
     <AlertDialogContent aria-describedby={undefined} data-testid="retry-question">
-      <AlertDialogHeader><AlertDialogTitle>This can begin a new conversation. Really?</AlertDialogTitle></AlertDialogHeader>
+      <AlertDialogHeader><AlertDialogTitle>Retry can make your agent forget this conversation. Retry anyway?</AlertDialogTitle></AlertDialogHeader>
       <AlertDialogFooter>
         <AlertDialogCancel>Cancel</AlertDialogCancel>
         <AlertDialogAction onClick={event => { event.preventDefault(); close(asked?.proceed); }}>Retry</AlertDialogAction>
