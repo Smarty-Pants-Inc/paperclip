@@ -1424,9 +1424,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation"
           // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
-          || context.livenessContinuationReason === "pi_tool_call_limit_reached"
-          // Fork: so does the continuation after the history guard's cut (native-history-cut.fork.ts).
-          || context.livenessContinuationReason === "pi_history_cut");
+          || context.livenessContinuationReason === "pi_tool_call_limit_reached");
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;

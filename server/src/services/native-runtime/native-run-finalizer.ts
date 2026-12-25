@@ -1,4 +1,4 @@
-import { historyCutsBefore, withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
+import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -51,7 +51,6 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_C
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { PERSON_BLOCK_PRESERVED_REASON, personBlockedTaskDuringRun } from "./person-block.fork.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_EXHAUSTED_CODE, NATIVE_HISTORY_CUT_NOTICE } from "./native-history-cut.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
@@ -65,8 +64,7 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { chatConversations } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -2220,14 +2218,6 @@ export async function finalizeNativeRun(input: {
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
     const capSequence = ownsProviderFailureDecision && !reviewContext && !stopRequested
       ? await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE) : null;
-    // Fork: a person's Stop or a pause can meet the guard's end in the same turn; that turn is theirs, not the guard's.
-    const historyCut = terminalState !== "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
-      && !nativeRunTurnStopRequested(savedStop)
-      && await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_HISTORY_CUT_NOTICE) !== null;
-    const earlierCuts = historyCut ? await historyCutsBefore(input.db, run, authoritativeIssue.id) : null;
-    const historyCutPlace = !historyCut ? undefined : isConversation(authoritativeIssue) ? "agent_chat" as const
-      : (await input.db.select({ id: chatConversations.id }).from(chatConversations).where(and(eq(chatConversations.companyId, run.companyId),
-        eq(chatConversations.issueId, authoritativeIssue.id))).limit(1)).length ? "outside_chat" as const : "task" as const;
     const externalWaitRefusedAfterCap = capSequence !== null && assessment.blocker?.ownerKind === "external" &&
       await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
@@ -2259,16 +2249,6 @@ export async function finalizeNativeRun(input: {
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
-      historyCut,
-      historyCutPlace,
-      historyCutContinuationCount: earlierCuts?.sincePerson ?? 0,
-      historyCutsBefore: earlierCuts?.inHour ?? 0,
-      // A 'cancelled' cut saved everything as it ended. After a 'failed' one the last save is that of the turn before it in this conversation.
-      historyCutSavedAt: !historyCut ? null : terminalState === "cancelled" ? new Date().toISOString() : !run.nativeSessionId ? null
-        : (await input.db.select({ at: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
-          eq(heartbeatRuns.nativeIssueId, authoritativeIssue.id), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-          inArray(heartbeatRuns.status, ["succeeded", "cancelled"]), sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`,
-          isNotNull(heartbeatRuns.finishedAt), ne(heartbeatRuns.id, run.id))).orderBy(desc(heartbeatRuns.finishedAt)).limit(1))[0]?.at?.toISOString() ?? null,
       // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
       // rule as the environment-blocker lane, read from the Runner's own list.
       toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
@@ -2280,7 +2260,7 @@ export async function finalizeNativeRun(input: {
         && result.reportedWorkDisposition === "blocked",
       // The earlier lookup covers successful blocked reports. A cap can also
       // end in a plain reply, yield or failure with older chat context.
-      hasQueuedChatRequest: queuedChatRequest || ((capSequence !== null || historyCut) &&
+      hasQueuedChatRequest: queuedChatRequest || (capSequence !== null &&
         !(terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") &&
         await hasQueuedChatRequest(input.db, childCompletionRecipient)),
       failureRetryCount: executionFailureRetryCount(run),
@@ -2335,7 +2315,6 @@ export async function finalizeNativeRun(input: {
     // but its answer still needs the review wait, even at cap exhaustion.
     const capDecision = (reason: string | null) => reason === NATIVE_TOOL_CALL_LIMIT_CODE || reason === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE;
     const capReport = capDecision(proposedDecision.reasonCode);
-    const cutDecision = (reason: string | null) => reason === NATIVE_HISTORY_CUT_CODE || reason === NATIVE_HISTORY_CUT_EXHAUSTED_CODE;
     const providerReply = (proposedDecision.statusAction === "done" || (capReport && result.reportedWorkDisposition === "done"))
       && reportsOnlyProviderMessage(result);
     const ownQuestion = (providerReply || capReport) && !isConversation(authoritativeIssue)
@@ -2525,7 +2504,7 @@ export async function finalizeNativeRun(input: {
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
         requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
-        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode) || cutDecision(decision.reasonCode) || stoppedCapRetry) && !reviewContext
+        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode) || stoppedCapRetry) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
@@ -2536,7 +2515,7 @@ export async function finalizeNativeRun(input: {
           || (refusedTurn !== null && decision.reasonCode === NATIVE_RUN_FAILED_CONTINUED_REASON)
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
-          || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED || cutDecision(decision.reasonCode)
+          || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
@@ -2652,13 +2631,10 @@ export async function finalizeNativeRun(input: {
       // including a cancellation that won after this finalizer read the run.
       const projectedRunStatus = sql`case when ${heartbeatRuns.status} = 'cancelled'
         then ${heartbeatRuns.status} else ${projectedStatus} end`;
-      // Fork: a Stop that came after the guard had ended the turn. Say who stopped the task, or recovery takes the run for a stranded one.
       const projectedResult = sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
         || ${JSON.stringify(finalizationMetadata)}::jsonb
         || ${clearExecutionFailure ? sql`case when ${heartbeatRuns.status} = 'cancelled' then '{}'::jsonb
-          else ${recoveredExecutionFailureMetadata()} end` : sql`'{}'::jsonb`}
-        || ${historyCut && projectedStatus === "cancelled" ? sql`case when ${heartbeatRuns.resultJson}->'personStop' is not null
-          then jsonb_build_object('cancelledByActorType', 'user', 'cancelledByUserId', ${heartbeatRuns.resultJson}#>>'{personStop,userId}') else '{}'::jsonb end` : sql`'{}'::jsonb`}`;
+          else ${recoveredExecutionFailureMetadata()} end` : sql`'{}'::jsonb`}`;
       const nextError = providerFailure ? sql`coalesce(${heartbeatRuns.error}, ${providerFailure.errorMessage})`
         : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.error}`;
       const nextErrorCode = providerFailure ? sql`coalesce(${heartbeatRuns.errorCode}, ${providerFailure.errorCode})`

@@ -47,7 +47,7 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
   return presentation?.responsibility === "system" && ["working", "retry_scheduled", "failed"].includes(presentation.state)
     && observedStatus !== "person_stopped" && !presentation.projectAccess && !presentation.setupFailure && !presentation.workspaceFailure && !presentation.runtimeSecretFailure
     // A configuration limit names what the person must change; its own card says it.
-    && !presentation.configurationLimitFailure && !presentation.historyCutStop
+    && !presentation.configurationLimitFailure
     && presentation.retryWait?.reason !== "dependency_blocked"
     && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
     && presentation.retryAction !== "move_forward"
