@@ -38,8 +38,9 @@ import type { ConnectionCredentialAccess } from "../credential-access.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import type { CatalogDefaultAccess } from "./default-access.js";
 import type { ConnectionHealth } from "./health.js";
-import { isAgentMailConnection } from "./discovery.js";
-import { ConnectionEditedDuringCheck, type MatchingReaders, type WithMatchingRead } from "./matching-read.js";
+import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
+import { ConnectionEditedDuringCheck, type WithMatchingRead } from "./matching-read.js";
+import { assertIssuedForAddress } from "../../connection-address-current.js";
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
 import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
@@ -54,7 +55,11 @@ function asRecord(value: unknown): Record<string, unknown> {
 type PublicationDependencies = {
   now: () => Date;
   audit: ToolAccessAudit;
-  withMatchingRead: WithMatchingRead;
+  getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
+  discoverTools: ToolCatalogDiscovery["discoverTools"];
+  discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
+  /** Fork: runs a refresh on a connection and the grant that belongs with it. Without it, discovery reads the grant itself. */
+  withMatchingRead?: WithMatchingRead;
   assertConnectorConnectionSetupEnabled: ConnectionSetupPolicy["assertConnectorConnectionSetupEnabled"];
   updateConnectionHealth: ConnectionHealth["updateConnectionHealth"];
   vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
@@ -62,14 +67,31 @@ type PublicationDependencies = {
   enableCatalogEntriesByDefault: CatalogDefaultAccess["enableCatalogEntriesByDefault"];
 };
 
-export function createToolCatalogPublication(db: Db, { now, audit, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
+export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
+  /** What a refresh reads a connection's tools, skills and held headers with. */
+  type RefreshReaders = {
+    discoverTools: ToolCatalogDiscovery["discoverTools"];
+    discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
+    headersHeldByGrant?: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
+  };
+  async function onMatchingRead<T>(
+    connectionId: string, actor: ActorInfo | undefined,
+    refresh: (connection: typeof toolConnections.$inferSelect, readers: RefreshReaders) => Promise<T>,
+  ): Promise<T> {
+    if (!withMatchingRead) return refresh(await getConnectionRow(connectionId), { discoverTools, discoverSkills });
+    return withMatchingRead(connectionId, actor, (connection, { credentials, discovery }) => refresh(connection, {
+      discoverTools: discovery.discoverTools, discoverSkills: discovery.discoverSkills, headersHeldByGrant: credentials.resolveCredentialHeadersHeldByGrant,
+    }));
+  }
+
   /**
    * MCP Skills: list the skills a server publishes and reconcile them. A
    * skill problem never fails the tool catalog refresh it rides on.
    */
   async function refreshSkills(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
+    if (!discoverSkills) return;
     try {
-      const listed = await withMatchingRead(connection.id, actor, (current, { discovery }) => discovery.discoverSkills(current, actor));
+      const listed = await onMatchingRead(connection.id, actor, async (current, readers) => readers.discoverSkills?.(current, actor));
       if (!listed?.fresh) return;
       await mcpSkillsService(db).reconcileListing(connection, listed.entries, actor?.actorId
         ? { actorType: actor.actorType ?? "user", actorId: actor.actorId }
@@ -86,6 +108,8 @@ export function createToolCatalogPublication(db: Db, { now, audit, withMatchingR
     quarantineManagedOAuthDraft?: boolean;
     skipDefaultProfileSync?: boolean;
     credentialHeaders?: Record<string, string>;
+    /** Fork: the connection as it was when `credentialHeaders` was issued for it. They go to no other address. */
+    credentialHeadersFor?: Pick<typeof toolConnections.$inferSelect, "config">;
   };
 
   async function refreshCatalog(
@@ -94,29 +118,29 @@ export function createToolCatalogPublication(db: Db, { now, audit, withMatchingR
     refreshOptions: RefreshOptions = {},
   ): Promise<ToolCatalogRefreshResult> {
     await actor?.managementContext?.reauthorize();
-    return withMatchingRead(connectionId, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
+    return onMatchingRead(connectionId, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
   }
 
   /** The refresh itself, on a connection and the grant that belongs with it. */
   async function refreshMatchingRead(
     connection: typeof toolConnections.$inferSelect,
-    { credentials, discovery }: MatchingReaders,
+    { discoverTools, headersHeldByGrant }: RefreshReaders,
     actor: ActorInfo | undefined,
     refreshOptions: RefreshOptions,
   ): Promise<ToolCatalogRefreshResult> {
-    const { resolveCredentialHeadersHeldByGrant } = credentials;
     if (connection.connectionPurpose === "ai") throw unprocessable("AI connections do not have a tool catalog");
+    if (refreshOptions.credentialHeadersFor) assertIssuedForAddress(refreshOptions.credentialHeadersFor, connection);
     await assertConnectorConnectionSetupEnabled(connection);
     const refreshedAt = now();
     const unavailableServices: string[] = [];
     let descriptors: McpToolDescriptor[];
     try {
-      descriptors = await discovery.discoverTools(
+      descriptors = await discoverTools(
         connection,
         refreshOptions.credentialHeaders ?? (restConnectorFor(connection)
-          ? await resolveCredentialHeadersHeldByGrant(connection, actor)
+          ? await headersHeldByGrant?.(connection, actor)
           : connection.transport === "mcp_remote"
-            ? await resolveCredentialHeadersHeldByGrant(connection, actor)
+            ? await headersHeldByGrant?.(connection, actor)
               .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers })
             : undefined),
         actor,

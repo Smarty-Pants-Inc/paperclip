@@ -272,6 +272,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
         ...projectedConnectionHeaders(connection),
         [credential.headerName]: `${credential.headerPrefix ?? ""}${token.token}`,
       },
+      credentialHeadersFor: connection,
     });
     const suggestedDefaults = recommendedDefaultsForApp(
       galleryEntry,

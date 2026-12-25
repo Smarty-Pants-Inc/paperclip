@@ -486,6 +486,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       quarantineManagedOAuthDraft: shouldFinalizeManagedDefaults,
       skipDefaultProfileSync: true,
       credentialHeaders: { Authorization: `Bearer ${credentials.accessToken}` },
+      credentialHeadersFor: connection,
     });
     const recommended = recommendedDefaultsForApp(galleryEntry!, method.key);
     const suggestedDefaults = subjectAgentId

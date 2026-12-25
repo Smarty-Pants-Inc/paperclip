@@ -1,3 +1,4 @@
+import type { toolConnections } from "@paperclipai/db";
 import type { ActorInfo } from "../types.js";
 import type { FinishToolApp, FinishToolAppResult, ToolCatalogRefreshResult, ToolConnectionHealthCheckResult } from "@paperclipai/shared";
 
@@ -8,6 +9,7 @@ export type RefreshConnectionCatalog = (connectionId: string, actor?: ActorInfo,
   quarantineManagedOAuthDraft?: boolean;
   skipDefaultProfileSync?: boolean;
   credentialHeaders?: Record<string, string>;
+  credentialHeadersFor?: Pick<typeof toolConnections.$inferSelect, "config">;
 }) => Promise<ToolCatalogRefreshResult>;
 export type CheckConnectionHealth = (connectionId: string, actor?: ActorInfo) => Promise<ToolConnectionHealthCheckResult>;
 export type FinishConnectionSetup = (companyId: string, connectionId: string, input: FinishToolApp, actor?: ActorInfo) => Promise<FinishToolAppResult>;

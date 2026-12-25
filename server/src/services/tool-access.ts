@@ -1149,7 +1149,7 @@ export function toolAccessService(
   });
   const connectionHealth = createConnectionHealth(db, { now, audit, getConnectionRow, withMatchingRead, setupPolicy, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId });
   const { updateConnectionHealth, checkConnectionHealth, sweepConnectionHealth } = connectionHealth;
-  const publishCatalog = createToolCatalogPublication(db, { now, audit, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault });
+  const publishCatalog = createToolCatalogPublication(db, { now, audit, getConnectionRow, discoverTools: catalogDiscovery.discoverTools, discoverSkills: catalogDiscovery.discoverSkills, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault });
   // Every catalog refresh (setup, scheduled discovery, or a read that
   // refreshes) classifies tools from the connector definition, so make sure
   // plugin-provided definitions are current first.

@@ -599,17 +599,20 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     const grant = await vaultGrantForConnection(connection, actor);
     const refs = grant?.credentialSecretRefs ?? connection.credentialSecretRefs;
     const values = await credentials.whileCurrent(async () => {
-      const resolved: Record<string, string> = {};
-      for (const key of COGNEE_STDIO_TEMPLATE.envKeys) {
+      const read = async (key: string) => {
         const ref = refs.find((candidate) => candidate.configPath === `env.${key}`);
         if (!ref) throw unprocessable("Reconnect Cognee to restore its Cloud credentials", { code: "missing_secret" });
-        resolved[key] = grant
+        return grant
           ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
           : await secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
               consumerType: "tool_connection", consumerId: connection.id, configPath: ref.configPath,
               actorType: "system", actorId: null,
             });
-      }
+      };
+      const resolved: Record<string, string> = {};
+      for (const key of COGNEE_STDIO_TEMPLATE.envKeys) resolved[key] = await read(key);
+      // The address is a saved value too, and a reconnect replaces it together with the key.
+      if (await read("COGNEE_BASE_URL") !== resolved.COGNEE_BASE_URL) throw new ConnectionEditedDuringCheck();
       return resolved;
     });
     let base: URL;

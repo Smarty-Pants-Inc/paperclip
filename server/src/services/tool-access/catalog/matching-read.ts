@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@paperclipai/db";
 import type { connectionGrants, toolConnections } from "@paperclipai/db";
-import { HttpError } from "../../../errors.js";
+import { conflict, HttpError } from "../../../errors.js";
 import type { ActorInfo } from "../types.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
 import type { ToolCatalogDiscovery } from "./discovery.js";
@@ -19,6 +19,9 @@ export class ConnectionEditedDuringCheck extends Error {
     super("The connection was edited while it was being checked");
   }
 }
+
+/** Far more edits than can overtake one check. Past it, the check itself must be writing something it compares. */
+const MOST_STARTS = 20;
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -153,12 +156,12 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
   /**
    * Runs a check on a connection and grant read together, and starts it again
    * when an edit commits before the check has used what it read. What was
-   * resolved across that edit is dropped, never given to a server. There is
-   * no limit to count: only another committed edit makes it start again, and
-   * what is stored is then what is checked.
+   * resolved across that edit is dropped, never given to a server, however
+   * often that happens. A connection that changes every time is answered with a
+   * conflict, and nothing is stored about it.
    */
   return async function withMatchingRead<T>(connectionId: string, actor: ActorInfo | undefined, check: (connection: Connection, readers: MatchingReaders) => Promise<T>): Promise<T> {
-    for (;;) {
+    for (let starts = 0; starts < MOST_STARTS; starts += 1) {
       const read = await open(connectionId, actor);
       try {
         return await check(read.connection, bind(read));
@@ -166,6 +169,7 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
         if (!(error instanceof ConnectionEditedDuringCheck)) throw error;
       }
     }
+    throw conflict("This connection kept changing while it was being checked. Try again.", { code: "connection_credentials_changed", connectionId });
   };
 }
 

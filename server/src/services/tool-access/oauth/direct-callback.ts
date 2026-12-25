@@ -489,6 +489,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         enableAllByDefault: shouldFinalizeDefaults,
         skipDefaultProfileSync: shouldFinalizeDefaults,
         credentialHeaders: { Authorization: `Bearer ${token.accessToken}` },
+        credentialHeadersFor: connection,
       });
       const [application] = await db
         .select()
