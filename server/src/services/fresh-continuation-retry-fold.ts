@@ -3,6 +3,7 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type 
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { cancelledCrashStart, cancelledStartDecisionCurrent } from "./native-runtime/cancelled-crash-start.fork.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
@@ -157,16 +158,23 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean; requireSameSession?: true };
+  sessionKept: boolean; requireSameSession?: true;
+  /** Fork: the run that was to be this continuation and was cancelled while it waited. */
+  cancelledRunId?: string };
 
-/** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
-export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
-  const [record] = await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+/** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation.
+ * Fork: so is one whose run was cancelled while it waited. `replacement`: the run that the server itself made in place of that run. */
+export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string;
+  replacement?: { id: string; retryOfRunId: string } }): Promise<UndeliveredContinuation | null> {
+  const [pending] = input.replacement ? [] : await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), eq(issueRecoveryActions.status, "resolved"),
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`))
     .orderBy(desc(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`)).limit(1).for("update");
+  const cancelled = pending ? null : await cancelledCrashStart(tx, input);
+  if (input.replacement && (cancelled?.byPerson !== false || cancelled.runId !== input.replacement.retryOfRunId)) return null;
+  const record = pending ?? cancelled;
   if (!record) return null;
   // A person can still send a message or press Retry after parking a task. The old
   // system continuation no longer supplies the lineage or policy for that request.
@@ -174,7 +182,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     const [task] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion,
       lastStatusDecisionId: issues.lastStatusDecisionId }).from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
-    if (!task || !crashDecisionCurrent(task, record.evidence)) return null;
+    if (!task || !(cancelled ? cancelledStartDecisionCurrent(task, cancelled) : crashDecisionCurrent(task, record.evidence))) return null;
   }
   const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; preTurnWriter?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
@@ -187,11 +195,14 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`),
-    sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
+    sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`,
+    // Fork: a run that was cancelled while it waited has done nothing in between.
+    cancelled ? sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)` : undefined,
+    input.replacement ? sql`${heartbeatRuns.id} <> ${input.replacement.id}` : undefined)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
     sessionKept: freshContinuationKeepsSession(record.evidence),
-    ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
+    ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}), ...(cancelled ? { cancelledRunId: cancelled.runId } : {}) };
 }
 
 export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {
@@ -214,10 +225,33 @@ export async function deliverContinuationAsRun(tx: Db, input: { companyId: strin
     continuationDelivery: "delivered", continuationRunId: input.runId, continuationDeliveredByPersonRun: true })}::jsonb` })
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, continuation.recoveryActionId),
       eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.returnOwnerAgentId, run.agentId),
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`)).returning({ id: issueRecoveryActions.id });
+      continuation.cancelledRunId ? sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${continuation.cancelledRunId}`
+        : sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`)).returning({ id: issueRecoveryActions.id });
   if (!delivered) throw new Error("continuation_delivery_owner_changed");
   await settleCoalescedFreshContinuationHolds(tx, { companyId: input.companyId, primaryId: continuation.recoveryActionId,
     delivery: "delivered", continuationRunId: input.runId });
   await foldWaitingRetriesIntoContinuation(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId,
     sourceRunId: continuation.sourceRunId });
+}
+
+/** Fork: the server cancelled the one further start after a crash while it waited, and made this run in its place, without a wake-up. At its
+ * first claim it becomes that start, also when a message or a Retry has joined it. A person's own request for a new conversation stands. */
+export async function takeCancelledCrashStart(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const { companyId, agentId, retryOfRunId } = run, before = run.contextSnapshot ?? {};
+  // A Retry asks for a new conversation only by its form (queue.ts).
+  const byRetryOnly = ["retry_failed_run", "task_retry"].includes(String(before.wakeReason)) && !queuedCommentIdsFromRunContext(before).length && !before.wakeCommentId;
+  if (!retryOfRunId || before.requireSameSession === true || (before.forceFreshSession === true && !byRetryOnly)) return;
+  const continuation = await undeliveredContinuation(tx, { companyId, issueId, agentId, replacement: { id: run.id, retryOfRunId } });
+  if (!continuation?.requireSameSession) return;
+  const { forceFreshSession: _fresh, ...kept } = before;
+  const context: Record<string, unknown> = { ...kept, ...undeliveredContinuationContext(continuation, kept), requireSameSession: true };
+  if (before.wakeReason === "issue_continuation_needed") {
+    // Nobody asked for it: it goes on only while the task's decision stays what it was (automaticTurnStillOwned).
+    const [task] = await tx.select({ version: issues.statusVersion, decision: issues.lastStatusDecisionId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    Object.assign(context, { crashStatusVersion: task!.version, crashStatusDecisionId: task!.decision });
+  }
+  await tx.update(heartbeatRuns).set({ contextSnapshot: context }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+  await deliverContinuationAsRun(tx, { companyId, issueId, runId: run.id, continuation });
+  Object.assign(run, { contextSnapshot: context, retryOfRunId: continuation.sourceRunId });
 }
