@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
@@ -357,6 +357,18 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect([...whole].sort()).toEqual(Array.from({ length: count }, (_, index) => index + 1));
   }, 120_000);
 
+  /** Where the run's saved context and profile hold this value. */
+  const kept = (ran: Ran, secret: string) => {
+    const found: string[] = [];
+    const look = (value: unknown, path: string): void => {
+      if (typeof value === "string") { if (value.includes(secret)) found.push(path); }
+      else if (value && typeof value === "object") for (const [key, entry] of Object.entries(value)) look(entry, `${path}.${key}`);
+    };
+    look(ran.row.contextSnapshot, "context");
+    look(ran.row.runnerProfileJson, "profile");
+    return found;
+  };
+
   // The mask leaves a protocol value such as a status as it is, or refuses the whole input. So a status that is a registered secret's value is not told in short.
   it.each([
     ["the new status", "blocked", "in_progress", "blocked"],
@@ -371,6 +383,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expectSameConversation(first, second);
     expect(second.turn!.message).toContain("Now the red ones.");
     expect(second.turn!.message).not.toContain(secret);
+    expect(kept(second, secret), "the run's saved row").toEqual([]);
     expect(short(second)).toBeNull();
     expect(await reasons(t, second)).toEqual(["assignment_changed"]);
   }, 120_000);
@@ -385,6 +398,26 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
       await expectShort(t, ran);
       expect(said(ran)).toEqual([body]);
       expect(ran.turn!.message).not.toContain("in_review");
+      expect(kept(ran, "in_review"), "the run's saved row").toEqual([]);
     }
+  }, 120_000);
+
+  // Only the long turn names the branch of the task's workspace. A short turn between two changes doesn't make it known.
+  it("a workspace's new branch is told with the next new status, also after a short turn that did not name it", async () => {
+    const tree = family("BRANCH");
+    const branch = (t: Seeded, branchName: string) => t.db.update(executionWorkspaces).set({ branchName }).where(eq(executionWorkspaces.companyId, t.companyId));
+    const { t, first } = await started({}, tree.prepare);
+    expect(await branch(t, "count-the-boxes").returning()).not.toHaveLength(0);
+    const second = await say(t, "Now the red ones.");
+    expectSameConversation(first, second);
+    await expectShort(t, second);
+    await tree.set(t, tree.parent, { status: "done" });
+    const third = await say(t, "And the blue ones.");
+    expect(short(third), JSON.stringify(short(third))).toBeNull();
+    expect(third.turn!.message).toContain("count-the-boxes");
+    // It is known now: the next new status comes alone.
+    await tree.set(t, tree.parent, { status: "in_progress" });
+    const fourth = await say(t, "And the black ones.");
+    expect((await expectShort(t, fourth)).statusChanges).toEqual({ parents: [{ task: "BRANCH-1", from: "done", to: "in_progress" }] });
   }, 120_000);
 });
