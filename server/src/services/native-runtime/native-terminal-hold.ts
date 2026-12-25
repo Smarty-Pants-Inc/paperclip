@@ -244,11 +244,13 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     or(
       and(eq(issueRecoveryActions.status, "active"),
-        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE]),
+        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE]),
         // A newer same-run continuation written beside the system's save is
         // covered only while that save still systems. An exhausted save hands
         // the newest same-run hold to the board; it no longer covers this one.
         or(sql`not (${savedWorkspaceForRunCondition()})`, savedWorkspaceStillSystems())),
+      // Fork: a crash keeps its bound also after the save has given up: nothing else would tell a person then.
+      and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)),
       and(eq(issueRecoveryActions.status, "active"),
         inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
         // A run proven not to have changed a file needs no save: its last saved version is what the continuation uses.
