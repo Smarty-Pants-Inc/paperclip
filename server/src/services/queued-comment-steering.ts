@@ -216,7 +216,8 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
   if (!earlier.length) return null;
   const many = earlier.length > 1;
   return {
-    text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
+    // The agent can have written its answer in this very turn, before anything of it is saved. Whether it has, only the agent knows.
+    text: `\n\n[Paperclip note, not from the person: ${many ? `${earlier.length} earlier messages that opened this turn` : "an earlier message that opened this turn"} had no saved reply when this one was handed over. If you have already answered ${many ? "them" : "it"} in this turn, don't repeat that; if you haven't, answer ${many ? "them" : "it"} too.]`,
     // Names the opening this message is answered with: a sole opening by its own id, several by severalMessageOpening.
     combinedOpeningId: opening.length === 1 ? earlier[0]!.id : (await severalMessageOpening(executor, {
       id: input.runId, companyId: input.companyId, driverKind: run!.driverKind, contextSnapshot: context }).catch(unread))?.name ?? undefined,
