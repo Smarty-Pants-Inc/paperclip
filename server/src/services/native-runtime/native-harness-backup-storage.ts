@@ -14,6 +14,7 @@ import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provid
 import type { StorageService } from "../../storage/types.js";
 import { lockNativeRunnerCheckpointOwner, validateNativeRunnerCheckpointOwner, type NativeRunnerCheckpointFenceOwner } from "./native-runner-checkpoint.js";
 import { loadConfig } from "../../config.js";
+import { logger } from "../../middleware/logger.js";
 import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
@@ -411,10 +412,17 @@ export async function restoreDurableNativeHarnessBackup(input: {
   // it next checks the signal, so keep the step that was running when it fired.
   let atAbort: NativeHarnessRestoreProgress | undefined;
   try {
-    return await withDownloadProgressDeadline(input, (storage, signal) => {
+    return await withDownloadProgressDeadline(input, async (storage, signal) => {
       if (signal?.aborted) atAbort = { ...progress };
       else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
-      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
+      for (;;) {
+        const restored = await restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
+        if (restored !== "superseded") return restored;
+        // Fork: only another save that landed meanwhile leads here, and the one deadline covers every try.
+        logger.warn({ companyId: input.companyId, scopeDigest: input.scopeDigest, receivedBytes: progress.receivedBytes },
+          "A newer save of this session landed while an older one was downloading; restoring the newer one");
+        Object.assign(progress, { phase: "lookup", receivedBytes: 0, byteSize: null } satisfies NativeHarnessRestoreProgress);
+      }
     });
   } catch (error) {
     attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
@@ -426,7 +434,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
-}): Promise<boolean> {
+}): Promise<boolean | "superseded"> {
   const { progress } = input;
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
@@ -486,8 +494,19 @@ async function restoreCurrentNativeHarnessBackup(input: {
       // A deadline or Stop that fired during the local copy must not publish.
       input.signal?.throwIfAborted();
       progress.phase = "publish";
-      await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
-        backupRoot: input.backupRoot, pendingRoot: pending });
+      // Fork: the download can take minutes, and a save that landed meanwhile is newer than these files. A save becomes
+      // current under this lock and reaches the disk after that, so none can come between this look and the renames.
+      const placed = await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
+        backupRoot: input.backupRoot, pendingRoot: pending, place: rename => input.db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`);
+          const [still] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+            .where(and(eq(nativeHarnessBackups.id, row.id), eq(nativeHarnessBackups.status, "current")));
+          if (!still) return false;
+          input.signal?.throwIfAborted();
+          await rename();
+          return true;
+        }) });
+      if (!placed) return "superseded";
     } finally { await removeNativeHarnessBackup(pending); }
     input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;
