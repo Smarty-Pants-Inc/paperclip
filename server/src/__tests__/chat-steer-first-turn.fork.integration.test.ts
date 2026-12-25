@@ -157,6 +157,18 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await attempt(f.scope)).toBe(sent);
   }, 60_000);
 
+  // "Answer this message now" names one message. The others keep their place until its reply is there.
+  it("a message saved after an opening that the person had answered on its own waits for the next reply", async () => {
+    const f = await seed({ kiwiAt: -100, wait: closing });
+    await db.update(issueComments).set({ chatDeliveryIntent: { mode: "interrupt", runId: randomUUID(), revision: randomUUID(), state: "pending" } }).where(eq(issueComments.id, f.alphaId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run!,
+      actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null } });
+    expect(board.entries.find(entry => entry.comment.id === f.kiwiId)?.automaticHold).toBe("next_run");
+    expect(await attempt(f.scope)).toBe("not_sent");
+  }, 60_000);
+
   it("the opening itself is not sent a second time when a waiting request still names it", async () => {
     const f = await seed({ kiwiAt: -100 });
     await db.update(agentWakeupRequests).set({ payload: sql`replace(${agentWakeupRequests.payload}::text, ${f.kiwiId}, ${f.alphaId})::jsonb` })

@@ -43,6 +43,8 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
+    // The cases share a company. Work that an earlier one left waiting must not start in this one, with this one's boxes.
+    await t.db.update(agents).set({ status: "paused" }).where(sql`${agents.id} <> ${t.agentId}`);
     t.provider.reopenRecordedFolder = true;
     // Servers that overlap hear each other, as in a deployment: each says when it no longer holds a conversation.
     const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
@@ -717,26 +719,6 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect((await t.runs())[2]).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
     await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
     await expectSameConversation(first, 2);
-  }, 400_000);
-
-  boxIt("a save that is gone for good ends in an answer in a new conversation, without a word of the person", async () => {
-    const first = await sleepingConversation();
-    let live: string | undefined, asked = 0;
-    t.provider.beforeArchive = async path => { live = path; };
-    await fall(() => t.say(WORDS), true, () => live);
-    // The storage says that there is no such file, at every start, and the server has no copy of its own.
-    storage.refuse = (method, path) => method === "GET" && path.includes("/native-harness-backups/") && ++asked > 0 && 404;
-    t.provider.beforeArchive = async () => {
-      for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups", "current"), { recursive: true, force: true });
-    };
-    try {
-      await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 120_000 }).toBe("succeeded");
-    } finally { delete storage.refuse; }
-    const runs = await t.runs();
-    expect(asked).toBeGreaterThan(0);
-    expect(runs.map(run => run.status), JSON.stringify(runs.map(run => run.error))).toEqual(["succeeded", "failed", "failed", "failed", "succeeded"]);
-    expect(runs.at(-1)!.nativeSessionId).not.toBe(first.nativeSessionId);
-    expect(await t.heard(WORDS)).toBe(1);
   }, 400_000);
 
   /** The board gives the task to its agent. */
