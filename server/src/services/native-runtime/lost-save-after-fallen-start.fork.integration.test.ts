@@ -1,13 +1,13 @@
 // Fork: a start fell before its turn, and by the next start the conversation's save is gone from the file storage. The sandbox still holds the
 // conversation, but the fallen start's own state lies in front of it, and nobody can put that aside without the save to compare with.
 // Real queue, PostgreSQL, executor, Runner and S3 client. The sandbox provider and the model are stand-ins.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect } from "vitest";
-import { agents, environmentLeases, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, environments, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -111,24 +111,56 @@ describeEmbeddedPostgres("a start that fell before its turn, and then the save i
     expect((await t.holds()).filter(hold => hold.status === "active"), "nothing is left to do").toEqual([]);
   }, 400_000);
 
-  boxIt("the storage retry leaves the waiting message for its turn and keeps the old sandbox out of the new conversation", async () => {
+  const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+  /** Every file that this sandbox has of the conversation: its path, and the SHA-256 of its bytes. */
+  async function filesOf(sandbox: string, session: string) {
+    const disk = t.boxes.get(sandbox)!.outside("/box"), folder = `/sessions/${sha256(session)}/`;
+    const files = (await readdir(disk, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
+    return Object.fromEntries(files.filter(path => path.includes(folder)).sort().map(path => [path.slice(path.indexOf(folder) + folder.length), sha256(readFileSync(path))]));
+  }
+  const transcripts = (files: Record<string, string>) => Object.keys(files).filter(path => path.endsWith("session.jsonl"));
+
+  // The new conversation goes on in the sandbox of the old one. What the old one left there is its last copy, and no server's work may touch it.
+  boxIt("the storage retry leaves the waiting message for its turn, and the old conversation's files stay as they are", async () => {
     await asleep();
     await t.close();
-    const first = await asleep(), [old] = t.boxes.keys();
+    const first = await asleep(), old = [...t.boxes.keys()][0]!, oldSession = first.nativeSessionId!;
     await fallenStart();
     await saveGone();
+    const left = await filesOf(old, oldSession);
+    expect(transcripts(left)).toHaveLength(1);
     await until(() => answered(WORDS));
-    const runs = await t.runs(), last = runs.at(-1)!;
-    const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
-    expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+    const answers = async () => (await t.runs()).filter(run => run.status === "succeeded").length;
+    const last = (await t.runs()).at(-1)!, told = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+      .map(comment => comment.body).filter(body => body.startsWith("New session"));
+    expect(last.nativeSessionId).not.toBe(oldSession);
     expect(await t.heard(WORDS), await story()).toBe(1);
-    const next = leases.find(lease => lease.heartbeatRunId === last.id)?.providerLeaseId;
-    expect(next).toBeTruthy();
-    expect(next, await story()).not.toBe(old);
-    expect(leases.some(lease => lease.providerLeaseId === old &&
-      (lease.metadata?.reusableSandboxKeptAfterReplacement as { onlyCopy?: boolean } | undefined)?.onlyCopy)).toBe(true);
+    expect(await answers(), "the first message's and this one's").toBe(2);
+    expect(await t.turns()).toHaveLength(2);
+    expect((await t.runs()).some(run => run.error?.includes("continuation_source_context_missing")), await story()).toBe(false);
+    expect(await told()).toEqual(["New session · Earlier messages are still available."]);
+    expect(await filesOf(old, oldSession)).toEqual(left);
+    expect(transcripts(await filesOf(old, last.nativeSessionId!)), "beside those of the new conversation").toHaveLength(1);
+
+    // Another image: the task gets another sandbox. The old one is stopped, and its disk stays.
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    await t.say(MORE);
+    await until(() => answered(MORE));
+    expect(await t.heard(MORE), await story()).toBe(1);
+    expect(await t.heard(WORDS), await story()).toBe(1);
+    expect(await answers()).toBe(3);
+    expect(await t.turns()).toHaveLength(3);
+    expect(await told()).toHaveLength(1);
+    const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId)), next = (await t.runs()).at(-1)!;
+    expect(next.nativeSessionId, "the new conversation goes on there").toBe(last.nativeSessionId);
+    expect([...t.boxes.keys()].filter(sandbox => sandbox !== old), await story()).toContain(leases.find(lease => lease.heartbeatRunId === next.id)?.providerLeaseId);
+    expect(leases.filter(lease => lease.providerLeaseId === old && lease.status !== "expired").map(lease => lease.metadata?.reusableSandboxKeptAfterReplacement))
+      .toEqual([expect.objectContaining({ onlyCopy: true })]);
+    await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(old); }, { timeout: 60_000 }).toBe(false);
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(t.boxes.has(old), "it stands").toBe(true);
     expect(t.cleanup).not.toContainEqual({ method: "environmentDestroyLease", providerLeaseId: old });
-    expect(runs.some(run => run.error?.includes("continuation_source_context_missing")), await story()).toBe(false);
+    expect(await filesOf(old, oldSession)).toEqual(left);
   }, 400_000);
 
   boxIt("with a sound save the server still goes on in the same conversation", async () => {
