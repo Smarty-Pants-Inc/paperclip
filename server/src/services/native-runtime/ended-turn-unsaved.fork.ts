@@ -48,10 +48,11 @@ export async function failedTurnStaysUnsaved(db: Pick<Db, "select">, lease: { co
   return issueId !== null && runId !== null && await closeFoundNoRunner(db, { companyId, runId }) && await turnFailedUnsaved(db, { companyId, issueId, runId });
 }
 
-/** Whether a close of this run's session failed because its Runner didn't answer. That failure stays: no later close saves the turn. */
+/** Whether a close of this run's session failed because its Runner didn't answer. That failure stays: no later close saves the turn. One that says
+ * that the next close still may isn't counted. */
 export async function closeFoundNoRunner(db: Pick<Db, "select">, { companyId, runId }: Pick<Scope, "companyId" | "runId">): Promise<boolean> {
   const [closed] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
-    eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed"), sql`${heartbeatRunEvents.payload}->>'failureKind' = 'runner_did_not_stop'`)).limit(1);
+    eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed"), sql`${heartbeatRunEvents.payload}->>'failureKind' = 'runner_did_not_stop'`, sql`not ${heartbeatRunEvents.payload} ? 'laterCloseMaySave'`)).limit(1);
   return closed !== undefined;
 }
 

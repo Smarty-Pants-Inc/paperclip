@@ -1734,7 +1734,8 @@ async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, 
   const event = {
     companyId, runId, agentId, eventType: "native.warm_session_close_failed", stream: "system", level: "error",
     message: "The warm session's close failed, so its last turn is not saved yet.",
-    payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
+    // Fork: nobody gives the turn up while the next close can still save it (ended-turn-unsaved.fork.ts).
+    payload: { reason, ...warmCloseFailureFields(error), closeAttempt, ...(error instanceof NativeSessionCloseUnrecoverableError && laterCloseMaySave(error.settlement) ? { laterCloseMaySave: true } : {}),
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
   };
   const pending = { queued: false };

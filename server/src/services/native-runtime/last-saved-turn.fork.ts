@@ -159,7 +159,7 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, newest.id)));
   // A turn that failed is no answer. Its sandbox can also be one whose stop was ordered and never confirmed: no start gets that one, so
   // this start has another. Whatever that turn's Runner still does there, nobody sends it anything any more.
-  const failed = await turnFailedUnsaved(db, { companyId, issueId, runId: newest.id });
+  const failed = await turnFailedUnsaved(db, { companyId, issueId, runId: newest.id }) && !await savedOnThisServer(db, { companyId, runId: newest.id });
   const left = leases.filter(lease => reusableSandboxKeptAfterReplacement(lease) || failed && lease.status === "pending_cleanup");
   if (!leases.length || leases.some(lease => lease.providerLeaseId === box || !left.includes(lease) && !["released", "expired"].includes(lease.status))) return;
   const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id, failed });
@@ -188,6 +188,13 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
 
 /** How a turn ends. When only the connection to its Runner broke, this server writes a "turn.failed" itself, in the Runner's name: that is no end. */
 const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"], ONLY_THE_CONNECTION = "notification_transport_failed";
+
+/** Without an object store the last save is a copy on this server's own disk, and no row names it. A failed turn that has one isn't lost: the
+ * conversation simply goes on from it. */
+async function savedOnThisServer(db: Db, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
+  const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  return run !== undefined && (await copiesOfThisServer(record(run.profile))).includes(runId);
+}
 
 /** The failed turn stays behind: this start has another sandbox, and nobody can save the turn from the one where it is. */
 async function turnLeftInOtherSandbox(db: Db, turn: Parameters<typeof turnFailedInOtherSandbox>[1]): Promise<boolean> {
@@ -219,7 +226,7 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
   const turns = await db.select({ id: heartbeatRuns.id, last: lastTurnEvent(companyId, sql`heartbeat_runs.id`) }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, fell)));
   const failed = fell.find(id => turns.find(run => run.id === id)?.last === "turn.failed");
-  if (!failed) return false;
+  if (!failed || await savedOnThisServer(db, { companyId, runId: failed })) return false;
   const turn = { companyId, issueId, runId: failed, providerLeaseId };
   return await turnFailedUnsavedAndItsSandboxStopped(db, turn) || await turnLeftInOtherSandbox(db, turn);
 }
@@ -265,12 +272,13 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const stopped = { companyId, issueId, runId: cut.id, providerLeaseId: lease.providerLeaseId };
   // The failed turn stays in a sandbox that this start didn't get. With a saved turn before it the start goes on from there, once it
   // chooses the run it follows (goBackToLastSavedTurn). Without one nobody waits for that sandbox.
-  if (kept && !tries.length && cut.turn === "turn.failed" && await turnLeftInOtherSandbox(db, stopped)) {
+  const lost = cut.turn === "turn.failed" && !await savedOnThisServer(db, { companyId, runId: cut.id });
+  if (kept && !tries.length && lost && await turnLeftInOtherSandbox(db, stopped)) {
     return await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, failed: true }) ? null : "given_up";
   }
   const saved = await stoppedTurnEndedAndSaved(db, { ...stopped, sessionId }) || await onlyItsFilesCameLate(db, { ...stopped, sessionId });
   // Nor is a turn that failed, when its Runner has left nothing that a start can open.
-  const failed = !saved && cut.turn === "turn.failed" && await turnFailedUnsavedAndItsSandboxStopped(db, stopped) && await runnerLeftOpen(input.target, sessionId);
+  const failed = !saved && lost && await turnFailedUnsavedAndItsSandboxStopped(db, stopped) && await runnerLeftOpen(input.target, sessionId);
   const ended = failed || !saved && await turnWasEndedAndItsSandboxStopped(db, stopped);
   // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again, and so is one after
   // a turn that somebody ended and that is in no save.
