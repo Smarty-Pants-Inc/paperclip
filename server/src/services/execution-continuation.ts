@@ -26,7 +26,7 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
 import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
-import { messagesLeftWaiting } from "./native-runtime/crash-start-waiting.fork.js";
+import { historyExclusions } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -351,6 +351,7 @@ export async function buildExecutionContinuation(input: {
   prospectiveTaskStatus?: "todo";
   /** Native-only preparation metadata, never serialized into the model prompt. */
   onNativeReadState?: (state: NativeContinuationReadState) => void;
+  onHistoryExclusions?: (ids: ReadonlySet<string>) => void;
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -367,8 +368,10 @@ export async function buildExecutionContinuation(input: {
     }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-  // Fork: a message that waits for its own turn is no history yet, and no objective of somebody else's run.
-  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId, runId: input.runId }) : new Set<string>();
+  // A check before admission has no run yet. At dispatch use one history boundary for the turn and its hand-over.
+  const left = input.runId ? await historyExclusions(db, { companyId, issueId, agentId: input.agentId, runId: input.runId,
+    leavesWaitingMessages: input.context.leavesWaitingMessages === true }) : new Set<string>();
+  input.onHistoryExclusions?.(left);
   const allRows = await db
     .select()
     .from(issueComments)

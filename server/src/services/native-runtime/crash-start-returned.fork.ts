@@ -164,7 +164,8 @@ async function queueAgain(tx: Tx, run: { id: string; companyId: string; issueId:
   const { companyId, issueId } = run, authors = [...new Set(messages.map(comment => comment.author!))];
   for (const author of authors) {
     const own = messages.filter(comment => comment.author === author), ids = own.map(comment => comment.id);
-    const context = withQueuedCommentIdsInRunContext({ issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented" }, ids);
+    // Like an existing waiting message above, a new receipt can go straight from release into its own turn.
+    const context = withQueuedCommentIdsInRunContext({ issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", leavesWaitingMessages: true }, ids);
     await tx.insert(agentWakeupRequests).values({ companyId, agentId: run.agentId, source: "automation", triggerDetail: "system",
       reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: author,
       requestedAt: own[0]!.createdAt, updatedAt: now, idempotencyKey: `crash-start-returned:${run.id}:${ids[0]}`,
@@ -175,7 +176,7 @@ async function queueAgain(tx: Tx, run: { id: string; companyId: string; issueId:
     const { _paperclipWakeContext: before, executionWait: _wait, crashStartReturned: _returned, interactionOrigin, mutation, ...card } = payload ?? {};
     await tx.insert(agentWakeupRequests).values({ companyId, agentId: run.agentId, source, triggerDetail, reason, status: "deferred_issue_execution", requestedByActorType, requestedByActorId,
       requestedAt, updatedAt: now, idempotencyKey: `crash-start-returned:${run.id}:${String(card.interactionId)}`, payload: { ...card, mutation, ...(interactionOrigin ? { interactionOrigin } : {}), ...marks,
-        _paperclipWakeContext: { ...card, taskId: issueId, source: (before as { source?: unknown } | undefined)?.source ?? "issue.interaction", wakeReason: "issue_commented" } } });
+        _paperclipWakeContext: { ...card, taskId: issueId, source: (before as { source?: unknown } | undefined)?.source ?? "issue.interaction", wakeReason: "issue_commented", leavesWaitingMessages: true } } });
   }
   return authors.length + answers.length > 0;
 }

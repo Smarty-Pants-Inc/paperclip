@@ -492,6 +492,118 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
       }
     }, 240_000);
 
+  realProcessIt.each(["opening", "falling", "another waiting"])("the fallen run carried two messages: Stop returns a third without adding it to either later turn (%s)", async when => {
+    const t = await task("exit", "opening-two"), third = await t.person(), fourth = await t.person();
+    const more = "Check the amber ledger";
+    expect((await t.took())[1]).toEqual([1, 2]);
+    const text = "Check the green ledger";
+    let pressed: Promise<void> | undefined, returned: string | undefined;
+    t.edits.beforeResume = async ({ binding: { runId } }) => {
+      if (pressed) return writeFile(t.mode, "ok");
+      returned = await t.write(text, third);
+      if (when === "another waiting") await t.write(more, fourth);
+      pressed = pressStop(t, runId, third);
+      await expect.poll(async () => (await t.runs()).find(run => run.id === runId)?.resultJson, { timeout: 20_000 })
+        .toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
+    };
+    await t.recover(when === "falling" ? "exit" : "ok");
+    await pressed;
+    t.edits.beforeResume = undefined;
+    await writeFile(t.mode, "ok");
+    const runs = await t.passes(true, 6);
+    expect(runs[2]?.resultJson?.personStop).toMatchObject({ returned: [returned] });
+    await answered(t, 1, 2);
+    expect((await t.took()).slice(3)).toEqual(when === "another waiting" ? [[1], [2], [4]] : [[1], [2]]);
+    const inputs = (await t.inputs()).slice(1);
+    expect(inputs).toHaveLength(when === "another waiting" ? 3 : 2);
+    expect(inputs[0]).toContain(VIOLET);
+    expect(inputs[1]).toContain(ORANGE);
+    if (when === "another waiting") expect(inputs.map(input => input.includes(more))).toEqual([false, false, true]);
+    for (const turn of inputs) expect(turn).not.toContain(text);
+  }, 240_000);
+
+  realProcessIt("a message returned during the wait stays out of the next writer's history, even on a later start", async () => {
+    const t = await task("exit", "opening-two");
+    const [first, second] = await t.db.select().from(issueComments)
+      .where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "user"))).orderBy(asc(issueComments.createdAt));
+    await pressStop(t, t.crashed.id, first!.authorUserId!);
+    await writeFile(t.mode, "ok");
+    const runs = await t.passes(true, 5);
+    expect(runs[1]?.resultJson?.personStop).toMatchObject({ returned: [first!.id] });
+    await answered(t, 2);
+    expect((await t.inputs()).at(-1)).toContain(ORANGE);
+    const again = async (writer: typeof t.owner, body: string) => {
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      const id = await t.write(body, writer, { forceFreshSession: true, explicitFreshSession: true });
+      const run = (await t.passes()).at(-1)!;
+      expect(run.status).toBe("succeeded");
+      expect(run.contextSnapshot?.wakeCommentId).toBe(id);
+      return run;
+    };
+    await again(second!.authorUserId as typeof t.owner, "Check February too.");
+    const turns = (await t.inputs()).slice(1);
+    expect(turns).toHaveLength(2);
+    for (const input of turns) expect(input).not.toContain(VIOLET);
+    // A fresh send is a new message even when the words have not changed.
+    await again(t.owner, VIOLET);
+    expect((await t.inputs()).at(-1)).toContain(VIOLET);
+  }, 240_000);
+
+  realProcessIt.each(["cap", "accepted-then-failed"])("a later turn after %s still leaves the returned message out", async fault => {
+    const t = await task(), second = await t.person();
+    let hit = false;
+    t.edits.duringSetup = async () => {
+      const run = (await t.runs()).findLast(run => run.status === "running");
+      const wake = (await t.wakes()).find(wake => wake.id === run?.wakeupRequestId);
+      if (!hit && wake?.requestedByActorId === second) { hit = true; await writeFile(t.mode, fault); }
+      else if (hit) await writeFile(t.mode, "ok");
+    };
+    let pressed: Promise<void> | undefined;
+    t.edits.beforeResume = async ({ binding: { runId } }) => {
+      t.edits.beforeResume = undefined;
+      await t.write(VIOLET);
+      await t.write(ORANGE, second);
+      pressed = pressStop(t, runId);
+      await expect.poll(async () => (await t.runs()).find(run => run.id === runId)?.resultJson, { timeout: 20_000 })
+        .toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
+    };
+    await t.recover("ok");
+    await pressed;
+    await t.passes(true, 3);
+    await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
+    await t.passes(true, 3);
+    expect(hit).toBe(true);
+    const inputs = (await t.inputs()).slice(1);
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]).toContain(ORANGE);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", responsibleUserId: second });
+    for (const turn of inputs) expect(turn).not.toContain(VIOLET);
+  }, 240_000);
+
+  realProcessIt.each(["first", "last"])("a Stop recorded as the start falls holds its own message on release (written %s)", async order => {
+    const t = await task(), second = await t.person();
+    let marked = false;
+    t.edits.beforeResume = async ({ binding: { runId } }) => {
+      if (marked) return writeFile(t.mode, "ok");
+      marked = true;
+      if (order === "first") await t.write(VIOLET);
+      await t.write(ORANGE, second);
+      if (order === "last") await t.write(VIOLET);
+      await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+        personStop: { requestedAt: new Date().toISOString(), userId: t.owner } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    };
+    await t.recover("exit");
+    t.edits.beforeResume = undefined;
+    await writeFile(t.mode, "ok");
+    const runs = await t.passes(true, 7);
+    expect(runs[2]?.errorCode).toBe("native_provider_process_crashed");
+    expect(runs[3]).toMatchObject({ status: "succeeded", responsibleUserId: second });
+    expect((await t.inputs())[1]).toContain(ORANGE);
+    expect((await t.took()).slice(3)).toEqual([[order === "first" ? 2 : 1]]);
+    expect((await t.waiting()).map(wake => wake.requestedByActorId)).toEqual([t.owner]);
+    expect(sum((await t.heard()).violet)).toBe(0);
+  }, 240_000);
+
   realProcessIt("two persons get a run each", async () => {
     const t = await task();
     const second = await t.person();

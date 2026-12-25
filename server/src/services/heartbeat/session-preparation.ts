@@ -10,7 +10,7 @@ import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { messagesLeftWaiting } from "../native-runtime/crash-start-waiting.fork.js";
+import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -50,6 +50,7 @@ export interface HeartbeatSessionPreparationInput {
     /** Fork: the server itself asks for a new conversation, because the saved one can't go on. The person is told so. */
     freshByServer?: boolean;
     issueRef: (Pick<typeof issues.$inferSelect, "id"> & { projectId?: string | null }) | null;
+    excludedHistoryIds?: ReadonlySet<string>;
     issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
     taskProjectContext: (Pick<typeof projects.$inferSelect, "env"> & { id?: string }) | null;
     workspaceProjectContext: (Pick<typeof projects.$inferSelect, "updatedAt"> & { id?: string }) | null;
@@ -673,7 +674,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
-      ...(context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id }) : []),
+      // A chat has no execution continuation to supply the exclusions.
+      ...(input.task.excludedHistoryIds ?? await historyExclusions(db, { companyId: agent.companyId, issueId: issueRef.id,
+        agentId: agent.id, runId: run.id, leavesWaitingMessages: context.leavesWaitingMessages === true })),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
