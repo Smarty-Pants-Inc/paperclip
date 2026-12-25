@@ -160,23 +160,27 @@ export async function assertDefaultOrganizationGrantKeeps(
  * revoked one.
  */
 export async function reconcileDefaultOrganizationGrant(
-  dbClient: ToolAccessMutationDb,
+  dbClient: ToolAccessMutationDb & Pick<Db, "transaction">,
   connection: typeof toolConnections.$inferSelect,
   changes: ReadonlyMap<string, ToolCredentialSecretRef | null>,
 ) {
   if (!grantFollowsConnection(connection) || changes.size === 0) return null;
   const active = activeDefaultOrganizationGrantWhere(connection);
-  const [existing] = await dbClient.select().from(connectionGrants).where(active).limit(1);
-  if (!existing) return null;
-  const keyed = new Map([...changes].map(([path, ref]) => [samePath(path), ref]));
-  const credentialSecretRefs = mergeGrantPaths(existing.credentialSecretRefs, keyed);
-  await assertOrganizationGrantRefs(dbClient, connection.companyId, credentialSecretRefs);
-  const [updated] = await dbClient
-    .update(connectionGrants)
-    .set({ credentialSecretRefs, updatedAt: new Date() })
-    .where(and(eq(connectionGrants.id, existing.id), active))
-    .returning();
-  return updated ?? null;
+  return dbClient.transaction(async (tx) => {
+    const [existing] = await tx.select().from(connectionGrants).where(active).limit(1).for("update");
+    if (!existing) return null;
+    // The grant takes these refs for the address the caller's transaction wrote or locked.
+    await lockConnectionAddress(tx, connection);
+    const keyed = new Map([...changes].map(([path, ref]) => [samePath(path), ref]));
+    const credentialSecretRefs = mergeGrantPaths(existing.credentialSecretRefs, keyed);
+    await assertOrganizationGrantRefs(tx, connection.companyId, credentialSecretRefs);
+    const [updated] = await tx
+      .update(connectionGrants)
+      .set({ credentialSecretRefs, updatedAt: new Date() })
+      .where(and(eq(connectionGrants.id, existing.id), active))
+      .returning();
+    return updated ?? null;
+  });
 }
 
 /**
