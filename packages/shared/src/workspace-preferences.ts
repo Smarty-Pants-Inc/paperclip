@@ -13,6 +13,10 @@ export interface WorkspacePreference {
   reasoningDisplay?: Record<string, ReasoningDisplay>;
   /** Fork: this server's default for an agent left out (instance setting of the same name). Absent = Inline. */
   reasoningDisplayDefault?: ReasoningDisplay;
+  /** Fork: this server's message boxes leave out Plan mode (instance setting of the same name). Absent = offered. */
+  planModeHidden?: true;
+  /** Fork: "/" leaves out the names of skills and routines (instance setting of the same name). Absent = listed. */
+  skillCommandsHidden?: true;
   updatedAt: string | null;
 }
 
