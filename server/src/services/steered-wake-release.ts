@@ -461,6 +461,23 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   return [];
 }
 
+/** A server that ended a chat's turn has this long to write the reply down. After it another one settles the turn without it. */
+const CHAT_REPLY_DUE_MS = 60_000;
+
+/**
+ * Until when the reply of an ended chat turn is still due, or null. The run reads as ended before its reply stands in the chat, and only the reply says
+ * which messages it answers: whoever released them in between would give them all to the agent again.
+ */
+export async function chatReplyDueUntil(db: Pick<Db, "select">, run: { id: string; companyId: string }): Promise<number | null> {
+  const [row] = await db.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.conversationAgentId, heartbeatRuns.agentId),
+      sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.runtimeMode, "native"),
+      eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
+  const until = row?.finishedAt ? row.finishedAt.getTime() + CHAT_REPLY_DUE_MS : 0;
+  return until > Date.now() ? until : null;
+}
+
 /**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
