@@ -3,11 +3,12 @@
 // PostgreSQL, object store, executor and Runner; only the provider and the model are stand-ins.
 import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { STORAGE_OUTAGE_WAIT } from "../../storage/storage-unavailable.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Check April too.", MORE = "And May, please.";
@@ -42,4 +43,40 @@ describeEmbeddedPostgres("a saved conversation whose copy on the server's disk i
       expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(row => row.body).filter(body => body.startsWith("New session"))).toEqual([]);
     } finally { await t.close(); }
   }, 240_000);
+
+  // The server is replaced, and the sandbox with the conversation's Runner runs on. What that Runner holds is asked for first: nothing has to be fetched.
+  boxIt("asks the Runner that still runs after a restart, when the copy is broken and the store doesn't answer", async () => {
+    const t = await refusingSandboxTask(fixture), wait = STORAGE_OUTAGE_WAIT as { budgetMs: number }, budgetMs = wait.budgetMs;
+    t.provider.reopenRecordedFolder = true;
+    wait.budgetMs = 3_000;
+    try {
+      const old = await t.otherServer({ sameDisk: true });
+      await t.say("Check March.", {}, old.wakeup);
+      const first = (await t.runs()).at(-1)!;
+      expect(first.status, first.error ?? "first turn").toBe("succeeded");
+      await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 60_000 }).toContain("current");
+      const gone = new Promise(resolve => old.child.once("exit", resolve));
+      old.child.kill("SIGKILL");
+      await gone;
+      const [copy] = readdirSync(t.controller, { recursive: true }).map(String).filter(name => name.includes("failover-backups/current/") && name.endsWith("runner-state.json"));
+      writeFileSync(join(t.controller, copy!), "{}");
+      storage.refuse = (method, path) => method === "GET" && path.includes("/native-harness-backups/");
+      await t.say(WORDS);
+      const over = async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0;
+      for (const since = Date.now(); Date.now() - since < 150_000 && !await over();) {
+        const later = new Date(Date.now() + 60 * 60_000);
+        await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(and(eq(nativeRunFinalizations.issueId, t.issueId), eq(nativeRunFinalizations.phase, "retryable_failure")));
+        await t.heartbeat.recoverNativeRunsAfterRestart(new Date());
+        await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+        await t.heartbeat.promoteDueScheduledRetries(later);
+        await t.drain();
+        await new Promise(resolve => setTimeout(resolve, 1_000));
+      }
+      const seen = JSON.stringify((await t.runs()).map(run => [run.status, run.errorCode, run.error]));
+      expect(await over(), seen).toBe(true);
+      expect((await t.runs()).at(-1)!.nativeSessionId).toBe(first.nativeSessionId);
+      expect((await t.turns()).map(turn => turn.before), "the model knows the turn before").toEqual([0, 1]);
+      expect(await t.heard(WORDS)).toBe(1);
+    } finally { wait.budgetMs = budgetMs; delete storage.refuse; await t.close(); }
+  }, 300_000);
 });
