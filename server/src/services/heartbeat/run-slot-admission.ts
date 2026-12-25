@@ -1,6 +1,7 @@
-import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
@@ -34,6 +35,14 @@ export function memberOwnAgentSql(companyId: SQL | typeof heartbeatRuns.companyI
   return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
       and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
     where ${p.primaryAgentId} = ${agentId} and ${p.companyId} = ${companyId})`;
+}
+
+/** Fork: true when this user is an active member who has an agent of their own, as in memberOwnAgentSql. */
+export function memberWithOwnAgentSql(companyId: SQL | AnyPgColumn, userId: SQL | AnyPgColumn) {
+  const p = userCompanyPreferences, m = companyMemberships;
+  return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
+      and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
+    where ${p.userId} = ${userId} and ${p.companyId} = ${companyId} and ${p.primaryAgentId} is not null)`;
 }
 
 // Fork: `besides` is room beside the limit. Then every running run is counted, not only as many as the limit.
@@ -99,6 +108,7 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
 // answer, a retry, a continuation, and the run of the person's message). A conversation is one person's chat with
 // one agent (issues_conversation_identity_idx), assigned to that agent, so this lets through at most that agent's
 // own concurrency per live conversation, never any other issue's run.
+// Fork: and a run whose task holds a person's card answer that no run has taken yet (holdsPersonsAnswerSql).
 export function reservedRunSql() {
   const r = heartbeatRuns, i = issues;
   // Keep the indexed issue ID typed. Older snapshots may have a malformed
@@ -106,13 +116,32 @@ export function reservedRunSql() {
   const contextId = canonicalExecutionUuid(sql`${r.contextSnapshot} ->> 'issueId'`);
   const { notSuperseded, readyAgain } = supersessionSql(); // Fork: shared with reservedPlaceFreeSql.
   return sql<boolean>`(${r.status} = 'queued'
-    and ((${memberOwnAgentSql(r.companyId, r.agentId)} and (${notSuperseded} or ${readyAgain}))
+    and (((${memberOwnAgentSql(r.companyId, r.agentId)} or ${holdsPersonsAnswerSql()}) and (${notSuperseded} or ${readyAgain}))
       or (${notSuperseded} and exists (select 1 from ${i}
       where ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId} and ${i.assigneeAgentId} = ${r.agentId}
         and ${i.conversationUserId} is not null
         and ${i.id} = coalesce(${r.issueId}, ${r.nativeIssueId}, ${contextId})
         and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
         and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
+}
+
+/**
+ * Fork: correlated to heartbeatRuns: the run's task holds a card answer that a person gave this agent and that no run has taken yet.
+ * An answer never joins another run. It has a waiting run of its own, or it is saved behind the run that the task has already, which
+ * may wait for another reason: then that run takes it. Only an answer of an active member who has an agent of their own counts,
+ * not one that an agent gave. A claimed answer is taken. A saved one lets the task's next run pass, and none after that has started, so
+ * one that stays behind gives one pass and no more.
+ */
+function holdsPersonsAnswerSql() {
+  const r = heartbeatRuns, w = agentWakeupRequests;
+  // Read by agent_wakeup_requests_company_active_issue_idx, and the started runs by heartbeat_runs_company_issue_created_idx.
+  return sql<boolean>`exists (select 1 from ${w} where ${w.companyId} = ${r.companyId} and ${w.payload} ->> 'issueId' = ${r.issueId}::text
+    and ${w.status} in ('queued', 'deferred_issue_execution') and ${w.agentId} = ${r.agentId} and ${w.requestedByActorType} = 'user'
+    and ${w.payload} ->> 'mutation' = 'interaction' and ${w.payload} ->> 'interactionStatus' not in ('cancelled', 'expired')
+    and ${memberWithOwnAgentSql(w.companyId, w.requestedByActorId)}
+    and case ${w.status} when 'queued' then ${w.id} = ${r.wakeupRequestId}
+      else not exists (select 1 from ${r} as begun where begun.company_id = ${r.companyId} and begun.issue_id = ${r.issueId}
+        and begun.agent_id = ${r.agentId} and begun.started_at > ${w.requestedAt}) end)`;
 }
 
 function supersessionSql() {

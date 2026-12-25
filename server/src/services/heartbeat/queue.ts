@@ -55,7 +55,7 @@ import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDef
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -7467,6 +7467,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (admission.kind === "deferred") {
               if (replyUser) await recheckDeferredQuota();
+              // Fork: a person's card answer lets the waiting run that it is saved behind pass the run limits (reservedRunSql): ask for its start now.
+              if (activeExecutionRun.status === "queued" && opts.requestedByActorType === "user" && payload?.mutation === "interaction")
+                await notifyQueuedRunCommitted(tx, { companyId: agent.companyId, agentId });
               onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };
             }

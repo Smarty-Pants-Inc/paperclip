@@ -5,8 +5,6 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createDb } from "@paperclipai/db";
-import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
-import { fakeCodexAppServer } from "./native-restart.js";
 
 // Fork. The real server as its own process from this checkout (authenticated mode, its own disposable database), with the
 // real runner daemon and the repository's deterministic Codex protocol fixture as the provider. Two made-up people sign in
@@ -37,7 +35,7 @@ export async function until<T>(description: string, check: () => Promise<T | nul
 }
 
 /** The provider command: the fixture, logging each request, that can hold one turn open or make a turn's end wait. */
-function writeProviderCommand(dir: string): string {
+function writeProviderCommand(dir: string, fakeCodexAppServer: string): string {
   const source = `#!${process.execPath}
 const { spawn } = require("node:child_process");
 const { appendFileSync, existsSync, rmSync, watch } = require("node:fs");
@@ -111,8 +109,8 @@ function inviteToken(link: string | undefined, base: string): string {
   }
 }
 
-/** One server, with its own home, database and provider; Avery's company, Blake as a member, and two agents. */
-export async function startServer() {
+/** One server, with its own home, database and provider; Avery's company, Blake as a member, and two agents (none with `runnerAgents: false`). */
+export async function startServer({ env: extraEnv = {}, runnerAgents = true }: { env?: Record<string, string>; runnerAgents?: boolean } = {}) {
   const work = mkdtempSync(path.join(os.tmpdir(), "paperclip-startup-stop-server-"));
   const providerDir = path.join(work, "provider"), tmp = path.join(work, "tmp");
   const home = path.join(work, "home"), instanceId = "startup-stop-server", codexHome = path.join(work, "codex-home");
@@ -121,15 +119,18 @@ export async function startServer() {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const secret = () => randomBytes(24).toString("hex");
+  // Loaded only for runner agents: the runner package takes about 1 GB of the test's memory.
+  const runnerEnv = async () => ({ PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir, (await import("./native-restart.js")).fakeCodexAppServer),
+    PAPERCLIP_RUNNER_BINARY: (await import("../../vendor/paperclip-runner/index.js")).defaultCapabilityRunnerdBinary(),
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}` });
   const env = { ...process.env, NODE_ENV: "test", TMPDIR: tmp, PORT: String(port), PAPERCLIP_E2E_PORT: String(port), PAPERCLIP_HOME: home,
     PAPERCLIP_INSTANCE_ID: instanceId, PAPERCLIP_CONFIG: config,
     PAPERCLIP_E2E_BUILD_UI: "0", SERVE_UI: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false",
     PAPERCLIP_API_URL: base, PAPERCLIP_DEPLOYMENT_MODE: "authenticated", PAPERCLIP_DEPLOYMENT_EXPOSURE: "private",
     PAPERCLIP_BIND: "loopback", BETTER_AUTH_SECRET: secret(), PAPERCLIP_AGENT_JWT_SECRET: secret(),
     PAPERCLIP_DECISION_SIGNING_SECRET: secret(), PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1",
-    HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir), CODEX_HOME: codexHome,
-    OPENAI_API_KEY: "made-up-fixture-key", PAPERCLIP_RUNNER_BINARY: defaultCapabilityRunnerdBinary(),
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}` };
+    HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", CODEX_HOME: codexHome,
+    OPENAI_API_KEY: "made-up-fixture-key", ...(runnerAgents ? await runnerEnv() : {}), ...extraEnv };
   const serverLog = path.join(work, "server.log");
   const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"],
     { cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")], env });
@@ -200,9 +201,9 @@ export async function startServer() {
         return row.status !== "paused" && row.status !== "pending_approval"; });
       return id;
     };
-    const agents = { warm: await agent("Worker", "warm"), perTurn: await agent("Worker per turn", "per_turn") };
+    const agents = runnerAgents ? { warm: await agent("Worker", "warm"), perTurn: await agent("Worker per turn", "per_turn") } : { warm: "", perTurn: "" };
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
-    return { avery, blake, db, companyId, agents, providerDir, providerLog, stop };
+    return { base, avery, blake, db, companyId, agents, providerDir, providerLog, stop };
   } catch (error) {
     await stop();
     throw error;
