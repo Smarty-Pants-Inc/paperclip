@@ -1,7 +1,7 @@
 // Fork: a fresh continuation revokes the old run's write authority. Its
 // decision can still give ONE successor read access to the saved checkpoint.
 import { isDeepStrictEqual } from "node:util";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql, notInArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
   nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -27,13 +27,14 @@ export const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 // A previously settled task can have several losses before the first
 // automatic recovery decision. Unlike a new burst, there are no older
 // decision receipts to walk. The worker must re-prove every failed attempt.
-type SettledPin = { held: true; stage: true; wake?: never; pointerId: string; writerId: string; writerDigest: string;
+type SettledPin = { held: true; stage: true; wake?: never; stopped?: never; pointerId: string; writerId: string; writerDigest: string;
   sessionId: string; uploads: string[]; digest: string };
 type Pin = SettledPin | {
   held?: never;
   pointerId: string; lastRunId: string; writerId: string; sessionId: string; stage: boolean;
   sourceDigest: string; writerDigest: string; uploads: string[]; wake?: SavedWake; acceptedTransport?: true;
   events: { run: string; last: string; count: number }[];
+  /** Starts among the uploads that a person's Stop ended before they did anything. */ stopped?: string[];
 };
 
 // Fork: the provider accepted the opening, then its notification channel
@@ -67,7 +68,7 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
   const { companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId } = source;
   if (!issueId || !sessionId || source.status !== "failed" || !checkpoint || (stage && remaining < 2)) return;
   const failed = alias(heartbeatRuns, "interrupted");
-  const [pointer] = await db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
+  const runBefore = async (passOver: string[]) => (await db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
     previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, mode: heartbeatRuns.runtimeMode,
     samePerson: sql<boolean>`${heartbeatRuns.responsibleUserId} is not distinct from ${failed.responsibleUserId}`,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
@@ -80,13 +81,25 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
       // The run that was claimed before the refused start, not the one made before it.
-      stage ? sql`${heartbeatRuns.id} <> ${failed.id} and ${lastStartedAt()} < ${lastStartedAt(sql.raw('"interrupted"'))}` : eq(heartbeatRuns.id, source.id)))
+      stage ? sql`${heartbeatRuns.id} <> ${failed.id} and ${lastStartedAt()} < ${lastStartedAt(sql.raw('"interrupted"'))}` : eq(heartbeatRuns.id, source.id),
+      passOver.length ? notInArray(heartbeatRuns.id, passOver) : undefined))
     .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
     .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
       eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${sessionId}`))
-    .orderBy(desc(lastStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    .orderBy(desc(lastStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1))[0];
+  let pointer = await runBefore([]);
+  // A start that a person stopped before it did anything left the conversation as it found it.
+  const stopped: string[] = [];
+  if (stage && pointer?.status === "cancelled") {
+    const { stoppedStartDidNothing } = await import("./stopped-start-proof.fork.js");
+    while (pointer?.status === "cancelled" && stopped.length < remaining
+      && await stoppedStartDidNothing(db, { companyId, agentId, issueId, normalizedSessionId: sessionId, runId: pointer.previousId })) {
+      stopped.push(pointer.previousId);
+      pointer = await runBefore(stopped);
+    }
+  }
   if (!pointer || pointer.mode !== "native" || !pointer.lastRunId) return;
   const saved = record(pointer.checkpoint), staged = record(checkpoint);
   for (const [id, data] of [[source.id, staged], [pointer.previousId, saved]] as const) {
@@ -113,6 +126,7 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
       writerId = prior.writerId;
       writerDigest = prior.writerDigest;
       uploads.push(...prior.uploads);
+      stopped.push(...prior.stopped ?? []);
     } else if (pointer.status === "failed" && pointer.phase === "terminal_failure" && pointer.samePerson && failedAtRunnerStageUpload(pointer)) {
       // Another upload failed in the same burst, and the person wrote before the server had decided. That message took its place.
       const prior = await pinKeptRestart(db, { companyId, agentId, id: pointer.previousId, nativeIssueId: issueId, nativeSessionId: sessionId,
@@ -121,6 +135,7 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
       writerId = prior.writerId;
       writerDigest = prior.writerDigest;
       uploads.push(...prior.uploads);
+      stopped.push(...prior.stopped ?? []);
     } else if (pointer.phase !== "committed" || !pointer.result) return;
   } else if (writerId !== source.id || wake) return;
   if (pointer.lastRunId !== writerId && !uploads.includes(pointer.lastRunId)) return;
@@ -129,7 +144,7 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
   const events = await checkpointEvents(db, companyId, [source.id, writerId]);
   if (stage && events.some(event => event.run === source.id)) return;
   return { pointerId: pointer.id, lastRunId: pointer.lastRunId, writerId, sessionId, stage, events, uploads,
-    writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}),
+    writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}), ...(stopped.length ? { stopped } : {}),
     ...(acceptedTransport ? { acceptedTransport: true as const } : {}) };
 }
 
