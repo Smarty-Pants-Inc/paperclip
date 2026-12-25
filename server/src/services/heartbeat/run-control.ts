@@ -1666,6 +1666,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
+    // Fork: the live worker asks for one request. It sets a later time only for one with a wait on it, so one without is looked at
+    // now, however young it is. The pass over all requests keeps the pace for both.
+    const lookedAtLongEnoughAgo = () => {
+      const paced = lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000));
+      return scope.requestId ? or(paced, sql`${agentWakeupRequests.payload}->'executionWait' is null`) : paced;
+    };
     const waits = await db.select({
       id: agentWakeupRequests.id,
       companyId: agentWakeupRequests.companyId,
@@ -1696,7 +1702,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        lookedAtLongEnoughAgo(),
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const seen = new Set<string>();
@@ -1709,7 +1715,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const [claimed] = await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(
         eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        lookedAtLongEnoughAgo(),
       )).returning({ id: agentWakeupRequests.id });
       if (!claimed) continue;
       // Match normal admission's deterministic current blocker selection. An

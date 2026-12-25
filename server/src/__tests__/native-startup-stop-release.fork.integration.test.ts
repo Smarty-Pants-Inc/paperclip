@@ -8,6 +8,7 @@ import {
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { attentionService } from "../services/attention.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -427,7 +428,7 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     const setStatus = (status: string) => issueService(db).update(issueId, { status, actorUserId: userId });
     const settleLease = () => db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
-    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt, callback, serverPass, setStatus, settleLease, writtenBeforeStop };
+    return { task: and(eq(issues.companyId, companyId), eq(issues.id, issueId)), issueId, userId, released, receipt, callback, serverPass, setStatus, settleLease, writtenBeforeStop, started, heartbeat };
   }
 
   it.each(["active", "pending_cleanup"] as const)("a message saved after the Stop waits while the stopped run's environment is %s, then starts once", async lease => {
@@ -499,6 +500,32 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     expect(await t.serverPass(one)).toBe(1);
     expect(await t.serverPass(one)).toBe(1);
   });
+
+  // The live worker looks when it gets a notice or when a time is set. Nothing ages the request here, and nobody writes again.
+  it.each([["without a wait", false], ["with a wait", true]] as const)("the live worker starts a message once after the lift, also right after its last look: %s", async (_what, waits) => {
+    const { db } = h, t = await messageAfterEmptyStop(), errors: unknown[] = [];
+    if (waits) {
+      await t.setStatus("blocked");
+      expect(await t.callback()).toBe(0);
+    } else await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(t.task).for("update");
+      const resumed = t.callback();
+      await expect.poll(async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`))[0]!.n, { timeout: 15_000 }).toBeGreaterThan(0);
+      await issueService(tx as unknown as Db).update(t.issueId, { status: "blocked", actorUserId: t.userId }, tx);
+      void resumed.catch(error => { errors.push(error); });
+    });
+    await t.started();
+    expect((await t.receipt()).payload?.executionWait !== undefined).toBe(waits);
+    const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { errors.push(error); } });
+    try {
+      await t.heartbeat.registerDeferredReceiptWork(work, () => true).ready;
+      await t.setStatus("in_progress");
+      await expect.poll(async () => (await t.receipt()).status, { timeout: 45_000, interval: 500 }).not.toBe("deferred_issue_execution");
+      expect(await t.started()).toBe(1);
+    } finally { await work.stop(); }
+    expect(errors).toEqual([]);
+  }, 90_000);
 
   it("a message written before the Stop stays saved in the server's own pass", async () => {
     const t = await messageAfterEmptyStop();
