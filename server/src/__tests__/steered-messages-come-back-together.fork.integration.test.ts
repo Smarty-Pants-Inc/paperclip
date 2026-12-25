@@ -122,6 +122,7 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
           expect(made.status, JSON.stringify(made.body)).toBe(201);
           return made.body.id as string;
         },
+        withdraw: async (cardId: string) => expect((await own.post(`/api/issues/${issueId}/interactions/${cardId}/withdraw`).send({})).status).toBeLessThan(300),
         async ends(status: "succeeded" | "failed" = "succeeded") {
           await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(sourceRun);
           await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
@@ -216,6 +217,54 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     await t.ends();
     const next = await c.next();
     expect(next.runs.map(run => run.messages)).toEqual([["one", "two"]]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it("wait on the question that the agent asks anew: four messages and two questions are three turns", async () => {
+    const c = await chat(), first = await c.turn(await c.comment("one"));
+    await first.steer("two");
+    const withdrawn = await first.card();
+    await first.ends();
+    const second = await c.turn(await c.comment("three"));
+    await second.steer("four");
+    await second.withdraw(withdrawn);
+    const card = await second.card();
+    await second.ends();
+    expect(await c.next()).toEqual({ runs: [], waiting: [] });
+    await c.answer(card);
+    const next = await c.next();
+    expect(next.runs).toHaveLength(1);
+    expect([...new Set([...next.runs[0]!.messages, ...next.runs[0]!.carried])].sort()).toEqual(["four", "one", "three", "two"]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it("come back together when the person puts the new question away", async () => {
+    const c = await chat(), first = await c.turn(await c.comment("one"));
+    await first.steer("two");
+    const withdrawn = await first.card();
+    await first.ends();
+    const second = await c.turn(await c.comment("three"));
+    await second.steer("four");
+    await second.withdraw(withdrawn);
+    const card = await second.card();
+    await second.ends();
+    await c.putAway(card);
+    const next = await c.next();
+    expect([...next.runs.map(run => run.messages), ...next.waiting]).toEqual([["one", "two", "three", "four"]]);
+  }, 60_000);
+
+  it("come back with the later ones when the agent only withdraws its question", async () => {
+    const c = await chat(), first = await c.turn(await c.comment("one"));
+    await first.steer("two");
+    const withdrawn = await first.card();
+    await first.ends();
+    const second = await c.turn(await c.comment("three"));
+    await second.steer("four");
+    await second.withdraw(withdrawn);
+    expect(await c.next()).toEqual({ runs: [], waiting: [] });
+    await second.ends();
+    const next = await c.next();
+    expect(next.runs.map(run => run.messages)).toEqual([["one", "two", "three", "four"]]);
     expect(next.waiting).toEqual([]);
   }, 60_000);
 });
