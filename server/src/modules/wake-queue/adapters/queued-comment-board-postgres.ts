@@ -389,16 +389,20 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
  * run was started to answer. What a person wrote after it follows it, also when the run did not exist yet: between two
  * replies the one before is still being closed, and a second message sent in that moment is older than the run. What is
  * older than the opening is the backlog of an earlier run and keeps its own, and so does the opening itself when a waiting
- * request still names it: the run has it already. A run that names no message of its own (a system start) keeps its
- * creation as the line. */
+ * request still names it: the run has it already. A system start or a person's Interrupt keeps the line at run creation:
+ * choosing one message to answer now does not bring the rest of the waiting queue with it. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const created = activeRun.createdAt.getTime(), opening = queuedCommentIdsFromRunContext(activeRun.contextSnapshot);
   if (!opening.length) return created;
-  const [newest] = await executor.select({ at: sql<string | null>`max(${issueComments.createdAt})` }).from(issueComments).where(and(
+  const [messages] = await executor.select({
+    newest: sql<string | null>`max(${issueComments.createdAt})`,
+    interrupt: sql<boolean | null>`bool_or(${issueComments.chatDeliveryIntent} @> '{"mode":"interrupt","state":"pending"}'::jsonb)`,
+  }).from(issueComments).where(and(
     eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "user"),
     inArray(issueComments.id, opening)));
-  return newest?.at ? Math.min(created, new Date(newest.at).getTime() + 1) : created;
+  if (!messages?.newest || messages.interrupt) return created;
+  return Math.min(created, new Date(messages.newest).getTime() + 1);
 }
 
 // Same binding as steerableCopy's last check. Read just the attachment registry once for
