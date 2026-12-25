@@ -91,11 +91,26 @@ export function startPluginWorkerSync(db: Db, manager: PluginWorkerManager, load
   };
 }
 
+/** Fork: a run that this server takes up from another one keeps its claim and can't go back to the queue, so it waits here
+ * while the add-on starts: as an ordinary start does, for two starts at most. A worker that is up is never asked to start
+ * anew: a turn may be at work through it. */
+export async function awaitEnvironmentPluginWorker(...[db, environment, manager, signal]: Parameters<typeof prepareEnvironmentPluginWorker>) {
+  for (let start = 0; start < 2; start++) {
+    const wait = await prepareEnvironmentPluginWorker(db, environment, manager, signal, true);
+    if (!wait) return;
+    let abort!: () => void;
+    const aborted = new Promise<void>(resolve => { abort = resolve; signal.addEventListener("abort", abort, { once: true }); });
+    try { await Promise.race([wait.pending, aborted]); } finally { signal.removeEventListener("abort", abort); }
+    signal.throwIfAborted();
+  }
+}
+
 export async function prepareEnvironmentPluginWorker(
   db: Db,
   environment: Environment | null,
   manager: PluginWorkerManager | undefined,
   signal: AbortSignal,
+  onlyWhenDown = false,
 ): Promise<{ pending: Promise<boolean> } | null> {
   const runtime = manager && runtimes.get(manager);
   if (!runtime || (environment?.driver !== "sandbox" && environment?.driver !== "plugin")) return null;
@@ -112,7 +127,7 @@ export async function prepareEnvironmentPluginWorker(
         workerManager: manager, preferReady: true }))?.plugin ?? null;
   if (!readPlugin) return null;
   const plugin = await readPlugin();
-  if (plugin?.status === "ready" && runtime.isRuntimeCurrent(plugin)) return null;
+  if (plugin?.status === "ready" && (onlyWhenDown ? manager.isRunning(plugin.id) : runtime.isRuntimeCurrent(plugin))) return null;
   if (plugin?.status === "ready") {
     const pending = runtime.reconcileRuntime(plugin.id).catch(err => {
       logger.warn({ err, pluginId: plugin.id }, "Could not prepare local environment plugin worker");

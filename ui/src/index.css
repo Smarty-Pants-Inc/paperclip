@@ -2481,20 +2481,17 @@ html[data-task-viewport][data-viewport-keyboard] #root {
 .dark .task-chat-status-line { --task-chat-status-ink: var(--muted-foreground); }
 .task-chat-status-label { font-weight: inherit; white-space: nowrap; }
 .task-chat-status-clock { color: inherit; font-weight: inherit; font-size: inherit; }
-.task-chat-status-shimmer {
-  --status-shimmer-highlight: oklch(0.38 0 0);
-  background: linear-gradient(90deg, var(--task-chat-status-ink) 0%, var(--task-chat-status-ink) 38%, var(--status-shimmer-highlight) 50%, var(--task-chat-status-ink) 62%, var(--task-chat-status-ink) 100%);
-  background-size: 200% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: shimmer-text-slide var(--motion-conversation-tool-shimmer) linear infinite;
-}
-/* Light words are near-black, so their band is a darker grey there; dark mode keeps its band. */
-.dark .task-chat-status-shimmer { --status-shimmer-highlight: oklch(0.5 0 0); }
-@media (prefers-reduced-motion: reduce) {
-  .task-chat-status-shimmer { animation: none; background: none; -webkit-text-fill-color: currentColor; }
-}
+/* The band through the words while the agent works: a copy of the words, seen through a soft window that slides
+   across while the copy slides back. Only transforms move, so nothing is repainted per frame. The copy is a faint wash
+   that mixes with the ink into the band's grey, so glyph edges drawn twice do not turn heavy. Its padding cuts it off
+   where the words are cut off, and its own ellipsis stays clear. */
+.task-chat-status-shimmer { position: relative; }
+.task-chat-status-band { position: absolute; inset: calc(50% - .5lh) 0; inset: round(calc(50% - .5lh), 1px) 0; pointer-events: none; --task-chat-status-band: rgb(from var(--task-chat-status-ink) calc(264 - 3 * r) calc(264 - 3 * g) calc(264 - 3 * b) / .25); mask-image: linear-gradient(90deg, transparent 26%, black 50%, transparent 74%); animation: task-chat-status-band var(--motion-conversation-tool-shimmer) linear infinite; }
+.dark .task-chat-status-band { --task-chat-status-band: rgb(from var(--task-chat-status-ink) calc(198 - r) calc(198 - g) calc(198 - b) / .5); }
+.task-chat-status-band > span { display: block; overflow: hidden; text-overflow: ellipsis; padding-right: max(0px, 100% - 100cqw); color: transparent; animation: inherit; animation-direction: reverse; }
+.task-chat-status-band > span::after { content: attr(data-label); color: var(--task-chat-status-band); }
+@keyframes task-chat-status-band { from { transform: translateX(-50%); } to { transform: translateX(50%); } }
+@media (prefers-reduced-motion: reduce) { .task-chat-status-band { display: none; } }
 
 /* Shimmer text effect for active "Working" state — Cursor-style sweep */
 @keyframes shimmer-text-slide {

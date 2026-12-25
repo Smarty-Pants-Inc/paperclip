@@ -1,3 +1,4 @@
+import { stopCrashStart } from "../services/native-runtime/crash-start-stopped.fork.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -1693,6 +1694,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Use the same reason and task-scope policy as session preparation.
     if (req.actor.type === "agent") {
       const payload = asRecord(req.body?.payload);
+      // Fork: people and the server assign tasks. The session policy below no longer resets for this reason, so it is named here.
+      if (req.body?.reason === "issue_assigned") throw forbidden("A peer wake cannot assign a task");
       if (shouldResetTaskSessionForWake({
         forceFreshSession: req.body?.forceFreshSession === true || payload?.forceFreshSession === true,
         wakeReason: req.body?.reason,
@@ -5221,22 +5224,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     await assertMayControlPrimaryAgent(req, agent);
 
     const taskKey: string | null = req.body.taskKey ?? null;
-    const reset = await heartbeat.resetRuntimeSession(id, { taskKey });
+    // Fork: it writes the activity itself, together with the reset.
+    const reset = await heartbeat.resetRuntimeSession(id, { taskKey, userId: req.actor.userId });
     // Fork: what is left of the agent's last run is not told when that run was on a link thread the caller may not read.
     const [lastRun] = reset?.lastRunId ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, reset.lastRunId), eq(heartbeatRuns.companyId, agent.companyId))) : [];
     const state = reset && (await closedLinkThreads(req.actor, agent.companyId, [lastRun?.issueId])).size > 0
       ? { ...reset, lastRunId: null, lastRunStatus: null, stateJson: {} } : reset;
-
-    await logActivity(db, {
-      companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "agent.runtime_session_reset",
-      entityType: "agent",
-      entityId: id,
-      details: { taskKey: taskKey ?? null },
-    });
 
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
   });
@@ -8370,6 +8364,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const provider = asRecord(asRecord(asRecord(existing.runnerProfileJson)?.nativeExecutionInput)?.provider);
     const preparing = existing.status === "running" && existing.runtimeMode === "legacy" && !existing.runtimeModeResolvedAt && existing.executionStage === "preparing" && claimedAdapterType(existing) === "paperclip_runner" && asRecord(existing.runnerProfileJson)?.nativeExecutionInput == null;
     const agent = preparing ? await svc.getById(existing.agentId) : null;
+    // Fork: this run fell while it opened the conversation, and the server still owes the task a start in it. Stop ends that.
+    if (existing.status === "failed") await stopCrashStart(db, existing, { userId: req.actor.userId ?? null, pressedAt });
     // Setup may have failed before this request even read the run. Stop still
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.

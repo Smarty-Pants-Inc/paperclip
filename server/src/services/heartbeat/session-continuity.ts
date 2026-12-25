@@ -7,6 +7,7 @@ import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
+import { SAVED_CONVERSATION_LOST_REASON, savedConversationWasLost } from "../native-runtime/unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
 import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
@@ -51,6 +52,49 @@ export interface FreshSessionContinuity {
   noticeId?: string;
   /** Durable best-effort notice loss; naming itself still committed on the run. */
   noticeDropped?: { at: string; reason: "issue_lock_unavailable" };
+}
+
+/** Common provider provenance for the detached notice and synchronous handoff. */
+export async function witnessedConversation(db: Db, candidates: ReturnType<typeof sql>, taskKey: string, generation: unknown) {
+  // CASE guarantees cheap row witnesses precede the event read. Recursion
+  // advances only after a miss: a final sort/LIMIT over witnessed candidates
+  // would evaluate the expensive event predicate for all 64 before stopping.
+  const rowWitness = sql`nullif(c.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}', '') is not null
+    or nullif(c.session_id_after, '') is not null`;
+  const witnessedProvider = sql`case when ${rowWitness} then null::text
+    else (select e.payload#>>'{prpEvent,payload,providerSessionId}' from ${heartbeatRunEvents} e
+      where e.company_id = c.company_id and e.run_id = c.id
+        and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+        and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
+      order by e.seq desc limit 1) end`;
+  const priorRows = await db.execute(sql`with recursive candidates as materialized (${candidates}),
+    ordered as materialized (
+      select c.*, row_number() over (order by created_at desc, id desc) as position
+      from candidates c where coalesce(nullif(c.context_snapshot->>'taskKey', ''),
+        nullif(c.context_snapshot->>'taskId', ''), nullif(c.context_snapshot->>'issueId', ''),
+        c.issue_id::text, c.native_issue_id::text) = ${taskKey}
+      ${typeof generation === "number" ? sql`and c.context_snapshot->>'conversationSessionGeneration' = ${String(generation)}` : sql``}),
+    walk as (
+      select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
+      from ordered c where position = 1
+      union all
+      select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
+      from walk w join ordered c on c.position = w.position + 1
+      where not w.row_witness and w.provider_id is null)
+    select coalesce(
+      -- A cheap-row winner still needs event-first provider provenance for v4
+      -- compatibility. An event-only winner reuses its eligibility read.
+      case when w.row_witness then
+        (select e.payload#>>'{prpEvent,payload,providerSessionId}' from ${heartbeatRunEvents} e
+          where e.company_id = w.company_id and e.run_id = w.id
+            and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+            and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
+          order by e.seq desc limit 1)
+        else w.provider_id end,
+      nullif(w.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}', '')) as "providerId",
+      w.id, native_session_id as "nativeSessionId" from walk w
+      where row_witness or provider_id is not null limit 1`);
+  return priorRows[0] as { id: string; providerId: string | null; nativeSessionId: string | null } | undefined;
 }
 
 /** Runs after admission, outside the run lock; never changes session selection. */
@@ -127,46 +171,7 @@ export async function describeFreshSessionSelection(db: Db, input: {
       issue_id, native_issue_id, session_id_after, created_at
     from ${heartbeatRuns} where company_id = ${run.companyId} and agent_id = ${run.agentId} and id <> ${run.id}
     order by started_at desc limit 64`;
-  // CASE guarantees cheap row witnesses precede the event read. Recursion
-  // advances only after a miss: a final sort/LIMIT over witnessed candidates
-  // would evaluate the expensive event predicate for all 64 before stopping.
-  const rowWitness = sql`nullif(c.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}', '') is not null
-    or nullif(c.session_id_after, '') is not null`;
-  const witnessedProvider = sql`case when ${rowWitness} then null::text
-    else (select e.payload#>>'{prpEvent,payload,providerSessionId}' from ${heartbeatRunEvents} e
-      where e.company_id = c.company_id and e.run_id = c.id
-        and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-        and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
-      order by e.seq desc limit 1) end`;
-  const generation = parseObject(run.contextSnapshot).conversationSessionGeneration;
-  const priorRows = await db.execute(sql`with recursive candidates as materialized (${candidates}),
-    ordered as materialized (
-      select c.*, row_number() over (order by created_at desc, id desc) as position
-      from candidates c where coalesce(nullif(c.context_snapshot->>'taskKey', ''),
-        nullif(c.context_snapshot->>'taskId', ''), nullif(c.context_snapshot->>'issueId', ''),
-        c.issue_id::text, c.native_issue_id::text) = ${input.taskKey}
-      ${typeof generation === "number" ? sql`and c.context_snapshot->>'conversationSessionGeneration' = ${String(generation)}` : sql``}),
-    walk as (
-      select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
-      from ordered c where position = 1
-      union all
-      select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
-      from walk w join ordered c on c.position = w.position + 1
-      where not w.row_witness and w.provider_id is null)
-    select coalesce(
-      -- A cheap-row winner still needs event-first provider provenance for v4
-      -- compatibility. An event-only winner reuses its eligibility read.
-      case when w.row_witness then
-        (select e.payload#>>'{prpEvent,payload,providerSessionId}' from ${heartbeatRunEvents} e
-          where e.company_id = w.company_id and e.run_id = w.id
-            and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-            and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
-          order by e.seq desc limit 1)
-        else w.provider_id end,
-      nullif(w.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}', '')) as "providerId",
-      native_session_id as "nativeSessionId" from walk w
-      where row_witness or provider_id is not null limit 1`);
-  const prior = priorRows[0] as { providerId: string | null; nativeSessionId: string | null } | undefined;
+  const prior = await witnessedConversation(db, candidates, input.taskKey, parseObject(run.contextSnapshot).conversationSessionGeneration);
   if (!prior && !pointerNativeId) return null;
 
   let reason: FreshSessionReason = "other";
@@ -186,9 +191,12 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const refusedReason = reason === "checkpoint_rejected" && typeof admission.refusedReason === "string" ? admission.refusedReason : undefined;
   // Fork: the last turn could not be saved. That is the cause behind each general reason.
   const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
+  // Fork: the saved conversation is missing or damaged (unread-saved-conversation.fork.ts). Then that is the cause.
+  const lost = general && isUuidLike(input.taskKey) && await savedConversationWasLost(db, { companyId: run.companyId, agentId: run.agentId,
+    issueId: input.taskKey, before: run.createdAt }) ? SAVED_CONVERSATION_LOST_REASON : undefined;
   const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
     issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
-  return { freshWithPriorConversation: true, reason: unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  return { freshWithPriorConversation: true, reason: lost ?? unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

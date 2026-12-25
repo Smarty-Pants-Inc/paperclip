@@ -1,3 +1,4 @@
+import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
@@ -30,7 +31,7 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -206,6 +207,7 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
       holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
         eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
         eq(held.controllerGeneration, holder.controllerGeneration))))));
+  await giveBackWaitersSandbox(db, input); // Fork
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
@@ -250,18 +252,31 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
- * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
- * that held the closed session is looked at again as well, once it was claimed anew after that close.
+ * the run has ended, only an event its Runner sent proves one. A run that fell while Pi opened the conversation has such events
+ * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
+ * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
+ * that held the closed session is looked at again as well, once it was claimed anew after that close. Nor does a run wait that goes on
+ * without the newest turn in another sandbox, because that turn failed and nobody can save it any more.
  */
-export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: Parameters<typeof warmConversationHolder>[1]): ReturnType<typeof warmConversationHolder> {
+  const held = await warmConversationHolder(db, input);
+  if (!held) return null;
+  const { goesOnWithoutHeldSession } = await import("./last-saved-turn-pin.fork.js");
+  return await goesOnWithoutHeldSession(db, { companyId: input.owner.companyId, runId: input.waitingRunId }) ? null : held;
+}
+
+async function warmConversationHolder(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
   finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
-  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  const { runFellOpeningConversation } = await import("./fallen-start.fork.js");
+  // A start that fell names its crash in this very record. Nobody else is asked about.
+  const fell = async (run: { runId: string; companyId: string; failureDetail?: unknown }) =>
+    (run.failureDetail as { providerCrash?: unknown } | null | undefined)?.providerCrash != null && await runFellOpeningConversation(db, run);
+  if (!warmSessionOwnerClosed(owner) && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
@@ -286,7 +301,7 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
     const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
-    if (at) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+    if (at && !await fell(run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
   }
   return null;
 }
@@ -1178,7 +1193,8 @@ export async function carriesSettledPredecessorSession(
   if (typeof providerSessionId !== "string" || !providerSessionId || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.companyId, run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
   )).limit(1);
@@ -1194,7 +1210,8 @@ export async function carriesSettledPredecessorSessionLineage(
   if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.companyId, run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
     or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
@@ -1222,6 +1239,7 @@ async function hasNativeRunEvent(
   return event !== undefined;
 }
 
+import { giveBackWaitersSandbox } from "../waiter-sandbox.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 
 export { hasNativeExecutionStartEvidence };
@@ -1895,7 +1913,14 @@ export async function claimNativeRestartRecoveries(input: {
       // settle, and keep its sandbox lease from the orphan-lease sweep.
       const lockLostBootstrapRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.failureDetail?.recoveryMode === "bootstrap_retry" && row.issueExecutionRunId !== row.run.id;
-      const releasedRemoteRetry = failedRemoteRetry && row.issueExecutionRunId === null;
+      // Fork: the run that holds the task's lock can be waiting for the folder of this very writer. Neither could go on then: the waiter not
+      // before this retry has ended, this retry not without the lock. The waiter has done nothing yet, so this retry takes the lock back.
+      // Nothing can change that meanwhile: every start first locks the task's row, which is locked here, and then its own, locked now.
+      const waiterId = failedRemoteRetry && row.issueExecutionRunId && row.issueExecutionRunId !== row.run.id
+        ? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.run.companyId),
+          eq(heartbeatRuns.id, row.issueExecutionRunId), waitsBeforeNativeRetrySql(row.run, issue.id, issue.executionRunId)))
+          .for("update", { skipLocked: true }))[0]?.id ?? null : null;
+      const releasedRemoteRetry = failedRemoteRetry && (row.issueExecutionRunId === null || waiterId !== null);
       const unansweredRunnerReplacement = row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
         && row.coordinator.attempt === NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT;
       const exhaustedRemoteRetry = failedRemoteRetry && row.coordinator.attempt >= 3 && !unansweredRunnerReplacement;
@@ -1950,14 +1975,11 @@ export async function claimNativeRestartRecoveries(input: {
       // the ownership checks below resolve its controller.
       let supersededByRunId: string | null = null;
       if (failedRemoteRetry || lockLostBootstrapRetry) {
-        const source = alias(heartbeatRuns, "native_retry_source");
         const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .innerJoin(source, and(eq(source.companyId, row.run.companyId), eq(source.id, row.run.id)))
           .where(and(
-            eq(heartbeatRuns.companyId, row.run.companyId),
-            or(gt(heartbeatRuns.createdAt, source.createdAt), and(
-              eq(heartbeatRuns.createdAt, source.createdAt), gt(heartbeatRuns.id, source.id),
-            )),
+            eq(heartbeatRuns.companyId, row.run.companyId), ne(heartbeatRuns.id, row.run.id),
+            // Fork: a run made later can have worked before this one, while this one waited.
+            cameAfter(row.run.companyId, row.run.id),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
@@ -1988,7 +2010,7 @@ export async function claimNativeRestartRecoveries(input: {
         }
       }
       const resumptionAgent = needsResumptionAdmission
-        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })
+        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator, waiterId })
         : null;
       if (needsResumptionAdmission && !resumptionAgent && !admission.exhausted) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
@@ -2998,7 +3020,7 @@ export async function claimNativeRestartRecoveries(input: {
         .where(and(eq(heartbeatRuns.companyId, row.run.companyId), eq(heartbeatRuns.id, row.run.id)));
 
       if (releasedRemoteRetry && resumptionAgent) {
-        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now });
+        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now, waiterId });
       }
 
       claimScope = { companyId: row.run.companyId, issueId: row.coordinator.issueId, controller, remote: Boolean(durableAuthority || portablePreparation) };

@@ -5,6 +5,12 @@ export const PREPARED_QUERY_TEXT_MAX_LENGTH = 8_192;
 /** A marked text may be this long. The marks are few and read one by one, so the usual limit does not hold for them. */
 export const MARKED_PREPARED_QUERY_TEXT_MAX_LENGTH = 40_960;
 export const LONG_PREPARED_SELECT_HINT = "/* paperclip:prepare-long */";
+const USE_COUNT_WINDOW_MS = 10 * 60_000;
+/** Bounds the memory of the use counts. A server sends far fewer different texts in one window. */
+const USE_COUNT_TEXT_LIMIT = 5_000;
+/** How many marks without a slot are reported, and how much of a name. The last report says that no more follow. */
+const UNHELD_MARK_REPORT_LIMIT = 200;
+const UNHELD_MARK_NAME_LENGTH = 64;
 /** How many pinned texts a state holds outside the first-come limit. */
 export const PREPARED_QUERY_PIN_LIMIT = 64;
 /** How many texts one pin name holds, so one call site whose text varies cannot take every pin. Our server met up to six kinds at one site. */
@@ -29,7 +35,7 @@ export function preparedPinHint(name: string): string {
 }
 
 export type PreparedQueryStats = {
-  /** First-come texts held, out of the limit. */
+  /** First-come slots taken, out of the limit. A demoted text keeps its slot. */
   texts: number;
   /** Marked texts held, out of the pin limit. */
   pinned: number;
@@ -44,7 +50,12 @@ export type PreparedQueryState = {
   maxLength: number;
   pinLimit: number;
   longSelectAvailable: boolean;
-  /** First-come texts. */
+  /** The use, within ten minutes, at which a text takes a first-come slot. 1 is the first use. */
+  afterUses: number;
+  /** Uses of the texts without a slot since `countedSince`. */
+  uses: Map<string, number>;
+  countedSince: number;
+  /** First-come texts, with the demoted ones among them. */
   texts: Set<string>;
   /** Marked texts, and how many pin slots were ever taken: a demoted pin does not free its slot. */
   pinned: Set<string>;
@@ -56,6 +67,7 @@ export type PreparedQueryState = {
   reported: Set<string>;
   /** The one hinted long SELECT, held outside both budgets. */
   long: string | null;
+  /** Texts no longer prepared. Each had a slot and none is given to another text, so their number is bounded too. */
   demoted: Set<string>;
   stats: Omit<PreparedQueryStats, "texts" | "pinned">;
 };
@@ -74,12 +86,15 @@ type PendingQuery = {
   then(onFulfilled: (value: unknown) => void, onRejected: (error: unknown) => void): unknown;
 };
 
-export function createPreparedQueryState(options: { limit?: number; maxLength?: number; pinLimit?: number } = {}): PreparedQueryState {
+export function createPreparedQueryState(options: { limit?: number; maxLength?: number; pinLimit?: number; afterUses?: number } = {}): PreparedQueryState {
   return {
     limit: options.limit ?? PREPARED_QUERY_TEXT_LIMIT,
     maxLength: options.maxLength ?? PREPARED_QUERY_TEXT_MAX_LENGTH,
     pinLimit: options.pinLimit ?? PREPARED_QUERY_PIN_LIMIT,
     longSelectAvailable: options.maxLength === undefined,
+    afterUses: options.afterUses ?? 1,
+    uses: new Map(),
+    countedSince: performance.now(),
     texts: new Set(),
     pinned: new Set(),
     pinsTaken: 0,
@@ -105,19 +120,37 @@ export function isPreparedStatementFailure(error: unknown): boolean {
     || (typeof message === "string" && message.includes("cached plan must not change result type")));
 }
 
-/** A mark whose text holds no slot is planned on every call again, and nothing else shows it. Once for each name and cause. */
-function reportUnheld(state: PreparedQueryState, name: string, text: string, cause = ""): void {
-  if (state.reported.has(name + cause)) return;
-  state.reported.add(name + cause);
+/** A mark whose text holds no slot is planned on every call again, and nothing else shows it. Once for each reported name
+ * and cause, up to a limit, so that names which vary cannot fill the memory or the log. */
+function reportUnheld(state: PreparedQueryState, mark: string, text: string, cause = ""): void {
+  if (state.reported.size >= UNHELD_MARK_REPORT_LIMIT) return;
+  // A copy, because a part of a string can keep the whole statement text it was cut from in memory. It is made before the
+  // lookup, because a character that the cut splits is replaced in the copy.
+  const name = Buffer.from(mark.slice(0, UNHELD_MARK_NAME_LENGTH)).toString(), report = `${name}: ${cause}`;
+  if (state.reported.has(report)) return;
+  state.reported.add(report);
   console.warn(`Prepared statement mark "${name}" holds no slot of its own: ${cause}${text.length} characters (limit ${state.markedMaxLength}), `
-    + `${state.pinNames.get(name) ?? 0} of ${PREPARED_QUERY_PIN_TEXTS_PER_NAME} texts of this name and ${state.pinsTaken} of ${state.pinLimit} slots taken`);
+    + `${state.pinNames.get(name) ?? 0} of ${PREPARED_QUERY_PIN_TEXTS_PER_NAME} texts of this name and ${state.pinsTaken} of ${state.pinLimit} slots taken`
+    + (state.reported.size < UNHELD_MARK_REPORT_LIMIT ? "" : ". No more marks are reported for this client and its shared pools"));
 }
 const markIn = (text: string) => { const mark = ANY_MARK.exec(text); return mark && (mark[1] ?? "long"); };
 
+/** The counts start again every ten minutes, and sooner when too many different texts are counted. */
+function countUse(state: PreparedQueryState, text: string): number {
+  const now = performance.now();
+  if (now - state.countedSince >= USE_COUNT_WINDOW_MS || (state.uses.size >= USE_COUNT_TEXT_LIMIT && !state.uses.has(text))) {
+    state.uses.clear();
+    state.countedSince = now;
+  }
+  const uses = (state.uses.get(text) ?? 0) + 1;
+  state.uses.set(text, uses);
+  return uses;
+}
+
 function shouldPrepare(state: PreparedQueryState, text: string): boolean {
-  if (state.texts.has(text) || state.pinned.has(text) || state.long === text) return true;
   const refuse = () => { state.stats.unprepared++; return false; };
   if (state.demoted.has(text)) return refuse();
+  if (state.texts.has(text) || state.pinned.has(text) || state.long === text) return true;
   // The one hinted long SELECT takes its own slot, whatever the other budgets hold. A demoted one may still occupy
   // backend memory, so its slot is not reused.
   if (text.length > state.maxLength && text.startsWith(`select ${LONG_PREPARED_SELECT_HINT} `)) {
@@ -144,13 +177,18 @@ function shouldPrepare(state: PreparedQueryState, text: string): boolean {
   if (text.length > state.maxLength) return refuse();
   // A pinned text past its name's bound or the pin limit competes for a first-come slot like any other.
   if (state.texts.size >= state.limit) return refuse();
+  // A text keeps its slot for the life of the process, so one that comes only a few times must not take it.
+  if (state.afterUses > 1 && countUse(state, text) < state.afterUses) return refuse();
   state.texts.add(text);
+  state.uses.delete(text);
+  if (state.texts.size >= state.limit) state.uses.clear();
   return true;
 }
 
+/** Stops preparing a text for the rest of the process. The old statement may still occupy backend memory, so its slot
+ * stays taken. */
 function demote(state: PreparedQueryState, text: string): void {
   if (state.demoted.has(text)) return;
-  state.texts.delete(text);
   state.pinned.delete(text);
   if (state.long === text) state.long = null;
   state.demoted.add(text);
@@ -168,7 +206,7 @@ function scope(retry: Scope["retry"], begin?: string, counts: Counts = { created
 function track(query: PendingQuery, current: Counts, text: string | undefined, decide: () => unknown) {
   current.created++;
   let explicit: unknown = "prepare" in query.options ? query.options.prepare : undefined;
-  const execution = { started: false, first: false };
+  const execution = { started: false, first: false, prepared: false };
   Object.defineProperty(query.options, "prepare", {
     enumerable: true,
     configurable: true,
@@ -179,7 +217,9 @@ function track(query: PendingQuery, current: Counts, text: string | undefined, d
         current.executed++;
         if (execution.first && text !== undefined && query.options.simple && TRANSACTION_SETUP.test(text)) current.setup.push(text);
       }
-      return explicit ?? decide();
+      const prepare = explicit ?? decide();
+      execution.prepared = prepare === true;
+      return prepare;
     },
     set: (value: unknown) => { explicit = value; },
   });
@@ -213,7 +253,8 @@ export function installPreparedQueries(client: unknown, state: PreparedQueryStat
         const reject = query.reject;
         query.reject = (error: unknown) => {
           if (tracked.explicit() !== undefined || !isPreparedStatementFailure(error)) return reject(error);
-          demote(state, text);
+          // A text without a slot was sent unprepared: it has nothing to lose.
+          if (tracked.execution.prepared) demote(state, text);
           if (query.cursorFn || query.forEachFn || query.onlyDescribe || options?.onexecute) return reject(error);
           const params = index === 2 ? args[1] : [];
           const unprepared = { ...options, prepare: false };

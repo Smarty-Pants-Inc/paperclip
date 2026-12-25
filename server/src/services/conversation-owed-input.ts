@@ -3,6 +3,7 @@ import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql } from "./queued-comment-delivery.js";
+import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -43,27 +44,33 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
   return row?.owned === true;
 }
 
+const namesInput = (id: ReturnType<typeof sql> | null) => (value: ReturnType<typeof sql>) => id
+  ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
+  : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
+
+/** Whether the comment `id` opened `run`: its wake or carried messages, or a first-turn claim. With null, whether anything did. */
+export function runOpenedWith(id: ReturnType<typeof sql> | null, run = sql`answer_run`) {
+  const names = namesInput(id), context = sql`${run}.context_snapshot`;
+  return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
+    or ${names(sql`${context}->'wakeCommentIds'`)} or ${names(sql`${context}->'carriedQuestionCommentIds'`)}
+    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = ${run}.id::text, false)
+      and ${names(sql`${context}#>'{firstTurnQueuedInput,commentIds}'`)}))`;
+}
+
 /** Whether answer_run's own receipts name the comment `id` as input it received: its wake or carried messages, a
  * first-turn claim, an acknowledged steer or input continued from its session. With null, whether they name any
  * input. A reply answers a person's input only from a run that received it: an earlier turn still answering its own
  * question does not answer a message queued behind it. A run that records no input answers only a message it could
  * have read: one saved before a person asked for that run (personRequestedAfter). */
 function runReceived(id: ReturnType<typeof sql> | null) {
-  const names = (value: ReturnType<typeof sql>) => id
-    ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
-    : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
-  const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
+  const names = namesInput(id), result = sql`answer_run.result_json`;
   const steered = id
     ? sql`(coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)
         /* A message the run's end released back to its wake was not answered by this run: it is still owed. */
         and not coalesce(${result}->'steeredWakeReleases' ? (${id}), false))`
     : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
         and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
-  return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
-    or ${names(sql`${context}->'wakeCommentIds'`)} or ${names(sql`${context}->'carriedQuestionCommentIds'`)}
-    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = answer_run.id::text, false)
-      and ${names(sql`${context}#>'{firstTurnQueuedInput,commentIds}'`)})
-    or ${steered}
+  return sql`(${runOpenedWith(id)} or ${steered}
     or (coalesce(${result}#>>'{continuedSessionInput,runId}' = answer_run.id::text
       and ${result}#>>'{continuedSessionInput,sessionId}' = answer_run.native_session_id::text, false)
       and ${names(sql`${result}#>'{continuedSessionInput,commentIds}'`)}))`;
@@ -85,6 +92,7 @@ function personRequestedAfter() {
  * receipts: settling the steer must not revive unrelated older comments. */
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+  const openedRun = runOpenedWith(sql`person.id::text`);
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
       'id', person.id, 'createdAt', person.created_at,
@@ -133,7 +141,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and (case
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
-              when answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+              when ${openedRun}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
                 and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
@@ -166,19 +174,15 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
               else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
-                -- A reply after a steer cannot be credited to every message that run received.
-                -- An opening already answered before the steer keeps its original credit. So does a message the run
-                -- carried in (an earlier turn's input it was handed, carriedQuestionCommentIds).
-                and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
-                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
-                  where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
-                    or ((answer_run.context_snapshot->>'wakeCommentId' = person.id::text
-                        or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
-                          and answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))
-                      and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))
-                  and not ${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
+                -- A reply after a steer cannot be credited to every message that run received. A message that opened the
+                -- run keeps an earlier reply's credit, or one joint answer's, whatever another steer still owes.
+                and coalesce((select bool_or(${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
                     runId: sql`answer_run.id`, agentId: sql`issues.conversation_agent_id`, commentId: sql`ack.key`,
                     answerId: sql`person.id::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})
+                  from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                  where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
+                    or (${openedRun} and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))), true)
                 and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
                   or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
@@ -201,12 +205,12 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
-/** A first-turn steer may leave its own opening unanswered. Use the same per-message
+/** A first-turn steer may leave its own opening unanswered. Name every opening message still owed, by the same per-message
  * evidence as Retry, and never revive a different session, a Stop, or an ordinary task. */
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
-    carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'` })
+    context: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
@@ -221,13 +225,12 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
           and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
   if (!row?.userId) return null;
-  const carried = Array.isArray(row.carried) ? row.carried.filter((id): id is string => typeof id === "string") : [];
-  const candidates = [row.commentId, ...carried].filter((id): id is string => typeof id === "string" && isUuidLike(id));
-  for (const commentId of [...new Set(candidates)]) {
-    const owed = await conversationOwedInputs(db, companyId, [row.issueId], undefined, commentId);
-    if (owed.has(row.issueId)) return { issueId: row.issueId, userId: row.userId, commentId };
-  }
-  return null;
+  const context = row.context ?? {};
+  const candidates = [row.commentId, context.wakeCommentIds, context.carriedQuestionCommentIds,
+    readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: context })?.commentIds]
+    .flat().filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
+  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds } : null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
