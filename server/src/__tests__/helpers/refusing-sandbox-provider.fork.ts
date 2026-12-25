@@ -321,7 +321,7 @@ const cutShort = frame => {
   if (frame.method === "item/tool/call") child.stdin.write(JSON.stringify({ id: frame.id, result: { success: false, contentItems: [] } }) + "\\n");
   else if (frame.method === "turn/completed") {
     cut = false;
-    frame.params.turn.status = "interrupted";
+    frame.params.turn.status = readFileSync(shared + "/turn-cut", "utf8") || "interrupted";
     process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
   } else return false;
   return true;
@@ -950,7 +950,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Pi's own process ends while it opens the saved conversation, once. */
     crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
     /** The provider ends the next turn by itself, before its answer. Nobody asked it to stop. */
-    cutNextTurn: () => writeFile(join(shared, "cut-next-turn"), ""),
+    cutNextTurn: (as: "interrupted" | "cancelled" = "interrupted") => writeFile(join(shared, "cut-next-turn"), as),
     /** The next turn begins and goes on without an end, until its Runner is gone or a person stops it. */
     endlessNextTurn: () => writeFile(join(shared, "next-turn-endless"), ""),
     /** Pi stamps each turn as sealed in a history store. */
