@@ -2008,7 +2008,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           return lockedIssue;
         };
         const issue = await lockIssue();
-        if (rowWaitMs) await tx.execute(sql`select set_config('lock_timeout', ${String(rowWaitMs)}, true)`);
+        // Cap the wait without extending a shorter lock timeout. Zero means there is no limit.
+        if (rowWaitMs) await tx.execute(sql`select set_config('lock_timeout', least(${rowWaitMs}::int,
+          (select nullif(setting::int, 0) from pg_settings where name = 'lock_timeout'))::text, true)`);
         if (status === "paused") {
           // A temporary pause can win after preflight. Preserve the message
           // in this transaction, without authorizing a run or promoting a wake.

@@ -1,8 +1,9 @@
-import { isTransientLockContention, postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
+import { isTransientLockContention, retryTransientLockContention } from "./transient-lock-contention.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueRelatedWorkSummary } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import type { issueReferenceService } from "./issue-references.js";
@@ -60,7 +61,7 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
     if (!isTransientLockContention(error)) throw error;
     // The task stays busy for longer. The answer doesn't wait for it any more: its entry in the task's history follows.
     void retryTransientLockContention(save, LATE_RECEIPT_ATTEMPTS, { backoffMs: attempt => 2_000 * attempt }).then(publish, late =>
-      logger.warn({ err: late, code: postgresErrorCode(late), issueId: input.issueId, commentId: input.commentId }, "a saved comment has no entry in the task's history"));
+      logger.warn({ ...boundedErrorFields(late), issueId: input.issueId, commentId: input.commentId }, "a saved comment has no entry in the task's history"));
     return;
   }
   publish();

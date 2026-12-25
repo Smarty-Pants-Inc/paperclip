@@ -7,7 +7,7 @@ import {
   heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
+import { createPostgresIssueWakeAdmission, createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { deliverConversationComments, undeliveredConversationComments } from "./agent-conversations.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -169,6 +169,36 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     expect(await heard(f, commentId)).toBe(1);
     expect(await saved(f)).toEqual([]);
   }, 60_000);
+
+  it("does not save a message without the fresh session the person asked for", async () => {
+    const f = await stoppedRun(), commentId = await comment(f);
+    await refuse(5, commentId);
+    const answer = heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system",
+      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
+      payload: { issueId: f.issueId, commentId, mutation: "comment" },
+      contextSnapshot: { source: "issue.comment", issueId: f.issueId, taskId: f.issueId, commentId, wakeCommentId: commentId,
+        wakeReason: "issue_commented", forceFreshSession: true } });
+    await expect(answer).rejects.toMatchObject({ cause: { code: "40P01" } });
+    expect((await outside.execute(sql`select last_value::int as tries from made_up_tries`))[0]!.tries).toBe(5);
+    expect(await saved(f)).toEqual([]);
+    expect(await heard(f, commentId)).toBe(0);
+  }, 60_000);
+
+  it.each([[100, 100], [1_000, 200], [0, 200]])("caps a retry without extending a lock timeout of %i ms", async (configured, expected) => {
+    const { companyId, issueId } = await stoppedRun();
+    const connection = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      await connection.execute(sql`select set_config('lock_timeout', ${String(configured)}, false)`);
+      const timeout = sql`select setting::int as ms from pg_settings where name = 'lock_timeout'`;
+      await createPostgresIssueWakeAdmission(connection)({ companyId, issueId, rowWaitMs: 200 }, async tx => {
+        expect((await tx.execute(timeout))[0]!.ms).toBe(expected);
+        return { kind: "skipped" };
+      });
+      expect((await connection.execute(timeout))[0]!.ms).toBe(configured);
+    } finally {
+      await connection.$client.end();
+    }
+  });
 
   it.each([["40001", 5], ["23514", 1], ["55P03", 5]])("is asked for again only for a lost conflict or a busy row: %s, %i tries", async (code, tries) => {
     const f = await stoppedRun(), commentId = await comment(f);
@@ -345,6 +375,32 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     const record = (f: Fixture, commentId: string) => completeIssueCommentReceipt(hurried, issueReferenceService(hurried), { companyId: f.companyId, issueId: f.issueId, commentId,
       activity: () => ({ companyId: f.companyId, actorType: "user", actorId: person, action: "issue.comment_added", entityType: "issue", entityId: f.issueId, details: {} }) });
     const entries = async (f: Fixture) => (await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.comment_added")))).length;
+
+    it("lets the next comment be written while a retry waits for the stopped run with a shorter lock timeout", async () => {
+      const { f, commentId } = await on("in_progress");
+      const url = new URL(database.connectionString);
+      url.searchParams.set("lock_timeout", "100ms");
+      const retrying = createDb(url.toString());
+      // The later writer can wait longer than the configured limit, but not as long as the retry's default cap.
+      url.searchParams.set("lock_timeout", "150ms");
+      const writer = createDb(url.toString());
+      try {
+        const comments = issueService(writer);
+        let answer!: Promise<string>, written = "";
+        await whileHeld(f, async () => {
+          answer = wake(f, commentId, retrying).then(run => run ? "woken" : "deferred", free);
+          await anotherTry();
+          await waiting(); // A retry holds the task row and is waiting for the stopped run.
+          written = await comments.addComment(f.issueId, "One more detail.", { userId: person }, { clientRequestId: randomUUID() })
+            .then(() => "saved", free);
+        });
+        expect(await answer).toBe("woken");
+        expect(written).toBe("saved");
+      } finally {
+        await writer.$client.end();
+        await retrying.$client.end();
+      }
+    }, 60_000);
 
     it("doesn't keep the person's next messages from being saved while it is tried again", async () => {
       const { f, commentId } = await on("in_progress"), answers: string[] = [];

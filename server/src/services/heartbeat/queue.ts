@@ -199,6 +199,7 @@ import {
   HttpError,
   notFound,
 } from "../../errors.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
@@ -4663,6 +4664,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * message without a wake, and hands it to the workers of such receipts. False when nothing is owed. */
   async function saveUnheardMessage(agentId: string, opts: WakeupOptions, requestedAt: Date): Promise<boolean> {
     const context = opts.contextSnapshot ?? {};
+    // The waiting receipt carries the comments, not the person's request for a fresh session.
+    if (context.forceFreshSession === true) return false;
     const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(opts.payload?.issueId);
     const listed = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [context.wakeCommentId ?? opts.payload?.commentId];
     const commentIds = listed.filter((id): id is string => typeof id === "string" && isUuidLike(id));
@@ -4735,7 +4738,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const turn = takeMessageTurn(agentId, opts);
     const save = () => saveUnheardMessage(agentId, opts, requestedAt).catch((error) => {
       // What the caller has to hear is that the wake was rolled back, not that keeping it failed as well.
-      logger.warn({ err: error, agentId }, "a message whose wake was rolled back could not be saved");
+      logger.warn({ ...boundedErrorFields(error), agentId }, "a message whose wake was rolled back could not be saved");
       return false;
     });
     let busy = false;
@@ -4751,11 +4754,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .catch(async (error) => {
         if (!isRolledBackVictim(error)) throw error;
         if (await save()) turn?.kept(); else {
-          logger.error({ err: error, agentId, reason: opts.reason, issueId: opts.payload?.issueId ?? opts.contextSnapshot?.issueId },
+          logger.error({ ...boundedErrorFields(error), agentId, reason: opts.reason, issueId: opts.payload?.issueId ?? opts.contextSnapshot?.issueId },
             "a wake lost every try and is not kept here");
           throw error;
         }
-        logger.warn({ err: error, agentId }, "a person's message lost every try to wake its agent; it is saved and sent later");
+        logger.warn({ ...boundedErrorFields(error), agentId }, "a person's message lost every try to wake its agent; it is saved and sent later");
         return null;
       }).finally(() => turn?.end());
     // Fork: another company's receipt is invisible to the link lookup but still occupies its id, even for a skipped wake.
