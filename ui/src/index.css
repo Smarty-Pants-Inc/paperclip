@@ -1456,6 +1456,33 @@ html[data-task-viewport][data-viewport-keyboard] #root {
   );
 }
 
+/* Only the phone chat question kept open across a send. Share the space
+   left after the composer and status, not half the entire screen. Below
+   two usable halves we show See more; a deliberate expansion can use more. */
+[data-mobile-chat-question] {
+  --tc-takeover-thread-gap: 0px;
+}
+
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(var(--tc-takeover-room, 100dvh), max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) / 2)));
+  padding: var(--spacing) calc(var(--spacing) * 3);
+}
+
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover-header"] {
+  margin-bottom: var(--spacing);
+}
+
+/* Fade the last line, with a little shade even if the cut falls in a gap. */
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover-body"][data-overflow-bottom] {
+  background-image: linear-gradient(to top, color-mix(in oklab, var(--foreground) 10%, transparent), transparent calc(var(--spacing) * 6));
+  mask-image: linear-gradient(to top, transparent, var(--cell-marquee-mask-solid) calc(var(--spacing) * 3));
+}
+
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] [data-decision-footer],
+[data-mobile-chat-question] [data-testid="task-chat-composer-takeover"] [data-decision-actions] > div {
+  margin-top: 0;
+}
+
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] .paperclip-mobile-thread > [data-conversation-typography]:last-child:empty {
   margin-top: 0;
 }
