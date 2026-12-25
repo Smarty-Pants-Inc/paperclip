@@ -1,6 +1,6 @@
 // Fork: a superseded review may release only an independent, still-current request.
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, companies, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatDeliveries, companies, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { supersedingReviewWakeSql } from "./fresh-continuation-eligibility.js";
 import { readDeferredReviewHead } from "./durable-chat-wakeup.js";
@@ -50,13 +50,21 @@ export class ReviewCommentsInseparable extends Error {
 // A board message may have joined the deferred review. Its separate coalesced
 // receipt carries its own author, time and original context. Restore that exact
 // receipt, never another user's comment under the GitHub principal.
-export async function separateReviewComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string },
+export async function separateReviewComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string; closing?: boolean },
   review: { id: string; siblings: string[] }, now: Date) {
   const batch = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
     eq(agentWakeupRequests.agentId, scope.agentId), inArray(agentWakeupRequests.id, review.siblings)));
   for (const wake of batch) {
     const own = wake.payload?.wakeCommentId;
-    const others = queuedCommentIdsFromWakePayload(wake.payload).filter(id => id !== own);
+    const joined = queuedCommentIdsFromWakePayload(wake.payload).filter(id => id !== own);
+    if (!joined.length) continue;
+    // Only a person's comment holds up closing an automatic review. A plain chat message keeps its usual close.
+    const others = scope.closing ? (await tx.select({ id: issueComments.id }).from(issueComments)
+      .innerJoin(chatActions, and(eq(chatActions.companyId, scope.companyId), eq(chatActions.id, wake.id), eq(chatActions.kind, "inbound_wakeup")))
+      .innerJoin(chatDeliveries, and(eq(chatDeliveries.companyId, scope.companyId), eq(chatDeliveries.id, chatActions.deliveryId),
+        eq(chatDeliveries.endpointId, chatActions.endpointId), sql`${chatDeliveries.normalizedEvent} ? 'githubAutomatic'`))
+      .where(and(eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId),
+        eq(issueComments.authorType, "user"), inArray(issueComments.id, joined)))).map(row => row.id) : joined;
     if (!others.length) continue;
     const riders = await tx.select({ receipt: agentWakeupRequests }).from(agentWakeupRequests)
       .innerJoin(issueComments, and(eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId),
@@ -75,10 +83,12 @@ export async function separateReviewComments(tx: Db, scope: { companyId: string;
     for (const { receipt } of riders) {
       const { coalescedIntoWakeupRequestId: _parent, ...payload } = receipt.payload!;
       await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, updatedAt: now,
-        payload: withQueuedCommentIdsInWakePayload(payload, [String(payload.commentId)]) }).where(eq(agentWakeupRequests.id, receipt.id));
+        payload: withQueuedCommentIdsInWakePayload(payload, [String(payload.commentId)]) })
+        .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, receipt.id)));
     }
-    await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, [own]), updatedAt: now })
-      .where(eq(agentWakeupRequests.id, wake.id));
+    const kept = [own, ...joined.filter(id => !others.includes(id))];
+    await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, kept), updatedAt: now })
+      .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, wake.id)));
   }
 }
 

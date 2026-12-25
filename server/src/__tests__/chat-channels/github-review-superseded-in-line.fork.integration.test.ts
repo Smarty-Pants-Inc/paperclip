@@ -5,7 +5,7 @@ import express from "express";
 import request from "supertest";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, companies, companyMemberships, completionContracts, environmentLeases, environments, executionWorkspaces,
-  executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
+  executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
   workspaceOperations } from "@paperclipai/db";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { logger } from "../../middleware/logger.js";
@@ -22,7 +22,7 @@ import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../../services/native-runtime
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
 import { requestTaskRetry } from "../../services/task-retry.js";
-import { boardActor, describeEmbeddedPostgres } from "./providers.js";
+import { boardActor, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -38,8 +38,9 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
 
   type Form = "the hold stays active" | "the hold is closed at once";
 
-  async function supersededInLine(options: { form: Form; pushes: number; files: boolean; comment?: boolean; people?: number;
-    closed?: "done" | "cancelled"; separationFails?: number }) {
+  type InLine = { pushes: number; files: boolean; comment?: boolean; people?: number; separationFails?: number };
+
+  async function runningInLine(options: InLine & { plain?: boolean }) {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
     const f = await reviews.reviewBotFixture();
@@ -48,7 +49,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
     onTestFinished(async () => { await heartbeat.drainActiveRunExecutions(); vi.unstubAllEnvs(); });
     await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, companyId));
-    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     // The agent is busy, so the older request waits in the line. It stays busy: what is admitted later stays queued.
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
     f.wakeup.mockImplementation((id, options) => heartbeat.wakeup(id, { ...options, allowRunCoalescing: false }));
@@ -56,11 +57,17 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const pull = () => ({ number: 418, title: "Review", body: "", state: "open", draft: false,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: head }, user: { id: 42, login: "octocat", type: "User" }, labels: [] });
     f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418") ? Response.json(pull()) : undefined);
-    const wakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)).orderBy(agentWakeupRequests.requestedAt);
+    const wakes = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, agentId))).orderBy(agentWakeupRequests.requestedAt);
     const deliver = async (action: "opened" | "synchronize", sha: string) => {
       const known = new Set((await wakes()).map(wake => wake.id));
       head = sha;
-      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", github.signedGitHubWebhookRequest({ event: "pull_request",
+      if (options.plain) {
+        const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:issue:427" }).thread;
+        await h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "mention",
+          message: makeMessage({ id: action === "opened" ? "42701" : "42702", text: `@${f.endpoint.botUsername} please check this`,
+            userId: "42", userName: "octocat", mentioned: true }) });
+      } else expect((await f.service.handleWebhook(f.endpoint.publicId, "github", github.signedGitHubWebhookRequest({ event: "pull_request",
         delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: { action, installation: { id: 2468 },
           sender: { id: 42, login: "octocat" }, pull_request: pull(), repository: { id: 97531, full_name: "paperclipai/paperclip",
             name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }))).status).toBe(202);
@@ -86,7 +93,8 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
       incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(),
       createdByActorType: "system", createdByActorId: "test" }).returning();
-    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const runKey = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
+    const [source] = await db.select().from(heartbeatRuns).where(runKey);
     await db.insert(environments).values({ id: environmentId, name: `Review ${environmentId}`, driver: "sandbox" });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
       strategyType: "remote", name: "Review", providerType: "remote", providerRef: remoteCwd,
@@ -97,10 +105,10 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       leasePolicy: "ephemeral", metadata: { remoteCwd, driver: "sandbox" } }).returning();
     await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, issueId, startedAt: new Date(),
       runtimeModeResolvedAt: new Date(), completionContractId: contract!.id, runnerProfileJson: { ...source!.runnerProfileJson,
-        ...(options.files ? { remoteWorkspace: { ...remote, state: "prepared", snapshotId: null } } : {}) } }).where(eq(heartbeatRuns.id, runId));
-    await db.update(agentWakeupRequests).set({ status: "claimed" }).where(eq(agentWakeupRequests.id, olderId));
+        ...(options.files ? { remoteWorkspace: { ...remote, state: "prepared", snapshotId: null } } : {}) } }).where(runKey);
+    await db.update(agentWakeupRequests).set({ status: "claimed" }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, olderId)));
     await db.update(issues).set({ executionWorkspaceId: workspaceId, status: "in_progress", executionRunId: runId, checkoutRunId: runId,
-      executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+      executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
     // A person writes on the task while the older review runs, so before its stop.
     const commentIds: string[] = [];
     const boardOf = (userId?: string) => {
@@ -124,6 +132,28 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       await expect.poll(async () => (await wakes()).filter(wake => wake.status === "deferred_issue_execution" && carries(wake)),
         { timeout: 10_000 }).toHaveLength(1);
     }
+    // The database refuses, for the first times, to give a joined comment its own saved request back.
+    if (options.separationFails) {
+      await db.execute(sql.raw(`create sequence separation_tries`));
+      await db.execute(sql.raw(`create function refuse_separation() returns trigger language plpgsql as $$ begin
+        if nextval('separation_tries') <= ${options.separationFails} then raise exception 'refused with %', new.payload; end if; return new; end $$`));
+      await db.execute(sql.raw(`create trigger refuse_separation before update on agent_wakeup_requests for each row
+        when (old.company_id = '${companyId}' and old.status = 'coalesced' and new.status = 'deferred_issue_execution') execute function refuse_separation()`));
+      onTestFinished(async () => {
+        await db.execute(sql.raw(`drop trigger refuse_separation on agent_wakeup_requests`));
+        await db.execute(sql.raw(`drop function refuse_separation`));
+        await db.execute(sql.raw(`drop sequence separation_tries`));
+      });
+    }
+    const started = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.issueId, issueId)))).filter(run => run.id !== runId);
+    return { db, f, companyId, agentId, heartbeat, busy, olderId, runId, runKey, pushes, newestId, issueId, workspaceId, leaseId,
+      providerLeaseId, remoteCwd, remote, contract, source, lease, leased, commentIds, board, retry, wakes, started };
+  }
+
+  async function supersededInLine(options: InLine & { form: Form; closed?: "done" | "cancelled" }) {
+    const { db, f, companyId, agentId, heartbeat, busy, runId, pushes, newestId, issueId, workspaceId, leaseId, providerLeaseId,
+      remoteCwd, remote, contract, source, lease, leased, commentIds, board, retry, wakes, started } = await runningInLine(options);
     /** The finalizer accepts and commits the cancellation. It gives the task no new direction. */
     const cancellationResult = async () => (await db.insert(nativeRunResults).values({ companyId, issueId, runId,
       completionContractId: contract!.id, serverFingerprint: runId, schemaStatus: "accepted", canonicalSha256: randomUUID(),
@@ -131,19 +161,6 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const accepted = options.form === "the hold stays active" ? await cancellationResult() : null;
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: accepted ? "workspace_finalizing" : "observed", resultId: accepted });
 
-    // The database refuses, for the first times, to give a joined comment its own saved request back.
-    if (options.separationFails) {
-      await db.execute(sql.raw(`create sequence separation_tries`));
-      await db.execute(sql.raw(`create function refuse_separation() returns trigger language plpgsql as $$ begin
-        if nextval('separation_tries') <= ${options.separationFails} then raise exception 'refused with %', new.payload; end if; return new; end $$`));
-      await db.execute(sql.raw(`create trigger refuse_separation before update on agent_wakeup_requests for each row
-        when (old.status = 'coalesced' and new.status = 'deferred_issue_execution') execute function refuse_separation()`));
-      onTestFinished(async () => {
-        await db.execute(sql.raw(`drop trigger refuse_separation on agent_wakeup_requests`));
-        await db.execute(sql.raw(`drop function refuse_separation`));
-        await db.execute(sql.raw(`drop sequence separation_tries`));
-      });
-    }
     // Its first read is refused, and the system stops it.
     const stop = (id: string) => heartbeat.cancelRun(id, "A replacement GitHub review is queued for the current head",
       { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true });
@@ -169,8 +186,6 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     };
     await pass();
-    const started = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.issueId, issueId)))).filter(run => run.id !== runId);
     // The old environment has no stop receipt yet: nothing starts beside it.
     expect(await started()).toEqual([]);
 
@@ -545,6 +560,116 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect(runs).toHaveLength(1);
     expect((runs[0]!.contextSnapshot?.wakeCommentIds as string[]).toSorted()).toEqual([f.commentId!, posted.body.id].toSorted());
   }, 60_000);
+
+  // The first review finishes normally. Its successor waits with the comments that arrived during the run.
+  // Use a mention on the same provider as a control: it is a chat message, not an automatic review.
+  type CloseCase = { status: "backlog" | "done"; input: string; people: number; agent?: boolean; plain?: boolean;
+    mismatch?: boolean; separationFails?: number };
+  it.each((["backlog", "done"] as const).flatMap<CloseCase>(status => [
+    { status, input: "a person", people: 1 },
+    { status, input: "two people and an agent", people: 2, agent: true },
+    { status, input: "a refused return", people: 2, separationFails: 1 },
+    { status, input: "a receipt with the wrong author", people: 2, mismatch: true },
+    { status, input: "an agent only", people: 0, agent: true },
+    { status, input: "a plain message", people: 0, plain: true },
+    { status, input: "a plain message with a person", people: 1, plain: true },
+    { status, input: "no comments", people: 0 },
+  ]))("after a normal finish closes the waiting request on $status: $input", async options => {
+    const { status, people } = options;
+    const { db, f, companyId, agentId, heartbeat, olderId, runId, runKey, newestId, issueId, leaseId, contract, commentIds,
+      wakes, started } = await runningInLine({ ...options, pushes: 1, files: false });
+    const key = (id: string) => and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, id));
+    const waiting = async () => (await wakes()).find(wake => wake.id === newestId)!;
+    const joined = async () => (await wakes()).filter(wake => wake.payload?.coalescedIntoWakeupRequestId === newestId);
+    const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    const sweep = () => heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    const due = () => db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{chatResume,nextAttemptAt}', to_jsonb(${minute(-1).toISOString()}::text))` }).where(key(newestId!));
+    const own = (await waiting()).payload!.wakeCommentId as string;
+    const retained = [own];
+    if (options.agent) {
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "agent", authorAgentId: f.replacementAgentId,
+        body: "The migration is ready." });
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "agent", requestedByActorId: f.replacementAgentId, payload: { issueId, commentId, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeReason: "issue_commented", source: "issue.comment" } });
+      retained.push(commentId);
+    }
+    const before = queuedCommentIdsFromWakePayload((await waiting()).payload);
+    expect(commentIds).toHaveLength(people);
+    expect(before.toSorted()).toEqual([...retained, ...commentIds].toSorted());
+    const receipts = await joined();
+    expect(receipts.map(row => row.payload!.commentId).toSorted()).toEqual(commentIds.toSorted());
+    if (options.mismatch) await db.update(agentWakeupRequests).set({ requestedByActorId: receipts[0]!.requestedByActorId })
+      .where(key(receipts[1]!.id));
+
+    // Commit the old run and release the task without a Stop. Only the saved timestamps stand in for elapsed time.
+    const now = new Date();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(runKey);
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: now }).where(key(olderId));
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: now })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseId)));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: contract!.id,
+      serverFingerprint: runId, schemaStatus: "accepted", canonicalSha256: randomUUID(),
+      resultJson: { terminal: { runTerminalState: "succeeded", turnTerminalState: "completed" } } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed", resultId: result!.id });
+    await db.update(issues).set({ status, completedAt: status === "done" ? now : null, executionRunId: null,
+      checkoutRunId: null, executionAgentNameKey: null, executionLockedAt: null }).where(task);
+    await db.update(agentWakeupRequests).set({ createdAt: minute(status === "done" ? -61 : -1872) }).where(key(newestId!));
+    const close = async () => {
+      if (status === "backlog") for (let attempts = 1; attempts <= 5; attempts++) {
+        await sweep();
+        expect(await waiting()).toMatchObject({ status: "deferred_issue_execution", error: "task_backlog",
+          payload: { chatResume: { attempts } } });
+        await due();
+      }
+      await sweep();
+    };
+    await close();
+    if (options.separationFails || options.mismatch) {
+      expect(await waiting()).toMatchObject({ status: "deferred_issue_execution", error: "review_comments_not_separated",
+        payload: { chatResume: { attempts: 1 } } });
+      if (options.mismatch) await db.update(agentWakeupRequests).set({ requestedByActorId: receipts[1]!.requestedByActorId })
+        .where(key(receipts[1]!.id));
+      expect(await joined()).toEqual(receipts);
+      await due();
+      await close();
+    }
+    const closed = await waiting();
+    expect(closed).toMatchObject({ status: "skipped", runId: null, error: status === "done" ? "task_closed" : "retry_exhausted:task_backlog" });
+    expect(await started()).toEqual([]);
+    if (options.plain) {
+      expect(queuedCommentIdsFromWakePayload(closed.payload)).toEqual(before);
+      expect(await joined()).toEqual(receipts);
+      return;
+    }
+    expect.soft(queuedCommentIdsFromWakePayload(closed.payload)).toEqual(retained);
+    expect.soft(await joined()).toEqual([]);
+    const returned = (await wakes()).filter(wake => receipts.some(row => row.id === wake.id));
+    expect.soft(returned).toHaveLength(people);
+    for (const row of returned) {
+      const original = receipts.find(receipt => receipt.id === row.id)!;
+      expect.soft(row).toMatchObject({ status: "deferred_issue_execution", runId: null, finishedAt: null,
+        requestedAt: original.requestedAt, requestedByActorId: original.requestedByActorId });
+      expect.soft(queuedCommentIdsFromWakePayload(row.payload)).toEqual([original.payload!.commentId]);
+    }
+    // Backlog returns to Todo before the next sweep; a done task gets no intervention.
+    if (status === "backlog") await db.update(issues).set({ status: "todo" }).where(task);
+    // Release each admitted turn so the next sweep can expose a second delivery as well as a missing one.
+    for (let turn = 0; turn <= people; turn++) {
+      await sweep();
+      const queued = (await started()).filter(run => run.status === "queued");
+      if (!queued.length) break;
+      expect(queued).toHaveLength(1);
+      await heartbeat.cancelRun(queued[0]!.id, "Release this turn", { suppressImmediateRecovery: true });
+    }
+    const runs = await started();
+    expect(runs.flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).toSorted()).toEqual(commentIds.toSorted());
+    expect(runs).toHaveLength(people);
+    expect(runs.map(run => run.wakeupRequestId).toSorted()).toEqual(receipts.map(row => row.id).toSorted());
+    expect((await wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  }, 90_000);
 
   // The comments ride with the newer review's saved request. A closed task closes that request, but not what a person wrote.
   it.each([...FORMS.flatMap(form => [1, 2].map(people => ({ form, people, closed: "cancelled" as const }))),

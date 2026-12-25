@@ -153,13 +153,13 @@ export async function separateCommentsBeforeReview(db: Db,
  * request only if this says that no comment depends on it any more. */
 export async function keepReviewCommentsOnClose(tx: Db,
   scope: { companyId: string; issueId: string; agentId: string; requestId: string }): Promise<boolean> {
-  return !await latestRunIsSupersededReview(tx, scope) || await separateSavedComments(tx, scope) === "separated";
+  return await separateSavedComments(tx, { ...scope, closing: true }) === "separated";
 }
 
 /** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so
  * the comment gets its own saved request back first. Its author, its time and its place in the queue stay.
  * "inseparable": trying again cannot help. "failed": it can. */
-async function separateSavedComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string; requestId?: string }) {
+async function separateSavedComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string; requestId?: string; closing?: boolean }) {
   const reviews = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
