@@ -217,5 +217,6 @@
   "server/src/services/earlier-start-without-turn.fork.integration.test.ts",
   "server/src/services/native-runtime/waiter-beside-owed-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-before-refused-upload.fork.integration.test.ts",
-  "server/src/services/native-runtime/sandbox-settings.fork.integration.test.ts"
+  "server/src/services/native-runtime/sandbox-settings.fork.integration.test.ts",
+  "server/src/services/native-runtime/refused-text-without-its-conversation.fork.integration.test.ts"
 ]

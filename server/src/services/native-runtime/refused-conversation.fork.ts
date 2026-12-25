@@ -1,22 +1,23 @@
-import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { agentTaskSessions, type Db, heartbeatRuns, issues } from "@paperclipai/db";
-import { getServerAdapter } from "../../adapters/index.js";
+import { and, eq, gt, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { activityLog, type Db, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { conflict } from "../../errors.js";
-import { logActivityAfterCommit } from "../activity-log.js";
+import { logActivityAfterCommit, SESSION_RESET_ACTION } from "../activity-log.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { lastTurnRefused } from "./native-provider-failure-evidence.js";
 
 /**
- * Fork: a conversation whose last turn was refused is not started again by an agent's comment or by the end of a blocker, however
- * the task's hold has changed since. The refused text stands in it, so the refusal would only repeat. A person can start it. A
- * fresh session is another conversation: it starts as any other does.
+ * Fork: a task whose last turn was refused is not started again by an agent's comment or by the end of a blocker, however the
+ * task's hold has changed since. The same text would go to the same provider, and the refusal would only repeat. A person can
+ * start it. After a person has begun a fresh session it starts as any other task does.
  */
 
-/** The last turn of this agent on the task that did anything was refused, and its conversation is still the one that the agent
- * would go on with there. After a fresh session, or when the saved conversation is gone, no refused text stands. */
+/** The last turn of this agent on the task that did anything was refused, and no person has begun a fresh session since. A saved
+ * conversation that is gone lifts nothing: it also goes without a person (it expired, the agent's settings or a tool connection
+ * changed, a run was interrupted), and a new one would open with the same text. */
 export async function refusedTextStands(db: Db, task: { companyId: string; issueId: string; agentId: string }): Promise<boolean> {
-  return savedConversationIs(db, task, (await lastTurnRefused(db, task))?.nativeSessionId ?? null);
+  const last = await lastTurnRefused(db, task);
+  return last !== null && !await freshSessionSince(db, task, last.id);
 }
 
 type Issue = typeof issues.$inferSelect;
@@ -27,7 +28,7 @@ type AgentsTask = Pick<Issue, "id" | "companyId" | "conversationAgentId" | "assi
 export async function refusedTextStandsForAgents(db: Db, issue: AgentsTask): Promise<boolean> {
   if (issue.conversationAgentId || !issue.assigneeAgentId) return false;
   const task = { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId }, last = await lastTurnRefused(db, task);
-  if (!last || !await savedConversationIs(db, task, last.nativeSessionId)) return false;
+  if (!last || await freshSessionSince(db, task, last.id)) return false;
   const { goesToAnotherModel } = await import("./model-after-refusal.fork.js");
   return !await goesToAnotherModel(db, issue, last.id);
 }
@@ -39,7 +40,7 @@ export async function refusedTextStandsForAgents(db: Db, issue: AgentsTask): Pro
 export async function assertNoRefusedTextForAgent(db: Db, before: Pick<Issue, "status">, next: AgentsTask & Pick<Issue, "status">) {
   const works = (status: string) => status === "todo" || status === "in_progress";
   if (!works(next.status) || works(before.status) || !await refusedTextStandsForAgents(db, next)) return;
-  throw conflict("A model refused this task's text, and that text still stands in the conversation: another start would only be refused again. Nothing of this change was saved. "
+  throw conflict("A model refused this task's text, and no turn has worked since: another start would only be refused again. Nothing of this change was saved. "
     + "A person can start it. It can also start on another model, with another agent, or, after a change of the text, in a fresh session.", { code: "refused_text_stands", issueId: next.id });
 }
 
@@ -62,20 +63,22 @@ export async function refusedTurnGoesOn(db: Db, task: { companyId: string; issue
   return (sessionId: string | null) => continues || (sessionId !== null && sessionId === last.nativeSessionId);
 }
 
-/** Whether the agent's saved conversation on the task is this one. */
-export async function savedConversationIs(db: Db, task: { companyId: string; issueId: string; agentId: string }, sessionId: string | null): Promise<boolean> {
-  if (!sessionId) return false;
-  // An older session can stand under the task's own name (getTaskSession in heartbeat/run-state.ts). The adapter reads what it saved.
-  const saved = await db.select({ adapterType: agentTaskSessions.adapterType, params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions)
-    .where(and(eq(agentTaskSessions.companyId, task.companyId), eq(agentTaskSessions.agentId, task.agentId),
-      sql`${agentTaskSessions.taskKey} in (${task.issueId}, (select ${issues.identifier} from ${issues} where ${issues.id} = ${task.issueId}))`));
-  return saved.some(row => getServerAdapter(row.adapterType).sessionCodec?.deserialize(row.params)?.sessionId === sessionId);
+/** Whether a person has begun a fresh session for this task, or for all of the agent's, after that run's turn was refused. A person can
+ * press it while the run still saves its files, so the refusal itself counts, and the run's end only where its events are gone. */
+async function freshSessionSince(db: Db, task: { companyId: string; issueId: string; agentId: string }, refusedRunId: string): Promise<boolean> {
+  const refusedAt = sql`coalesce((select max(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${refusedRunId}
+    and ${heartbeatRunEvents.eventType} = 'turn.failed'), (select ${heartbeatRuns.finishedAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${refusedRunId}))`;
+  const taskKey = sql`lower(${activityLog.details}->>'taskKey')`;
+  const [reset] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "agent"),
+    eq(activityLog.entityId, task.agentId), eq(activityLog.action, SESSION_RESET_ACTION), eq(activityLog.actorType, "user"), gt(activityLog.createdAt, refusedAt),
+    sql`(${taskKey} is null or ${taskKey} in (${task.issueId}, (select lower(${issues.identifier}) from ${issues} where ${issues.id} = ${task.issueId})))`)).limit(1);
+  return reset !== undefined;
 }
 
-/** What the refused task waited for has ended, or nobody is left who reviews it, and its refused text still stands in the conversation: a person decides. In the
+/** What the refused task waited for has ended, or nobody is left who reviews it, and its refused text still stands: a person decides. In the
  * transaction that holds the task's lock, instead of the wake. Returns since when the task is blocked. */
 export async function holdRefusedTaskAgain(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt">, why = "What this task waited for is done"): Promise<Date | null> {
-  const unblockDescriptor = { owner: "board" as const, action: `${why}, but a model refused its text, and that text still stands in the conversation. `
+  const unblockDescriptor = { owner: "board" as const, action: `${why}, but a model refused its text, and no turn has worked since. `
     + "Change the text and start a fresh session, or give the work to another agent." };
   // A hold that somebody has written since stays. The time makes the person's card a new one: an earlier one can be dismissed.
   const now = new Date();

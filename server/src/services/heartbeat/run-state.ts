@@ -16,6 +16,7 @@ import { deriveTaskKey } from "./run-preparation.js";
 import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { logActivityAfterCommit, SESSION_RESET_ACTION } from "../activity-log.js";
 import { taskSessionLinkReplaceable } from "../native-runtime/native-task-session-publication.js";
 import fs from "node:fs/promises";
 import {
@@ -2042,6 +2043,7 @@ export function createHeartbeatRunState(db: Db) {
       adapterType?: string | null;
       expectedRunId?: string;
       includeIssueAliases?: boolean;
+      resetByUserId?: string;
     },
   ) {
     const conditions = [
@@ -2089,6 +2091,9 @@ export function createHeartbeatRunState(db: Db) {
       const goals = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
         .where(and(...conditions, sql`${agentTaskSessions.goalStatus} is not null`, sql`${agentTaskSessions.goalStatus} <> 'complete'`)).limit(1);
       if (goals.length) await notifyExternalConversationSettlement(tx, { companyId });
+      // Fork: a person's fresh session is on record together with the reset, also when nothing was saved any more.
+      if (opts?.resetByUserId) await logActivityAfterCommit(tx, { companyId, actorType: "user", actorId: opts.resetByUserId, action: SESSION_RESET_ACTION,
+        entityType: "agent", entityId: agentId, details: { taskKey: opts.taskKey ?? null } });
       return tx.delete(agentTaskSessions).where(and(...conditions)).returning().then((rows) => rows.length);
     });
   }
@@ -2510,14 +2515,16 @@ export function createHeartbeatRunState(db: Db) {
         );
     },
 
+    /** Only a person resets. Without a name it is the board, as in a local installation. */
     resetRuntimeSession: async (
       agentId: string,
-      opts?: { taskKey?: string | null },
+      opts?: { taskKey?: string | null; userId?: string | null },
     ) => {
       const agent = await getAgent(agentId);
       if (!agent) throw notFound("Agent not found");
       const runtimeBefore = await ensureRuntimeState(agent);
       const taskKey = readNonEmptyString(opts?.taskKey);
+      const resetByUserId = opts?.userId ?? "board";
       const clearedTaskSessions = await clearTaskSessions(
         agent.companyId,
         agent.id,
@@ -2526,8 +2533,9 @@ export function createHeartbeatRunState(db: Db) {
               taskKey,
               adapterType: agent.adapterType,
               includeIssueAliases: true,
+              resetByUserId,
             }
-          : undefined,
+          : { resetByUserId },
       );
       const runtimePatch: Partial<typeof agentRuntimeState.$inferInsert> = {
         sessionId: null,
