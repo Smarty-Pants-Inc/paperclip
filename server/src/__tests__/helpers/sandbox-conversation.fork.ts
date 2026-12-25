@@ -126,18 +126,22 @@ createInterface({ input: process.stdin }).on("line", line => {
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before, files, folder });
     if (existsSync(shared + "/fail-next")) {
-      // The model's provider declines the request after some words: its typed answer ends the turn.
-      rmSync(shared + "/fail-next");
+      // After some words the turn ends: refused, by the typed answer of the model's provider; rejected, for the provider can't take the request
+      // as it is; broken, by an error of no known kind; gone, for the program ends by itself. Nothing: broken before the first word.
+      const [how, ...more] = JSON.parse(readFileSync(shared + "/fail-next", "utf8"));
+      if (more.length) writeFileSync(shared + "/fail-next", JSON.stringify(more)); else rmSync(shared + "/fail-next");
       if (folder) writeFileSync(join(folder, "may.txt"), "Written before the turn failed.");
       const turn = { id: "failed-" + randomUUID() }, words = "I looked at the first page.", message = "Provider declined this request.", code = "provider_policy_refusal";
       const item = { id: "words-" + turn.id, type: "agentMessage", text: words }, send = frame => process.stdout.write(JSON.stringify(frame) + "\\n");
-      write({ type: "message", message: { role: "assistant", content: words } });
+      if (how !== "nothing") write({ type: "message", message: { role: "assistant", content: words } });
       send({ id, result: { turn } });
       send({ method: "turn/started", params: { threadId: thread, turn } });
-      send({ method: "item/started", params: { threadId: thread, turnId: turn.id, item: { ...item, text: "" } } });
-      send({ method: "item/completed", params: { threadId: thread, turnId: turn.id, item } });
-      send({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error: { code, message, providerFailure: {
-        schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", providerCode: code, retryability: "requires_action", message } } } } });
+      if (how !== "nothing") for (const [method, text] of [["item/started", ""], ["item/completed", words]]) send({ method, params: { threadId: thread, turnId: turn.id, item: { ...item, text } } });
+      const failed = error => send({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error } } });
+      if (how === "gone") process.stdout.write("", () => process.exit(1));
+      else if (how === "broken" || how === "nothing") failed({ code: "provider_error", message: "The answer broke off." });
+      else failed({ code: how === "rejected" ? "pi_provider_error" : code, message, providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc",
+        phase: "turn", category: "invalid_request", ...(how === "rejected" ? {} : { providerCode: code }), retryability: "requires_action", message } });
       return;
     }
   }
@@ -456,8 +460,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     },
     /** While it is true, the task's files can't be fetched from a sandbox. A conversation still can. */
     refuseDownloads: (yes: boolean) => { filesRefused = yes; },
-    /** The next turn fails after some words. */
-    failNext: () => writeFile(join(shared, "fail-next"), ""),
+    /** The next turns fail after some words, each in its way. The provider refuses the text, when none is named. */
+    failNext: (...ends: ("refused" | "rejected" | "broken" | "gone" | "nothing")[]) => writeFile(join(shared, "fail-next"), JSON.stringify(ends.length ? ends : ["refused"])),
     /** The next model process holds its turn open until it is stopped. */
     holdNext: (more: string[] = []) => writeFile(join(shared, "hold-next"), JSON.stringify(more)),
     /** The next model process never answers the opening of the saved conversation. */

@@ -52,6 +52,14 @@ repeating the failed step. A Retry never silently drops the agent's work:
   recovery generation, no pending workspace repair and no other writer. The
   file list is given only when Git resolves to that directory itself.
 
+A Retry asks for a fresh session, with one exception. After a Pi run broke off in
+its turn, a person's Retry goes on in the saved session if that session is still
+the run's own, no resume of it was refused and the task has no external chat.
+When the server's own second try, or an earlier Retry in that session, broke off
+too, it does so as long as one of the session's last two runs got something done:
+words, thinking or a tool call. After two runs that did nothing, after a refusal
+and after a request that the provider rejected, the Retry starts fresh.
+
 Either choice consumes the generation's one alternative attempt. Preparing the
 same attempt again after a restart reuses the directory that attempt already
 created and bound; it does not ask for another fresh directory. A native

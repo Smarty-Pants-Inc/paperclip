@@ -8116,7 +8116,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
               && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                sourceRunId: personRetryQuestionSource.sourceRunId }))
+                sourceRunId: personRetryQuestionSource.sourceRunId, pressed: true }))
             delete enrichedContextSnapshot.forceFreshSession;
 
           // Fork: nor does a message begin anew that came back after a start that left the conversation as it was. Asked again under the lock,
