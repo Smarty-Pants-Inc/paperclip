@@ -15537,7 +15537,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       const stopped: unknown = startup.startStop?.signal.reason;
       if (stopped instanceof ProviderStartStoppedError && stopped.conversationSettled && startup.startHandedToDriver && startup.sessionPublished !== true) {
         // Without the note the next message begins a new conversation; the Stop itself stands.
-        await recordStartEndedByStop(input.db, input.execution.binding).catch(noteError => logger.warn({ err: noteError, runId }, "a Stop that ended the provider's start was not noted"));
+        await recordStartEndedByStop(input.db, input.execution.binding).catch(noteError => logger.warn({ ...boundedErrorFields(noteError), runId }, "a Stop that ended the provider's start was not noted"));
       }
       // Fork: a refusal from inside names the claim under which this start ended. Without that name nobody gives the claim back.
       throw error instanceof NativeCancellationPendingRecoveryError ? error : new NativeCancellationPendingRecoveryError();
