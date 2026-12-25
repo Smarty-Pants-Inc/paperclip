@@ -473,7 +473,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     return null;
   }
   // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
-  const back = input.currentRunId ? await readLastSavedTurnPin(db, input.currentRunId) : null;
+  const back = input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
   if (back) {
     const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
     return saved?.id === back.savedRunId ? saved : null;

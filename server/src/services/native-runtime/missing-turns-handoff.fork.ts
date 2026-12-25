@@ -22,13 +22,14 @@ const replayThrough = async (context: Record<string, unknown>) => typeof context
  * The run that went back: this one, or the start right before it that a person's Stop ended (`stoppedStartDidNothing`), before anybody was told.
  * The conversation goes on from what that start opened, so the same turns are missing.
  */
-async function wentBack(db: Db, runId: string): Promise<string> {
+async function wentBack(db: Db, companyId: string, runId: string): Promise<string> {
   for (let id = runId, tries = 0; tries < NATIVE_RESUME_CANDIDATE_WINDOW; tries++) {
-    if (await readLastSavedTurnPin(db, id)) return id;
-    const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
-      normalizedSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+    if (await readLastSavedTurnPin(db, { companyId, runId: id })) return id;
+    const [run] = await db.select({ agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
+      normalizedSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)));
     if (!run?.issueId || !run.normalizedSessionId) break;
-    const { companyId, agentId, issueId, normalizedSessionId } = run;
+    const { agentId, issueId, normalizedSessionId } = run;
     const [before] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), lt(heartbeatRuns.createdAt, run.createdAt)))
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
@@ -42,11 +43,12 @@ async function wentBack(db: Db, runId: string): Promise<string> {
  * What the agent reads before it goes on: which turns it does not remember, and what was said in them. Asked for right before the
  * first turn, in the conversation that was chosen: only now is it certain that it opened. So the person is told now as well.
  */
-export async function missingTurnsHandoff(db: Db, runId: string): Promise<string | null> {
-  const from = await wentBack(db, runId), pin = await readLastSavedTurnPin(db, from);
+export async function missingTurnsHandoff(db: Db, { companyId, runId }: { companyId: string; runId: string }): Promise<string | null> {
+  const from = { companyId, runId: await wentBack(db, companyId, runId) }, pin = await readLastSavedTurnPin(db, from);
   if (!pin) return null;
   const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
-    context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   const missing = run?.issueId && pin.missingRunIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, pin.missingRunIds))) : [];
   const said = run?.issueId && missing.length ? await buildNativeSessionHandoff({ db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
