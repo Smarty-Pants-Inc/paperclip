@@ -122,10 +122,4 @@ it("says when the files were last looked for in vain", async () => {
   expect(banner()).toMatch(/Still not found\. Last looked at \d{1,2}:\d{2}/);
 }, 60_000);
 
-it.each([["Try again", false, false], ["Go on without the saved files", true, false], ["Try again", false, true], ["Go on without the saved files", true, true]] as const)(
-  "asks the server for no more than the button says: %s (gives the files up: %s, in a chat: %s)", async (name, withoutSavedFiles, chat) => {
-  const task = await open({ chat });
-  await shows(() => button(name)?.disabled === false, name);
-  await act(async () => button(name)!.click());
-  await vi.waitFor(async () => expect(await ask(`/test/retries/${task.id}`)).toEqual([{ sourceRunId: task.runId, actorSource: "session", withoutSavedFiles }]), { timeout: 30_000, interval: 50 });
-}, 60_000);
+// Both choices in a task and in a chat run in the browser in chat-strip-without-hold.fork.journey.ts.

@@ -873,7 +873,14 @@ exec $own "$@"
     expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
     await loseFolder(before.saved);
     store.answer = stillWrong ? anotherPrefix(theConversation) : null;
-    if (retry) await press("person", stillWrong ? "goes on without" : "tries again"); else { await t.say(WORDS); await t.drain(); }
+    if (!stillWrong) {
+      // Another folder is back, but not this one. A message or a look must not give up this task's save either.
+      if (retry) await press(); else { await t.say(WORDS); await t.drain(); }
+      await expectNothingGivenUp(before);
+      expect(await shown()).toMatchObject({ message: expect.stringContaining("Other folders are back"),
+        lookedAgainAt: (await t.runs()).at(-1)!.finishedAt!.toISOString() });
+    }
+    await press("person", "goes on without");
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
   }, 280_000);
 
@@ -897,6 +904,39 @@ exec $own "$@"
     }
     await press("person", "goes on without");
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
+  }, 280_000);
+
+  boxIt.each([false, true].flatMap(shared => ["the person chooses the older save", "the newest comes back"].map(outcome => ({ shared, outcome }))))(
+    "asks again when only an older save comes back after an empty store: $outcome, shared work: $shared", async ({ shared, outcome }) => {
+    await beside(shared);
+    t.provider.reopenRecordedFolder = true;
+    await withRepositories("main.git");
+    const { newest, older } = await savedFourTimes(), previous = older[0]!;
+    store.answer = anotherPrefix(theConversation);
+    await t.say(WORDS); await t.drain();
+    expect((await shown())?.message).toContain("no other saved files");
+    store.answer = anotherPrefix(req => theConversation(req) || req.url!.includes(previous.objectKey!));
+    await press();
+    const last = (await t.runs()).at(-1)!;
+    expect(last).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
+    expect(await authority()).toMatchObject({ snapshotId: newest.id, dirty: false });
+    expect(await t.heard(WORDS)).toBe(0);
+    expect(await recorded(newest.id)).toEqual([expect.objectContaining({ setAside: false }), expect.objectContaining({ setAside: false })]);
+    expect(await shown()).toMatchObject({ lookedAgainAt: last.finishedAt!.toISOString(), message: expect.stringContaining("An older save is available"),
+      lost: expect.stringContaining("from the older save") });
+    if (outcome === "the newest comes back") {
+      store.answer = null;
+      await press();
+      expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toBeUndefined();
+      expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in May\n");
+    } else {
+      await press("person", "goes on without");
+      expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ snapshotId: newest.id, older: { snapshotId: previous.id } }]);
+      expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in March\n");
+    }
+    expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await shown()).toBeUndefined();
   }, 280_000);
 
   boxIt("keeps the files that a person went on without, also when the new folder has been saved since and the clean-up comes nine days later", async () => {

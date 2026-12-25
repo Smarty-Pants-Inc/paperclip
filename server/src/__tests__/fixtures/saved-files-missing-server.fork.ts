@@ -5,8 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
 import express from "express";
 import { errorHandler } from "../../middleware/index.js";
 import { activityRoutes } from "../../routes/activity.js";
@@ -33,7 +32,7 @@ async function task({ manyAtOnce, lookedAgain, chat }: { manyAtOnce: boolean; lo
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, permissions: {} });
   await db.insert(issues).values({ id, companyId, title: "Sum the ledger", status: "blocked", priority: "medium", assigneeAgentId: agentId, createdByUserId: userId,
     responsibleUserId: userId, issueNumber: ++number, identifier: `EX-${number}`, ...(chat ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) });
-  const error = offerRetryWithout(`remote_workspace_restore_failed: step=snapshot_download; ${REMOTE_WORKSPACE_SAVE_MISSING}`, randomUUID(), manyAtOnce, lookedAgain);
+  const error = offerRetryWithout(`remote_workspace_restore_failed: step=snapshot_download; ${REMOTE_WORKSPACE_SAVE_MISSING}`, randomUUID(), manyAtOnce ? "many_at_once" : "person_decides", lookedAgain);
   await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId: id, scopeKind: "issue", invocationSource: "automation", status: "failed",
     errorCode: "remote_workspace_restore_failed", error, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
     contextSnapshot: { issueId: id, taskId: id, ...(chat ? { conversationSessionGeneration: 0 } : {}) }, createdAt: at, startedAt: at, finishedAt: new Date() });
@@ -47,10 +46,6 @@ const app = express();
 app.use(express.json());
 app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false }; next(); });
 app.post("/test/task", (req, res, next) => { task(req.body).then(made => res.json(made), next); });
-/** What each Retry of the task asked for, as the server keeps it. */
-app.get("/test/retries/:id", (req, res, next) => { db.select({ intent: sql<Record<string, unknown>>`${agentWakeupRequests.payload}->'taskRetry'` }).from(agentWakeupRequests)
-  .where(and(eq(agentWakeupRequests.reason, "task_retry"), sql`${agentWakeupRequests.payload}->>'issueId' = ${req.params.id}`)).orderBy(asc(agentWakeupRequests.requestedAt))
-  .then(rows => res.json(rows.map(({ intent }) => ({ sourceRunId: intent.sourceRunId, actorSource: intent.actorSource, withoutSavedFiles: intent.withoutSavedFiles ?? false }))), next); });
 app.use("/api", agentRoutes(db), issueTreeControlRoutes(db), issueRoutes(db, createStorageService(createLocalDiskStorageProvider(files)), {}), activityRoutes(db));
 app.use(errorHandler);
 const server = app.listen(0, "127.0.0.1", () => process.send!({ port: (server.address() as AddressInfo).port }));

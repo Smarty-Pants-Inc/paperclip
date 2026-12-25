@@ -636,6 +636,7 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
     await lockWorkspaceRunParents(tx, companyId, input.runId, input.issueId);
     return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease, askedByPerson });
   });
+  if (answer === "person_decides") return older ? "older_save_available" : "other_folders_only";
   if (answer === "many_at_once") logger.error({ companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id },
     "Many saved workspaces are missing in the store within an hour, so this task waits for a person's Retry. Check whether the storage settings were changed");
   return answer;
@@ -755,13 +756,13 @@ export async function prepareRemoteWorkspace(input: {
           logger.warn({ companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, objectKey: saved.objectKey },
             "The store answers that a saved workspace object is not there");
           // Fork: the folder's next older save takes its place. Without one the folder is made anew, as a first one, when the store
-          // proves that only this folder is gone. When it finds no other folder either, a person decides: Retry goes on without this save.
+          // proves that only this folder is gone. Once a person has been asked, only their explicit choice gives up this save.
           const answer = target.transport === "sandbox" && !migration && !initial.dirty
             ? await withoutMissingSave(input, initial, saved, path.posix.basename(remoteRoot)).catch((failure: unknown) => { error = failure; return "no_answer" as const; }) : "as_before";
           if (typeof answer !== "string") return prepareRemoteWorkspace({ ...input, workspace: answer });
           if (answer !== "no_answer") {
             const gone = new RemoteWorkspaceRestoreError(step, false, new Error(REMOTE_WORKSPACE_SAVE_MISSING));
-            if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer === "many_at_once",
+            if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer,
               await lookedBefore(input.db, { companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, issueId: input.issueId, snapshotId: saved.id }));
             throw gone;
           }

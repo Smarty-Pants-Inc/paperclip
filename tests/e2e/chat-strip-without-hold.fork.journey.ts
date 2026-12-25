@@ -94,6 +94,38 @@ test("a chat whose last reply failed still offers Retry", async ({ page, request
   }
 });
 
+// Seed only the previous failure. The browser opens the task or chat, presses a real button, and the server saves the choice.
+for (const chat of [false, true]) for (const withoutSavedFiles of [false, true]) {
+  const name = withoutSavedFiles ? "Go on without the saved files" : "Try again";
+  test(`asks the server for no more than the button says: ${name} (gives the files up: ${withoutSavedFiles}, in a chat: ${chat})`, async ({ page, request }) => {
+    const first = chat ? await chatWithOneReply(page, request) : null;
+    const f = first?.f ?? await setup(request), sql = createSql();
+    try {
+      const task = first?.chat ?? await json(await request.post(`/api/companies/${f.company.id}/issues`, {
+        data: { title: "Sum the ledger", status: "backlog" },
+      }));
+      const sourceRunId = await endedRun(sql, { companyId: f.company.id, agentId: f.agent.id, issueId: task.id, secondsAgo: 0,
+        status: "failed", started: true, errorCode: "remote_workspace_restore_failed", result: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        error: `remote_workspace_restore_failed: step=snapshot_download; remote_workspace_snapshot_object_missing; retry_goes_on_without=${randomUUID()}; older_save_available; looked_again` });
+      await sql`update issues set status = 'blocked', assignee_agent_id = ${f.agent.id}, updated_at = now() where id = ${task.id}`;
+      if (chat) await page.reload();
+      else await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+      await expect(strip(page)).toContainText("Still not found");
+      await expect(strip(page)).toContainText("An older save is available");
+      await page.getByRole("button", { name, exact: true }).click();
+      await expect.poll(async () => {
+        const rows = await sql`select payload->'taskRetry' as intent from agent_wakeup_requests
+          where company_id = ${f.company.id} and reason = 'task_retry' and payload->>'issueId' = ${task.id}`;
+        return rows.map(({ intent }: { intent: Record<string, unknown> }) => ({ sourceRunId: intent.sourceRunId,
+          actorSource: intent.actorSource, withoutSavedFiles: intent.withoutSavedFiles ?? false }));
+      }).toEqual([{ sourceRunId, actorSource: "local_implicit", withoutSavedFiles }]);
+    } finally {
+      await sql.end();
+      await f.restore();
+    }
+  });
+}
+
 // The provider refused the reply for the moment. Another message would meet the same limit, so the line names the limit and Retry.
 test("a chat stopped by the provider's limit names the limit and does not ask for another message", async ({ page, request }) => {
   const { f, chat } = await chatWithOneReply(page, request);

@@ -168,17 +168,21 @@ async function stillHolds(tx: Transaction, input: { companyId: string; runId: st
  * would go back to that day without a word from anyone who runs it. A save this once stopped at waits for a person also when the hour is over.
  * One start decides at a time, so that many at once count each other. The caller holds every row it needs before it waits here.
  */
-async function manyFoldersLostTheirs(tx: Transaction, missing: { companyId: string; workspaceId: string; snapshotId: string }): Promise<boolean> {
+async function whyPersonDecides(tx: Transaction, missing: { companyId: string; workspaceId: string; snapshotId: string }): Promise<"many_at_once" | "person_decides" | null> {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('remote-workspace-missing-save', 0))`);
   // By company, as the log's index is.
   const [others] = await tx.select({ folders: sql<number>`count(distinct ${activityLog.entityId})::int` }).from(companies)
     .innerJoin(activityLog, and(eq(activityLog.companyId, companies.id), gt(activityLog.createdAt, sql`clock_timestamp() - interval '1 hour'`),
       eq(activityLog.action, RECORDED), ne(activityLog.entityId, missing.workspaceId)));
-  if ((others?.folders ?? 0) >= MANY_FOLDERS) return true;
-  const [stopped] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, missing.companyId),
-    eq(activityLog.entityType, "execution_workspace"), eq(activityLog.entityId, missing.workspaceId), eq(activityLog.action, RECORDED),
-    sql`${activityLog.details}->>'snapshotId' = ${missing.snapshotId} and ${activityLog.details}->'manyAtOnce' = 'true'::jsonb`)).limit(1);
-  return stopped !== undefined;
+  if ((others?.folders ?? 0) >= MANY_FOLDERS) return "many_at_once";
+  // Once we have asked, finding an older save or another folder is not the person's answer.
+  const [stopped] = await tx.select({ many: sql<boolean | null>`bool_or(${activityLog.details}->'manyAtOnce' = 'true'::jsonb)` })
+    .from(activityLog).where(and(eq(activityLog.companyId, missing.companyId), eq(activityLog.entityType, "execution_workspace"),
+      eq(activityLog.entityId, missing.workspaceId), eq(activityLog.action, RECORDED),
+      sql`${activityLog.details}->>'snapshotId' = ${missing.snapshotId} and ${activityLog.details}->'setAside' = 'false'::jsonb`))
+    .groupBy(activityLog.entityId);
+  if (!stopped) return null;
+  return stopped.many ? "many_at_once" : "person_decides";
 }
 
 /** The task's own record of a save that isn't there, with the key by which the store's keeper finds it. */
@@ -206,7 +210,7 @@ export async function lookedBefore(db: Db, input: { companyId: string; workspace
  * here on every start takes the road of a first folder. The missing save's own row stays committed. No save ever has it as its
  * parent, so nothing counts as its newer state, and the clean-up, which wants a verified descendant, never deletes it.
  * The caller holds the task and the run. `as_before`: the run or its sandbox isn't this server's any more, or the run is being stopped.
- * `many_at_once`: a person decides, and only the record is written.
+ * `many_at_once` or `person_decides`: a person decides, and only the record is written.
  */
 export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string;
   older: OlderSave | null; lease: Lease; askedByPerson: boolean }) {
@@ -222,9 +226,10 @@ export async function setMissingSaveAside(tx: Transaction, input: { workspace: W
   const [row] = own ? await tx.select().from(executionWorkspaceSnapshots).where(and(own, canBeTaken)).for("update") : [];
   // The clean-up came first: the next try looks again.
   if (own && !row) throw new Error("remote_workspace_authority_changed");
-  if (!input.askedByPerson && await manyFoldersLostTheirs(tx, record)) {
-    await recordMissingSave(tx as unknown as Db, { ...record, setAside: false, manyAtOnce: true });
-    return "many_at_once" as const;
+  const wait = !input.askedByPerson && await whyPersonDecides(tx, record);
+  if (wait) {
+    await recordMissingSave(tx as unknown as Db, { ...record, setAside: false, ...(wait === "many_at_once" ? { manyAtOnce: true } : {}) });
+    return wait;
   }
   if (own && row) {
     const { retentionPin: _pin, retentionDueAt: _due, ...kept } = row.metadata ?? {};
