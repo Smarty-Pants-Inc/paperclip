@@ -35,7 +35,7 @@ import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/nativ
 import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
 import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
 
-import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
+import { handOffExhaustedSystemRecovery, handOffHoldBesideSave, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
 import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSaveOwed, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
@@ -259,9 +259,19 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const spent = current;
       current = await retainNativeRecoverySource(db, input, current, ownership);
       if (!current) {
-        // Not adoptable now. The board owns the spent budget until Retry or a
-        // later adoption returns it to the system.
-        await handOffExhaustedSystemRecovery(db, input, (await loadSystemRecovery(db, input)) ?? spent);
+        // Fork: no adoption and no further fallback on this path. The save may already be the board's,
+        // but its run's failure can still be waiting for the first attempt to continue from the last save.
+        await db.transaction(async tx => {
+          const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+          const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
+          const [action] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+            eq(issueRecoveryActions.id, input.actionId), workspaceRecoveryActionEligible())).for("update");
+          const latest = readSystemRecovery(action?.evidence);
+          if (!task || !run || latest?.sourceRunId !== input.runId || latest.generationId !== spent.generationId || latest.revision !== spent.revision) return;
+          await handOffExhaustedSystemRecovery(tx as unknown as Db, input, latest);
+          if (canAdoptNativeSourceRetention(latest)) await handOffHoldBesideSave(tx as unknown as Db, input, task, run, input.runId);
+        });
         return;
       }
     }
@@ -587,7 +597,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           logger.warn({ err: fallbackError, runId: input.runId }, "Continuing from the last save was deferred; the hold remains");
           return { kind: "ineligible" as const, reason: "fallback_failed" };
         });
-        if (fallback.kind === "ineligible") await recordRetainedSourceFallbackDeferral(db, input, fallback.reason);
+        if (fallback.kind === "ineligible") await recordRetainedSourceFallbackDeferral(db, input, fallback.reason, failed);
       }
       if (failure.retryClass === "recheck_evidence" && ["agent_stop_unconfirmed", "copyback_stop_unconfirmed"].includes(failure.code))
         await recheckStoppedWorkspaceRecovery(db, input, false);
