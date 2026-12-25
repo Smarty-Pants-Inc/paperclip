@@ -28,14 +28,20 @@ export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { comp
   const { errorCode, resultJson } = input.run ?? {};
   const nothingDone = (resultJson as { executionRecovery?: { providerWorkStarted?: unknown } } | null | undefined)?.executionRecovery?.providerWorkStarted === false;
   if (errorCode !== REMOTE_WORKSPACE_RESTORE_FAILED_CODE && !nothingDone) return null;
-  const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
+  // A shared workspace cannot be taken over by one task when it leaves the save.
+  const [bound] = await db.select({
+    id: executionWorkspaces.id, metadata: executionWorkspaces.metadata,
+    shared: sql<boolean>`(${executionWorkspaces.mode} = 'shared_workspace' and ${executionWorkspaces.projectWorkspaceId} is not null)
+      or exists (select 1 from ${issues} other where other.company_id = ${issues.companyId}
+        and other.execution_workspace_id = ${executionWorkspaces.id} and other.id <> ${issues.id})`,
+  }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
   const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
   if (!snapshotId) return null;
   const { saveNextRetryLeaves } = await import("./remote-workspace-snapshot-storage.js");
   const left = await saveNextRetryLeaves(db as Db, { companyId: input.companyId, issueId: input.issueId, workspaceId: bound.id, snapshotId });
-  return left && remoteWorkspaceLeavesSaveNextAction(left.savedAt, left.canOpen);
+  return left && remoteWorkspaceLeavesSaveNextAction(left.savedAt, left.canOpen, bound.shared);
 }
 
 type Unrecoverable = Parameters<typeof unrecoverableSavedFilesNotice>[0];
