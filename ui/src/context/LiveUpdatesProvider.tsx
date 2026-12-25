@@ -2776,7 +2776,10 @@ function invalidateActivityQueries(
         details,
         options,
       );
-      if (action && ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action)) {
+      // A card can change who must act without changing the task. A search result draws the sign under its own key.
+      const cardChanged = !!action?.startsWith("issue.thread_interaction_");
+      if (cardChanged) queryClient.invalidateQueries({ queryKey: ["company-search", companyId] });
+      if (action && (cardChanged || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action))) {
         invalidateIssueDetailsEmbeddingRelation(queryClient, [entityId, ...issueRefs]);
       }
       const nativeStatusDecision =

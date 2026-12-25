@@ -5,7 +5,14 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
-import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
+import {
+  issueActionRequiredSql,
+  issueDisplayStatusSql,
+  issueStatusProjectionFields,
+  PENDING_APPROVAL_STATUSES,
+  readActionRequired,
+  settleActionRequired,
+} from "./issue-display-status.js";
 import { readIssueReopenResumeEvidence } from "./issue-reopen-resume-evidence.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -4831,6 +4838,7 @@ function appendBlockerAttentionEdges(
 type IssueRelationSummaryRow = {
   displayStatus?: IssueDisplayStatus;
   unblockDescriptor?: typeof issues.$inferSelect.unblockDescriptor;
+  actionRequired?: IssueRelationIssueSummary["actionRequired"];
   relatedId: string;
   identifier: string | null;
   title: string;
@@ -4850,6 +4858,7 @@ function summarizeIssueRelationRow(
     status: row.status as IssueRelationIssueSummary["status"],
     displayStatus: row.displayStatus,
     ...(row.unblockDescriptor != null ? { unblockDescriptor: row.unblockDescriptor } : {}),
+    ...(row.actionRequired !== undefined ? { actionRequired: row.actionRequired } : {}),
     priority: row.priority as IssueRelationIssueSummary["priority"],
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
@@ -5031,7 +5040,7 @@ async function terminalExplicitBlockersByRoot(
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          ...issueStatusProjectionFields(),
+          ...issueStatusProjectionFields(companyId),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -5047,6 +5056,7 @@ async function terminalExplicitBlockersByRoot(
             ne(issues.status, "done"),
           ),
         );
+      await settleActionRequired(dbOrTx, companyId, rows, (row: { relatedId: string }) => row.relatedId);
 
       for (const row of rows) {
         const existingEdges = edgesByIssueId.get(row.currentIssueId) ?? [];
@@ -6914,10 +6924,7 @@ async function blockedByMapForIssues(
 const BLOCKED_INBOX_TERMINAL_STATUSES = ["done", "cancelled"] as const;
 const BLOCKED_INBOX_ACTIVE_RUN_STATUSES = ["queued", "running"] as const;
 const BLOCKED_INBOX_PENDING_INTERACTION_STATUSES = ["pending"] as const;
-const BLOCKED_INBOX_PENDING_APPROVAL_STATUSES = [
-  "pending",
-  "revision_requested",
-] as const;
+const BLOCKED_INBOX_PENDING_APPROVAL_STATUSES = PENDING_APPROVAL_STATUSES;
 const BLOCKED_INBOX_RECOVERY_ORIGIN_KINDS = [
   "harness_liveness_escalation",
   "stranded_issue_recovery",
@@ -8323,7 +8330,7 @@ async function listBlockedInboxIssues(
 
   const rows = (
     await dbOrTx
-      .select(issueListSelect)
+      .select({ ...issueListSelect, actionRequired: issueActionRequiredSql(companyId) })
       .from(issues)
       .where(and(...conditions))
       .orderBy(desc(issues.updatedAt), desc(issues.id))
@@ -8335,6 +8342,7 @@ async function listBlockedInboxIssues(
     ),
   }));
   if (rows.length === 0) return [];
+  await settleActionRequired(dbOrTx, companyId, rows, (row: { id: string }) => row.id);
 
   // Both attention maps read external review waits for overlapping issues.
   const readExternalReviewWaits = createExternalReviewWaitReader(dbOrTx, companyId);
@@ -8678,6 +8686,7 @@ export function issueService(db: Db) {
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
+    await settleActionRequired(db, row.companyId, [row], (task) => task.id);
     const [enriched] = await withIssueLabels(db, [row]);
     return enriched;
   }
@@ -8694,6 +8703,7 @@ export function issueService(db: Db) {
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
+    await settleActionRequired(db, row.companyId, [row], (task) => task.id);
     const [enriched] = await withIssueLabels(db, [row]);
     return enriched;
   }
@@ -8790,7 +8800,7 @@ export function issueService(db: Db) {
       .select({
         ...publicIssueColumns,
         claimTokenHash: sql<null>`null`,
-        displayStatus: issueDisplayStatusSql(),
+        ...issueStatusProjectionFields(companyId),
         externalConversationState: externalConversationStateSql(),
       })
       .from(issues)
@@ -8801,6 +8811,7 @@ export function issueService(db: Db) {
     if (rows.length === 0) {
       return new Map<string, Awaited<ReturnType<typeof withIssueLabels>>[number]>();
     }
+    await settleActionRequired(db, companyId, rows, (row) => row.id);
     const enriched = await withIssueLabels(db, rows);
     const byId = new Map<string, (typeof enriched)[number]>();
     const byIdentifier = new Map<string, (typeof enriched)[number]>();
@@ -9183,7 +9194,7 @@ export function issueService(db: Db) {
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          ...issueStatusProjectionFields(),
+          ...issueStatusProjectionFields(companyId),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -9205,7 +9216,7 @@ export function issueService(db: Db) {
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          ...issueStatusProjectionFields(),
+          ...issueStatusProjectionFields(companyId),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -9221,6 +9232,7 @@ export function issueService(db: Db) {
         ),
     );
 
+    await settleActionRequired(dbOrTx, companyId, relationRows, (row: { relatedId: string }) => row.relatedId);
     for (const row of relationRows) {
       const target = empty.get(row.currentIssueId);
       if (!target) continue;
@@ -10534,6 +10546,11 @@ export function issueService(db: Db) {
       const overlappedWave3Promise = overlapPageQueryWithWave3
         ? startIdOnlyWave3(overlapTargetIds!)
         : null;
+      // Who must act is its own statement, read beside the others: planning it inside the list statement slows every page.
+      const overlappedActionsPromise = overlapTargetIds !== null
+        ? readActionRequired(db, companyId, overlapTargetIds)
+        : null;
+      overlappedActionsPromise?.catch(() => {});
       overlappedLabelsPromise?.catch(() => {});
       overlappedWave3Promise?.catch(() => {});
 
@@ -10546,6 +10563,7 @@ export function issueService(db: Db) {
         await Promise.allSettled([
           overlappedLabelsPromise ?? Promise.resolve(),
           overlappedWave3Promise ?? Promise.resolve(),
+          overlappedActionsPromise ?? Promise.resolve(),
         ]);
         return [] as IssueWithLabelsAndRun[];
       }
@@ -10611,6 +10629,8 @@ export function issueService(db: Db) {
           reviewAttentionByIssueId,
           blockedInboxAttentionByIssueId,
         ],
+        ,
+        actionsByIssueId,
       ] = await Promise.all([
         overlappedLabelsPromise
           ? overlappedLabelsPromise.then(([labelsByIssueId, catalogByCompanyId]): LoadedIssueLabelData => ({
@@ -10636,7 +10656,9 @@ export function issueService(db: Db) {
         applyExternalConversationStates && !resolveExtConvBeforeAttention
           ? applyExternalConversationStates()
           : Promise.resolve(),
+        overlappedActionsPromise ?? readActionRequired(db, companyId, issueIds),
       ]);
+      for (const row of pageRows) Object.assign(row, { actionRequired: actionsByIssueId.get(row.id) });
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
       );

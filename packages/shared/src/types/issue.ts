@@ -311,6 +311,7 @@ export interface AcceptedPlanDecompositionSummary extends AcceptedPlanDecomposit
 
 export interface IssueRelationIssueSummary {
   displayStatus?: IssueDisplayStatus;
+  actionRequired?: IssueActionRequired | null;
   unblockDescriptor?: IssueUnblockDescriptor | null;
   id: string;
   identifier: string | null;
@@ -640,6 +641,11 @@ export interface IssueUnblockDescriptor {
   action: string;
 }
 
+/** The server's one answer to "who must act": the words of the action. */
+export interface IssueActionRequired {
+  action: string;
+}
+
 /** Wake context of `issue_blocker_stalled`: the stalled issue and the recovery action it waits on. */
 export interface IssueBlockerStalledWakeContext {
   stalledIssueId: string;
@@ -915,7 +921,7 @@ export type IssueChanges = Record<string, IssueChangeReceiptEntry>;
 
 export type IssueSummary = Pick<
   Issue,
-  "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "unblockDescriptor" | "updatedAt"
+  "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "unblockDescriptor" | "actionRequired" | "updatedAt"
 > & {
   externalConversationState: "active" | "waiting" | null;
   /** Present for blocked tasks so summary views resolve the same status glyph as detail views. */
@@ -1041,6 +1047,8 @@ export interface Issue {
   reviewAttention?: IssueReviewAttention;
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
   unblockDescriptor?: IssueUnblockDescriptor | null;
+  /** Absent means this response did not work it out; only the server's null clears the sign. */
+  actionRequired?: IssueActionRequired | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
   activeRecoveryAction?: IssueRecoveryAction | null;
@@ -1087,6 +1095,7 @@ export type CompactIssue = Pick<
   Issue,
   | "listProjection"
   | "unblockDescriptor"
+  | "actionRequired"
   | "externalConversationState"
   | "id"
   | "companyId"
@@ -1479,6 +1488,7 @@ export interface ConversationTaskHandoff {
   blockerAttention?: IssueBlockerAttention;
   /** Current servers always send this key, null when no descriptor is saved. */
   unblockDescriptor?: Issue["unblockDescriptor"] | null;
+  actionRequired?: Issue["actionRequired"];
   interruption?: Issue["interruption"] | null;
   blockedInboxAttention?: Issue["blockedInboxAttention"] | null;
   assigneeAgentId?: string | null;

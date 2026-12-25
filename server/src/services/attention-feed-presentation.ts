@@ -29,7 +29,7 @@ import {
   type IssueReviewPolicy,
 } from "@paperclipai/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { issueStatusProjectionFields } from "./issue-display-status.js";
+import { issueStatusProjectionFields, settleActionRequired } from "./issue-display-status.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
@@ -55,7 +55,7 @@ export type IssueSummaryRow = {
   conversationAgentId?: string | null;
   conversationUserId?: string | null;
   executionWorkspaceId?: string | null;
-  statusProjection?: Pick<AttentionSubject, "displayStatus" | "unblockDescriptor">;
+  statusProjection?: Pick<AttentionSubject, "displayStatus" | "unblockDescriptor" | "actionRequired">;
   createdAt: Date;
   updatedAt: Date;
   project: AttentionProjectRef | null;
@@ -641,7 +641,7 @@ export async function issueSummaryMap(
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
       executionWorkspaceId: issues.executionWorkspaceId,
-      ...issueStatusProjectionFields(),
+      ...issueStatusProjectionFields(companyId),
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
       projectId: projects.id,
@@ -658,6 +658,7 @@ export async function issueSummaryMap(
       eq(projectWorkspaces.companyId, companyId),
     ))
     .where(readable);
+  await settleActionRequired(db, companyId, rows, (row) => row.id);
   return new Map<string, IssueSummaryRow>(rows.map((row) => [row.id, {
     id: row.id,
     companyId: row.companyId,
@@ -671,7 +672,9 @@ export async function issueSummaryMap(
     conversationAgentId: row.conversationAgentId,
     conversationUserId: row.conversationUserId,
     executionWorkspaceId: row.executionWorkspaceId,
-    statusProjection: { displayStatus: row.displayStatus, unblockDescriptor: row.unblockDescriptor },
+    statusProjection: {
+      displayStatus: row.displayStatus, unblockDescriptor: row.unblockDescriptor, actionRequired: row.actionRequired,
+    },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     project: row.projectId && row.projectName ? {

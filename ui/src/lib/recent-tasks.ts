@@ -72,6 +72,7 @@ export interface RecentTaskEntry {
   externalConversationState?: Issue["externalConversationState"];
   /** Blocked tasks covered by active work render the "in queue" glyph everywhere. */
   blockerAttention?: Issue["blockerAttention"];
+  actionRequired?: Issue["actionRequired"];
   isUnreadForMe?: boolean;
   recordedAt: number;
   // Server version of the title/status snapshot, independent of comment activity.
@@ -89,6 +90,7 @@ export type RecentTaskSource = Pick<
   | "displayStatus"
   | "externalConversationState"
   | "blockerAttention"
+  | "actionRequired"
   | "updatedAt"
   | "conversationAgentId"
   | "archivedAt"
@@ -357,6 +359,11 @@ function sameBlockerAttention(a: RecentTaskEntry["blockerAttention"], b: RecentT
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
+/** A question can change who must act without changing the task's version. A read that leaves the field out says nothing. */
+function sameActionRequired(entry: RecentTaskEntry, next: RecentTaskEntry["actionRequired"]) {
+  return next === undefined || (entry.actionRequired !== undefined && entry.actionRequired?.action === next?.action);
+}
+
 export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnapshot): RecentTaskEntry {
   if (entry.id !== issue.id || entry.companyId !== issue.companyId) return entry;
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
@@ -369,7 +376,9 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
     return issue.status !== entry.status || (issue.externalConversationState !== undefined
       && issue.externalConversationState !== entry.externalConversationState) || issue.displayStatus !== entry.displayStatus
       || personReview !== entry.personReview || !sameBlockerAttention(issue.blockerAttention, entry.blockerAttention)
-      ? { ...entry, status: issue.status, personReview, displayStatus: issue.displayStatus, externalConversationState: issue.externalConversationState, blockerAttention: issue.blockerAttention }
+      || !sameActionRequired(entry, issue.actionRequired)
+      ? { ...entry, status: issue.status, personReview, displayStatus: issue.displayStatus, externalConversationState: issue.externalConversationState, blockerAttention: issue.blockerAttention,
+        ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}) }
       : entry;
   }
   return {
@@ -380,6 +389,7 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
     displayStatus: issue.displayStatus,
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
+    ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}),
     personReview,
     snapshotUpdatedAt,
   };
@@ -420,6 +430,7 @@ export function recordRecentTask(
     displayStatus: issue.displayStatus,
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
+    actionRequired: issue.actionRequired,
     personReview: snapshotPersonReview(issue),
     recordedAt: activityAt,
     ...(Number.isFinite(snapshotUpdatedAt) ? { snapshotUpdatedAt } : {}),
@@ -435,6 +446,7 @@ export function recordRecentTask(
     && existing.displayStatus === entry.displayStatus
     && existing.externalConversationState === entry.externalConversationState
     && sameBlockerAttention(existing.blockerAttention, entry.blockerAttention)
+    && sameActionRequired(existing, entry.actionRequired)
     && existing.recordedAt === entry.recordedAt
     && existing.snapshotUpdatedAt === entry.snapshotUpdatedAt
   ) return;

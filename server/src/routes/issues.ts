@@ -64,6 +64,7 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
+import { readActionRequired } from "../services/issue-display-status.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
@@ -3350,6 +3351,8 @@ function toCompactIssue(
     // Preserve the detail projection's block contract for both compact and index.
     displayStatus: issue.displayStatus,
     unblockDescriptor: issue.unblockDescriptor ?? null,
+    // Never turn a field that was not worked out into null: null clears a red sign.
+    ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}),
     workMode: issue.workMode,
     priority: issue.priority,
     reviewPolicy: issue.reviewPolicy,
@@ -3693,7 +3696,7 @@ function issueListRequestKey(input: {
     route,
     // Version the cached projection as well as its query/actor scope. The body
     // and compact ETag both carry displayStatus and unblockDescriptor.
-    responseShape: "issue-list-block-fields-v1",
+    responseShape: "issue-list-action-fields",
   });
   return {
     actor,
@@ -9195,6 +9198,7 @@ export function issueRoutes(
         status: row.status as IssueSummary["status"],
         displayStatus: row.displayStatus,
         unblockDescriptor: row.unblockDescriptor ?? null,
+        actionRequired: row.actionRequired,
         updatedAt: row.updatedAt,
         externalConversationState: row.externalConversationState,
         ...(navigation ? {
@@ -9209,6 +9213,17 @@ export function issueRoutes(
     res.setHeader("Server-Timing", timing.header());
     res.json(summaries);
   });
+
+  /** A page merges a write's answer into the task it holds, so the answer says who must act too.
+   * The write has happened: a failed read leaves the field out, never fails the request or sends null. */
+  async function writtenActionRequired(issue: { id: string; companyId: string }) {
+    try {
+      return { actionRequired: (await readActionRequired(db, issue.companyId, [issue.id])).get(issue.id) };
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "failed to read who must act for a written task");
+      return {};
+    }
+  }
 
   function stripIssueClaimTokenHash<T extends Record<string, unknown>>(
     row: T,
@@ -15497,6 +15512,7 @@ export function issueRoutes(
     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
       res.status(201).json({
         ...stripIssueClaimTokenHash(issue),
+        ...(await writtenActionRequired(issue)),
         pluginAvailabilitySubscription,
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       relatedWork: visibleReferenceSummary,
@@ -15809,6 +15825,7 @@ export function issueRoutes(
 
       res.status(201).json({
         ...stripIssueClaimTokenHash(issue),
+        ...(await writtenActionRequired(issue)),
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       });
     },
@@ -19726,6 +19743,7 @@ export function issueRoutes(
       const updatedChannelPath = await resolveVisibleChannelPathForIssue(req, issue);
       res.json({
         ...stripIssueClaimTokenHash(issueResponse),
+        ...(await writtenActionRequired(issue)),
         channelPath: updatedChannelPath,
         changes,
         comment,

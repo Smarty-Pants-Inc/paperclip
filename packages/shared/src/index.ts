@@ -1293,6 +1293,7 @@ export type {
   IssueBlockedInboxAction,
   IssueBlockedInboxAttention,
   IssueUnblockDescriptor,
+  IssueActionRequired,
   IssueUnblockOwner,
   IssueBlockedInboxIssueRef,
   IssueBlockedInboxOwner,

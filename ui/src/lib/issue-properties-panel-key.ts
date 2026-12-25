@@ -5,6 +5,7 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "id"
   | "status"
   | "displayStatus"
+  | "actionRequired"
   | "priority"
   | "assigneeAgentId"
   | "assigneeUserId"
@@ -26,7 +27,7 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "watchdog"
 >;
 
-type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title">;
+type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title" | "actionRequired">;
 
 export function buildIssuePropertiesPanelKey(
   issue: IssuePropertiesPanelKeyIssue | null | undefined,
@@ -38,6 +39,7 @@ export function buildIssuePropertiesPanelKey(
     id: issue.id,
     status: issue.status,
     displayStatus: issue.displayStatus,
+    actionRequired: issue.actionRequired,
     priority: issue.priority,
     assigneeAgentId: issue.assigneeAgentId,
     assigneeUserId: issue.assigneeUserId,
@@ -82,6 +84,7 @@ export function buildIssuePropertiesPanelKey(
       title: relation.title,
       status: relation.status,
       displayStatus: relation.displayStatus,
+      actionRequired: relation.actionRequired,
     })),
     blockedBy: (issue.blockedBy ?? []).map((relation) => ({
       id: relation.id,
@@ -89,6 +92,7 @@ export function buildIssuePropertiesPanelKey(
       title: relation.title,
       status: relation.status,
       displayStatus: relation.displayStatus,
+      actionRequired: relation.actionRequired,
     })),
     watchdog: issue.watchdog
       ? {
@@ -109,6 +113,7 @@ export function buildIssuePropertiesPanelKey(
     childIssues: childIssues.map((child) => ({
       id: child.id,
       updatedAt: String(child.updatedAt),
+      actionRequired: child.actionRequired,
       identifier: child.identifier ?? null,
       title: child.title,
     })),
