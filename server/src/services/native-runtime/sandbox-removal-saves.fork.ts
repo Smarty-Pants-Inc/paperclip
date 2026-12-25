@@ -4,9 +4,10 @@
 // While the sandbox is there, that is enough. Before the sandbox goes, every such save of a conversation that ran in it is
 // fetched once and opened. If that fails, the sandbox stays. A save that was fetched when it was made has nothing to answer here.
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
+import { prepareOwedWarmSandboxStop } from "../sandbox-stop-and-retain.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { errorWord } from "./native-harness-backup-store-check.fork.js";
 import { fail } from "./native-harness-object.js";
@@ -33,6 +34,29 @@ export async function unopenedSavesOfSandbox(db: Db, lease: Pick<Sandbox, "compa
   return lease.providerLeaseId ? db.execute<{ backupId: string; scopeDigest: string; manifestSha256: string }>(unopenedSavesOfSandboxQuery(lease, alsoOpened)) : [];
 }
 
+/**
+ * Whether a conversation that worked in this sandbox was given up because its save is gone or damaged (unread-saved-conversation.fork.ts).
+ * Then the sandbox has the last copy of it, also when a new conversation went on in there and is saved. A start that only failed to read
+ * that save left nothing in a sandbox.
+ */
+export async function hasLostConversation(db: Pick<Db, "execute">, lease: Pick<Sandbox, "companyId" | "provider" | "providerLeaseId">): Promise<boolean> {
+  if (!lease.providerLeaseId) return false;
+  const unread = (run: string) => sql`(select end_of.failure_detail->>'savedConversationUnread' from ${nativeRunFinalizations} end_of
+    where end_of.company_id = ${lease.companyId} and end_of.run_id = ${sql.raw(run)}.id)`;
+  return (await db.execute(sql`select 1 from ${environmentLeases} had join ${heartbeatRuns} worked on worked.company_id = had.company_id and worked.id = had.heartbeat_run_id
+    join ${heartbeatRuns} given_up on given_up.company_id = had.company_id and given_up.native_session_id = worked.native_session_id
+    where had.company_id = ${lease.companyId} and had.provider_lease_id = ${lease.providerLeaseId} and had.provider is not distinct from ${lease.provider}
+      and ${unread("worked")} is null and ${unread("given_up")} = 'lost' limit 1`)).length > 0;
+}
+
+/** Such a sandbox is only stopped. That stop is owed and tried again like any other; once it is confirmed, nothing asks for the sandbox any more. */
+async function stopInstead(db: Db, lease: Sandbox, removal: string): Promise<void> {
+  const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+  const stopping = row && await prepareOwedWarmSandboxStop(db, row, { claimAttemptId: lease.metadata?.pendingCleanupAttemptId });
+  logger.warn({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId, runId: lease.heartbeatRunId, companyId: lease.companyId, removal, stopping: Boolean(stopping) },
+    "a sandbox is kept: it has the last copy of a conversation whose save is gone");
+}
+
 /** Whether the lease is still the one that the caller decided about, and nobody else has begun to use its sandbox. */
 async function unchanged(db: Db, lease: Sandbox): Promise<boolean> {
   const attempt = lease.metadata?.pendingCleanupAttemptId;
@@ -46,12 +70,17 @@ async function unchanged(db: Db, lease: Sandbox): Promise<boolean> {
 }
 
 /**
- * `go`: nothing in the sandbox is the only copy that was ever opened. `keep`: a save could not be fetched or opened; the log names it.
+ * `go`: nothing in the sandbox is the only copy that was ever opened. `keep`: it has the last copy of a lost conversation, or a save
+ * could not be fetched or opened; the log names it.
  * `changed`: while a save was read, which takes seconds or minutes, the lease changed hands. The caller's decision is no longer true.
  */
-export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: string): Promise<"go" | "keep" | "changed"> {
+export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: string, /** Somebody gave the sandbox up, or it is gone. */ givenUp = false): Promise<"go" | "keep" | "changed"> {
   let saves: Awaited<ReturnType<typeof unopenedSavesOfSandbox>> = [];
   try {
+    if (!givenUp && await hasLostConversation(db, lease)) {
+      await stopInstead(db, lease, removal);
+      return "keep";
+    }
     for (let round = 0; ; round += 1) {
       // First also those that were opened before: one short question shows that the store still holds that version.
       saves = await unopenedSavesOfSandbox(db, lease, round === 0);
