@@ -398,7 +398,8 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     const row = await f.republishedRow(STANDING_TEXT, "v2");
     const extra = (queries: Array<{ query: string }>) => ({
       notice: queries.filter(({ query }) => /"tool_connections"|"activity_log"/.test(query)).length,
-      skills: queries.filter(({ query }) => /"context_snapshot"/.test(query) && /from "heartbeat_runs"/.test(query)).length,
+      // Which messages of the task stay out of the history names the runs' context as well, but it reads comments.
+      skills: queries.filter(({ query }) => /^select "context_snapshot" from "heartbeat_runs"/.test(query)).length,
     });
     const prepared = await captureClientQueries(f.db, () => f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: true }));
     // Preparation itself reads nothing for an authorization: the row's fingerprint equals the run's.
