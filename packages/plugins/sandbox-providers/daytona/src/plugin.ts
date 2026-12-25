@@ -3699,6 +3699,9 @@ const plugin = definePlugin(trackDaytonaHooks({
           try {
             await terminateAtProvider(scope, "sandbox.stop", () => sandbox.stop(toTimeoutSeconds(config.timeoutMs)));
           } catch (error) {
+            // Fork: this sandbox can hold the only copy of a saved conversation that anybody ever opened. The server decides: its
+            // cleanup opens the save, then asks for the delete.
+            if (params.leaseMetadata?.nativeHarnessBackup) throw error;
             console.warn(
               `Failed to stop Daytona sandbox during lease release: ${formatErrorMessage(error)}. Attempting delete instead.`,
             );
