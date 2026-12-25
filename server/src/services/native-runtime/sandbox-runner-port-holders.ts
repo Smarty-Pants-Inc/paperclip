@@ -268,6 +268,20 @@ const LINEAGE_REPLAY_SCRIPT = [
   'exec "$binary" reap-lineage --state-dir "$kept.replay" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
 ].join("\n");
 
+/** The journal's copy is named for this exact Runner: its pid, instance and start on its boot. */
+function lineageCopy(state: string, holder: SandboxRunnerHolder): string {
+  const [, boot, ticks] = /^linux:([^:]+):([0-9]+)$/.exec(holder.processStartFingerprint ?? "") ?? [];
+  return posix.join(state, "process-lineage-reaped", boot ? createHash("sha256")
+    .update(`${holder.pid}\n${holder.runnerInstanceId}\n${boot.toLowerCase()}\n${BigInt(ticks!)}`).digest("hex").slice(0, 32) : holder.nonce);
+}
+
+/** A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt. */
+const recordLineageReceipt = (db: Db, companyId: string, actorId: string, holder: SandboxRunnerHolder, reap: LineageReap, replayed = false) =>
+  persistActivity(db, { companyId, actorType: "system", actorId, action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
+    entityId: holder.runId!, runId: holder.runId!,
+    details: { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId, runnerStartFingerprint: holder.processStartFingerprint,
+      journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled), ...(replayed ? { replayed: true } : {}) } });
+
 type LineageReap = { verified: boolean; reason: unknown; journals: unknown; signalled: unknown; remaining: number[] };
 
 // The reasons runnerd's reap-lineage reports (runner-core process_lineage/journal.rs). The report comes from the
@@ -347,7 +361,6 @@ async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; r
   if (!read) return { step: "runner_record_unreadable" };
   const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
   if (!live.length) return null;
-  const ticksOf = new Map(read.starts.map(start => [start.holder, start.ticks]));
   // Never stop the Runner of a run that has not ended.
   const runIds = [...new Set(live.map(holder => holder.runId))];
   if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return { step: "runner_run_unknown" };
@@ -367,15 +380,9 @@ async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; r
     const state = posix.dirname(holder.identityPath);
     const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
       runnerStartFingerprint: holder.processStartFingerprint };
-    // The journal's copy is named for this exact Runner: its pid, instance and start on this boot.
-    const kept = posix.join(state, "process-lineage-reaped", createHash("sha256")
-      .update(`${holder.pid}\n${holder.runnerInstanceId}\n${read.current}\n${ticksOf.get(holder)}`).digest("hex").slice(0, 32));
-    // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
-    const recordReceipt = (reap: LineageReap, replayed: boolean) => persistActivity(input.db, { companyId: input.companyId,
-      actorType: "system", actorId: "workspace-recovery", action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
-      entityId: holder.runId!, runId: holder.runId!,
-      details: { ...receipt, journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled),
-        ...(replayed ? { replayed: true } : {}) } });
+    const kept = lineageCopy(state, holder);
+    const recordReceipt = (reap: LineageReap, replayed: boolean) =>
+      recordLineageReceipt(input.db, input.companyId, "workspace-recovery", holder, reap, replayed);
     const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
     if (!reaped) return { step: "reap_unanswered", ...at };
     if (reaped.verified) {
@@ -538,7 +545,9 @@ export async function retireSandboxRunnerPortHolders(input: {
     let lineage: string | null = null;
     if (atWork) {
       const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [posix.join(input.runtimeRoot, "bin", "paperclip-runnerd"), conversation,
-        String(holder.pid), posix.join(conversation, "process-lineage-reaped", holder.nonce)]);
+        String(holder.pid), lineageCopy(conversation, holder)]);
+      // The save of this run's files asks later whether everything of it has ended. The journal that says so is gone now.
+      if (reaped?.verified) await recordLineageReceipt(input.db, input.companyId, "native-runtime", holder, reaped);
       lineage = reaped?.verified ? "ended" : reaped ? reapReasonForLog(reaped.reason) : "no_answer";
       // As at a launch: without a journal there is nothing more to end, and an orphan is named only after every recorded process is gone.
       if (!["ended", "journal_unavailable", "unattributed_orphan"].includes(lineage ?? "")) throw unproven(`tools_unconfirmed: ${lineage}`);

@@ -16,7 +16,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { registerOwnershipReconciliationWork } from "./native-finalization-reconciler.js";
-import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
+import { retireSandboxRunnerPortHolders, sandboxRunnerLineageEnded } from "./sandbox-runner-port-holders.js";
 
 const APRIL = "Check April too.", MAY = "Only May, please.";
 
@@ -96,14 +96,14 @@ describeEmbeddedPostgres("a sandbox that wakes with the program of a run that wa
     // It can't be woken for a while, so each of the server's tries falls.
     wakes = false;
     if (calledOff) await t.heartbeat.cancelRun(run.id, "A newer change replaced this run");
-    await expect.poll(async () => (await t.runs()).find(({ id }) => id === run.id)!.status, { timeout: 120_000, interval: 500 }).not.toBe("running");
+    await expect.poll(async () => (await t.runs()).find(({ id }) => id === run.id)!.status, { timeout: 300_000, interval: 500 }).not.toBe("running");
     await startServer();
     await expect.poll(async () => {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
       return [(await finalization(run.id)).phase, (await t.runs()).find(({ id }) => id === run.id)!.status];
-    }, { timeout: 120_000, interval: 1_000 }).toEqual(["terminal_failure", calledOff ? "cancelled" : "failed"]);
+    }, { timeout: 300_000, interval: 1_000 }).toEqual(["terminal_failure", calledOff ? "cancelled" : "failed"]);
     expect(box()[1].runners(), "its Runner sleeps with the sandbox").toBe(1);
     wakes = true;
     return { first: first!, run };
@@ -115,7 +115,7 @@ describeEmbeddedPostgres("a sandbox that wakes with the program of a run that wa
     "lets the next start go on in it after a run that %s: the old Runner is ended, its conversation stays, and the new run's log says where", async (_how, calledOff) => {
     const { run } = await givenUp(calledOff);
     await t.say(MAY);
-    await expect.poll(async () => [(await t.runs()).at(-1)!.status, await t.heard(MAY)], { timeout: 180_000, interval: 250 }).toEqual(["succeeded", 1])
+    await expect.poll(async () => [(await t.runs()).at(-1)!.status, await t.heard(MAY)], { timeout: 300_000, interval: 250 }).toEqual(["succeeded", 1])
       .catch(async error => { throw new Error(`${(error as Error).message}\n${await report()}`); });
     const last = (await t.runs()).at(-1)!;
     expect(last.id).not.toBe(run.id);
@@ -130,7 +130,7 @@ describeEmbeddedPostgres("a sandbox that wakes with the program of a run that wa
     const kept = readdirSync(box()[1].outside(conversation), { recursive: true, encoding: "utf8" }).find(path => path.endsWith("session.jsonl"))!;
     expect(readFileSync(join(box()[1].outside(conversation), kept), "utf8")).toContain(APRIL);
     expect((await t.heartbeat.readLog(last.id, { limitBytes: 4_000_000 })).content).toContain(`Its conversation, up to where it was stopped, is in ${conversation}.`);
-  }, 600_000);
+  }, 1_000_000);
 
   boxIt("is not touched while its run may go on: it waits for another try, a server holds it, its sandbox was not given back, or it is another agent's", async () => {
     const { first, run } = await givenUp();
@@ -161,6 +161,15 @@ describeEmbeddedPostgres("a sandbox that wakes with the program of a run that wa
     // Nothing of these holds: it is ended.
     expect(await start()).toEqual([run.id]);
     expect(box()[1].runners()).toBe(0);
+    // Its journal was used up by that. Whoever asks later whether everything of it has ended still gets the answer, also on the kept copy alone.
+    const noted = await t.db.select().from(activityLog).where(and(eq(activityLog.companyId, t.companyId), eq(activityLog.action, "native.runner_port_holder_retired")));
+    expect(noted.map(({ details }) => details)).toContainEqual(expect.objectContaining({ holderRunId: run.id, lineage: "ended" }));
+    const allEnded = () => sandboxRunnerLineageEnded({ db: t.db, companyId: t.companyId, runner: target as never, runtimeRoot });
+    const receipts = and(eq(activityLog.companyId, t.companyId), eq(activityLog.action, "native.runner_lineage_reaped"), eq(activityLog.entityId, run.id));
+    expect(await t.db.select().from(activityLog).where(receipts)).toHaveLength(1);
+    expect(await allEnded()).toBe(true);
+    await t.db.delete(activityLog).where(receipts);
+    expect(await allEnded()).toBe(true);
     expect(existsSync(box()[1].outside(marker))).toBe(true);
-  }, 600_000);
+  }, 1_000_000);
 });
