@@ -50,16 +50,33 @@ jobs:
     steps:
       - name: Take the label off
         if: contains(github.event.pull_request.labels.*.name, 'count-again')
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels/count-again" --silent || true
+        run: |
+          if ! gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels/count-again" --silent; then
+            echo '::warning::Could not remove count-again. Remove it by hand before applying it again.'
+          fi
       - name: See whether this head needs a run
         id: look
         env:
           ACTION: ${{ github.event.action }}
+        shell: bash
         run: |
           if [[ "$ACTION" != labeled ]]; then
-            ended="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 \
-              --jq '[.workflow_runs[] | select(.display_title == "Count #" + env.NUMBER and .status == "completed" and .conclusion != "cancelled")] | length')"
-            if [[ "$ended" != 0 ]]; then echo 'This head has had its run. The label count-again starts another.'; exit 0; fi
+            runs="$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/count-start.yml/runs" \
+              -f head_sha="$HEAD_SHA" -f per_page=100 --jq '
+                .workflow_runs[] | select(.display_title == "Count #" + env.NUMBER and .status == "completed"
+                  and (.conclusion == "success" or .conclusion == "failure")) | .id')"
+            # A failed lookup or setup also ends the workflow. Look for test steps in both parts
+            # of the suite, not just the two summary jobs, which run even when setup failed.
+            for id in $runs; do
+              ran="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq '
+                def ran: .status == "completed" and (.conclusion == "success" or .conclusion == "failure");
+                [.[].jobs[] | select(ran and (.name | startswith("suite / "))) | .steps[]? | select(ran) | .name]
+                | any(startswith("Run grouped general test suites")) and any(. == "Run e2e tests")')"
+              if [[ "$ran" == true ]]; then
+                echo 'This head has had its run. The label count-again starts another.'
+                exit 0
+              fi
+            done
           fi
           echo start=yes >> "$GITHUB_OUTPUT"
 
