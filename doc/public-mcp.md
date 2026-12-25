@@ -246,6 +246,7 @@ OAuth credential bodies and redirect locations are redacted from HTTP logs.
 | `paperclip_list_deliverables` | Documents, attachments and work-product references |
 | `paperclip_read_document` | Durable document body and current revision |
 | `paperclip_pending_approvals` | Pending approvals and existing decision links |
+| `paperclip_list_task_questions` | Question cards on a task: what was asked, the state and the answer; read only |
 
 `paperclip_create_task` takes at most one of `assigneeAgentId` and
 `assigneeUserId`, the same fields as the REST issues API; passing both is a
