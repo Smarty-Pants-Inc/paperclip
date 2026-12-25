@@ -73,6 +73,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
+import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -964,6 +965,8 @@ export function createPostgresRunDispatchAdapter(
       // to todo. A later decision, version change, or Stop still vetoes it.
       liftedForAnswer: isResolvedInteractionContinuation && !decisionChanged && input.saved?.kind === "answer"
         && input.saved.status === "todo" && input.saved.liftedForAnswer === true,
+      startsLikeMessageFrom: isResolvedInteractionContinuation && issue
+        ? (await startsLikeMessage(dbOrTx, { companyId: input.companyId, issueId, context }))?.status : null,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")

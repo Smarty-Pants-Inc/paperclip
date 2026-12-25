@@ -36,7 +36,7 @@ import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeG
 import { completeTerminatedLocalNativeSessionCleanup, completeTerminatedRemoteNativeSessionCleanup, nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeaseCleanupScope } from "./remote-execution-termination.js";
 import { z } from "zod";
-import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
   agents, agentWakeupRequests, approvals, chatMessageLinks, issueApprovals, issueThreadInteractions,
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
@@ -246,6 +246,17 @@ export async function pendingContinuationDecisionWaits(db: Db, companyId: string
   return new Set(rows.map(row => row.id));
 }
 
+/** Fork: messages that a question held come back when the person closes it. That is when they ask for them again, not when they wrote them. */
+async function givenBackByPersonAt(db: Db, companyId: string, issueId: string, payload: unknown, writtenAt: Date | undefined): Promise<Date | null> {
+  const card = readObject(payload)?.restoredFromCard;
+  if (!writtenAt || !z.string().guid().safeParse(card).success) return null;
+  const [closed] = await db.select({ at: sql<string | null>`coalesce(${issueThreadInteractions.dismissedAt}, ${issueThreadInteractions.resolvedAt})` }).from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, card as string),
+      or(isNotNull(issueThreadInteractions.dismissedAt), isNotNull(issueThreadInteractions.resolvedByUserId))));
+  const at = closed?.at ? new Date(closed.at) : null;
+  return at && at > writtenAt ? at : null;
+}
+
 /** Called under the issue lock, in the transaction that creates the new turn.
  * A user request authorizes a new conversation, not replay of the failed run.
  * Unknown action outcomes and all prior records stay intact.
@@ -283,9 +294,12 @@ export async function admitExplicitNativeContinuation(input: {
   const retry = input.reason === "retry_failed_run" &&
     z.string().guid().safeParse(input.failedRunId).success;
   const decisionResponse = !retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId &&
-    !input.queuedCommentRequestId && !commentId && input.reason === "issue_commented" && input.interactionPayload
+    !input.queuedCommentRequestId && input.reason === "issue_commented" && input.interactionPayload
     ? await readQueuedInteractionResponse(db, companyId, issueId, input.interactionPayload) : null;
-  const decided = decisionResponse && decisionResponse.comment.authorType === "user" &&
+  // Fork: an answer's request also names the message its turn was asked with. The answer is the person's word here, unless that message is newer.
+  const [newerMessage] = decisionResponse && commentId && z.string().guid().safeParse(commentId).success ? await db.select({ id: issueComments.id }).from(issueComments)
+    .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId), gt(issueComments.createdAt, decisionResponse.comment.createdAt))) : [];
+  const decided = decisionResponse && !newerMessage && decisionResponse.comment.authorType === "user" &&
     decisionResponse.comment.authorUserId === actorId && !decisionResponse.toolActionOutcome ? decisionResponse : null;
   if (!retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId && !decided && (!commentId || !z.string().guid().safeParse(commentId).success ||
       !isUserCommentContinuationReason(input.reason))) return null;
@@ -382,7 +396,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (nativeQueuedSend && (!interruptRequestedAt || !Number.isFinite(interruptRequestedAt.getTime())))
     return blocked("send_intent_missing", "Send the saved message again to continue.");
   const authorizedAt = nativeQueuedSend ? interruptRequestedAt!
-    : response?.comment.createdAt ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
+    : response?.comment.createdAt ?? await givenBackByPersonAt(db, companyId, issueId, input.interactionPayload, comment?.createdAt) ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
   if (!input.dryRun) await preserveTaskRemoteWorkspaceWriter(db, companyId, issueId);
   blocker = await getExecutionBlocker(db, companyId, issueId);
   // Fork: the server still owes this task a start in its saved conversation. This message or Retry waits for it, and goes with it.
@@ -701,18 +715,17 @@ export async function admitExplicitNativeContinuation(input: {
       && !coordinator.leaseOwner && !coordinator.failureDetail?.successorRunId
       && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date())
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date());
+    const saidAfterStop = !queuedInterrupt && authorizedAt > stoppedAt && (comment ? comment.authorUserId === actorId : Boolean(decided));
     const cancelledConversationTurn = committedCancelledNativeRun
       && task.conversationAgentId === agentId && task.conversationUserId === actorId
-      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id || saidAfterStop);
     // A run cut without anyone's Stop (the runner lost its provider session) can still commit the accepted result
     // that records the cancellation. Its board hold never settles by itself, so a person's Retry of this run, or their
     // own message written after it ended, starts a new turn under the stop proofs below, as after a failed run.
     // A Stop someone asked for keeps its own rules above, and a chat task continues only for its own person.
     const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run, coordinator)
       && canActorRetryConversation(task, actorId)
-      && (taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+      && (taskRetry?.sourceRunId === run.id || saidAfterStop);
     // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
     // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
     const supersededReviewTurn = committedCancelledNativeRun && (replacedReview && Boolean(queuedRequest) && !queuedInterrupt

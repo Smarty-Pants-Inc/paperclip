@@ -12,6 +12,7 @@ import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, h
   issues, nativeRunFinalizations, provisionProcessWorkClaims, type Db } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
 import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -28,6 +29,7 @@ import { registerNativeCommandTopics } from "../services/native-runtime/native-c
 import { closeIdleWarmNativeSessionsForRestart, getNativeSessionSteeringState } from "../services/native-runtime/native-session-executor.js";
 import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, waitForCondition } from "./helpers/native-restart.js";
 
@@ -196,17 +198,31 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     registerRunStartHandover(starts);
     await starts.ready; await starts.begin();
     heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend as never });
+    // As index.ts does it: saved requests first, then the queued runs.
+    const receipts = heartbeat.registerDeferredReceiptWork(coordinator, () => true);
+    await receipts.ready;
     const dispatch = heartbeat.registerRunDispatchWork(coordinator, () => true);
     await dispatch.ready;
     leave = async () => {
       await heartbeat.drainActiveRunExecutions();
-      await dispatch.stop(); await starts.stop(); registerRunStartHandover(null);
+      await dispatch.stop(); await receipts.stop(); await starts.stop(); registerRunStartHandover(null);
       await steering.stop(); await stopWork(); forget(); await coordinator.stop(); resetControllerInstanceLeaseForTests();
       await closeIdleWarmNativeSessionsForRestart();
       await db.$client.end();
     };
   }, 60_000);
-  afterEach(async () => { await leave(); vi.unstubAllEnvs(); }, 60_000);
+  afterEach(async () => { resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
+
+  /** The person at the page, through the real routes. */
+  const person = () => {
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [environment.current.companyId], source: "local_implicit", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), agentRoutes(db), errorHandler);
+    return request(app);
+  };
 
   async function chat(conversation = true) {
     const { companyId } = environment.current;
@@ -218,8 +234,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const [issue] = await db.insert(issues).values({ companyId, title: "Garden", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId,
       ...(conversation ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) }).returning();
     const f = { companyId, agentId, issueId: issue!.id };
-    const send = async (body: string) => {
-      const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body }).returning();
+    const send = async (body: string, chatDeliveryIntent: typeof issueComments.$inferInsert.chatDeliveryIntent = null) => {
+      const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body, chatDeliveryIntent }).returning();
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
         idempotencyKey: `conversation-comment:${message!.id}`, payload: { issueId: f.issueId, commentId: message!.id },
         contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source: "issue.comment", wakeReason: "issue_commented", commentId: message!.id, wakeCommentId: message!.id } });
@@ -257,7 +273,21 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       .where(eq(issueThreadInteractions.issueId, f.issueId)).orderBy(asc(issueThreadInteractions.createdAt)));
     const waiting = async () => (await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")))).length;
-    return { ...f, send, sendInto, answer, settled, replies, cards, waiting };
+    const status = async () => (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
+    /** What stands in the chat, for a case that waits in vain. */
+    const dump = async () => JSON.stringify({ status: await status(), turns: turns.map(({ read, steps, cancelled }) => ({ read, steps, cancelled })),
+      runs: await db.select({ status: heartbeatRuns.status, code: heartbeatRuns.errorCode, card: sql`${heartbeatRuns.contextSnapshot}->>'interactionStatus'` }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt)),
+      wakes: await db.select({ status: agentWakeupRequests.status, key: agentWakeupRequests.idempotencyKey, wait: sql`${agentWakeupRequests.payload}->'executionWait'` }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, agentId)) }, null, 1);
+    /** Every run has ended, in whatever way. */
+    const ended = async () => waitForCondition("every run to end", async () => {
+      const rows = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      return heartbeat.getTaskDrainStatus().quiescent && rows.length > 0 && rows.every(row => !["queued", "running", "scheduled_retry"].includes(row.status));
+    }, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await dump()}`); });
+    const reply = async (words: string) => waitForCondition("the reply", async () => (await replies()).includes(words), 40_000)
+      .catch(async error => { throw new Error(`${(error as Error).message}: ${await dump()}`); });
+    return { ...f, send, sendInto, answer, settled, replies, cards, waiting, status, ended, reply, dump };
   }
 
   it.each(["a script", "the card tool"] as const)("the agent asks a question by %s and still writes its answer; the chat then waits on the card", async by => {
@@ -476,6 +506,134 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     await waitForCondition("the answer's reply", async () => (await f.replies()).includes("Blue it is."), 40_000);
     await f.settled();
     expect({ returned, turns: turns.length, waiting: await f.waiting() }).toEqual({ returned: [], turns: 2, waiting: 0 });
+  }, 120_000);
+
+  it.each([["fell", "the answer to its question"], ["fell", "a message"], ["fell", "a cancel of its question and then a message"],
+    ["was stopped by the person", "the answer to its question"], ["was stopped by the person", "a message"]] as const)("after a turn %s, %s starts the next turn", async (how, what) => {
+    const f = await chat();
+    let cardId = "";
+    const working = Promise.withResolvers<void>();
+    script = async turn => {
+      if (turn.number > 1) { await turn.final("Blue it is."); return; }
+      if (what !== "a cancel of its question and then a message") await turn.final("Beans go in the north bed.");
+      else { working.resolve(); await turn.read(); }
+      cardId = (await turn.card("questions", "Which colour?")).id;
+      if (how !== "fell") await turn.read();
+      throw new Error("the provider went away");
+    };
+    await f.send("Where do the beans go?");
+    if (what === "a cancel of its question and then a message") { await working.promise; await f.sendInto("And the peas?"); }
+    if (how !== "fell") {
+      await waitForCondition("the question", () => Boolean(cardId), 30_000);
+      const stopped = await person().post(`/api/heartbeat-runs/${turns[0]!.runId}/cancel`).send({});
+      expect(stopped.status, JSON.stringify(stopped.body)).toBeLessThan(300);
+    }
+    await f.ended();
+    if (what === "a message") await f.send("Blue, please.");
+    else if (what === "the answer to its question") await f.answer(cardId);
+    else {
+      const closed = await person().post(`/api/issues/${f.issueId}/interactions/${cardId}/cancel`).send({});
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      await f.send("Blue, please.");
+    }
+    await f.reply("Blue it is.");
+    if (what === "a cancel of its question and then a message") {
+      // What the fallen turn had read goes out again too, once.
+      await waitForCondition("nothing to wait", async () => await f.waiting() === 0 && heartbeat.getTaskDrainStatus().quiescent, 60_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
+      const given = turns.slice(1).map(turn => turn.opening).join(" ") + JSON.stringify(turns.slice(1).map(turn => turn.read));
+      expect(["Where do the beans go?", "And the peas?", "Blue, please."].filter(words => !given.includes(words))).toEqual([]);
+      return;
+    }
+    expect({ turns: turns.length, given: turns[1]!.opening.includes("Blue"), waiting: await f.waiting() }).toEqual({ turns: 2, given: true, waiting: 0 });
+  }, 120_000);
+
+  // A chat can stand on todo: somebody set it there, or a stopped run left it there. Its messages start a turn from there, and so do the ones held on a question.
+  it.each(["answers", "cancels"] as const)("in a chat that stands on todo, the messages held on a question get their turn when the person %s it", async act => {
+    const f = await chat(), working = Promise.withResolvers<void>();
+    let cardId = "";
+    script = async turn => {
+      if (turn.number > 1) { await turn.final("North, south, blue."); return; }
+      working.resolve();
+      await turn.read();
+      cardId = (await turn.card("questions", "Which colour?")).id;
+    };
+    const asked = [await f.send("Where do the beans go?")];
+    await working.promise;
+    asked.push(await f.sendInto("And the peas?"));
+    await waitForCondition("the question", () => Boolean(cardId), 30_000);
+    await f.settled();
+    // Written past the routes: nothing says who did it. The person's messages are enough.
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    if (act === "answers") await f.answer(cardId);
+    else expect((await person().post(`/api/issues/${f.issueId}/interactions/${cardId}/cancel`).send({})).status).toBe(200);
+    await f.reply("North, south, blue.");
+    if (act === "answers") expect(turns[1]!.opening).toContain("Blue");
+    else expect(["Where do the beans go?", "And the peas?"].filter(words => !turns[1]!.opening.includes(words))).toEqual([]);
+    expect({ turns: turns.length, waiting: await f.waiting(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, asked) }).toEqual({ turns: 2, waiting: 0, unanswered: [] });
+  }, 120_000);
+
+  it.each(["yes", "no"] as const)("a %s to a card that asks for permission takes the messages behind it along, also when a later turn has fallen", async word => {
+    const f = await chat(), working = Promise.withResolvers<void>();
+    let cardId = "";
+    script = async turn => {
+      if (turn.number > 2) { await turn.final("As you wish."); return; }
+      if (turn.number === 2) throw new Error("the provider went away");
+      working.resolve();
+      await turn.read();
+      await turn.card("confirmation", "Dig the north bed?", {}, card => { cardId = card.id; });
+    };
+    await f.send("Where do the beans go?");
+    await working.promise;
+    await f.sendInto("And the peas?");
+    await f.settled();
+    await f.send("Are you there?");
+    await waitForCondition("the turn that falls", () => turns.length > 1, 40_000);
+    await f.ended();
+    const said = await person().post(`/api/issues/${f.issueId}/interactions/${cardId}/${word === "yes" ? "accept" : "reject"}`).send(word === "yes" ? {} : { reason: "Not today." });
+    expect(said.status, JSON.stringify(said.body)).toBe(200);
+    await f.reply("As you wish.");
+    expect(["Where do the beans go?", "And the peas?"].filter(words => !turns[2]!.opening.includes(words))).toEqual([]);
+    expect({ turns: turns.length, waiting: await f.waiting() }).toEqual({ turns: 3, waiting: 0 });
+  }, 120_000);
+
+  // The later word counts: an answer goes on from wherever the task stands, unless the person has parked the task after it.
+  it.each([
+    ["a Stop, then the answer", true], ["Blocked, then the answer", true], ["Backlog, then the answer", true],
+    ["the answer, then Blocked", false], ["the answer, then Backlog", false],
+  ] as const)("on a task: %s", async (order, starts) => {
+    const f = await chat(false);
+    script = async turn => {
+      await turn.card("questions", turn.number > 1 ? "And which size?" : "Which colour?");
+    };
+    await f.send("Plant the beans.");
+    await f.settled();
+    const [card] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    const set = async (status: string) => { const done = await person().patch(`/api/issues/${f.issueId}`).send({ status, ...(status === "blocked" ? { unblockDescriptor: { owner: "board", action: "Buy the seeds." } } : {}) }); expect(done.status, JSON.stringify(done.body)).toBe(200); };
+    // No run starts meanwhile, so what the person does falls before the answer's own start.
+    closeProcessRunAdmission();
+    if (order === "a Stop, then the answer") {
+      await set("in_progress");
+      await f.send("And the peas.");
+      const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")));
+      const stopped = await person().post(`/api/heartbeat-runs/${run!.id}/cancel`).send({});
+      expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+    }
+    if (order === "Blocked, then the answer") await set("blocked");
+    if (order === "Backlog, then the answer") await set("backlog");
+    await f.answer(card!.id);
+    if (order === "the answer, then Blocked") await set("blocked");
+    if (order === "the answer, then Backlog") await set("backlog");
+    const parked = await f.status();
+    resetProcessRunAdmissionForTests();
+    await heartbeat.resumeQueuedRuns();
+    if (starts) {
+      await waitForCondition("the turn with the answer", () => turns.length > 1, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
+      await f.ended();
+      expect({ parked, turns: turns.length, given: turns[1]!.opening.includes("Blue") }).toEqual({ parked: order.startsWith("a Stop") ? "todo" : order.split(",")[0]!.toLowerCase(), turns: 2, given: true });
+      return;
+    }
+    await f.ended();
+    expect({ turns: turns.length, status: await f.status() }).toEqual({ turns: 1, status: parked });
   }, 120_000);
 
   it("on a task a question still stops the turn at once", async () => {

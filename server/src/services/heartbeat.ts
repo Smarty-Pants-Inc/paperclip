@@ -23,6 +23,7 @@ import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
+import { startsLikeMessage } from "./person-answer-start.fork.js";
 import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
@@ -2891,7 +2892,12 @@ export function heartbeatService(
           issueExecutionState: issueContext.executionState, isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
           agentId: agent.id })));
       const removal = issueId ? await removalForRun(db, run) : null;
+      // Fork: the run of a person's words takes the task from where it stands, as their message's run does. A closed task stays closed.
+      const taken = issueId && !saved && !automaticCrash && !removal && isResolvedInteractionContinuationWakeContext(context)
+        ? await startsLikeMessage(db, { companyId: agent.companyId, issueId, context }) : null;
+      const besideClosedTask = taken !== null && ["done", "cancelled"].includes(taken.status);
       if (
+        !besideClosedTask &&
         issueId &&
         issueContext &&
         (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
@@ -2927,11 +2933,11 @@ export function heartbeatService(
               issueId,
               agent.id,
               [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
-                ...(blockedState ? ["blocked"] : [])],
+                ...(blockedState ? ["blocked"] : []), ...(taken ? [taken.status] : [])],
               run.id,
               blockedState
                 ? { blockedState, companyId: agent.companyId, includeLabels: false }
-                : { companyId: agent.companyId, includeLabels: false },
+                : { companyId: agent.companyId, includeLabels: false, ...(taken ? { statusVersion: taken.statusVersion } : {}) },
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
