@@ -7,6 +7,7 @@ import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
+import { SAVED_CONVERSATION_LOST_REASON, savedConversationWasLost } from "../native-runtime/unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
 import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
@@ -186,9 +187,12 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const refusedReason = reason === "checkpoint_rejected" && typeof admission.refusedReason === "string" ? admission.refusedReason : undefined;
   // Fork: the last turn could not be saved. That is the cause behind each general reason.
   const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
+  // Fork: the saved conversation is missing or damaged (unread-saved-conversation.fork.ts). Then that is the cause.
+  const lost = general && isUuidLike(input.taskKey) && await savedConversationWasLost(db, { companyId: run.companyId, agentId: run.agentId,
+    issueId: input.taskKey, before: run.createdAt }) ? SAVED_CONVERSATION_LOST_REASON : undefined;
   const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
     issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
-  return { freshWithPriorConversation: true, reason: unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  return { freshWithPriorConversation: true, reason: lost ?? unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

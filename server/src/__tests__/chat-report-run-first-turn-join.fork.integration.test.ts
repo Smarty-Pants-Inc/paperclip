@@ -113,7 +113,7 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).has(f.issueId)).toBe(false);
     // A report run's one final reply answers its opening, and steered-in messages get no reply of their own in a report
     // run (native-steered-chat-replies.ts): a later message is held from its live turn and runs on its own after it
-    // (queued-comment-board-postgres.ts waitsForCarriedOpening).
+    // (queued-comment-board-postgres.ts heldFromRun).
     await send(f, "And one more thing");
     const queue = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`);
     expect(queue.status).toBe(200);

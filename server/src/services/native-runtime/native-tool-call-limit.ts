@@ -5,6 +5,8 @@
 // Constants only: execution-recovery-attempt.ts imports this module. The Runner's notice is read with
 // verifiedTurnSignalSequence(db, run, turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE).
 
+import { NATIVE_HISTORY_CUT_CODE } from "./native-history-cut.fork.js";
+
 export const NATIVE_TOOL_CALL_LIMIT_CODE = "pi_tool_call_limit_reached";
 /** The pack's proxy sends a `warning` with this code on the bound Pi turn; the Runner keeps the code as the category. */
 export const NATIVE_TOOL_CALL_LIMIT_NOTICE = {
@@ -34,6 +36,6 @@ export const NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION =
  */
 export function harnessCheckoutStatuses(context: Record<string, unknown>): string[] {
   if (typeof context.workspaceReconstructionActionId === "string") return ["todo"];
-  if (context.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return ["todo", "backlog"];
+  if (context.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE || context.livenessContinuationReason === NATIVE_HISTORY_CUT_CODE) return ["todo", "backlog"];
   return ["todo", "backlog", "blocked"];
 }
