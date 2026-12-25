@@ -1,4 +1,5 @@
 import { errorCopy, isTransientError, parseRetryAfter } from "./errors";
+import { withHoldOffWords } from "@/lib/hold-off-words.fork";
 
 /** A proxy or restarting server answered an API request without usable JSON. */
 export class ApiUnavailableError extends Error {
@@ -23,7 +24,7 @@ export function isTemporaryApiError(error: unknown): boolean {
 
 export async function readApiJson<T = unknown>(response: Response): Promise<T> {
   try {
-    return await response.json() as T;
+    return withHoldOffWords(await response.json() as T);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     // An HTML fallback can have status 200 during a deployment. Never expose

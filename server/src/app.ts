@@ -328,7 +328,6 @@ import {
 } from "./services/server-metrics.js";
 import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
 import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
-import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
 
 type UiMode = "none" | "static" | "vite-dev";
@@ -581,9 +580,7 @@ export async function createApp(
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
-  const serverTiming = apiServerTiming();
-  // Fork: only pages of this server read the header; the link exchange answers another server.
-  app.use("/api", (req, res, next) => /^\/primary-agent-link-exchange\/?$/i.test(req.path) ? next() : serverTiming(req, res, next));
+  app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   // Authenticated internal peer-to-peer mesh endpoint. Mounted after
@@ -646,15 +643,10 @@ export async function createApp(
   );
   app.use("/api", apiCompression());
   app.use(httpLogger);
-  // Link server analytics events to the acting user, company, and browser
-  // session when direct PostHog delivery is on OR a server telemetry plugin
-  // subscriber is active (including `PAPERCLIP_POSTHOG_DIRECT=0`). Self-hosted
-  // servers without telemetry plugins skip context capture so posthog-js
+  // Paperclip Cloud only: link server analytics events to the browser session
+  // that caused them. Self-hosted servers never mount this, so posthog-js
   // tracing headers are ignored there.
-  const postHogRequestContext =
-    typeof serverTelemetry.resolveTelemetryRequestContextMiddleware === "function"
-      ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
-      : postHogRequestContextMiddlewareForEnv();
+  const postHogRequestContext = postHogRequestContextMiddlewareForEnv();
   if (postHogRequestContext) app.use(postHogRequestContext);
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
@@ -823,7 +815,6 @@ export async function createApp(
       return true;
     },
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
-    pluginWorkerManager: workerManager,
   });
   app.use(chatWebhookRoutes(chatChannels));
   // The instance validates single-use registration state and its trusted
@@ -1149,7 +1140,7 @@ export async function createApp(
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
   api.use(toolTimingRoutes(db));
-  api.use(fastResponseRoutes(db, { pluginWorkerManager: workerManager }));
+  api.use(fastResponseRoutes(db));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
   api.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));

@@ -1,16 +1,19 @@
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { HOLD_OFF_WORDS } from "@/lib/hold-off-words.fork";
+import { stopCard17 } from "@/lib/stop-card-17.fork";
+import { StopCard17 } from "./StopCard17.fork";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
 import { readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
-import { AlertCircle, Clock, LoaderCircle, PauseCircle } from "lucide-react";
+import { AlertCircle, LoaderCircle, PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
 import { TaskProjectAccessNotice } from "./TaskProjectAccessNotice";
 import { InlineBanner } from "./InlineBanner";
-import { ProviderFailureNotice, providerFailureTitle, providerRefusalSentence, WRITE_AGAIN } from "./ProviderFailureNotice";
+import { ProviderFailureNotice, providerFailureTitle } from "./ProviderFailureNotice";
 import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
 import { PreviousServerStopConfirmation } from "./WorkspaceExportRecovery";
 import { issuesApi } from "../api/issues";
@@ -22,7 +25,6 @@ import {
   isObservedPersonStop,
   isObservedRunRefused,
   isStoppedAcceptedConfirmation,
-  isSupersededChatCompletion,
 } from "./execution-blocker-policy";
 
 export { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "./execution-blocker-policy";
@@ -238,7 +240,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, canChangeEnvironment = false, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ taskStatus, heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, brokeOffTwice = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -254,6 +256,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   conversationMode?: boolean;
   /** Fork: the task has no execution hold and no open recovery record, wherever the page shows either. */
   nothingHeld?: boolean;
+  /** Fork, build 17 only: the task's turn broke off twice, so a message goes on where a Retry begins anew. */
+  brokeOffTwice?: boolean;
+  /** Fork, build 17 only: the task's own status tells a restart that is still coming from one that has been given up. */
+  taskStatus?: string;
   observedResultJson?: Record<string, unknown> | null;
   observedErrorCode?: string | null;
   /** The caller reads the observed run's record, and its copy does not yet show the ending the verdict names. */
@@ -279,8 +285,6 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   issueId?: string;
   agentName?: string;
   agentConfigHref?: string;
-  /** The reader may change the agent's environment. The server is authoritative. */
-  canChangeEnvironment?: boolean;
   preconfiguredHome?: boolean;
   projectName?: string;
 }) {
@@ -336,29 +340,6 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const heldRefusal = presentation?.retryRefusal?.message;
   if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
     className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{heldRefusal}</p>);
-  // Fork: a task that waits for a computer goes on by itself: a quiet line, and Retry only tries at once. When Paperclip
-  // stopped trying, the person decides.
-  const setupWait = presentation?.setupWait;
-  if (setupWait && !takingLonger && !personStopped) {
-    const waits = setupWait.state === "waiting", quiet = setupWait.state !== "stopped";
-    const retryAllowed = canRetry && presentation?.canRetry === true;
-    const message = retryAllowed ? setupWait.message : setupWait.readerMessage ?? setupWait.message;
-    const environment = !setupWait.checkEnvironment ? null : canChangeEnvironment && agentConfigHref
-      ? <>If it fails again, <Link to={agentConfigHref} className="underline underline-offset-2">check the agent’s environment</Link>.</>
-      : <>If it fails again, ask an admin to check the agent’s environment.</>;
-    return statusCopy(`${setupWait.title}. ${message}${environment ? " If it fails again, check the agent’s environment." : ""}`, <div className={cn(!compact && "pt-4", className)}>
-      <div role="status" aria-label="Task status" data-testid={waits ? "task-waiting-for-computer" : quiet ? "task-setup-blocked" : "task-no-computer"} className={quiet
-        ? "flex items-center gap-3 text-sm text-muted-foreground"
-        : "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"}>
-        {waits ? <Clock className="mt-0.5 size-4 shrink-0 self-start" aria-hidden="true" />
-          : quiet ? <PauseCircle className="mt-0.5 size-4 shrink-0 self-start" aria-hidden="true" />
-          : <AlertCircle className="size-5 shrink-0 self-start text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1"><span className="block font-medium text-foreground">{setupWait.title}</span>{message}{environment ? <> {environment}</> : null}</span>
-        {retryAllowed && <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0 text-foreground max-sm:h-11" disabled={optimistic || retryWaiting || observedRunPending}
-          onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Trying…" : waits ? "Try now" : "Retry"}</Button>}
-      </div>
-    </div>);
-  }
   if (savedMessageBlocked && !presentation?.runtimeSecretFailure && (!retryRefused || presentation?.state !== "failed")) presentation = { state: "failed", responsibility: "system", canRetry,
     intentId: null, nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null };
   // Only C31 owns this new explanation/remedy path, including during optimism.
@@ -425,19 +406,18 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;
   // Recovered files do not prove an unanswered person message is saved.
+  // Fork, build 17 only: the stops whose own sentence is wrong on this build. "Please wait" stands above the message box, not here.
+  const stopCard = optimistic || takingLonger || personStopped ? null : stopCard17({ taskStatus, presentation, errorCode: observedErrorCode, resultJson: observedResultJson });
+  if (stopCard?.kind === "wait") return null;
+  if (stopCard) return statusCopy(stopCard.words, <StopCard17 card={stopCard} compact={compact} className={className} canRetry={canRetry || !!stopCard.notYet} retryDisabled={retryWaiting || observedRunPending} onRetry={onRetry} />);
   const savedPersonInput = heldMessageCount === 1 ? " Your message is saved."
     : heldMessageCount > 1 ? ` Your ${heldMessageCount} messages are saved.` : "";
   // In an hourly back-off Paperclip continues the task by itself, so a hold's next action (written for a person)
   // is not this state's words: the countdown is.
   const hourlyBackoff = presentation?.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
-  // Fork: a refusal says what a person can do. Nothing is asked while the server goes on by itself.
-  const refusal = presentation?.providerFailure ? providerRefusalSentence(presentation.providerFailure) : null;
-  const goesOnByItself = presentation?.state === "retry_scheduled" || Boolean(presentation?.nextRetryAt);
-  const refusalLine = refusal && `${refusal}${savedPersonInput}${goesOnByItself ? "" : ` ${WRITE_AGAIN}`}`;
-  const refusalIsTheLine = Boolean(refusalLine) && (hourlyBackoff || !blocker?.nextAction?.trim());
-  const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
+  const recoveryFailure = brokeOffTwice && recoveryRetryAllowed && blocker?.canContinue !== false ? HOLD_OFF_WORDS
+    : blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
-    : refusalLine ? refusalLine
     : messageStartsTurn
       ? attemptFailed ? "The last reply failed. Send a message to continue, or press Retry to try that reply again." : "Send a message to continue."
     : recoveryRetryAllowed
@@ -453,17 +433,13 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
     canRetry={canRetry && presentation.canRetry && !retainingSlowStatus} onRetry={onRetry} className={className} />;
   if (recovery && presentation) {
-    // A discarded delivery is not a failed reply. Keep independent recovery instructions and saved input.
-    if (conversationMode && isSupersededChatCompletion(observedStatus, observedErrorCode)
-      && presentation.state === "failed" && !presentation.retryWait && !presentation.providerFailure
-      && !blocker?.nextAction?.trim() && !heldMessageCount && !queuedMessageWait) return null;
     // Keep this branch and all of its existing continuation facts. A named
     // server fact adds detail; it must never replace nextAction or saved input.
-    const specificReason = [presentation.retryWait?.message, refusal ? refusalIsTheLine ? undefined : refusal : presentation.providerFailure
+    const specificReason = [presentation.retryWait?.message, presentation.providerFailure
       ? `${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}` : undefined,
       !presentation.retryWait && queuedMessageWait && ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied", "remote_cleanup", "process_identity_missing"].includes(queuedMessageWait.reason)
         ? queuedMessageWait.message : undefined].filter(Boolean).join(" ");
-    const decisive = Boolean(specificReason || refusal || presentation.canRetry || blocker?.canRetry || blocker?.nextAction?.trim());
+    const decisive = Boolean(specificReason || presentation.canRetry || blocker?.canRetry || blocker?.nextAction?.trim());
     const scheduled = presentation.state === "retry_scheduled" || Boolean(presentation.nextRetryAt);
     // The current recovery projection outranks the failed attempt. A named
     // admission wait does not become a stop merely because Retry is permitted.
@@ -504,6 +480,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const countdown = recovering && recoveryInProgress && !retryTime ? stopLine
       : [stopLine, recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : ""].filter(Boolean).join(" ");
     const alternative = (savedWait && hasRetryInstruction(addedReason))
+      || `${failureCopy} ${addedReason}`.includes(HOLD_OFF_WORDS)
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
         : recovering && decisive && (hasOtherContinuation(failureCopy) || hasRetryInstruction(`${failureCopy} ${addedReason}`))
@@ -595,15 +572,13 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    const writeAgain = refusal && !goesOnByItself ? WRITE_AGAIN : null;
-    return statusCopy(refusal ? [refusal, writeAgain].filter(Boolean).join(" ") : `${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
+    return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
       retryingAutomatically={retryingAutomatically} className={className}
       actions={<>
         {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
-      {writeAgain && <p>{writeAgain}</p>}
       {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}…` : "Paperclip will retry automatically."}</p>}
       {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}

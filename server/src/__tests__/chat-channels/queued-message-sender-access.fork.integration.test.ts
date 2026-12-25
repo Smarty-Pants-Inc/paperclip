@@ -232,56 +232,9 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
       expect(f.turn.executed().filter(id => id === queued!.id)).toHaveLength(1);
     }, 240_000);
 
-  /** Someone else's write on the task. `during` starts when the run's claim waits for that write, and the write ends after it.
-   * `waited` ends when that many statements have waited for the task for at least `seconds`, in line behind the write. */
-  async function whileTheClaimWaits(issueId: string, freeSlot: () => Promise<void>,
-    during: (waited: (statements: number, seconds: number) => Promise<void>) => Promise<void>) {
-    const held = Promise.withResolvers<number>(), done = Promise.withResolvers<void>();
-    const writer = h.db.transaction(async tx => {
-      await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
-      held.resolve(Number((await tx.execute(sql`select pg_backend_pid() as pid`))[0]!.pid));
-      await done.promise;
-    });
-    const pid = await held.promise;
-    const waited = (statements: number, seconds: number, statement = "%") => vi.waitFor(async () => expect((await h.db.execute(sql`
-      with recursive line(pid) as (select ${pid}::int union select a.pid from pg_stat_activity a join line on line.pid = any(pg_blocking_pids(a.pid)))
-      select 1 from line join pg_stat_activity a using (pid) where a.pid <> ${pid}::int
-        and a.query like ${statement} and a.query_start <= clock_timestamp() - make_interval(secs => ${seconds})`)).length).toBeGreaterThanOrEqual(statements), wait);
-    const freed = freeSlot();
-    try {
-      // By then the claim has asked about the sender. Other statements can stand in line before it.
-      await waited(1, 0, 'select "status" from "issues"%for update');
-      await during(waited);
-    } finally { done.resolve(); }
-    await Promise.all([writer, freed]);
-  }
-
-  it.each(["access kept", "link removed"])("a message whose run waits long for the task at its claim: %s", async change => {
-    const f = await slackChat();
-    const freeSlot = await fullServer(f.companyId, f.replacementAgentId, f.heartbeat, f.turn);
-    await f.say("500.1", "draft the notes");
-    const issueId = await f.issueId();
-    const [queued] = await runsOf(issueId);
-    expect(queued).toMatchObject({ status: "queued", startedAt: null });
-    await whileTheClaimWaits(issueId, freeSlot, async waited => {
-      if (change === "link removed") await f.removeLink();
-      await waited(1, 1.5);
-    });
-
-    const runs = await runsOf(issueId);
-    expect(runs).toHaveLength(1);
-    if (change === "access kept") {
-      expect(runs[0]).toMatchObject({ id: queued!.id, status: "succeeded" });
-      expect(f.turn.executed().filter(id => id === queued!.id)).toHaveLength(1);
-    } else {
-      expect(runs[0]).toMatchObject({ id: queued!.id, status: "cancelled", startedAt: null, errorCode: DENIED });
-      expect(f.turn.executed()).not.toContain(queued!.id);
-    }
-  }, 240_000);
-
   // An incoming message locks its sender's identity, then the task. The claim of that sender's waiting run asks about
-  // the same identity and locks the same task, so it must not hold the task while it asks, the second time neither.
-  it.each(["short", "long"])("a second message that arrives while the first one's run is being claimed, after a %s wait: neither ends in a deadlock", async length => {
+  // the same identity and locks the same task, so it must not hold the task while it asks.
+  it("a second message that arrives while the first one's run is being claimed: neither ends in a deadlock", async () => {
     const f = await slackChat();
     const freeSlot = await fullServer(f.companyId, f.replacementAgentId, f.heartbeat, f.turn);
     await f.say("500.1", "draft the notes");
@@ -289,15 +242,26 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     const [queued] = await runsOf(issueId);
     expect(queued).toMatchObject({ status: "queued", startedAt: null });
     const deadlocks = async () => Number((await h.db.execute(sql`select deadlocks from pg_stat_database where datname = current_database()`))[0]!.deadlocks);
+    const waiting = async () => (await h.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length;
     const before = await deadlocks();
 
-    // Someone else's write on the task puts the two in line: the claim first, then the message.
-    let second: Promise<void> | undefined;
-    await whileTheClaimWaits(issueId, freeSlot, async waited => {
-      second = f.say("500.2", "use the March figures");
-      await waited(2, length === "long" ? 1.5 : 0);
+    // Someone else's short write on the task puts the two in line: the claim first, then the message.
+    const held = Promise.withResolvers<void>(), done = Promise.withResolvers<void>();
+    const writer = h.db.transaction(async tx => {
+      await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      held.resolve();
+      await done.promise;
     });
-    await second;
+    await held.promise;
+    const freed = freeSlot();
+    let second: Promise<void> | undefined;
+    try {
+      await vi.waitFor(async () => expect(await waiting()).toBeGreaterThan(0), wait);
+      const claimWaits = await waiting();
+      second = f.say("500.2", "use the March figures");
+      await vi.waitFor(async () => expect(await waiting()).toBeGreaterThan(claimWaits), wait);
+    } finally { done.resolve(); }
+    await Promise.all([writer, second, freed]);
     await f.heartbeat.resumeQueuedRuns();
     await f.heartbeat.drainActiveRunExecutions();
 

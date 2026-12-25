@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -21,74 +21,19 @@ export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferS
       evidence.kind === spec.kind && (spec.errorCodes as readonly string[]).includes(run.errorCode ?? ""));
 }
 
-function typedResourceWaitSql(alias: HeartbeatRunSqlAlias | "waiter"): SQL {
+/** SQL twin of `isPreDispatchResourceWait` for run-superseding and continuation lookups. */
+export function preDispatchResourceWaitSql(alias: HeartbeatRunSqlAlias): SQL {
   const specSql = PRE_DISPATCH_RESOURCE_WAIT_SPECS.map(spec => {
     const codes = spec.errorCodes.map(code => `'${code}'`).join(", ");
     return `(${alias}.error_code in (${codes}) and ${alias}.result_json#>>'{executionRecovery,kind}' = '${spec.kind}')`;
   }).join(" or ");
   return sql.raw(`coalesce(
-    ${alias}.status = 'cancelled'
+    ${alias}.runtime_mode = 'legacy'
+    and ${alias}.status = 'cancelled'
     and ${alias}.result_json#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
     and (${specSql}),
     false
   )`);
-}
-
-/** SQL twin of `isPreDispatchResourceWait` for run-superseding and continuation lookups. */
-export function preDispatchResourceWaitSql(alias: HeartbeatRunSqlAlias): SQL {
-  return sql`(${sql.raw(alias)}.runtime_mode = 'legacy' and ${typedResourceWaitSql(alias)})`;
-}
-
-function noDispatchEvidence(alias: "heartbeat_runs" | "waiter" | "prior") {
-  const r = sql.identifier(alias);
-  return sql`${r}.process_pid is null and ${r}.process_group_id is null and ${r}.process_started_at is null
-    and ${r}.session_id_after is null and ${r}.result_json->'firstTurnDispatchCommitted' is null
-    and ${r}.runner_profile_json->'sessionCheckpoint' is null
-    and ${r}.usage_json#>'{budgetDispatch,handedOffAt}' is null
-    and not exists (select 1 from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.companyId} = ${r}.company_id and ${nativeRunnerCheckpoints.runId} = ${r}.id)
-    and not exists (select 1 from ${nativeRunResults} where ${nativeRunResults.companyId} = ${r}.company_id and ${nativeRunResults.runId} = ${r}.id)
-    and not exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${r}.company_id and ${heartbeatRunEvents.runId} = ${r}.id
-      and (${executionStartedEventPredicate()} or ${heartbeatRunEvents.eventType} in ('turn.completed', 'turn.failed')
-        or ${heartbeatRunEvents.eventType} like 'item.%'))`;
-}
-
-function cancelledByResourceGate(alias: "heartbeat_runs" | "waiter") {
-  const r = sql.identifier(alias);
-  return sql`${typedResourceWaitSql(alias)} and ${r}.finished_at is not null
-    and ${r}.result_json#>>'{cancellation,source}' = 'control_plane'
-    and ${r}.result_json#>>'{cancellation,initiator,type}' = 'system'
-    and ${r}.result_json#>'{cancellation,expected}' = 'true'::jsonb`;
-}
-
-/** Only for a native writer's same-run retry, never permission to start a fresh run.
- * An unclaimed retry still holds its task lock. It cannot replace the writer
- * whose workspace it is waiting for, or authorize that writer to take its lock. */
-export function waitsBeforeNativeRetrySql(source: { id: string; agentId: string }, issueId: string, ownerId: string | null) {
-  const r = heartbeatRuns;
-  return sql`coalesce(${r.agentId} = ${source.agentId} and ${r.issueId} = ${issueId}
-    and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${issueId}) and (
-    (${r.runtimeMode} = 'native' and ${cancelledByResourceGate("heartbeat_runs")})
-    or (${r.id} = ${ownerId} and ${r.status} = 'scheduled_retry'
-      and ${r.scheduledRetryReason} in ('workspace_busy', 'transient_failure')
-      and ${r.startedAt} is null and ${r.runtimeModeResolvedAt} is null and exists (
-        -- Follow only the two bounded transient backoffs. Never trust inherited
-        -- context alone or walk through a predecessor that reached dispatch.
-        with recursive chain(parent_id, reason, depth) as (
-          select ${r.retryOfRunId}, ${r.scheduledRetryReason}, 0
-          union all
-          select prior.retry_of_run_id, prior.scheduled_retry_reason, chain.depth + 1
-          from chain join heartbeat_runs prior on prior.id = chain.parent_id
-          where chain.reason = 'transient_failure' and chain.depth < 2
-            and prior.company_id = ${r.companyId} and prior.agent_id = ${r.agentId} and prior.issue_id = ${r.issueId}
-            and prior.status = 'cancelled' and prior.error_code = 'execution_reconciliation_required'
-            and prior.started_at is null and prior.finished_at is not null and ${noDispatchEvidence("prior")}
-        )
-        select 1 from chain join heartbeat_runs waiter on waiter.id = chain.parent_id
-        where chain.reason = 'workspace_busy' and waiter.company_id = ${r.companyId}
-          and waiter.agent_id = ${r.agentId} and waiter.issue_id = ${r.issueId}
-          and waiter.error_code = 'workspace_busy' and waiter.result_json#>>'{workspaceBusy,holderRunId}' = ${source.id}
-          and ${cancelledByResourceGate("waiter")} and ${noDispatchEvidence("waiter")}))
-    ) and ${noDispatchEvidence("heartbeat_runs")}, false)`;
 }
 
 export function isAgentDirectoryPreparationWait(run: Pick<typeof heartbeatRuns.$inferSelect,

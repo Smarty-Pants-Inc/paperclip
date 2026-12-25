@@ -3,14 +3,6 @@ import { api, type RequestOptions } from "./client";
 
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
 
-export type InviteAgentDecision = {
-  bound: boolean;
-  agentId: string | null;
-  code: string | null;
-  message: string | null;
-  replayed?: boolean;
-};
-
 type InviteSummary = {
   id: string;
   companyId: string | null;
@@ -30,21 +22,10 @@ type InviteSummary = {
   invitedByUserName?: string | null;
   joinRequestStatus?: JoinRequest["status"] | null;
   joinRequestType?: JoinRequest["requestType"] | null;
-  /** The agent that accepting makes this person's primary agent, when the invite names one. */
-  primaryAgent?: { id: string; name: string } | null;
-  canFinishPrimaryAgent?: boolean;
-  /** Only the person's direct request can grant access again on a used link. */
-  canReplayHumanInvite?: boolean;
-  activeInviteMember?: boolean;
-  primaryAgentDecision?: InviteAgentDecision;
-};
-
-type HumanJoinRequestAccepted = JoinRequest & {
-  primaryAgent?: InviteAgentDecision;
 };
 
 type AcceptInviteInput =
-  | { requestType: "human"; confirmPrimaryAgentId?: string | null }
+  | { requestType: "human" }
   | {
     requestType: "agent";
     agentName: string;
@@ -318,12 +299,12 @@ export const accessApi = {
       input,
     ),
 
-  getInvite: (token: string, options?: RequestOptions) => api.get<InviteSummary>(`/invites/${token}`, options),
+  getInvite: (token: string) => api.get<InviteSummary>(`/invites/${token}`),
   getInviteOnboarding: (token: string) =>
     api.get<InviteOnboardingManifest>(`/invites/${token}/onboarding`),
 
   acceptInvite: (token: string, input: AcceptInviteInput) =>
-    api.post<AgentJoinRequestAccepted | HumanJoinRequestAccepted | { bootstrapAccepted: true; userId: string }>(
+    api.post<AgentJoinRequestAccepted | JoinRequest | { bootstrapAccepted: true; userId: string }>(
       `/invites/${token}/accept`,
       input,
     ),

@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Issue, TaskRetryModelCorrection } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
+import { askBeforeRetry } from "../components/RetryQuestion.fork";
 import { queryKeys } from "../lib/queryKeys";
 import { createUuid } from "../lib/uuid";
 
@@ -131,6 +132,7 @@ export function useTaskRetry(issue: Issue | undefined) {
     setTakingLonger(false);
     mutation.mutate(request.current);
   };
-  return { retry: () => start(null), retryRun: (runId: string, modelCorrection?: TaskRetryModelCorrection) => start(runId, modelCorrection), optimistic, takingLonger, error: requestError && (requestError.key === presentationKey || requestError.replyKey === presentationKey)
+  const ask = (go: () => void) => issue?.interruption?.retryAction === "move_forward" ? go() : askBeforeRetry(go);
+  return { retry: () => ask(() => start(null)), retryRun: (runId: string, modelCorrection?: TaskRetryModelCorrection) => ask(() => start(runId, modelCorrection)), optimistic, takingLonger, error: requestError && (requestError.key === presentationKey || requestError.replyKey === presentationKey)
     ? requestError.error : null };
 }

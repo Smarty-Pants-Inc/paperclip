@@ -1,3 +1,4 @@
+import { askBeforeRetry } from "../components/RetryQuestion.fork";
 import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
@@ -415,7 +416,6 @@ export function FailedRunInboxRow({
     : interruption?.retryWait ? interruption.retryWait.message
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? "Trying again…"
-      : interruption?.setupWait ? `${interruption.setupWait.title}. ${interruption.setupWait.message}`
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
         : interruption?.state === "waiting_for_user" ? ({
           approval: "Approval required", question: "Respond to the pending question", reconnect: "Sign in to AI account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
@@ -3525,7 +3525,7 @@ function StreamlinedInbox({
                           agentName={agentName(item.run.agentId)}
                           issueLinkState={issueLinkState}
                           onDismiss={() => dismissInboxItem(runKey)}
-                          onRetry={() => retryRunMutation.mutate(item.run)}
+                          onRetry={() => askBeforeRetry(() => retryRunMutation.mutate(item.run))}
                           isRetrying={retryingRunIds.has(item.run.id)}
                           unreadState={nonIssueUnreadState(runKey)}
                           onMarkRead={() => handleMarkNonIssueRead(runKey)}

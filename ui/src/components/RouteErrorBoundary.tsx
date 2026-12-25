@@ -9,7 +9,6 @@ import {
 } from "@/lib/chunk-load-recovery";
 import { captureBrowserException } from "@/lib/sentry";
 import { PaperclipLoading } from "./AnimatedPaperclipIcon";
-import { ServerAwayNotice } from "./ServerAwayNotice";
 
 type RouteErrorBoundaryInnerProps = {
   resetKey: string;
@@ -51,7 +50,7 @@ class RouteErrorBoundaryInner extends Component<RouteErrorBoundaryInnerProps, Ro
 
   // A delayed retry must not reload a page the user has since moved to.
   private cancelPendingReload(): void {
-    if (this.state.reloading) cancelPendingChunkLoadReload(this.state.error);
+    if (this.state.reloading) cancelPendingChunkLoadReload();
   }
 
   private stopWaiting(): void {
@@ -78,7 +77,7 @@ class RouteErrorBoundaryInner extends Component<RouteErrorBoundaryInnerProps, Ro
   override render() {
     const { error, reloading } = this.state;
     if (!error) return this.props.children;
-    if (reloading) return <ServerAwayNotice first={<PaperclipLoading className="min-h-full" />} />;
+    if (reloading) return <PaperclipLoading className="min-h-full" />;
 
     return (
       <div className="mx-auto max-w-2xl space-y-4 px-4 py-10">

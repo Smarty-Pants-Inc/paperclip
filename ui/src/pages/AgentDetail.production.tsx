@@ -1,3 +1,4 @@
+import { askBeforeRetry } from "../components/RetryQuestion.fork";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -1318,7 +1319,7 @@ function AgentOverview({
         <ChartCard title="Tasks by Status" subtitle="Last 14 days">
           <IssueStatusChart issues={assignedIssues} />
         </ChartCard>
-        <ChartCard title="Success Rate" subtitle="Last 14 days">
+        <ChartCard title="Success Rate" subtitle="Finished runs, last 14 days">
           <SuccessRateChart runs={runs} />
         </ChartCard>
       </div>
@@ -3007,7 +3008,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                   variant="ghost"
                   size="sm"
                   className="text-xs h-6 px-2"
-                  onClick={() => retryRun.mutate()}
+                  onClick={() => askBeforeRetry(() => retryRun.mutate())}
                   disabled={retryRun.isPending}
                 >
                   <RotateCcw className="h-3.5 w-3.5 mr-1" />

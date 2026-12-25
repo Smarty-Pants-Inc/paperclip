@@ -1,3 +1,4 @@
+import { HOLD_OFF_WORDS } from "@/lib/hold-off-words.fork";
 import { createContext, useCallback, useContext, useLayoutEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 
@@ -17,7 +18,7 @@ export function statusSentences(text: string): string[] {
 /** An instruction belongs only beside an enabled action for this viewer.
  * Keep the server's cause and any non-instruction clauses verbatim. */
 export function retryInstructionText(text: string, enabled: boolean) {
-  if (enabled) return text;
+  if (enabled || text.includes(HOLD_OFF_WORDS)) return text;
   const retryInstruction = /\bretry\s+to\b|\b(?:press|click|choose|select|then)\s+retry\b/i;
   return statusSentences(text).flatMap(sentence => retryInstruction.test(sentence) ? sentence.split(/(?<=;)\s*/u) : [sentence]).map(part => {
     const instruction = retryInstruction.exec(part);
