@@ -39,6 +39,7 @@ import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
 import { answerContinuation } from "./fresh-issue-run.js";
 import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
+import { rewakeHeldUntil } from "../../../lib/rewake-hold.js";
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -191,6 +192,22 @@ async function runReleaseDrain(
       await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
         reason: "The selected failed run can no longer be retried on this task.", now: input.now });
       continue;
+    }
+    // A comment held for its reader's rest is older than any later close or handover of the task, so those decide, whoever
+    // made them and whoever edits the task afterwards. A mention is owed to the mentioned agent itself.
+    const heldUntil = rewakeHeldUntil(candidate.payload);
+    if (heldUntil !== null) {
+      const readerOwnsTask = candidate.agentId === issue.assigneeAgentId;
+      if (readerOwnsTask ? issue.status === "done" || issue.status === "cancelled" : candidate.wakeReason !== "issue_comment_mentioned") {
+        await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+          reason: readerOwnsTask ? TERMINAL_TASK_DEFERRED_WAKE_REASON : "Deferred task messages now belong to the current assignee",
+          now: input.now });
+        continue;
+      }
+      if (heldUntil > input.now.getTime()) {
+        preservedWakeIds.push(candidate.id);
+        continue;
+      }
     }
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);

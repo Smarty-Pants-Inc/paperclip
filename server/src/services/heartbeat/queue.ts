@@ -1,5 +1,6 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
+import { isRewakeHeldSql, REWAKE_HOLD_KEY, rewakeHeldUntil } from "../../lib/rewake-hold.js";
 import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -229,6 +230,7 @@ import {
   isThrottleCandidateIssueRewake,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
+import { holdCommentUntilRewake } from "./rewake-hold.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
@@ -552,6 +554,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
       or(
         eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
         sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`,
+        isRewakeHeldSql,
       ),
     ))
     .innerJoin(companies, and(eq(companies.id, issues.companyId), sql`${companies.status} = 'active'`))
@@ -3731,7 +3734,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
               sql`${issues.id} = ${WAKEUP_PAYLOAD_ISSUE_UUID_SQL}`,
               or(eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
-                sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`)))
+                sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`,
+                // The drain retires a held comment whose reader lost the task.
+                isRewakeHeldSql)))
             .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
             .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
               scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
@@ -3755,6 +3760,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
     for (const { wake } of strandedQueues) {
+      if ((rewakeHeldUntil(wake.payload) ?? 0) > Date.now()) continue;
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
       // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
@@ -4683,6 +4689,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
       delete payload.queuedCommentInterrupt;
+      delete payload[REWAKE_HOLD_KEY];
       delete payload.manualUserWake;
       delete payload.taskRetry;
       delete payload.runDetailRetryOfRunId;
@@ -7509,6 +7516,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 hasNewIssueInputSinceLastRun: newInputRows.length > 0,
               });
 
+              // Another agent's comment is news. Keep it, and start its reader when the rest ends.
+              if (throttleDecision.blocked && wakeCommentId) {
+                await holdCommentUntilRewake(tx as unknown as Db, {
+                  companyId: agent.companyId, agentId, issueId: issue.id, source, triggerDetail,
+                  payload: { ...payload, issueId: issue.id, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot },
+                  requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+                  idempotencyKey: opts.idempotencyKey ?? null,
+                }, wakeCommentId, throttleDecision);
+                onReceiptSaved?.();
+                return { kind: "deferred" as const };
+              }
               if (throttleDecision.blocked) {
                 await tx.insert(agentWakeupRequests).values({
                   ...durableReceiptFields,
