@@ -45,10 +45,14 @@ describeEmbeddedPostgres("the GitHub launchers of a start whose sandbox answers 
       await t.heartbeat.resumeQueuedRuns(); await t.drain(); const last = (await t.runs()).at(-1)!; return [last.status, (await t.runs()).length > 2]; }, { timeout: 150_000, interval: 1_000 }).toEqual(["succeeded", true]).catch(async error => { throw new Error(`${error.message}\n${(await t.runs()).map(run => `${run.status} ${run.errorCode} ${run.error}`).join("\n")}`); });
     expect(late, "the first start's command has not arrived yet").toBeDefined();
     const [box] = [...t.boxes.values()] as { outside(path: string): string }[], home = box!.outside("/box");
-    const brokers = () => readdirSync(home, { recursive: true }).map(String).filter(name => name.endsWith("/broker.json")).sort().map(name => [name, readFileSync(`${home}/${name}`, "utf8")]);
+    const brokers = () => new Map(readdirSync(home, { recursive: true }).map(String).filter(name => name.endsWith("/broker.json"))
+      .map(name => [name, readFileSync(`${home}/${name}`, "utf8")] as const));
     const living = brokers();
-    expect(living.length).toBeGreaterThan(0);
+    expect(living.size).toBeGreaterThan(0);
     await late!();
-    expect(brokers()).toEqual(living);
+    const current = brokers();
+    for (const name of new Set([...living.keys(), ...current.keys()])) {
+      expect(current.get(name) === living.get(name), `Broker file changed: ${name}`).toBe(true);
+    }
   }, 400_000);
 });

@@ -29,7 +29,17 @@ describe("a late command of a fallen start", () => {
   const place = (start: string) => ({ runId: "native-github-one-session", target: target(), start });
   const write = (start: string, broker: string) => prepareGitHubOperationLaunchers({ ...place(start), cwd: home, env: { PATH: process.env.PATH! }, broker: { url: `http://127.0.0.1:1/${broker}`, token: broker } });
   const folder = () => githubOperationLauncherDirectory(place(""));
-  const broker = () => existsSync(join(folder(), "broker.json")) ? JSON.parse(readFileSync(join(folder(), "broker.json"), "utf8")).token as string : null;
+  function expectBroker(expected: string | null) {
+    const path = join(folder(), "broker.json");
+    if (expected === null) {
+      expect(existsSync(path), "broker.json should be absent").toBe(false);
+      return;
+    }
+    let matches: boolean;
+    try { matches = JSON.parse(readFileSync(path, "utf8")).token === expected; }
+    catch { throw new Error("Could not read broker.json"); }
+    expect(matches, "broker.json belongs to the wrong start").toBe(true);
+  }
   const locks = () => existsSync(dirname(folder())) ? readdirSync(dirname(folder())).filter(name => name.endsWith(".lock")) : [];
   /** The next command that writes the launchers waits in the sandbox. The answer lets it go on. */
   function late() {
@@ -47,7 +57,7 @@ describe("a late command of a fallen start", () => {
     await write(newer, "living");
     go();
     expect(await fallen).toBe("refused");
-    expect(broker()).toBe("living");
+    expectBroker("living");
     expect(locks()).toEqual([]);
   });
 
@@ -55,21 +65,22 @@ describe("a late command of a fallen start", () => {
     await write(older, "dead");
     await write(newer, "living");
     await cleanupGitHubOperationLaunchers(place(older));
-    expect(broker()).toBe("living");
+    expectBroker("living");
     await cleanupGitHubOperationLaunchers(place(newer));
     expect(existsSync(folder())).toBe(false);
     // Nor does it come back after that.
     expect(await write(older, "dead").then(() => "written", () => "refused")).toBe("refused");
-    expect(broker()).toBeNull();
+    expectBroker(null);
   });
 
   it("holds nobody up when its input breaks off", async () => {
     let cut = false;
     arrive = async (order, run) => { if (!cut && order.stdin?.includes("broker.json")) { cut = true; return run(order.stdin.slice(0, order.stdin.length / 2)); } return run(); };
     expect(await write(older, "dead").then(() => "written", () => "refused")).toBe("refused");
-    expect([locks(), broker()]).toEqual([[], null]);
+    expect(locks()).toEqual([]);
+    expectBroker(null);
     await write(newer, "living");
-    expect(broker()).toBe("living");
+    expectBroker("living");
   });
 
   describe("a lock that its holder left behind", () => {
@@ -86,7 +97,8 @@ describe("a late command of a fallen start", () => {
       leave({ start: start(), pid: String(process.pid) });
       const asked = Date.now();
       await write(newer, "living");
-      expect([broker(), locks(), Date.now() - asked < 10_000]).toEqual(["living", [], true]);
+      expectBroker("living");
+      expect([locks(), Date.now() - asked < 10_000]).toEqual([[], true]);
     }, 60_000);
 
     it("is taken when it names no holder and is older than a minute", async () => {
@@ -95,7 +107,8 @@ describe("a late command of a fallen start", () => {
       utimesSync(lock(), old, old);
       const asked = Date.now();
       await write(newer, "living");
-      expect([broker(), locks(), Date.now() - asked < 10_000]).toEqual(["living", [], true]);
+      expectBroker("living");
+      expect([locks(), Date.now() - asked < 10_000]).toEqual([[], true]);
     }, 60_000);
 
     linuxIt.each([["whose holder lives", () => ({ start: `${boot()} ${began(process.pid)}`, pid: String(process.pid) })], ["of a server of an older build whose holder lives", () => ({ pid: String(process.pid) })], ["that has just been made", () => ({})]] as const)("is waited for when it is one %s", async (_which, files) => {
@@ -103,14 +116,16 @@ describe("a late command of a fallen start", () => {
       let written = false;
       const writing = write(newer, "living").then(() => { written = true; });
       await new Promise(resolve => setTimeout(resolve, 2_000));
-      expect([written, broker()]).toEqual([false, null]);
+      expect(written).toBe(false);
+      expectBroker(null);
       rmSync(lock(), { recursive: true });
       await writing;
-      expect([broker(), locks()]).toEqual(["living", []]);
+      expectBroker("living");
+      expect(locks()).toEqual([]);
     }, 60_000);
   });
 
   it("a start changes its own launchers as often as it likes", async () => {
-    for (const token of ["first", "second"]) { await write(newer, token); expect(broker()).toBe(token); }
+    for (const token of ["first", "second"]) { await write(newer, token); expectBroker(token); }
   });
 });

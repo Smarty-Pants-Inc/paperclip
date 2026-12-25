@@ -113,13 +113,16 @@ describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
       expect([await t.heard("Only April, please."), turns.length], told).toEqual([1, 2]);
       // The sandbox carries out the stopped start's command after all. The address and the key of the start after it stay as they are.
       const home = [...t.boxes.values()].at(-1)!.outside("/box");
-      const brokers = () => readdirSync(home, { recursive: true }).map(String).filter(name => name.endsWith("/broker.json")).sort()
-        .map(name => [name, readFileSync(join(home, name), "utf8")]);
+      const brokers = () => new Map(readdirSync(home, { recursive: true }).map(String).filter(name => name.endsWith("/broker.json"))
+        .map(name => [name, readFileSync(join(home, name), "utf8")] as const));
       const living = brokers();
-      expect(living.length).toBeGreaterThan(0);
+      expect(living.size).toBeGreaterThan(0);
       if (answerAfter > 30_000) {
         await late.over.catch(() => undefined);
-        expect(brokers()).toEqual(living);
+        const current = brokers();
+        for (const name of new Set([...living.keys(), ...current.keys()])) {
+          expect(current.get(name) === living.get(name), `Broker file changed: ${name}`).toBe(true);
+        }
       }
     } finally { await t.close(); }
   }, 400_000);
