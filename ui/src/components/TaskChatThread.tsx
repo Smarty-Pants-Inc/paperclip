@@ -1402,6 +1402,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [queuedMessageQueue],
   );
 
+  // A composer save and the queue controls can start within the same render.
+  // Take the lock synchronously; the state also disables controls on both queues.
+  const changingQueue = useRef(false);
+  const refusedSaveId = useRef<string | null>(null);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const queueGuard = useMemo(() => conversationMode ? {
+    busy: queueBusy,
+    tryStart() {
+      if (changingQueue.current) return false;
+      changingQueue.current = true;
+      setQueueBusy(true);
+      return true;
+    },
+    finish() {
+      changingQueue.current = false;
+      setQueueBusy(false);
+    },
+  } : undefined, [conversationMode, queueBusy]);
+
   // Fork: an edit that was open when the page was reloaded or left opens again with its text.
   const keptEditAsked = useRef(false);
   useEffect(() => {
@@ -1417,13 +1436,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (!queuedEdit || queuedEdit.commentId !== commentId) {
         throw new Error("This queued message is no longer editable.");
       }
-      if (queuedEdit.stale) {
-        await onAdd(body);
-        return;
+      if (queueGuard && !queueGuard.tryStart()) {
+        refusedSaveId.current = commentId;
+        throw new Error("Not possible right now. Your message is still waiting.");
       }
-      if (!onEditQueuedComment)
-        throw new Error("This queued message is no longer editable.");
       try {
+        if (queuedEdit.stale) {
+          await onAdd(body);
+          return;
+        }
+        if (!onEditQueuedComment)
+          throw new Error("This queued message is no longer editable.");
         await onEditQueuedComment(commentId, body, queuedEdit.revision);
       } catch (error) {
         const payload =
@@ -1457,9 +1480,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           );
         }
         throw error;
+      } finally {
+        queueGuard?.finish();
       }
     },
-    [onAdd, onEditQueuedComment, queuedEdit],
+    [onAdd, onEditQueuedComment, queuedEdit, queueGuard],
   );
 
   useEffect(() => {
@@ -6898,8 +6923,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setStatusSend(current => current?.clientRequestId === requestId
         ? { ...current, deferredRunId: target } : current);
     }
+    refusedSaveId.current = null;
     await onDiscardQueuedComment(commentId, revision);
-    if (queuedEdit?.commentId === commentId)
+    // If Save was refused during this Delete, leave the draft in the editor.
+    // The ordinary stale-edit path handles a target that no longer exists.
+    if (queuedEdit?.commentId === commentId && refusedSaveId.current !== commentId)
       setQueuedEdit(null);
   };
   // Fork: a message that waits in the log keeps its actions on the message itself, until the agent has it. The strip still
@@ -6922,15 +6950,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       const countdown = queuedRowActions.countdown(item.id);
       return {
-        always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
-          : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
-          onSend={() => run(item.id, "interrupt")} /> : undefined,
-        onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
-          onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
-          onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
-          onMoveUp={(onReorderQueuedComments && queuedRowActions.moveUp(item.id)) || undefined}
-          onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
-          onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />,
+        always: <>
+          {countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
+            : delivery === "send" || (item.id === nextQueuedId && queuedMessageQueue.executionWait)
+              ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
+                  onSend={delivery === "send" ? () => run(item.id, "interrupt") : undefined} /> : null}
+          <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
+            onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
+            onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
+            onMoveUp={(onReorderQueuedComments && queuedRowActions.move(item.id, -1)) || undefined}
+            onMoveDown={(onReorderQueuedComments && queuedRowActions.move(item.id, 1)) || undefined}
+            onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
+            onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />
+        </>,
       };
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
@@ -7303,6 +7335,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               : undefined
                           }
                           onDiscard={discardQueuedComment}
+                          queueGuard={queueGuard}
                           onRowActions={conversationMode ? setQueuedRowActions : undefined}
                         /> : null}
                       </Suspense>

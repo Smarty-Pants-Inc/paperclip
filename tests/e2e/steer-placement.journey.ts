@@ -1,12 +1,19 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Locator } from "@playwright/test";
 import { json } from "./agent-chat.shared";
 
 // pnpm exec playwright test --config tests/e2e/playwright-steer-placement.config.ts
 const root = process.env.PAPERCLIP_PLACEMENT_DIR!;
 const text = "Compare the plan with last week.";
 type Frames = Record<string, string[]>;
+
+/** A waiting message's actions are in its menu; the menus stand in the order their messages are drawn. */
+const menus = (page: Page) => page.getByRole("button", { name: "Message actions" });
+async function choose(page: Page, menu: Locator, item: string | RegExp) {
+  await menu.click();
+  await page.getByRole("menuitem", { name: item }).click();
+}
 
 test.beforeAll(async ({ request }) => {
   await json(await request.patch("/api/instance/settings/experimental", {
@@ -210,8 +217,7 @@ test("a waiting message the person deletes is gone for the agent, and nothing el
       await page.getByTestId("task-chat-composer-send-menu").click();
       await page.getByTestId("task-chat-send-mode-queue").click();
     }
-    const remove = page.getByRole("button", { name: "Delete message" });
-    await expect(remove).toHaveCount(2, { timeout: 20_000 });
+    await expect(menus(page)).toHaveCount(2, { timeout: 20_000 });
     const { id } = await chat.conversation();
     const saved = async (): Promise<string[]> => (await json(await page.request.get(`/api/issues/${id}/comments`)))
       .map((comment: { id: string; body: string }) => `${comment.id} ${comment.body}`).sort();
@@ -220,15 +226,13 @@ test("a waiting message the person deletes is gone for the agent, and nothing el
     await expect.poll(waiting).toEqual([queued, next]);
     const before = await saved();
 
-    await history.getByText(queued, { exact: true }).first().hover();
-    await remove.first().click();
+    await choose(page, menus(page).first(), "Delete message");
     await expect(history.getByText(queued, { exact: true })).toHaveCount(0, { timeout: 20_000 });
     await expect.poll(waiting, "the other one still waits").toEqual([next]);
     expect(await saved(), "one saved message is gone, and no other").toEqual(before.filter(line => !line.endsWith(queued)));
 
     // The agent gets what still waited, and in the whole chat never the deleted one.
-    await history.getByText(next, { exact: true }).first().hover();
-    await page.getByRole("button", { name: /Stop this reply and answer this message now|Send this message into the running reply/ }).click();
+    await choose(page, menus(page).first(), /Stop this reply and answer this message now|Send this message into the running reply/);
     await expect.poll(() => brought(next), { timeout: 60_000 }).toBeGreaterThan(0);
     await page.waitForTimeout(3_000);
     expect(brought("Please review the plan.")).toBeGreaterThan(0);
@@ -260,10 +264,10 @@ test("the opt-in countdown stands on the message, and Cancel keeps the message b
     await page.waitForTimeout(7_000);
     expect(await waiting(), "kept back, not sent and not deleted").toEqual([queued]);
     await expect(history.getByText(queued, { exact: true })).toHaveCount(1);
-    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(1);
+    await expect(menus(page)).toHaveCount(1);
 
     // Another one that nobody keeps back goes into the reply when its time is up.
-    await page.getByRole("button", { name: "Delete message" }).click();
+    await choose(page, menus(page), "Delete message");
     await expect.poll(waiting).toEqual([]);
     await chat.send(text);
     await expect(history.getByText(/^Sending in [1-5]s$/)).toBeVisible({ timeout: 20_000 });
@@ -281,7 +285,7 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
     const next = "Then list the open points.";
     const chat = await openChat(page, { queued, next });
     const history = page.getByTestId("task-chat-history-content");
-    const waiting = page.getByRole("button", { name: "Delete message" });
+    const waiting = menus(page);
     const inOrder = async () => {
       const drawn = (await history.innerText()).split("\n");
       expect(drawn.indexOf(queued)).toBeGreaterThan(0);
@@ -361,11 +365,11 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
         await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
       } else if (ending === "answer now") {
         // A message with a file always waits for the next reply; it can end the running one.
-        await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
+        await choose(page, waiting.first(), "Stop this reply and answer this message now");
         await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
         await expect(waiting).toHaveCount(1);
       } else {
-        await page.getByRole("button", { name: "Send this message into the running reply" }).click();
+        await choose(page, waiting.first(), "Send this message into the running reply");
         await expect(waiting).toHaveCount(1, { timeout: 30_000 });
         await expect(history.getByText("Checking the plan now.")).toHaveCount(1);
       }

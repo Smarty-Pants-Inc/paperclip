@@ -164,6 +164,14 @@ const wholePages = (page: Page) => {
   return asked;
 };
 
+const messageMenus = (page: Page) => page.getByTestId("task-chat-scroller").getByRole("button", { name: "Message actions" });
+async function openEdit(page: Page, text: string) {
+  const message = page.getByTestId("task-chat-scroller").locator("[data-thread-anchor]")
+    .filter({ has: page.getByText(text, { exact: true }) });
+  await message.getByRole("button", { name: "Message actions" }).click();
+  await page.getByRole("menuitem", { name: "Edit message" }).click();
+}
+
 test("a waiting message that is being edited keeps its new text over a reload", async ({ page, request, baseURL }) => {
   const f = await setup(request), door = await frontDoor(new URL(baseURL!));
   try {
@@ -175,9 +183,9 @@ test("a waiting message that is being edited keeps its new text over a reload", 
     await send(page, "Book the small room.");
     const message = page.getByTestId("task-chat-scroller").getByText("Book the small room.");
     await expect(message).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByRole("button", { name: "Edit message" })).toHaveCount(1, { timeout: 20_000 });
+    await expect(messageMenus(page)).toHaveCount(1, { timeout: 20_000 });
     await message.hover();
-    await page.getByRole("button", { name: "Edit message" }).click();
+    await openEdit(page, "Book the small room.");
     await expect(composer(page)).toContainText("Book the small room.");
     await composer(page).press("ControlOrMeta+a");
     await composer(page).pressSequentially("Book the large room, with");
@@ -212,22 +220,22 @@ test("two tabs that edit two waiting messages keep their own", async ({ page, co
     await expect(page.getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
     await send(page, "Book the small room.");
     await send(page, "Order the lunch.");
-    await expect(page.getByRole("button", { name: "Edit message" })).toHaveCount(2, { timeout: 20_000 });
+    await expect(messageMenus(page)).toHaveCount(2, { timeout: 20_000 });
     const second = await context.newPage();
     await second.goto(`${door.origin}${f.route}`);
-    const edit = async (tab: Page, message: string, which: 0 | 1, words: string) => {
+    const edit = async (tab: Page, message: string, words: string) => {
       await tab.bringToFront();
       const line = tab.getByTestId("task-chat-scroller").getByText(message);
       await expect(line).toBeVisible({ timeout: 30_000 });
-      await expect(tab.getByRole("button", { name: "Edit message" })).toHaveCount(2, { timeout: 20_000 });
+      await expect(messageMenus(tab)).toHaveCount(2, { timeout: 20_000 });
       await line.hover();
-      await tab.getByRole("button", { name: "Edit message" }).nth(which).click();
+      await openEdit(tab, message);
       await expect(composer(tab)).toContainText(message);
       await composer(tab).press("ControlOrMeta+a");
       await composer(tab).pressSequentially(words);
     };
-    await edit(page, "Book the small room.", 0, "Book the large room.");
-    await edit(second, "Order the lunch.", 1, "Order the dinner.");
+    await edit(page, "Book the small room.", "Book the large room.");
+    await edit(second, "Order the lunch.", "Order the dinner.");
     // One gives up; the other still has its text after a reload.
     await second.getByRole("button", { name: "Cancel" }).click();
     await page.reload();

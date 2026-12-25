@@ -1883,14 +1883,21 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const hasActiveQueuedCommentNeed = Boolean(
     liveRuntimeRun || locallyQueuedCommentRunIds.size > 0,
   );
+  // Only the queue knows the order after a move. Start that read alongside the run reads
+  // when a saved message could still be waiting, before revealing the chat on reload.
+  const mayHoldWaitingMessages = useMemo(() => conversationMode && comments.some(comment =>
+    comment.authorType === "user" && !comment.deletedAt && !comment.consumedByRunId &&
+    !comment.steeredIntoRunId && !comment.id.startsWith("optimistic-"),
+  ), [conversationMode, comments]);
   const queuedCommentQueueEnabled =
     !classicTaskInterfaceEnabled &&
-    runtimeSelectionKnown &&
+    (mayHoldWaitingMessages || runtimeSelectionKnown) &&
     Boolean(issueId) &&
     !issueId.startsWith("chat:") &&
     Boolean(issueAssigneeAgentId || hasActiveQueuedCommentNeed) &&
-    (!conversationMode || hasActiveQueuedCommentNeed || secondaryQueriesReady);
-  const { data: readQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt } = useQuery({
+    (!conversationMode || hasActiveQueuedCommentNeed || mayHoldWaitingMessages || secondaryQueriesReady);
+  const { data: readQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt, isPending: queuedCommentQueueUnread,
+    failureCount: queuedCommentQueueFailures } = useQuery({
     queryKey: queryKeys.issues.queuedComments(issueId),
     queryFn: async () =>
       normalizeIssueQueuedCommentQueue(
@@ -1900,8 +1907,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: queuedCommentQueueEnabled,
   });
   useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.queuedComments(issueId), queuedCommentQueueEnabled);
-  // Fork: the queue as the person just ordered it, then as the server answered. A read that began before the move still
-  // has the revision the move started from; it does not put the messages back.
+  // Fork: the queue as the server answered a move. A read that began before the move still has the revision the move
+  // started from; it does not put the messages back.
   const [movedQueue, setMovedQueue] = useState<{ from: string; queue: IssueQueuedCommentQueue } | null>(null);
   const authoritativeQueuedCommentQueue = movedQueue && readQueuedCommentQueue?.revision === movedQueue.from ? movedQueue.queue : readQueuedCommentQueue;
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
@@ -3009,20 +3016,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         let nextPosition = 0;
         const fullOrder = serverEntries.map(entry =>
           hidden(entry.comment.id) ? entry.comment.id : orderedCommentIds[nextPosition++]!);
-        // Fork: a chat's messages stand in the conversation, so they change places at once, as a dragged row does.
-        if (conversationMode && authoritativeQueuedCommentQueue?.queueId === queueId) {
-          // The list that also names the messages behind a /new keeps those where they are.
-          const waiting = authoritativeQueuedCommentQueue.waitingCommentIds;
-          const moved = fullOrder.filter(id => waiting?.includes(id));
-          let place = 0;
-          setMovedQueue({ from: revision, queue: {
-            ...authoritativeQueuedCommentQueue, entries: fullOrder.flatMap((id, position) => {
-              const entry = serverEntries.find(({ comment }) => comment.id === id);
-              return entry ? [{ ...entry, position }] : [];
-            }),
-            ...(waiting ? { waitingCommentIds: waiting.map(id => moved.includes(id) ? moved[place++]! : id) } : {}),
-          } });
-        }
         const queue = storeQueuedCommentQueue(
           await issuesApi.reorderQueuedComments(issueId, {
             orderedCommentIds: fullOrder,
@@ -3142,15 +3135,22 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // it is now. The person pressed on one message, as they saw it: it must still be the next one, with the words that
         // stood on the page, and nothing running. Never send the one behind it, nor other words. An edit after this read
         // changes the revision the request carries, and the server refuses it.
-        const current = conversationMode && expected && runId === null ? await issuesApi.getQueuedComments(issueId) : null;
-        const next = current?.entries[0]?.comment;
-        const witness = current && next?.id === expected!.target.commentId ? queuedInterruptWitness(current, next.id) : expected;
-        const shown = commentsForThread.find(comment => comment.id === expected?.target.commentId);
-        if (current && (witness === expected || next?.body !== shown?.body || witness!.target.revision !== expected!.target.revision ||
-          current.targetRunId)) {
-          storeQueuedCommentQueue(current);
-          await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
-          throw Object.assign(new Error("The waiting message changed."), { body: { code: "queued_comment_revision_conflict" } });
+        let witness = expected;
+        if (conversationMode && expected && runId === null) {
+          // A background read must neither answer this press nor overwrite the hold afterwards.
+          await queryClient.cancelQueries({ queryKey: queryKeys.issues.queuedComments(issueId), exact: true });
+          const current = await issuesApi.getQueuedComments(issueId, { fresh: true });
+          const next = current.entries[0]?.comment;
+          const shown = commentsForThread.find(comment => comment.id === expected.target.commentId);
+          const latest = current.queueId && next?.id === expected.target.commentId ? queuedInterruptWitness(current, next.id) : null;
+          if (current.executionWait || current.targetRunId || current.state !== "deferred" || !latest ||
+            next?.body !== shown?.body || latest.target.revision !== expected.target.revision) {
+            const waiting = storeQueuedCommentQueue(current);
+            await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+            if (current.executionWait) return waiting;
+            throw Object.assign(new Error("The waiting message changed."), { body: { code: "queued_comment_revision_conflict" } });
+          }
+          witness = latest;
         }
         const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
@@ -3400,6 +3400,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               (conversationMode && requestCommentIds.length > 0 && (newestRequestCommentHasVisibleReply
                 ? canReadConversationDetails && composerAvailabilityPending
                 : requestRuns.isPending)) ||
+              (mayHoldWaitingMessages && queuedCommentQueueEnabled && queuedCommentQueueUnread && !queuedCommentQueueFailures) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
