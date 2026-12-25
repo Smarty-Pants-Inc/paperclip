@@ -1,4 +1,4 @@
-import { agents, agentWakeupRequests, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, companyMemberships, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issueRelations, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -55,6 +55,12 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
         triggerDetail: "system", issueId: on.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_assigned" }, ...values }).returning())[0]!;
     };
     const busy = await agent("Busy");
+    // The person is an active member and has an agent of their own. It has no work here.
+    const persons = async (userId: string, { status = "active", own = true } = {}) => {
+      await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, status, membershipRole: "owner" });
+      await db.insert(userCompanyPreferences).values({ companyId: company!.id, userId, primaryAgentId: own ? (await agent(`Own agent of ${userId}`)).id : null });
+    };
+    await persons("person");
     const running: Array<{ id: string }> = [];
     for (let n = 0; n < (limit ?? 0) - free; n++) running.push(await run(busy.id, { status: "running", startedAt: new Date(), runtimeMode: "legacy", controllerBootId: bootId }));
     /** A run whose task waits for an open one. `comment`: a person's message woke it, so it can start all the same. */
@@ -81,7 +87,7 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     };
     /** How often a pass asked whether this agent can start something. Each question reads the agent's whole queue. */
     const asked = (id: string) => deps.getAgent.mock.calls.filter(([agentId]) => agentId === id).length;
-    return { asked, company: company!, agent, task, run, waiting, running, end, drain, settle, queue, statuses };
+    return { asked, persons, company: company!, agent, task, run, waiting, running, end, drain, settle, queue, statuses };
   }
 
   describe.each([["one server", false], ["several servers share the line", true]])("%s", (_name, shared) => {
@@ -338,6 +344,122 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     await f.drain();
     expect(await f.statuses(newest, waits)).toEqual(["running", "running"]);
   }, 60_000);
+
+  // One agent with a long queue, one with a shorter one, and 48 others with a few runs each: 620 wait, and the two have the oldest.
+  const longQueues = async (f: Awaited<ReturnType<typeof server>>) => {
+    const crew = await Promise.all(Array.from({ length: 50 }, (_, n) => f.agent(`Agent ${String(n).padStart(2, "0")}`))), rows: Array<typeof heartbeatRuns.$inferInsert> = [];
+    const has = crew.map((_, n) => n === 0 ? 100 : n === 1 ? 40 : 10);
+    let minutes = 3_000;
+    const add = async (n: number) => { const on = await f.task(crew[n]!.id); rows.push({ companyId: f.company.id, agentId: crew[n]!.id, status: "queued", invocationSource: "automation", triggerDetail: "system",
+      issueId: on.id, createdAt: minutesAgo(minutes--), contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_assigned" } }); };
+    for (const n of [0, 1]) for (let i = 0; i < has[n]!; i++) await add(n);
+    for (let i = 0; i < 10; i++) for (let n = 2; n < 50; n++) await add(n);
+    await db.insert(heartbeatRuns).values(rows);
+    expect(rows).toHaveLength(620);
+    return crew;
+  };
+  const atWork = async () => (await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
+    .where(sql`${heartbeatRuns.status} = 'running' and ${agents.name} <> 'Busy'`));
+
+  it.each([["one server", false], ["several servers share the line", true]])("an agent with a long queue takes no second place while an agent with nothing running waits: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 60, free: 10 }), crew = await longQueues(f), busy = f.running.slice();
+    // Ten places are free at once. Then they get free one after the other, and the agent of the ended run asks first.
+    await f.drain();
+    const count = (rows: Array<{ agentId: string }>) => { const own = new Map<string, number>(); for (const row of rows) own.set(row.agentId, (own.get(row.agentId) ?? 0) + 1); return own; };
+    let now = await atWork();
+    const seen = [`at once: ${JSON.stringify([...count(now).values()])}`], turns = new Set(now.map(row => row.agentId));
+    expect(now, "all free places are taken").toHaveLength(10);
+    expect.soft(Math.max(...count(now).values()), seen.join()).toBe(1);
+    for (let place = 0; place < 100; place++) {
+      const ended = place % 3 === 0 && busy.length ? busy.shift()! : now[place % now.length]!;
+      await f.end(ended.id);
+      if ("agentId" in ended) await f.queue.startNextQueuedRunForAgent(ended.agentId as string);
+      await f.drain();
+      const before = new Set(now.map(row => row.id)); now = await atWork();
+      const own = count(now); for (const row of now) turns.add(row.agentId);
+      const idle = crew.filter(agent => !own.has(agent.id)).length;
+      for (const row of now) if (!before.has(row.id) && idle > 0 && own.get(row.agentId)! > 1) seen.push(`place ${place}: ${crew.findIndex(agent => agent.id === row.agentId)} has ${own.get(row.agentId)}, ${idle} have nothing`);
+    }
+    process.stdout.write(`LONG QUEUE ${shared} agents that had a turn: ${turns.size} of 50, second places while others had nothing: ${seen.length - 1}\n${seen.slice(0, 6).join("\n")}\n`);
+    expect.soft(seen.slice(1)).toEqual([]);
+    expect(turns.size, "each agent has had a turn").toBe(50);
+  }, 240_000);
+
+  it("an agent whose new run comes alone and that has nothing running starts it at once, and one that has work leaves the place to the line", async () => {
+    const f = await server({ limit: 5, free: 2 }), one = await f.agent("One"), two = await f.agent("Two");
+    await f.run(one.id, { status: "running", startedAt: new Date(), runtimeMode: "legacy", controllerBootId: currentControllerBootId() });
+    const second = await f.run(one.id, { createdAt: minutesAgo(5) }), waits = await f.run(two.id, { createdAt: minutesAgo(1) });
+    await f.queue.startNextQueuedRunForAgent(one.id); await f.settle();
+    expect(await f.statuses(second, waits)).toEqual(["queued", "queued"]);
+    await f.drain();
+    expect(await f.statuses(second, waits)).toEqual(["queued", "running"]);
+  }, 60_000);
+
+  it.each([["one server", false], ["several servers share the line", true]])("one agent with a hundred runs and forty with nothing running, ten places free: it gets one of them at most, and all of them once nobody else waits: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 12, free: 10 }), long = await f.agent("Long"), others = await Promise.all(Array.from({ length: 40 }, (_, n) => f.agent(`Idle ${n}`)));
+    for (let n = 0; n < 100; n++) await f.run(long.id, { createdAt: minutesAgo(900 - n) });
+    const theirs = []; for (const [n, other] of others.entries()) theirs.push(await f.run(other.id, { createdAt: minutesAgo(100 - n) }));
+    await Promise.all([f.queue.startNextQueuedRunForAgent(long.id), f.drain()]); await f.settle(); await f.drain();
+    let now = await atWork();
+    expect(now).toHaveLength(10);
+    expect(now.filter(row => row.agentId === long.id).length).toBeLessThanOrEqual(1);
+    for (let round = 0; round < 6 && (await f.statuses(...theirs)).includes("queued"); round++) {
+      for (const row of now) await f.end(row.id);
+      await f.drain(); now = await atWork();
+      expect(now).toHaveLength(10);
+      if ((await f.statuses(...theirs)).includes("queued")) expect(now.filter(row => row.agentId === long.id).length).toBeLessThanOrEqual(1);
+    }
+    expect((await f.statuses(...theirs)).filter(status => status === "queued")).toEqual([]);
+    for (const row of now) await f.end(row.id);
+    await f.drain(); now = await atWork();
+    expect(now.map(row => row.agentId)).toEqual(Array(10).fill(long.id));
+  }, 240_000);
+
+  // A person is an active member who has an agent of their own.
+  it.each([["such a person", { status: "active", own: true }, true], ["an account without an agent of its own", { status: "active", own: false }, false], ["somebody who is no member any more", { status: "archived", own: true }, false]] as const)(
+    "a comment, a Retry and a new task of %s: do they go before the line?", async (_who, member, before) => {
+    for (const how of ["comment", "retry", "task"] as const) {
+      await db.execute(sql`truncate table companies restart identity cascade`);
+      const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"); await f.persons("somebody", member);
+      const waits = await f.run(idle.id, { createdAt: minutesAgo(50) }), on = await f.task(one.id, how === "task" ? { createdByUserId: "somebody" } : {});
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "on_demand", status: "queued", requestedByActorType: "user", requestedByActorId: "somebody" }).returning();
+      const asked = await f.run(one.id, { createdAt: minutesAgo(1), wakeupRequestId: wake!.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: { comment: "issue_commented", retry: "task_retry", task: "issue_assigned" }[how] } }, on);
+      await f.drain();
+      expect(await f.statuses(asked, waits), how).toEqual(before ? ["running", "queued"] : ["queued", "running"]);
+    }
+  }, 120_000);
+
+  it.each([["one that has only failed so far", {}, "failed", true], ["one that has had a good run", {}, "succeeded", false], ["one that a person's agent made", { agent: true }, null, false], ["one that a routine made", { originKind: "routine_execution" }, null, false]] as const)(
+    "a new task: %s", async (_what, made, earlier, before) => {
+    const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
+    const on = await f.task(one.id, "agent" in made ? { createdByAgentId: idle.id } : { createdByUserId: "person", ...made });
+    if (earlier) await f.run(one.id, { status: earlier, createdAt: minutesAgo(9), startedAt: minutesAgo(8), finishedAt: minutesAgo(2) }, on);
+    const next = await f.run(one.id, { createdAt: minutesAgo(1) }, on);
+    await f.drain();
+    expect(await f.statuses(next, waits)).toEqual(before ? ["running", "queued"] : ["queued", "running"]);
+  }, 60_000);
+
+  // What the server makes by itself: critical tasks and broken-off runs that are repeated. There is no end to them either.
+  it.each([["one server", false], ["several servers share the line", true]])("a person's request passes the server's own urgent work: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 3, free: 1 }), crew = await longQueues(f), places: number[] = [];
+    const own = async (n: number) => { const agent = crew[n % 50]!, on = await f.task(agent.id, { priority: "critical" }); await f.run(agent.id, { createdAt: minutesAgo(500 - n), continuationAttempt: n % 2 }, on); };
+    for (let n = 0; n < 60; n++) await own(n);
+    let asked: { id: string } | undefined, since = 0;
+    for (let place = 0; place < 40; place++) {
+      await own(60 + place);
+      if (!asked) {
+        const agent = crew[(place * 11) % 50]!, on = await f.task(agent.id), [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: agent.id, source: "on_demand", status: "queued", requestedByActorType: "user", requestedByActorId: "person" }).returning();
+        asked = await f.run(agent.id, { wakeupRequestId: wake!.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_commented" } }, on); since = place;
+      }
+      await f.drain();
+      const [run] = await atWork();
+      if (run!.id === asked.id) { places.push(place - since + 1); asked = undefined; }
+      await f.end(run!.id);
+    }
+    process.stdout.write(`PERSON ${shared} began at the place: ${JSON.stringify(places)}\n`);
+    expect(places.length).toBeGreaterThan(15);
+    expect(Math.max(...places), "at the next place, or the one after it").toBeLessThanOrEqual(2);
+  }, 240_000);
 
   it("asks nothing more on a server without a limit", async () => {
     const f = await server({ limit: null }), one = await f.agent("One"), two = await f.agent("Two");
