@@ -1,7 +1,7 @@
 import { and, inArray, or, sql } from "drizzle-orm";
 import { issueRecoveryActions } from "@paperclipai/db";
 
-// Fork: no imports from other services. The execution blocker and the chat's report delivery both read this, and they import each other.
+// Fork: keep the blocker and the refusal receipt on the same predicate without importing either service here.
 export const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES = [
   "native_workspace_sync_out_unrecoverable",
   "native_workspace_sync_out_retry_exhausted",

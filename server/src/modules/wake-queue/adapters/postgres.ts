@@ -17,6 +17,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
+import { savedWorkUnderWayPredicate } from "../../../services/native-runtime/saved-work-under-way.fork.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
@@ -2006,8 +2007,14 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
           async recordWait({ request, condition, nextAction, coalesce }) {
+            // Record why this report had to wait under the admission lock, not when its delivery lease expires.
+            const [saving] = request.reason === CHAT_COMPLETION_WAKE_REASON && condition.recoveryActionId
+              ? await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+                  eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+                  eq(issueRecoveryActions.id, condition.recoveryActionId), savedWorkUnderWayPredicate())).limit(1)
+              : [];
             await recordExecutionWait(tx as unknown as Db, {
-              issueId, condition, coalesce,
+              issueId, condition: saving ? { ...condition, savedWorkUnderWay: true } : condition, coalesce,
               request: { ...request, companyId, reason: "execution_reconciliation_required", error: nextAction },
             });
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
