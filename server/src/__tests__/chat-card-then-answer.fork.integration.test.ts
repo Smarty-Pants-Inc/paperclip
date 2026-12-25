@@ -278,6 +278,9 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       if (bad.length) throw new Error(`A run did not succeed: ${JSON.stringify({ bad, turns, events: await db.select({ seq: heartbeatRunEvents.seq, type: heartbeatRunEvents.eventType,
         message: heartbeatRunEvents.message, item: sql`${heartbeatRunEvents.payload}#>>'{prpEvent,itemId}'` }).from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, bad[0]!.id)).orderBy(asc(heartbeatRunEvents.seq)) }, null, 1)}`);
     };
+    /** At rest, whatever the first runs came to. */
+    const settledFrom = async (_turn: number) => waitForCondition("the chat to come to rest", async () => heartbeat.getTaskDrainStatus().quiescent && !(await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`))).length, 40_000);
     const replies = async () => (await db.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
       eq(issueComments.authorAgentId, agentId))).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.body);
     const cards = async () => (await db.select({ kind: issueThreadInteractions.kind, status: issueThreadInteractions.status }).from(issueThreadInteractions)
@@ -291,10 +294,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
         .where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt)),
       wakes: await db.select({ status: agentWakeupRequests.status, key: agentWakeupRequests.idempotencyKey, wait: sql`${agentWakeupRequests.payload}->'executionWait'` }).from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.agentId, agentId)) }, null, 1);
-    /** The server has put it on todo, as interruption-block-release.ts does after a fall: the state and who set it, in one transaction. */
-    const lifted = () => db.transaction(async tx => {
+    /** The server has put it on todo: the state and its row in the log, in one transaction. After a fall the row names the state, after a rescue of the task's files only the rescue. */
+    const lifted = (action = "issue.updated") => db.transaction(async tx => {
       await tx.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
-      await tx.insert(activityLog).values({ companyId, actorType: "system", actorId: "task-recovery", action: "issue.updated", entityType: "issue", entityId: f.issueId, details: { status: "todo", reason: "continuation_queued" } });
+      await tx.insert(activityLog).values({ companyId, actorType: "system", actorId: "task-recovery", action, entityType: "issue", entityId: f.issueId, details: action === "issue.updated" ? { status: "todo", reason: "continuation_queued" } : {} });
     });
     /** Every run has ended, in whatever way. */
     const ended = async () => waitForCondition("every run to end", async () => {
@@ -303,7 +306,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     }, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await dump()}`); });
     const reply = async (words: string) => waitForCondition("the reply", async () => (await replies()).includes(words), 40_000)
       .catch(async error => { throw new Error(`${(error as Error).message}: ${await dump()}`); });
-    return { ...f, send, sendInto, answer, settled, replies, cards, waiting, status, ended, reply, dump, lifted };
+    return { ...f, send, sendInto, answer, settled, settledFrom, replies, cards, waiting, status, ended, reply, dump, lifted };
   }
 
   it.each(["a script", "the card tool"] as const)("the agent asks a question by %s and still writes its answer; the chat then waits on the card", async by => {
@@ -600,7 +603,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   }, 120_000);
 
   // A chat can stand on todo: somebody set it there, or a stopped run left it there. Its messages start a turn from there, and so do the ones held on a question.
-  it.each(["answers", "cancels"] as const)("in a chat that stands on todo, the messages held on a question get their turn when the person %s it", async act => {
+  it.each([["answers", "after a fall"], ["cancels", "after a fall"], ["answers", "after a rescue"], ["answers", "without a word in the log"]] as const)(
+    "in a chat that stands on todo, the messages held on a question get their turn when the person %s it (put there %s)", async (act, put) => {
     const f = await chat(), working = Promise.withResolvers<void>();
     let cardId = "";
     script = async turn => {
@@ -614,7 +618,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     asked.push(await f.sendInto("And the peas?"));
     await waitForCondition("the question", () => Boolean(cardId), 30_000);
     await f.settled();
-    await f.lifted();
+    if (put === "without a word in the log") await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    else await f.lifted(put === "after a rescue" ? "issue.workspace_recovered" : undefined);
     if (act === "answers") await f.answer(cardId);
     else expect((await person().post(`/api/issues/${f.issueId}/interactions/${cardId}/cancel`).send({})).status).toBe(200);
     await f.reply("North, south, blue.");
@@ -623,7 +628,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect({ turns: turns.length, waiting: await f.waiting(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, asked) }).toEqual({ turns: 2, waiting: 0, unanswered: [] });
   }, 120_000);
 
-  it("a chat that the person blocks after their answer stays blocked, also while the log doesn't say yet who did it", async () => {
+  it("a chat that the person blocks after their answer stays blocked, also while the log doesn't say yet who did it; opened again, the agent hears the answer once", async () => {
     const f = await chat(), working = Promise.withResolvers<void>();
     let cardId = "";
     script = async turn => {
@@ -632,18 +637,45 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       await turn.read();
       cardId = (await turn.card("questions", "Which colour?")).id;
     };
-    await f.send("Where do the beans go?");
+    const asked = [await f.send("Where do the beans go?")];
     await working.promise;
-    await f.sendInto("And the peas?");
+    asked.push(await f.sendInto("And the peas?"));
     await waitForCondition("the question", () => Boolean(cardId), 30_000);
     await f.settled();
     closeProcessRunAdmission();
     await f.answer(cardId);
-    await db.update(issues).set({ status: "blocked", unblockDescriptor: { owner: "board", action: "Buy the seeds." } }).where(eq(issues.id, f.issueId));
+    await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(), unblockDescriptor: { owner: "board", action: "Buy the seeds." } }).where(eq(issues.id, f.issueId));
+    // The edit's own row comes a second later.
+    const row = new Promise(resolve => setTimeout(resolve, 1_000)).then(() => db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: userId, action: "issue.updated", entityType: "issue", entityId: f.issueId, details: { status: "blocked" } }));
     resetProcessRunAdmissionForTests();
     await heartbeat.resumeQueuedRuns();
+    await row;
     await f.ended();
     expect({ status: await f.status(), turns: turns.length }).toEqual({ status: "blocked", turns: 1 });
+    await db.transaction(async tx => {
+      await tx.update(issues).set({ status: "in_progress", blockedTransitionAt: null, unblockDescriptor: null }).where(eq(issues.id, f.issueId));
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: userId, action: "issue.updated", entityType: "issue", entityId: f.issueId, details: { status: "in_progress" } });
+    });
+    asked.push(await f.send("Go on."));
+    await f.reply("North, south, blue.");
+    await f.settledFrom(2);
+    expect({ heard: turns.slice(1).filter(turn => turn.opening.includes("Blue")).length, turns: turns.length, waiting: await f.waiting(),
+      unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, asked) }).toEqual({ heard: 1, turns: 2, waiting: 0, unanswered: [] });
+  }, 120_000);
+
+  it("a task that a message has opened again takes the answer to its old card, once", async () => {
+    const f = await chat(false);
+    script = async turn => { await turn.card("questions", turn.number > 1 ? "And which size?" : "Which colour?"); };
+    await f.send("Plant the beans.");
+    await f.settled();
+    const [card] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: userId, action: "issue.updated", entityType: "issue", entityId: f.issueId, details: { status: "done" } });
+    // The path that opens a task again for a message doesn't name the state in the log.
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    await f.answer(card!.id);
+    await waitForCondition("the turn with the answer", () => turns.length > 1, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
+    await f.ended();
+    expect(turns.slice(1).filter(turn => turn.opening.includes("Blue")).length).toBe(1);
   }, 120_000);
 
   it.each(["yes", "no"] as const)("a %s to a card that asks for permission takes the messages behind it along, also when a later turn has fallen", async word => {

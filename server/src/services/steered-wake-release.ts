@@ -477,7 +477,9 @@ export async function chatReplyDueUntil(db: Pick<Db, "select">, run: { id: strin
     .innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.runtimeMode, "native"),
-      eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
+      eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`,
+      // Only messages that went into the turn can be given back.
+      sql`coalesce(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', '{}'::jsonb) <> '{}'::jsonb`));
   const until = row?.finishedAt ? row.finishedAt.getTime() + CHAT_REPLY_DUE_MS : 0;
   return until > Date.now() ? until : null;
 }

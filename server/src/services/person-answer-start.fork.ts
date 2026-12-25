@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { activityLog, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -15,15 +15,26 @@ function answeredCardId(context: Record<string, unknown>): string | null {
 /** The status a run with a person's words may start from. The version holds until the checkout. */
 export type StartsLikeMessage = { status: string; statusVersion: number };
 
+/** Whoever edits a state through the page or the API writes its row in the activity log right after it. */
+const ROW_DUE_MS = 5_000, LOOK_AGAIN_MS = 250;
+
 /**
  * A run that carries a person's words may start wherever their plain message may, whatever put the task there: a turn that fell, a Stop, the server.
  * The later word counts: what the person said before they set the task to Blocked or Backlog, closed it, or pressed Stop, does not start it. The activity
- * log says who set the status and when. Without such a row nobody knows, as in the moment between a person's edit and its row: then the run does not start.
+ * log says who set the state and when. In the moment between an edit and its row nobody knows; then it looks again until the row is there.
  */
 export async function startsLikeMessage(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }): Promise<StartsLikeMessage | null> {
+  for (;;) {
+    const seen = await lookOnce(db, input);
+    if (seen !== "row due") return seen;
+    await new Promise(resolve => setTimeout(resolve, LOOK_AGAIN_MS));
+  }
+}
+
+async function lookOnce(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }): Promise<StartsLikeMessage | null | "row due"> {
   const interactionId = answeredCardId(input.context), carried = input.context.carriedQuestionCommentIds;
   const commentIds = [...queuedCommentIdsFromRunContext(input.context), ...(Array.isArray(carried) ? carried.filter((id): id is string => typeof id === "string") : [])];
-  const [task] = await db.select({ status: issues.status, statusVersion: issues.statusVersion }).from(issues)
+  const [task] = await db.select({ status: issues.status, statusVersion: issues.statusVersion, blockedAt: issues.blockedTransitionAt, updatedAt: issues.updatedAt }).from(issues)
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
   if (!task || ![...RESTING, ...CLOSED].includes(task.status)) return null;
   const [answer] = interactionId ? await db.select({ at: issueThreadInteractions.resolvedAt }).from(issueThreadInteractions).where(and(
@@ -34,13 +45,21 @@ export async function startsLikeMessage(db: Pick<Db, "select">, input: { company
     .orderBy(desc(issueComments.createdAt)).limit(1) : [];
   if (!message && (!answer?.at || CLOSED.includes(task.status))) return null;
   const said = Math.max(answer?.at?.getTime() ?? 0, message?.at.getTime() ?? 0);
-  // An edit names its status, the decision at a turn's end names where it goes to.
-  const to = sql<string>`coalesce(${activityLog.details}->>'status', ${activityLog.details}->>'toStatus')`;
+  // An edit names its state, the decision at a turn's end names where it goes to. A rescue of the task's files moves the task without naming a state.
+  const rescue = sql`${activityLog.action} like 'issue.%workspace%'`;
+  const to = sql<string>`coalesce(case when ${rescue} then ${task.status}::text end, ${activityLog.details}->>'status', ${activityLog.details}->>'toStatus')`;
   const [set] = await db.select({ status: to, by: activityLog.actorType, at: activityLog.createdAt, reason: sql<string | null>`${activityLog.details}->>'reason'` })
     .from(activityLog).where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.issueId),
-      inArray(activityLog.action, ["issue.created", "issue.updated"]), sql`${to} is not null`)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  const known = set?.status === task.status;
-  if (!known) return null;
-  if (set.by === "user" && (set.status !== "todo" || set.reason === "stopped_while_waiting") && set.at.getTime() > said) return null;
+      or(inArray(activityLog.action, ["issue.created", "issue.updated"]), rescue), sql`${to} is not null`)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  if (set?.status !== task.status) {
+    // Nobody parks a task on todo without a row: a message that opens it again writes none, and a Stop writes its own with it.
+    if (task.status === "todo") { if (!set && !message) return null; }
+    else {
+      if (!message) return null;
+      if (Date.now() - (task.status === "blocked" && task.blockedAt || task.updatedAt).getTime() < ROW_DUE_MS) return "row due";
+      // The server has set it, long ago. A closed task stays closed.
+      if (CLOSED.includes(task.status)) return null;
+    }
+  } else if (set.by === "user" && (set.status !== "todo" || set.reason === "stopped_while_waiting") && set.at.getTime() > said) return null;
   return { status: task.status, statusVersion: Number(task.statusVersion) };
 }
