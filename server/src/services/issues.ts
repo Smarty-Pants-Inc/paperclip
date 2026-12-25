@@ -14804,6 +14804,8 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        /** Fork: only while the status is still the one that was read. */
+        statusVersion?: number;
         continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
         savedRun?: typeof heartbeatRuns.$inferSelect;
         removal?: typeof agentWakeupRequests.$inferSelect;
@@ -14989,6 +14991,7 @@ export function issueService(db: Db) {
                 sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
                 sql`${issues.executionRunId} = ${checkoutRunId}`,
               ) : inArray(issues.status, expectedStatuses),
+              options.statusVersion === undefined ? undefined : eq(issues.statusVersion, options.statusVersion),
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
