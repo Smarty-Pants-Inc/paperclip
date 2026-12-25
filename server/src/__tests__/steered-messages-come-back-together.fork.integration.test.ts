@@ -141,6 +141,8 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
             continuousReplies: { final: { commentId, questionCommentIds: answers, sourceEventId } } });
         },
         async ends(status: "succeeded" | "failed" = "succeeded") {
+          // The run's end has said what stands in the chat for it, before anybody looks at what waits.
+          await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_build_object('presentationDecision', jsonb_build_object('chosenSource', 'none', 'commentAction', 'none')) || coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)` }).where(sourceRun);
           await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(sourceRun);
           await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
           for (let n = 0; n < 2; n++) await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });

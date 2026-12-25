@@ -2893,8 +2893,9 @@ export function heartbeatService(
           agentId: agent.id })));
       const removal = issueId ? await removalForRun(db, run) : null;
       // Fork: the run of a person's words takes the task from where it stands, as their message's run does. A closed task stays closed.
-      let taken = issueId && !saved && !automaticCrash && !removal && isResolvedInteractionContinuationWakeContext(context)
-        ? await startsLikeMessage(db, { companyId: agent.companyId, issueId, context }) : null;
+      const personsRun = !saved && !automaticCrash && !removal && isResolvedInteractionContinuationWakeContext(context);
+      const lookForPerson = async () => issueId && personsRun ? await startsLikeMessage(db, { companyId: agent.companyId, issueId, context }) : null;
+      let taken = await lookForPerson();
       const besideClosedTask = taken !== null && ["done", "cancelled"].includes(taken.status);
       if (
         !besideClosedTask &&
@@ -2940,9 +2941,11 @@ export function heartbeatService(
                 : { companyId: agent.companyId, includeLabels: false, ...(taken ? { statusVersion: taken.statusVersion } : {}) },
             );
             // The state can move between the look and the start without anybody parking the task. Then it looks again: a person's words must not fall with it.
-            for (let look = 1; taken && look < 4; look++) {
+            // What was closed since the first look stays closed.
+            for (let look = 1; personsRun && look < 4; look++) {
               try { return await start(); } catch (error) { if (!isCheckoutConflictError(error)) throw error; }
-              taken = await startsLikeMessage(db, { companyId: agent.companyId, issueId, context });
+              taken = await lookForPerson();
+              if (taken && ["done", "cancelled"].includes(taken.status)) taken = null;
             }
             return start();
           });

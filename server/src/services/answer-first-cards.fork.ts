@@ -47,6 +47,7 @@ export async function finalFollowsOwnCard(db: Pick<Db, "execute">, input: { comp
   const rows = await db.execute(sql`select 1 as follows from issue_thread_interactions card
     join heartbeat_runs own on own.id = card.source_run_id and own.company_id = card.company_id and own.agent_id = card.created_by_agent_id
     join heartbeat_run_events written on written.run_id = own.id and written.company_id = own.company_id and written.seq = ${input.finalSeq}
+      and written.event_type = 'item.completed' and written.payload#>>'{prpEvent,payload,kind}' = 'agentMessage'
     where card.company_id = ${input.companyId}::uuid and card.issue_id = ${input.issueId}::uuid and card.source_run_id = ${input.runId}::uuid
       and card.created_at < written.created_at limit 1`);
   return rows.length > 0;
