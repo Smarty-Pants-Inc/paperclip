@@ -352,6 +352,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** A stopped box comes back with a new boot, as a real one does. */
     bootsAnew?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    /** Awaited before a box is stopped. Throws: the box can't be stopped. */
+    beforeStop?: () => Promise<void>;
+    /** What the model reports instead of plain done. */
+    result?: Record<string, unknown>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     /** How long the box needs for a command, in milliseconds. A command whose limit is shorter is cut, as the provider cuts it. */
@@ -433,7 +437,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+      evidence: [], verification: [], artifacts: [], attentionRequests: [], ...provider.result }));
     await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
@@ -470,6 +474,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentStopLease") {
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
+      await provider.beforeStop?.();
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
@@ -557,6 +562,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       press: (...press: unknown[]) => asks({ press }),
       /** This server takes over what a dead server has left, and brings it to its end. */
       takesOver: () => asks({ takesOver: true }),
+      /** This server recovers the files of ended runs. */
+      recover: () => asks({ recover: true }),
     };
   }
 

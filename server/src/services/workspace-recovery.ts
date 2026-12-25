@@ -12,7 +12,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
-import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
+import { completeAndResumePreservedResult, resumePreservedResultFinalization, startResumedResult } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
 import { isReadOnlyCaptureTimeout, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
@@ -222,8 +222,11 @@ async function newerSiblingOwnsSave(db: Db, input: Source) {
 }
 
 /** Physical repair remains serialized by the existing source ownership lock.
- * Neither preservation nor cleanup creates an agent turn. */
-export async function recoverRetainedWorkspace(input: Source & { db: Db; environmentRuntime: EnvironmentRuntimeService }) {
+ * Neither preservation nor cleanup creates an agent turn. The recovery worker also owns result resumption;
+ * a caller repairing only the files leaves that step to the separate finalizer. */
+export async function recoverRetainedWorkspace(input: Source & {
+  db: Db; environmentRuntime: EnvironmentRuntimeService; resumePreservedResult?: boolean;
+}) {
   const { db } = input;
   await adoptSystemRecovery(db, input);
   let initial = await loadSystemRecovery(db, input);
@@ -511,7 +514,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       if (sourceUnavailable) throw new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy");
       const next = { ...current!, revision: current!.revision + 1, phase: "reconcile_effects" as const,
         state: "complete" as const, nextAttemptAt: null };
-      const activity = await db.transaction(async tx => {
+      const complete = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
         await notifyNativeResultCommit(tx, input);
         await notifyNativeWorkspaceFinalization(tx, input);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
@@ -530,7 +533,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         return persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
           action: "issue.workspace_recovered", entityType: "issue", entityId: input.issueId, runId: input.runId,
           details: { recoveryActionId: input.actionId, summary: "Saved work recovered." } });
-      });
+      };
+      const activity = input.resumePreservedResult
+        ? await completeAndResumePreservedResult(db, input, complete)
+        : await db.transaction(complete);
       current = next;
       try { publishActivity(activity.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
       return true;
@@ -599,6 +605,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
     retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
   if (owned.acquired && owned.value) {
+    if (input.resumePreservedResult) await startResumedResult(db, input.companyId, input.runId);
     // Retry renews only the newest hold. An older export hold may already have
     // been checked before this save. Settle it against the committed receipt
     // without another save or another pass through the recovery queue.
@@ -899,7 +906,8 @@ async function recoverRunAction(db: Db, runtime: EnvironmentRuntimeService,
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>,
   action: typeof issueRecoveryActions.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
   try {
-    await recoverRetainedWorkspace({ db, environmentRuntime: runtime, companyId: action.companyId, issueId: action.sourceIssueId, runId: run.id, actionId: action.id });
+    await recoverRetainedWorkspace({ db, environmentRuntime: runtime, companyId: action.companyId, issueId: action.sourceIssueId,
+      runId: run.id, actionId: action.id, resumePreservedResult: true });
     const [updated] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
     const recovered = readWorkspaceRecovery(updated?.evidence ?? null)?.status === "recovered";
     const exhausted = readSystemRecovery(updated?.evidence)?.state === "exhausted";
