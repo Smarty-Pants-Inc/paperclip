@@ -134,6 +134,7 @@ export interface WakeQueueTransaction {
   }): Promise<{
     liveNonSelfCommentIds: string[];
     containedSelfAuthoredComment: boolean;
+    authors?: { id: string; authorUserId: string | null }[];
     /** Live comment ids a succeeded run of the wake's agent already received in its prompt. */
     deliveredCommentIds?: string[];
   }>;

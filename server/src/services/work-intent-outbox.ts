@@ -1,4 +1,4 @@
-import { personTraceRequest } from "./agent-trace-setting.fork.js";
+import { personTraceRequest } from "../lib/comment-trace.fork.js";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, budgetPolicies, issueComments, issues, type Db } from "@paperclipai/db";
 import { isAntigravityAgent } from "./antigravity-swarm-refusal.js";
@@ -216,7 +216,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
         ...(input.executionWait ? { executionWait: input.executionWait } : {}),
         [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
           source: "issue.comment", wakeCommentIds: remaining, wakeCommentId: latest, ...resumeIntent, ...swarmMarker,
-          ...personTraceRequest(input.runContext) } }, remaining),
+          ...personTraceRequest(input.runContext, live.filter(row => !row.authorAgentId && remaining.includes(row.id))) } }, remaining),
     }).returning({ id: agentWakeupRequests.id });
     if (saved && issue.status === "done" && input.reopenAgentClosedDone) {
       const { issueService } = await import("./issues.js");

@@ -305,14 +305,17 @@ async function takenMessage(t: Setup, issueId: string, author: Partial<typeof is
 // Each place gives a message back with the code that does it in production, on the state its turn leaves.
 const givesBack: Record<string, (t: Setup, issueId: string, askedBefore: boolean) => Promise<unknown>> = {
   "a message sent after a Stop": async (t, issueId, askedBefore) => {
-    const run = await endedTurn(t, issueId, askedBefore, { resultJson: { personStop: { requestedAt: new Date().toISOString(), userId } } });
-    await settleProviderReturnedStopInput(server.db, run, [await takenMessage(t, issueId)]);
+    const requestedAt = new Date(Date.now() - 60_000).toISOString();
+    const id = await takenMessage(t, issueId);
+    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeCommentIds: [id] },
+      resultJson: { personStop: { requestedAt, userId } } });
+    await settleProviderReturnedStopInput(server.db, run, [id]);
   },
   "a chat's opening message, held on a card that closed": async (t, issueId, askedBefore) => {
     await server.db.update(issues).set({ conversationAgentId: t.agent.id, conversationUserId: userId, conversationState: "active" })
       .where(eq(issues.id, issueId));
     const id = await takenMessage(t, issueId);
-    const run = await endedTurn(t, issueId, askedBefore, { status: "succeeded" });
+    const run = await endedTurn(t, issueId, askedBefore, { status: "succeeded", contextSnapshot: { wakeCommentIds: [id] } });
     const [card] = await server.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId, kind: "request_confirmation",
       status: "expired", sourceRunId: run.id, payload: { version: 1, prompt: "Go on?" } }).returning();
     await server.db.update(heartbeatRuns).set({ resultJson: { cardHolds: { [id]: { cardId: card!.id, issueId, opening: { userId } } } } })
@@ -349,8 +352,10 @@ const givesBack: Record<string, (t: Setup, issueId: string, askedBefore: boolean
     const other = await api(`/companies/${t.companyId}/agents`, "POST", { name: "Other", adapterType: "process", adapterConfig: { command: t.command } });
     await server.db.update(agents).set({ permissions: sql`${agents.permissions} || '{"interactions":{"canReceiveCommentsFromAgents":false}}'::jsonb` })
       .where(eq(agents.id, t.agent.id));
-    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeReason: "issue_commented", wakeCommentIds: [
-      await takenMessage(t, issueId, { authorType: "agent", authorAgentId: other.id }), await takenMessage(t, issueId)] } });
+    const note = await takenMessage(t, issueId, { authorType: "agent", authorAgentId: other.id });
+    const id = await takenMessage(t, issueId);
+    const run = await endedTurn(t, issueId, askedBefore, { contextSnapshot: { wakeReason: "issue_commented", wakeCommentIds: [note, id],
+      ...(askedBefore ? { providerTraceCommentRequests: [{ commentId: id, userId }] } : {}) } });
     expect(await preparedRunInteractionDeliveryDenied(server.db, run)).toBe(true);
   },
 };
@@ -444,7 +449,8 @@ it.each([
   const id = await takenMessage(t, issue.id);
   let run;
   if (stopped === "during its turn") {
-    run = await endedTurn(t, issue.id, true, { errorCode: "agent_paused", resultJson: { pauseTurnStop: { requestedAt: new Date().toISOString() } } });
+    run = await endedTurn(t, issue.id, true, { errorCode: "agent_paused", contextSnapshot: { wakeCommentIds: [id] },
+      resultJson: { pauseTurnStop: { requestedAt: new Date().toISOString() } } });
     await settleProviderReturnedStopInput(server.db, run, [id]);
   } else {
     // Only a Pi agent's message is saved here. This one still runs its own command.

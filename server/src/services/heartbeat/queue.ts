@@ -5,6 +5,7 @@ import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
+import { recheckCommentTrace } from "../../lib/comment-trace.fork.js";
 import { agentTraceRequest, contextWithAgentTraceSetting } from "../agent-trace-setting.fork.js";
 import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
@@ -896,12 +897,13 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
 ]);
 
 
-// Only an automatic successor's first claim consults the agent. Build an expression
-// for the UPDATE, not a decision from the dispatcher's earlier copies of either row.
-// The comment claim supplies its locked context with the live comment ids rebuilt.
+// Read the setting in the claim UPDATE for automatic successors or if filtering
+// removed the personal request. Ordinary starts need no additional lookup.
 function traceContextAtClaim(run: HeartbeatRun, commentContext?: Record<string, unknown>) {
-  if (run.startedAt || run.invocationSource !== "automation" || run.triggerDetail !== "system" ||
-      (!run.scheduledRetryReason && !(run.retryOfRunId && run.contextSnapshot?.retryReason))) return commentContext;
+  const lostRequest = commentContext && run.contextSnapshot?.providerTraceRequestedBy && !commentContext.providerTraceRequestedBy;
+  const successor = run.invocationSource === "automation" && run.triggerDetail === "system" &&
+    (run.scheduledRetryReason || (run.retryOfRunId && run.contextSnapshot?.retryReason));
+  if (run.startedAt || (!lostRequest && !successor)) return commentContext;
 
   const base = commentContext ? sql`${JSON.stringify(commentContext)}::jsonb` : heartbeatRuns.contextSnapshot;
   return contextWithAgentTraceSetting(base, run.agentId, { id: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId },
@@ -2693,6 +2695,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 tx
                   .select({
                     id: issueComments.id,
+                    authorUserId: issueComments.authorUserId,
                     deletedAt: issueComments.deletedAt,
                     createdAt: issueComments.createdAt,
                   })
@@ -2729,6 +2732,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...(await tx
                         .select({
                           id: issueComments.id,
+                          authorUserId: issueComments.authorUserId,
                           deletedAt: issueComments.deletedAt,
                           createdAt: issueComments.createdAt,
                         })
@@ -2981,7 +2985,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     startedAt: lockedRun.startedAt ?? claimedAt,
                     contextSnapshot: traceContextAtClaim(
                       lockedRun,
-                      withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds),
+                      recheckCommentTrace(withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds),
+                        commentRows, parseObject(lockedRun.contextSnapshot)),
                     ),
                     updatedAt: claimedAt,
                   })

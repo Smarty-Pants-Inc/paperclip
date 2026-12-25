@@ -1,4 +1,4 @@
-import { personTraceRequest } from "./agent-trace-setting.fork.js";
+import { personTraceRequest } from "../lib/comment-trace.fork.js";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
@@ -111,7 +111,7 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], ...personTraceRequest(input.runContext),
+      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], ...personTraceRequest(input.runContext, [{ id: commentId, authorUserId: input.userId }]),
     } },
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
@@ -229,10 +229,11 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         }
       }
       if (!wakeId && record(hold.opening).userId) {
-        const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
-          eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
+        const [message] = await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId }).from(issueComments).where(and(
+          eq(issueComments.id, commentId), eq(issueComments.issueId, issueId!), eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         if (message) wakeId = await releaseOpening(tx, { companyId: scope.companyId, agentId: run.agentId, runId: run.id, issueId: issueId!,
-          commentId, userId: String(record(hold.opening).userId), runContext: run.contextSnapshot, now, extra });
+          commentId, userId: String(record(hold.opening).userId),
+          runContext: message.authorUserId === record(hold.opening).userId ? run.contextSnapshot : null, now, extra });
       } else if (!wakeId && typeof hold.queueId === "string") {
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }

@@ -1,4 +1,5 @@
 import { isUuidLike } from "@paperclipai/shared";
+import { adoptCommentTraces } from "../../../lib/comment-trace.fork.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
@@ -278,6 +279,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const responsibleUserId = responsibleUserRes.value;
     const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
+    // Only receipts actually consumed by this run can contribute a personal request.
+    const opening = adopted.length ? adoptCommentTraces(contextSnapshot,
+      adopted.map(wake => parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY])), commentIds) : contextSnapshot;
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
       agentId,
@@ -288,7 +292,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       responsibleUserId,
       wakeupRequestId: primary.id,
       retryOfRunId,
-      contextSnapshot: withChildReports(adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot, childReports),
+      contextSnapshot: withChildReports(adopted.length ? withQueuedCommentIdsInRunContext(opening, commentIds, adoptedWakeIds) : opening, childReports),
       sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
       ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),

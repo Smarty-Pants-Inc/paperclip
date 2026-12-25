@@ -10,17 +10,6 @@ export function agentTraceRequest(agentId: string) {
 }
 
 /**
- * The raw trace that a person asked for on this run, as fields for the saved message that the run gives back. The next
- * run gets it in that person's name. A saved message has no run yet, so the run that takes it records the request.
- */
-export function personTraceRequest(context: unknown): Record<string, unknown> {
-  const { debug, providerTraceRequestedBy: by, providerTraceRequestSource: source } = (context ?? {}) as Record<string, unknown>;
-  if ((debug as Record<string, unknown> | null | undefined)?.providerTrace !== "raw" || source === "agent_debug_setting" ||
-      typeof by !== "string" || !by.trim()) return {};
-  return { debug: { providerTrace: "raw" }, providerTraceRequestedBy: by, providerTraceRequestSource: "deferred_user" };
-}
-
-/**
  * A run's context, with the raw trace that its agent's setting asks for or without the one it no longer asks for.
  * A trace that a person asked for stays as it is. This is an expression for the statement that writes the run, so
  * the setting is the one saved at that moment and not an earlier copy. Where `unless` holds, nothing changes.

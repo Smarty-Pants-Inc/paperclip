@@ -1,4 +1,4 @@
-import { personTraceRequest } from "./agent-trace-setting.fork.js";
+import { personTraceRequest } from "../lib/comment-trace.fork.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, documentAnnotationCommentReactions, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isAntigravityAgent, isUuidLike } from "@paperclipai/shared";
@@ -82,7 +82,8 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
     const kept = ids.filter(id => own.includes(id) && !delivered.has(id));
     if (kept.length) {
       const latest = kept[kept.length - 1]!;
-      Object.assign(carried, { wakeCommentIds: kept, wakeCommentId: latest, commentId: latest });
+      Object.assign(carried, { wakeCommentIds: kept, wakeCommentId: latest, commentId: latest },
+        personTraceRequest(context, people.filter(comment => kept.includes(comment.id))));
     }
   }
 
@@ -193,7 +194,7 @@ export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select"
     const context: Record<string, unknown> = {
       issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
       source: mine ? "issue.document_annotation_reaction" : "issue.comment", forceFreshSession: false,
-      ...personTraceRequest(input.run.contextSnapshot),
+      ...personTraceRequest(carried, people.filter(comment => ids.includes(comment.id))),
       ...(mine ? { annotationCommentId: mine.annotationCommentId, annotationThreadId: mine.annotationThreadId,
         annotationReaction: mine.annotationReaction, annotationReactionUserId: author } : {}),
     };
