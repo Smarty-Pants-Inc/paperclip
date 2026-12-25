@@ -490,7 +490,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 /** A stop order is not a receipt. Only the immediate handoff from the confirmed, stopped
  * box can bind a read of its old writer's suspended Runner. No live adoption. */
 async function retryStoppedWriter(db: Db, input: { companyId: string; issueId: string; runId: string },
-  target: Extract<AdapterExecutionTarget, { kind: "remote" }>) {
+  target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>) {
   const box = target.sandboxLeaseAcquisition?.providerLeaseId;
   if (!box || !target.providerKey || !target.environmentId || !target.leaseId) return false;
   const history = await db.select().from(environmentLeases).where(and(
@@ -499,12 +499,13 @@ async function retryStoppedWriter(db: Db, input: { companyId: string; issueId: s
   const current = history.find(row => row.id === target.leaseId);
   if (!current || current.status !== "active" || current.environmentId !== target.environmentId || current.issueId !== input.issueId) return false;
   const chain = retiredReusableLeasePredecessors(current, history.filter(row => row.id !== current.id));
-  const previous = chain?.[0];
+  if (!chain) return false;
+  const previous = chain[0];
   if (!previous || previous.issueId !== input.issueId || !stoppedByRetry(previous) || !hasRemoteTerminationReceipt(previous)
     || (previous.metadata?.remoteExecutionTermination as { state?: unknown }).state !== "stopped") return false;
   const marker = readReplaceBeforeReuseMarker(previous.metadata);
   return marker?.runId === previous.heartbeatRunId && marker?.predecessorRunId === input.runId
-    && chain!.some(row => row.heartbeatRunId === input.runId && row.issueId === input.issueId);
+    && chain.some(row => row.heartbeatRunId === input.runId && row.issueId === input.issueId);
 }
 
 /** Bind a read of retained Runner lifecycle to the surviving sandbox and
