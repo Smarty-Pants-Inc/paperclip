@@ -54,7 +54,8 @@ import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { chatReplyDueUntil } from "../steered-wake-release.js";
+import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -3902,6 +3903,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       if (!latest || !latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
       if (latest.runtimeMode !== "legacy" && latest.runtimeMode !== "native") continue;
+      // Fork: a chat's turn has ended, and its reply is being written down. Its own end releases what waits, once it is known what that reply answers.
+      const replyDue = latest.runtimeMode === "native" && !wake.idempotencyKey?.startsWith("chat-inbound:") ? await chatReplyDueUntil(db, latest) : null;
+      if (replyDue) { scope.onDeferredDeadline?.(replyDue); continue; }
       if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
         await resumeDeferredChatWake(db, { ...chatScope, agentId: wake.agentId, recoverySweep: true })
@@ -3925,6 +3929,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Fork: a parked answer can outlive the result it waited for.
       if (wake.payload?.mutation === "interaction" && await (await import("../superseded-preserved-result.fork.js"))
         .resumeEarlierSavedAnswer(db, issueIdStr, wake, enqueueWakeup)) continue;
+      // Fork: messages that a question held and gave back go out like a message of the person, also past the recovery of a fallen turn. Without this
+      // they waited for a Retry, and every later message behind them.
+      if (latest.runtimeMode === "native" && typeof wake.payload?.restoredFromCard === "string" && wake.requestedByActorType === "user"
+          && parseObject(wake.payload.executionWait).reason !== "message_predates_stop" && await getExecutionBlocker(db, wake.companyId, issueIdStr)) {
+        await resumeSavedPersonWake(wake).catch(err => {
+          if (err instanceof PersistedExecutionWaitRefusal) return;
+          scope.onError?.(err);
+          logger.warn({ err, requestId: wake.id }, "messages given back by a closed question could not resume");
+        });
+        continue;
+      }
       const releaseSource = `${latest.companyId}:${issueIdStr}:${latest.id}:${latest.sourceVersion}`;
       if (latest.runtimeMode === "native" && releasedNativeSources.has(releaseSource)) continue;
       if (latest.runtimeMode === "legacy") {
@@ -3975,6 +3990,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
     }
 
+  }
+
+  /** Sends one saved request of a person through normal admission, with its own context. */
+  function resumeSavedPersonWake(wake: typeof agentWakeupRequests.$inferSelect) {
+    return enqueueWakeup(wake.agentId, {
+      source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
+      reason: wake.reason ?? undefined, payload: wake.payload ?? undefined, contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
+      requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
+      allowRunCoalescing: false, idempotencyKey: wake.idempotencyKey ?? undefined,
+    }, wake.id, wake.payload?.interactionOrigin);
   }
 
   /** The resolved-hold resumer's choice for one hint, or null when it sends nothing: the owner's oldest saved person
@@ -6644,7 +6669,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (enrichedContextSnapshot.recoveryActionId === action.id) reconciledRecoveryActionId = action.id;
           }
 
-          let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+          let continuationWait: { reason: string; message: string } | null = null;
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
@@ -6654,7 +6679,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
-              condition: { recoveryActionId: executionBlocker.recoveryActionId, ...continuationWait },
+              condition: { recoveryActionId: executionBlocker.recoveryActionId, ...(continuationWait ?? unnamedExecutionWait(executionBlocker.recoveryActionId)) },
               nextAction: executionBlocker.nextAction,
               coalesce: coalesceExecutionWait,
               publications: issueActivityPublications,
@@ -6680,7 +6705,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const recovery = await prepareRecovery({
             agentId, actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
             requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
-            reason: taskRetryActorId ? "task_retry" : durableRequest && !failedChatRetry ? "issue_commented" : reason,
+            reason: taskRetryActorId ? "task_retry" : durableRequest && !failedChatRetry ? "issue_commented"
+              // Fork: a message saved while a run worked keeps its own reason in its context.
+              : executionWaitRequestId && reason === "issue_execution_deferred" ? readNonEmptyString(enrichedContextSnapshot.wakeReason) ?? reason : reason,
             commentId: wakeCommentId ?? null, failedRunId: opts.failedRunId, successorRunId: explicitContinuationRunId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
             queuedCommentRequestId: savedResultAnswerId || cameBackAnswerId ? undefined : opts.queuedCommentRequestId,
@@ -6695,7 +6722,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
           const continuationHold = () => executionBlocker ?? {
-            recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
+            recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: (continuationWait ?? unnamedExecutionWait(null)).message,
           };
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
@@ -8453,13 +8480,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await resumeDeferredChatWake(db, { companyId: wake.companyId, issueId: issueId!,
                   requestId: wake.id, agentId: wake.agentId });
               } else {
-                const context = parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
-                await enqueueWakeup(wake.agentId, {
-                  source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
-                  reason: wake.reason ?? undefined, payload: wake.payload ?? undefined, contextSnapshot: context,
-                  requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
-                  allowRunCoalescing: false, idempotencyKey: wake.idempotencyKey ?? undefined,
-                }, wake.id, wake.payload?.interactionOrigin);
+                await resumeSavedPersonWake(wake);
               }
             } catch (err) {
               logger.warn({ err, requestId: wake.id, issueId }, "oldest saved person message could not resume");

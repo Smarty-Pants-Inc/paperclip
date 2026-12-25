@@ -107,13 +107,14 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
+import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
+import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -647,6 +648,13 @@ function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision
   return { ...decision, chosenSource: "existing_issue_comment", sourceEventId: null, commentAction: "reuse", commentId };
 }
 
+/** Fork: the run's stored result decides over this one wherever it changed since it was read. */
+function keepStoredSinceRead(read: Run["resultJson"] | undefined, result: SQL) {
+  return sql`coalesce(nullif(${result}, 'null'::jsonb), '{}'::jsonb) || coalesce((select jsonb_object_agg(stored.key, stored.value)
+    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else '{}'::jsonb end) stored
+    where stored.value is distinct from ${JSON.stringify(read ?? {})}::jsonb -> stored.key), '{}'::jsonb)`;
+}
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -1071,9 +1079,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: runEndResultSql(status, preserveWorkspaceRestoreRecoveryMetadataSql(
+            // Fork: this result was built from a read of the run before another path closed it. What was stored since then stays, such as the
+            // receipts that say which messages the turn's replies answered.
+            resultJson: runEndResultSql(status, keepStoredSinceRead(latestRun?.resultJson, preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            )),
+            ))),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
@@ -1227,8 +1237,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const sessionId = livenessRun.nativeSessionId;
         if (!finalAgentMessage && issueId && sessionId && !skipRunIssueComment && !externalChatPresentationContext &&
             livenessRun.runtimeMode === "native" && livenessRun.status === "succeeded" && isConversation(issueContext) &&
-            chatProseBesideCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
-            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
+            chatCommentaryBeforeCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
+            (await runHasOwnWaitingCard(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id }) ||
+              await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id }))) {
           finalAgentMessage = await measureRunPhase("response.resolve", () => findCommentaryBeforeOwnCard(db, {
             companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
           }));
@@ -1257,7 +1268,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
-            && chatProseBesideCardEnabled(),
+            && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
+              (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,

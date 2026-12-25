@@ -617,7 +617,9 @@ export const issuesApi = {
     ).then(comments => comments.map(markIssueReadComment));
   },
   getQueuedComments: async (id: string) => {
-    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`);
+    // The terminal run can be visible before its reply consumes a card answer. When the
+    // reply invalidates that read, don't give the new query the old request's receipt.
+    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`, { fresh: true });
     if (Array.isArray(queue?.entries)) for (const entry of queue.entries) {
       if (entry?.comment) markIssueReadComment(entry.comment);
     }

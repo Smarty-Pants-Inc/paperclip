@@ -497,9 +497,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     // A queued message already supplies the input requested by the older workspace receipt.
     const savedWait = recovering && decisive && !stoppedRecovery && !presentation.userAction
       && queuedMessageWait?.reason === "execution_recovery" ? queuedMessageWait.message.trim() : "";
+    // Fork: nor does anybody have to send another one while theirs waits here and Paperclip goes on by itself.
+    const messageWaits = Boolean(savedWait) || (recovering && repairStatus === "recovered" && heldMessageCount > 0);
     const failureCopy = recovering || hasRetryInstruction(specificReason)
       ? statusSentences(failureText).filter(sentence => sentence !== "Press Retry to continue."
-        && !(savedWait && sentence === "Send a message to continue.")).join(" ") : failureText;
+        && !(messageWaits && sentence === "Send a message to continue.")).join(" ") : failureText;
     // A separate named hold keeps this line; the queue still shows its own wait.
     const reasons = [...new Set(statusSentences(specificReason || savedWait))].join(" ");
     const reasonCopy = unshownStatusText(retryInstructionText(reasons, retryEnabled), failureCopy);
