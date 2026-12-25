@@ -522,6 +522,33 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(atPublication).toEqual(["observed"]);
   }, 200_000);
 
+  boxIt("keeps the server's own lines when the store refuses the final attempt", async () => {
+    const { second } = await runWaits("in_progress", false, "comment", true, "diagnostic");
+    const refused: { ts: string; chunk: string }[] = [];
+    beforePut = async (path, bytes) => {
+      if (!path.includes(second.id) || path.endsWith("/head.json")) return;
+      const lines = bytes.toString().split("\n").filter(line => line.startsWith('{"ts"')).map(line => JSON.parse(line));
+      if (!lines.length) return;
+      refused.push(...lines.filter(line => line.chunk.startsWith("[paperclip")));
+      return "refuse";
+    };
+    await startsAgain(second.id);
+    await t.heartbeat.drainActiveRunExecutions();
+    await expect.poll(async () => (await row(second.id)).status, { timeout: 60_000 }).toBe("succeeded");
+    beforePut = undefined;
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(refused.length, "the store refused a server line").toBeGreaterThan(0);
+    const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.id));
+    for (const { ts, chunk } of refused) {
+      const count = refused.filter(line => line.ts === ts && line.chunk === chunk).length;
+      expect.soft(events.filter(event => event.payload?.ts === ts && event.message === chunk.trimEnd()), chunk.slice(0, 80)).toHaveLength(count);
+    }
+    const completed = await row(second.id);
+    const diagnostics = [completed.stdoutExcerpt, completed.stderrExcerpt].flatMap(text =>
+      text?.split("\n").filter(line => line.startsWith("[paperclip-runner]")) ?? []);
+    for (const line of diagnostics) expect.soft(events.some(event => event.message === line.trimEnd()), line.slice(0, 80)).toBe(true);
+  }, 200_000);
+
   boxIt.each(["the first wait", "a failed preparation"])("keeps every line that the store refused when the run is handed on after %s", async when => {
     // A later attempt can write the same words again: a line is known by its time too.
     const refused = new Map<string, { ts: string; chunk: string }>();

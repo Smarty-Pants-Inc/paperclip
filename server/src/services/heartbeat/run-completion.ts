@@ -199,6 +199,7 @@ interface RunCompletionOutput {
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
   completeNativeLog?: () => Promise<boolean>;
+  saveFinalLines?: () => Promise<void>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
@@ -896,6 +897,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : excerpts
           ? runLogStore.finalize(handle, { excerpts })
           : runLogStore.finalize(handle));
+      await output.saveFinalLines?.();
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -2138,6 +2140,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "failed to finalize run log after error",
         );
       }
+      await output.saveFinalLines?.();
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {

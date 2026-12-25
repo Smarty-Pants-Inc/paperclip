@@ -742,6 +742,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
      * and digest are then null in the run's row, and the next read of the ended run writes the rest (readRecoverableRunLog).
      */
     completeNativeLog: () => completeNativeLog(),
+    // Finalize settles the writer's outstanding appends. The last attempt owes the same lines as a hand-back.
+    // A recording failure must not turn completed provider work into another execution.
+    saveFinalLines: () => saveUnsavedLines().catch(() => {
+      logger.error({ runId }, "Could not save the run's final log lines as events");
+    }),
     /** Fork: save what this attempt has written, before another server may take the run. The log stays open for this attempt: if the
      * run ends here after all, its failure closes the log as every other one. */
     async saveBeforeHandBack(store: Pick<RunLogStore, "flush">) {
