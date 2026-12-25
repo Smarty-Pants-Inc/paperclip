@@ -15,7 +15,8 @@ const TOUCH_DRAG_SLOP_PX = 4;
 const FOLD_AFTER_PX = 78;
 const BODY_FADE_FRACTION = 0.7;
 // A question needs its header, one line of choices and its controls. Give the conversation at least as much room.
-const MIN_QUESTION_ROOM_PX = 2 * 144;
+const MIN_QUESTION_HEIGHT_PX = 144;
+const MIN_QUESTION_ROOM_PX = 2 * MIN_QUESTION_HEIGHT_PX;
 
 function lastRowEnters(scroller: HTMLElement, dockTop: number): boolean {
   let row = scroller.querySelector(":scope > .paperclip-mobile-thread")?.lastElementChild;
@@ -388,6 +389,7 @@ export function useTakeoverScrollScrub({
         if (roomChanged) {
           availableRoom = room;
           takeoverEl.style.setProperty("--tc-takeover-room", `${room}px`);
+          if (fitQuestion) takeoverEl.toggleAttribute("data-tight-question", room < MIN_QUESTION_HEIGHT_PX);
           // Only on crossing the threshold: See more still works with a short
           // viewport, and typing an answer inside the card must not hide it.
           const short = fitQuestion && room < MIN_QUESTION_ROOM_PX;
@@ -630,6 +632,7 @@ export function useTakeoverScrollScrub({
       resizeObserver?.disconnect();
       choices?.removeEventListener("scroll", markMoreChoices);
       choices?.removeAttribute("data-overflow-bottom");
+      takeoverEl.removeAttribute("data-tight-question");
       scroller.removeEventListener("scroll", onScroll);
       takeoverEl.removeEventListener("wheel", onWheel);
       takeoverEl.removeEventListener("touchstart", onTouchStart);

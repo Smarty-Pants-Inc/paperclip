@@ -70,7 +70,12 @@ it("gives the space a send borrowed back to chat and tucks the question only whi
     act(() => button.click());
     resize(247, 247, 147);
     expect(button.textContent).toBe("See less");
+    // On a sideways phone the two control rows alone can fill the card.
+    resize(156, 156, 88);
+    expect(card.hasAttribute("data-tight-question")).toBe(true);
+    expect(button.textContent).toBe("See less");
     resize(472, 270, 202);
+    expect(card.hasAttribute("data-tight-question")).toBe(false);
     resize(247, 286, 186);
     expect(button.textContent).toBe("See more");
     resize(472, 270, 202);
