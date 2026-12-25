@@ -875,3 +875,45 @@ describe("a run that began with a run.attach is taken over", () => {
     expect((await readThrough(transport.notifications()[Symbol.asyncIterator](), last + 1)).slice(-3_001)).toEqual(range(last - 2_999, last + 1));
   }, 40_000);
 });
+
+// A server writes the end of the turn into the run's transcript, and is stopped before it has saved what follows from it. The checkpoint of the
+// next one still names the turn as running, and whoever reads its events waits for that end.
+describe("a turn whose end the transcript has, and the checkpoint has not", () => {
+  it.each([
+    { began: "with its own start", attached: false }, { began: "with a run.attach", attached: true },
+  ])("ends for the next consumer too, once, in a run that began $began", async ({ attached }) => {
+    const { root, runner, core, first, attach, applied, restore } = await session();
+    if (attached) {
+      const { commandId } = core().queueCommand("run.attach", {}, undefined, true);
+      await vi.waitFor(() => expect(core().getCommand(commandId)?.status).toBe("completed"), { timeout: 20_000 });
+    }
+    const turnId = runner.activeTurnId!;
+    await first.detachControllerForRestart();
+    await restore();
+    const acked = runner.ackedSourceSeq;
+    runner.emit(...items(3));
+    runner.completeTurn();
+    const last = runner.lastSourceSeq;
+    const through = async (bundle: Bundle) => {
+      const seen: PrpEvent[] = [];
+      for await (const event of (await recover(bundle, { root, turnId, runner })).events()) {
+        seen.push(event);
+        if (event.eventType === "turn.completed") break;
+      }
+      return seen;
+    };
+    // This server hears all of it and writes it down. Nothing of that gets into the save which the next one begins with.
+    const second = attach(applied(acked));
+    const written = await through(second);
+    const ends = written.filter(event => event.runnerDelivery?.sourceSeq === last);
+    expect(ends.map(event => event.eventType)).toEqual(expect.arrayContaining(["turn.completed"]));
+    await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(last), { timeout: 20_000 });
+    await second.detachControllerForRestart();
+    await restore();
+    const heard = await through(attach({ applicationFrontier: async () => ({ sourceEventId: `synthetic:${last}`, sourceSeq: last,
+      committed: ends.map(event => ({ eventType: event.eventType, ordinal: event.runnerDelivery!.ordinal, turnId: event.turnId, itemId: event.itemId })) }) }));
+    expect(heard.filter(event => /^(turn|run)\./.test(event.eventType)).map(event => [event.eventType, event.turnId ?? null, event.payload.status ?? event.payload.runTerminalState]))
+      .toEqual(ends.filter(event => /^(turn|run)\./.test(event.eventType)).map(event => [event.eventType, event.turnId ?? null, event.payload.status ?? event.payload.runTerminalState]));
+    expect(heard.filter(event => event.runnerDelivery !== undefined).map(event => event.eventType), "nothing else of the Runner is told again").toEqual(["turn.completed"]);
+  }, 60_000);
+});
