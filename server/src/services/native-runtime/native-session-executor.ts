@@ -17586,9 +17586,11 @@ async function executePaperclipNativeSessionAttempt(
           resolveCredentials: (binding) => asAgentCall(() => resolveGitHubOperationCredentials(input.db, binding)),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
+          startedAt: async () => Number((await input.db.execute<{ at: string }>(sql`select floor(extract(epoch from clock_timestamp()) * 1000)::bigint as at`))[0]!.at),
           time: (step, work) => timeController(step, work),
           // The session start no longer waits for the bridge check; see createNativeGitHubAccess.
           deferTransportCheck: overlapGitHubPreparation,
+          stop: nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal, // Fork
         }));
         executionContext?.assertOpen();
         releaseGitHubRun = githubAccess.activate(input.execution.binding);
