@@ -1,0 +1,27 @@
+name: Review start
+
+# Tells review-sign.yml on `master` when to look again at the check `review`: a pull request into a line is new, has a new
+# head, has moved to another branch or has a new title, or something has landed. The name of the run says which. A workflow
+# that may sign can't start on a pull request by itself, so it starts when this one has ended. This one does nothing and has
+# no rights.
+run-name: >-
+  ${{ github.event_name == 'push' && format('Landed on {0}', github.ref_name) ||
+  (github.event.action != 'edited' || github.event.changes.base || github.event.changes.title) &&
+  format('Review #{0}', github.event.pull_request.number) || 'Nothing to sign' }}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [fix-line, future-line]
+  push:
+    branches: [fix-line, future-line]
+
+permissions: {}
+
+jobs:
+  start:
+    name: review start
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'
