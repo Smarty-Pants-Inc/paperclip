@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -25,6 +25,7 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
+import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
@@ -393,6 +394,80 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   const savedRuns = async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
     .filter(b => b.status === "current").map(b => b.runId);
+
+  /** Two answered turns, both saved; the session closes and its box stops. */
+  async function twoTurnsAsleep() {
+    const first = await savedConversation(), [one] = await t.histories();
+    await t.say("Check March again.");
+    const second = (await t.drain()).at(-1)!;
+    expect(second.status, second.error ?? "second turn").toBe("succeeded");
+    await saved(second);
+    expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
+    for (const box of t.boxes.values()) box.halt();
+    return { first, second, one: one! };
+  }
+
+  /** The conversation in the save as this server has it on its own disk. */
+  const ownCopy = async () => {
+    const [path, ...more] = (await readdir(t.controller, { recursive: true })).filter(name => name.endsWith("failover-backups/current/runner/pi-sessions/model/session.jsonl"));
+    expect(more).toEqual([]);
+    return join(t.controller, path!);
+  };
+
+  // A sandbox that was just woken can show an older version of a file, for a moment or for good.
+  boxIt.each((["still shows it", "shows the whole conversation again", "is gone"] as const).flatMap(then => (["this server", "another server"] as const).map(who => [then, who] as const)))(
+    "an older version of the conversation, shown while a start falls and ends in order, never becomes the save: afterwards the sandbox %s, and the next start comes from %s", async (then, who) => {
+    const { first, second, one } = await twoTurnsAsleep(), other = who === "another server" ? await t.otherServer() : null, [sandbox] = t.boxes.keys();
+    let live: string | undefined, file = "", whole = "";
+    t.provider.beforeArchive = async path => {
+      if (live) return;
+      file = join(dirname(live = path), "pi-sessions", "model", "session.jsonl");
+      whole = await readFile(file, "utf8");
+      expect(whole.startsWith(one) && whole.length > one.length, "one more turn than after the first").toBe(true);
+      await writeFile(file, one);
+    };
+    const fallen = await fall(() => t.say(WORDS), false, () => live);
+    expect(await readFile(file, "utf8")).toBe(one);
+    expect(await savedRuns()).toEqual([second.id]);
+    expect(await readFile(await ownCopy(), "utf8"), "the server's own copy").toBe(whole);
+    if (then === "shows the whole conversation again") await writeFile(file, whole);
+    if (then === "is gone") {
+      // Only after what the fallen start left behind in it is dealt with, the task's own files too.
+      let gone = false;
+      t.provider.before = async method => { gone ||= method === "environmentResumeLease" && (await t.holds()).some(h => h.evidence.runId === fallen.id
+        && (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete"); };
+      t.provider.resume = box => gone && box === sandbox ? "expired" : undefined;
+    }
+    await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
+    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.includes(NATIVE_FRESH_SESSION_MARKER));
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
+    if (then === "still shows it") {
+      // A conversation that lacks the last turn is not gone on with, and the person reads that this is a new one.
+      expect(last.thread).not.toBe(opened!.thread);
+      expect(told).toHaveLength(1);
+      expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
+    } else {
+      expect(last).toMatchObject({ thread: opened!.thread, before: 2 });
+      expect((await t.runs()).at(-1)!.nativeSessionId).toBe(first.nativeSessionId);
+      expect(told).toEqual([]);
+    }
+    expect((await sandboxes()).size).toBe(then === "is gone" ? 2 : 1);
+    expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)), "never, not even for a while").toEqual([]);
+  }, 400_000);
+
+  boxIt("a start that falls and ends in order puts its whole copy in the place of a save with a damaged file, and the conversation goes on", async () => {
+    const { first } = await twoTurnsAsleep(), copy = await ownCopy(), whole = await readFile(copy, "utf8");
+    await chmod(copy, 0o600);
+    await writeFile(copy, whole.replaceAll("Checked", "Chexked"));
+    expect(await readFile(copy, "utf8")).not.toBe(whole);
+    await fall(() => t.say(WORDS), false, () => undefined);
+    expect(await readFile(await ownCopy(), "utf8")).toBe(whole);
+    await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
 
   const idleClose = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
 
