@@ -452,6 +452,13 @@ RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote
   && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
   && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
 
+# Fork: the addon that lets the server give freed memory back (server/native/malloc-trim.c). The base image has no
+# compiler, so this stage is the full image of the same Node and Debian release. It calls the addon once.
+FROM node:24.24.0-trixie@sha256:d1ad65ef0c4244223de9fb5fb5752cf756231585484fd1de67e1d66e156ca4c5 AS malloc-trim
+COPY server/native/malloc-trim.c /malloc-trim.c
+RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC -s -I/usr/local/include/node /malloc-trim.c -o /malloc-trim.node \
+  && node -e 'require("/malloc-trim.node")().then(ms => { if (!(ms >= 0)) throw new Error("malloc trim gave no time"); })'
+
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
@@ -520,6 +527,7 @@ COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
 COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runner/remote-runtimes /opt/paperclip-runner/remote-runtimes
+COPY --link --chown=0:0 --from=malloc-trim /malloc-trim.node /usr/local/lib/paperclip/malloc-trim.node
 
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
@@ -541,6 +549,7 @@ ENV NODE_ENV=production \
   PAPERCLIP_DEPLOYMENT_MODE=authenticated \
   PAPERCLIP_DEPLOYMENT_EXPOSURE=private \
   PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS=0 \
+  PAPERCLIP_MALLOC_TRIM_ADDON=/usr/local/lib/paperclip/malloc-trim.node \
   OPENCODE_ALLOW_ALL_MODELS=true \
   GEMINI_SANDBOX=false
 
