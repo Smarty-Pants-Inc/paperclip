@@ -488,7 +488,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
       for (const id of pin.uploads) {
         if (!await nativeRunHasNoProviderWork(db, input, id, { allowDispatchHandoff: true, allowProcessStartup: true })) return barrier;
       }
-      const writer = await selectNativeSessionResumeBarrier(db, input, pin.uploads);
+      const writer = await selectNativeSessionResumeBarrier(db, input, [...pin.uploads, ...pin.stopped ?? []]);
       if (writer?.id === pin.writerId && !writer.supersededByFreshContinuation &&
         nativeSha256(writer.runnerProfileJson.sessionCheckpoint) === pin.writerDigest) return writer;
     }
