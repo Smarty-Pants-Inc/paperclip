@@ -2251,9 +2251,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (stoppedEmptyStart) {
           // A hold would have ended the stopped run's claim. Without one, its sandbox stayed held until the claim ran out, 60 s
           // later, and the person's next message waited for that.
-          await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: input.now })
-            .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
-              isNull(nativeRunFinalizations.resultId)));
+          const claimOf = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), isNull(nativeRunFinalizations.resultId));
+          // The start is settled here as its own executor settles it (giveBackClaimOfStoppedStart), whichever comes first.
+          await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
+            controlDeadlineAt: null, recoveryState: null }).where(and(claimOf, eq(nativeRunFinalizations.phase, "observed")));
+          await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: input.now }).where(claimOf);
           await notifyEnvironmentCleanup(tx, { companyId: run.companyId, runId: run.id });
         }
         const acknowledgedNativeStop = isAcknowledgedNativeStop(run) || stoppedEmptyStart;
