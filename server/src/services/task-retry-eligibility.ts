@@ -5,6 +5,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "recovery_no_longer_needed",
   "issue_closed_before_start",
+  "issue_blocked",
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
 ];
