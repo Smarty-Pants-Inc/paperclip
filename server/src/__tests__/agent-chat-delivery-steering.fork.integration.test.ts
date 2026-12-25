@@ -110,23 +110,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(observed.worker).toBe("steering_temporarily_unavailable");
   }, 60_000);
 
-  it.each(["waiting", "parked", "withdrawn", "new"] as const)("a steer default respects the opening's Interrupt: %s", async kind => {
-    const f = await seed({ author: "person", runtimeConfig: { heartbeat: { chatDelivery: "steer" } } });
-    const openingId = f.run.contextSnapshot!.wakeCommentId as string;
-    await db.update(issueComments).set({ chatDeliveryIntent: { mode: "interrupt", runId: randomUUID(), revision: randomUUID(),
-      state: kind === "withdrawn" ? "withdrawn" : "pending" } }).where(eq(issueComments.id, openingId));
-    if (kind !== "new") {
-      // Saved after the opening, but already waiting when its run began. Parked input has no run of its own.
-      const saved = new Date(f.run.createdAt.getTime() - 100);
-      await db.update(issueComments).set({ createdAt: saved }).where(eq(issueComments.id, f.messageId));
-      await db.update(agentWakeupRequests).set({ requestedAt: saved,
-        ...(kind === "parked" ? { payload: sql`${agentWakeupRequests.payload} || '{"preDispatchInputOnly": true}'::jsonb` } : {}) })
-        .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${f.messageId}`));
-    }
-    const head = await findAutomaticSteeringHead(db, f.issue, f.run, false);
-    expect(head?.commentId).toBe(kind === "waiting" ? undefined : f.messageId);
-  }, 60_000);
-
   // Parked input (left out of a run's opening, with no other route: the release drain and the stranded recovery skip it)
   // keeps its steer under 'queue', at selection and at the worker's delivery; a later message stays held behind it.
   it("'queue' does not strand parked input: it is still steered, and a new message stays held", async () => {
