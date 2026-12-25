@@ -3,7 +3,7 @@ import { notifyNativeResponsePresentation } from "./native-response-presentation
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
@@ -11,6 +11,8 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { issueReadSqlCondition } from "./authorization.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES } from "./native-runtime/saved-work-under-way.fork.js";
+import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
@@ -96,6 +98,22 @@ export async function releaseHeldChatCompletionReports(db: Db, input: { companyI
     // The delivery worker is signalled only from inside the transaction that made the work due.
     if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   });
+}
+
+/** A save can finish before the lease expires. Only the refusal receipt knows what held this wake. */
+function refusedForFileRecovery(wake: typeof agentWakeupRequests.$inferSelect) {
+  const wait = wake.payload?.executionWait as { savedWorkUnderWay?: unknown } | undefined;
+  return wake.status === "skipped" && !wake.runId && wake.reason === "execution_reconciliation_required"
+    && wait?.savedWorkUnderWay === true;
+}
+
+/** The report was queued behind a turn whose files then could not be saved. The new save hold refused its run before the start:
+ * the same wait as a refused wake. It can't repeat without another failed save, because the hold now refuses the wake itself. */
+async function cancelledForFileRecovery(db: Connection, run: typeof heartbeatRuns.$inferSelect | undefined) {
+  const holdId = (run?.resultJson?.executionWait as { recoveryActionId?: unknown } | undefined)?.recoveryActionId;
+  if (!run || typeof holdId !== "string" || !await isPreDispatchExecutionWaitVerified(db as Db, run)) return false;
+  return (await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
+    eq(issueRecoveryActions.id, holdId), inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]))).limit(1)).length > 0;
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -563,6 +581,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           });
           if (deferred) return;
         }
+        const heldForFiles = await cancelledForFileRecovery(db, run);
         const advanced = await db.transaction(async tx => {
 
 
@@ -577,14 +596,17 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
           if (!latest) return false;
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-          const updated = await tx.update(deliveries).set({ status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
-            attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
+          // The next wake takes the same number: the refused run's wake gives its key back.
+          if (heldForFiles) await tx.update(agentWakeupRequests).set({ idempotencyKey: null }).where(and(
+            eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
+          const updated = await tx.update(deliveries).set({ status: !heldForFiles && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+            attempts: claimed.attempts + (heldForFiles ? 0 : 1), targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
           return updated.length > 0;
         });
 
 
-        if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
+        if (advanced && (heldForFiles || claimed.attempts + 1 < MAX_ATTEMPTS)) await deliver(id);
         return;
       }
       const held = { companyId: claimed.companyId, conversationId: row.handoff.conversationId, agentId: row.handoff.agentId };
@@ -602,10 +624,13 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       if (wakes.length) {
         // Terminal receipts must advance the key; reusing them collides forever.
         const dailyCap = wakes.some(w => w.reason?.startsWith("heartbeat.daily_"));
+        const heldForFiles = wakes.some(refusedForFileRecovery);
+        // The next wake takes the same number: this one gives its key back.
+        if (heldForFiles) await db.update(agentWakeupRequests).set({ idempotencyKey: null }).where(inArray(agentWakeupRequests.id, wakes.map(w => w.id)));
         const next = new Date(Date.now() + LEASE_MS);
         if (dailyCap) next.setUTCHours(24, 0, 0, 0);
-        await db.update(deliveries).set({ attempts: claimed.attempts + 1, targetRunId: null,
-          status: !dailyCap && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+        await db.update(deliveries).set({ attempts: claimed.attempts + (heldForFiles ? 0 : 1), targetRunId: null,
+          status: !dailyCap && !heldForFiles && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
           nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
           .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
         return;
