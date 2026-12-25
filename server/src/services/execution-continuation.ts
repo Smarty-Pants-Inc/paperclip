@@ -1114,6 +1114,17 @@ export async function buildExecutionContinuation(input: {
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
+  // A card can be answered already but still have its own turn waiting behind this start. Leave it out
+  // of both accounts of the history, not out of the checks on the trigger and its authority above.
+  let visibleInteractions = interactions;
+  if (input.context.leavesWaitingMessages === true && interactions.length) {
+    const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`));
+    const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
+    visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
+  }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
@@ -1132,11 +1143,11 @@ export async function buildExecutionContinuation(input: {
     objective: latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
-    humanResponses: interactions.flatMap(row => {
+    humanResponses: visibleInteractions.flatMap(row => {
       const response = projectHumanInteractionResponse(row);
       return response ? [response] : [];
     }),
-    interactionOutcomes: [...interactions
+    interactionOutcomes: [...visibleInteractions
       .filter((row) => row.status !== "pending")
       .map((row) => ({
         id: row.id,
