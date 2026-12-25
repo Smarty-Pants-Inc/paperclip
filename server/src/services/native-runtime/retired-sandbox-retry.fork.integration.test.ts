@@ -9,12 +9,41 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { sandboxBoard } from "../../__tests__/helpers/sandbox-board.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
-import { retireReplacedReusableSandboxLease } from "../reusable-sandbox-resume-replacement.js";
+import { retireReplacedReusableSandboxLease, tryRetiredSandboxOnceMore } from "../reusable-sandbox-resume-replacement.js";
 
 describeEmbeddedPostgres("trying a retired sandbox again", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+
+  boxIt("takes the same sandbox when the claiming run is no longer there", async () => {
+    const t = await refusingSandboxTask(fixture);
+    const { db, companyId, pluginWorkerManager } = t;
+    try {
+      t.provider.reopenRecordedFolder = true;
+      let refused = false;
+      t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/") && (refused = true);
+      const [first] = await t.wake();
+      expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+      await expect.poll(() => refused, { timeout: 30_000 }).toBe(true);
+      const [row] = await db.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, first!.id)));
+      const lease = (await environmentService(db).getLeaseById(row!.id))!;
+      expect(await retireReplacedReusableSandboxLease({ db, companyId, lease, heartbeatRunId: randomUUID(), onlyCopy: true })).toBe(true);
+      // The claim is all that remains of the earlier start. There is no live run to wait for.
+      const gone = randomUUID();
+      expect((await tryRetiredSandboxOnceMore(db, lease, gone))?.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({ triedBy: gone });
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, gone))).toHaveLength(0);
+      let wakes = 0;
+      t.provider.before = async (method, id) => { if (method === "environmentResumeLease" && id === lease.providerLeaseId) wakes++; };
+      await sandboxBoard(db, pluginWorkerManager, t).comment("Check April too.", true);
+      await expect.poll(async () => (await t.runs()).length, { timeout: 30_000 }).toBeGreaterThan(1);
+      await t.drain();
+      expect(wakes).toBe(1);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+      expect([...t.boxes.keys()]).toEqual([lease.providerLeaseId]);
+    } finally { await t.close(); }
+  }, 180_000);
 
   boxIt("asks the provider only once when another start arrives before the handoff", async () => {
     const t = await refusingSandboxTask(fixture);

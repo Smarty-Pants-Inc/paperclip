@@ -480,10 +480,10 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
  */
 export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
   // The handoff comes after the wake. Claim the wake itself here, until the run gives it up or ends.
-  const free = sql`(${reusableSandboxTriedBySql()} is null or ${reusableSandboxTriedBySql()} = ${runId} or exists (
+  const claimed = sql`exists (
     select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${lease.companyId}
-      and ${heartbeatRuns.id} = (${reusableSandboxTriedBySql()})::uuid
-      and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')))`;
+      and ${heartbeatRuns.id} = (${reusableSandboxTriedBySql()})::uuid and ${heartbeatRuns.id} <> ${runId}
+      and ${heartbeatRuns.status} in ('queued', 'scheduled_retry', 'running'))`;
   const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
     metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
@@ -492,7 +492,7 @@ export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease,
       - 'pendingCleanupRetryCapWarned')`,
   }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
     reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
-    free,
+    sql`not ${claimed}`,
     sql`(coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
       or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
         then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
@@ -502,7 +502,7 @@ export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease,
   if (back) return { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata };
   // Another start can already have completed its handoff. Wait through the normal resume retry, never create a second box.
   const [taken] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(predecessor(lease, lease.companyId),
-    sql`(not ${free} or ${environmentLeases.metadata} ? 'reusableLeaseSuccessor')`));
+    sql`(${claimed} or ${environmentLeases.metadata} ? 'reusableLeaseSuccessor')`));
   if (taken) throw new ReusableSandboxResumeError({ provider: lease.provider!, providerLeaseId: lease.providerLeaseId! });
   return null;
 }
