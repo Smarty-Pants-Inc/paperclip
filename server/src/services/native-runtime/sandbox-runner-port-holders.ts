@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { activityLog, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity } from "../activity-log.js";
@@ -42,6 +42,24 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
+
+/**
+ * Fork: whether a run that ended in the middle of its turn is over for good, so that nobody asks its Runner anything any more. A sandbox
+ * can fall asleep and wake with its programs when the server has long given the run up or called it off: its Runner then goes on with that
+ * turn. A run that still waits for another try, that a server holds, or whose sandbox was not given back yet is not over: its Runner may be
+ * attached again.
+ */
+async function overForGood(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
+  const [over] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id))).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
+    inArray(nativeRunFinalizations.phase, ["terminal_failure", "committed", "applied"]), isNull(nativeRunFinalizations.leaseOwner),
+    sql`not exists (select 1 from ${environmentLeases} held where held.company_id = ${input.companyId}
+      and held.heartbeat_run_id = ${input.runId} and held.status = 'active')`)).limit(1);
+  if (!over) return false;
+  const { anotherServerHoldsWarmSession } = await import("./obsolete-box-owner.fork.js");
+  return !await anotherServerHoldsWarmSession(db, input.companyId, input.runId);
+}
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -250,6 +268,20 @@ const LINEAGE_REPLAY_SCRIPT = [
   'exec "$binary" reap-lineage --state-dir "$kept.replay" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
 ].join("\n");
 
+/** The journal's copy is named for this exact Runner: its pid, instance and start on its boot. */
+function lineageCopy(state: string, holder: SandboxRunnerHolder): string {
+  const [, boot, ticks] = /^linux:([^:]+):([0-9]+)$/.exec(holder.processStartFingerprint ?? "") ?? [];
+  return posix.join(state, "process-lineage-reaped", boot ? createHash("sha256")
+    .update(`${holder.pid}\n${holder.runnerInstanceId}\n${boot.toLowerCase()}\n${BigInt(ticks!)}`).digest("hex").slice(0, 32) : holder.nonce);
+}
+
+/** A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt. */
+const recordLineageReceipt = (db: Db, companyId: string, actorId: string, holder: SandboxRunnerHolder, reap: LineageReap, replayed = false) =>
+  persistActivity(db, { companyId, actorType: "system", actorId, action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
+    entityId: holder.runId!, runId: holder.runId!,
+    details: { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId, runnerStartFingerprint: holder.processStartFingerprint,
+      journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled), ...(replayed ? { replayed: true } : {}) } });
+
 type LineageReap = { verified: boolean; reason: unknown; journals: unknown; signalled: unknown; remaining: number[] };
 
 // The reasons runnerd's reap-lineage reports (runner-core process_lineage/journal.rs). The report comes from the
@@ -329,7 +361,6 @@ async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; r
   if (!read) return { step: "runner_record_unreadable" };
   const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
   if (!live.length) return null;
-  const ticksOf = new Map(read.starts.map(start => [start.holder, start.ticks]));
   // Never stop the Runner of a run that has not ended.
   const runIds = [...new Set(live.map(holder => holder.runId))];
   if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return { step: "runner_run_unknown" };
@@ -349,15 +380,9 @@ async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; r
     const state = posix.dirname(holder.identityPath);
     const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
       runnerStartFingerprint: holder.processStartFingerprint };
-    // The journal's copy is named for this exact Runner: its pid, instance and start on this boot.
-    const kept = posix.join(state, "process-lineage-reaped", createHash("sha256")
-      .update(`${holder.pid}\n${holder.runnerInstanceId}\n${read.current}\n${ticksOf.get(holder)}`).digest("hex").slice(0, 32));
-    // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
-    const recordReceipt = (reap: LineageReap, replayed: boolean) => persistActivity(input.db, { companyId: input.companyId,
-      actorType: "system", actorId: "workspace-recovery", action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
-      entityId: holder.runId!, runId: holder.runId!,
-      details: { ...receipt, journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled),
-        ...(replayed ? { replayed: true } : {}) } });
+    const kept = lineageCopy(state, holder);
+    const recordReceipt = (reap: LineageReap, replayed: boolean) =>
+      recordLineageReceipt(input.db, input.companyId, "workspace-recovery", holder, reap, replayed);
     const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
     if (!reaped) return { step: "reap_unanswered", ...at };
     if (reaped.verified) {
@@ -503,9 +528,9 @@ export async function retireSandboxRunnerPortHolders(input: {
     const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
-      throw unproven("owner_not_settled");
-    }
+    const atRest = RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) && holder.idle;
+    const atWork = !atRest && await overForGood(input.db, { companyId: input.companyId, runId: holder.runId });
+    if (owner.agentId !== input.agentId || !atRest && !atWork) throw unproven("owner_not_settled");
     let outcome: "stopped" | "killed" = "stopped";
     let probe = await probeHolder(input.runner, holder, "TERM");
     if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
@@ -515,14 +540,27 @@ export async function retireSandboxRunnerPortHolders(input: {
       if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
     }
     if (probe !== "gone") throw unproven("stop_unconfirmed");
+    // Fork: its turn can have started tools that outlive it. Nothing of its folder was touched before it ended, and its conversation stays there.
+    const conversation = posix.dirname(holder.identityPath);
+    let lineage: string | null = null;
+    if (atWork) {
+      const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [posix.join(input.runtimeRoot, "bin", "paperclip-runnerd"), conversation,
+        String(holder.pid), lineageCopy(conversation, holder)]);
+      // The save of this run's files asks later whether everything of it has ended. The journal that says so is gone now.
+      if (reaped?.verified) await recordLineageReceipt(input.db, input.companyId, "native-runtime", holder, reaped);
+      lineage = reaped?.verified ? "ended" : reaped ? reapReasonForLog(reaped.reason) : "no_answer";
+      // As at a launch: without a journal there is nothing more to end, and an orphan is named only after every recorded process is gone.
+      if (!["ended", "journal_unavailable", "unattributed_orphan"].includes(lineage ?? "")) throw unproven(`tools_unconfirmed: ${lineage}`);
+    }
     await persistActivity(input.db, {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
       details: { holderRunId: holder.runId, holderRunnerInstanceId: holder.runnerInstanceId, holderStatus: owner.status, outcome,
-        providerLeaseId: input.providerLeaseId },
+        providerLeaseId: input.providerLeaseId, ...(atWork ? { conversation, lineage } : {}) },
     });
-    await input.onLog?.("stdout",
-      `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`)
+    await input.onLog?.("stdout", atWork
+      ? `[paperclip-runner] Stopped the Runner of run ${holder.runId}, which is recorded as ${owner.status} and was still running in this sandbox (${outcome}). Its conversation, up to where it was stopped, is in ${conversation}.\n`
+      : `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`)
       .catch(() => undefined);
     retired.push(holder.runId);
   }
