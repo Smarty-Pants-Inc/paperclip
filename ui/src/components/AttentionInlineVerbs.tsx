@@ -10,6 +10,7 @@ import { useOptionalToastActions } from "../context/ToastContext";
 import { invalidateAttentionRecordViews } from "../lib/attention-record-views";
 import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { queryKeys } from "../lib/queryKeys";
+import { askBeforeRetry } from "./RetryQuestion.fork";
 import { cn, formatCents } from "../lib/utils";
 import { DecisionCardFooter } from "./DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
@@ -127,7 +128,7 @@ export function FailedRunActions({
           </Button>
         )}
         {issueId && (
-          <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate()}>
+          <Button type="button" size="sm" disabled={retry.isPending} onClick={() => askBeforeRetry(() => retry.mutate())}>
             {retry.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Retry run
           </Button>
@@ -149,7 +150,7 @@ export function FailedRunActions({
         </Button>
       )}
       {issueId && (
-        <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate()}>
+        <Button type="button" size="sm" disabled={retry.isPending} onClick={() => askBeforeRetry(() => retry.mutate())}>
           {retry.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
           Retry
         </Button>

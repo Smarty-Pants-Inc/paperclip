@@ -1,3 +1,5 @@
+import { askBeforeRetry } from "../components/RetryQuestion.fork";
+import { brokeOffTwice } from "../lib/hold-off-words.fork";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
@@ -3412,7 +3414,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
             // The task chat offers only the task's own Retry (R-23124); the classic thread keeps stock's run Retry.
             onRetryFailedRun={classicTaskInterfaceEnabled && canReadConversationDetails ? (runId: string) =>
-              retryFailedRun.mutateAsync(runId).then(() => undefined) : undefined}
+              new Promise<void>((done, failed) => askBeforeRetry(() => { retryFailedRun.mutateAsync(runId).then(() => done(), failed); }, done)) : undefined}
             retryFailedRunId={
               retryFailedRun.isPending ? retryFailedRun.variables : null
             }
@@ -9972,7 +9974,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
-                  blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
+                  blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction} brokeOffTwice={brokeOffTwice(issue)}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
                   agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
                   preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
