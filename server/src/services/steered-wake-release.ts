@@ -169,7 +169,7 @@ async function markGivenBack(tx: Tx, companyId: string, run: { contextSnapshot: 
   const heldBy = (row: { contextSnapshot: unknown; resultJson?: unknown }) => [record(row.contextSnapshot).sourceRunId,
     ...Object.values(record(record(row.resultJson).cardHolds)).flatMap(hold => record(hold).fromRunIds ?? [])].filter((id): id is string => typeof id === "string" && isUuidLike(id));
   const seen = new Set<string>(), next = heldBy(run);
-  for (let id = next.pop(); id && seen.size < 20 && Object.keys(given).length; id = next.pop()) {
+  for (let id = next.pop(); id && Object.keys(given).length; id = next.pop()) {
     if (seen.has(id)) continue;
     seen.add(id);
     const [source] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
