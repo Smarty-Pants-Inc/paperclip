@@ -36,10 +36,11 @@ async function hasLeft(db: Db, use: SandboxUse): Promise<boolean> {
 /** The execution target of a run. A warm session keeps the target it began with, so all targets of one use end together. */
 export async function runSandboxTarget(db: Db, lease: EnvironmentLease, target: AdapterExecutionTarget | null): Promise<AdapterExecutionTarget | null> {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner || !lease.providerLeaseId) return target;
-  const known = uses.get(lease.providerLeaseId);
+  const key = JSON.stringify([lease.companyId, lease.provider, lease.providerLeaseId]);
+  const known = uses.get(key);
   const now = { lease: { id: lease.id, companyId: lease.companyId }, runId: lease.heartbeatRunId, ended: false };
   const use = known && !await hasLeft(db, known) ? Object.assign(known, now) : { ...now, left: false };
-  uses.set(lease.providerLeaseId, use);
+  uses.set(key, use);
   const used = <A extends unknown[], R>(ask: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
     if (await hasLeft(db, use)) throw new RunSandboxLeftError();
     return ask(...args);
