@@ -115,6 +115,7 @@
   "server/src/services/native-runtime/chat-report-reopened.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-kept-by-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/native-blocked-task-card-wait.fork.integration.test.ts",
+  "server/src/services/native-runtime/later-save-without-stamp.fork.integration.test.ts",
   "server/src/services/native-runtime/waits-for-another-task.fork.integration.test.ts",
   "server/src/services/native-runtime/crash-on-a-waiting-task.fork.integration.test.ts",
   "server/src/services/native-runtime/missing-saved-folder.fork.integration.test.ts",
