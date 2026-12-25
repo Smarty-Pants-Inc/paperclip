@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatActions, companies, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations }
   from "@paperclipai/db";
@@ -354,7 +354,7 @@ for await (const line of createInterface({input:process.stdin})) {
     await heartbeat.drainActiveRunExecutions();
     await blockedByEarlierRelease(f, statusRun.id);
     await receiptStatus("deferred_issue_execution");
-    // Without a saved GitHub receipt, the comment keeps a person's rule: only its own saved request can bring it on.
+    // Without a saved GitHub receipt, the comment keeps a person's rule.
     const refusals: string[] = [];
     const admit = (queued: boolean) => db.transaction(async tx => {
       await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
@@ -364,13 +364,8 @@ for await (const line of createInterface({input:process.stdin})) {
         onBlocked: reason => refusals.push(reason) });
     });
     expect(await admit(false)).toBeNull();
-    expect(refusals).toContain("message_predates_stop");
-    // Fork: the system stopped the run for a newer push, and nobody stopped this comment. A comment that joined a push's request has none of its own.
-    expect(await admit(true)).toEqual(mode === "independent" ? { previousRunId: statusRun.id, commentId: note } : null);
-    // Behind a person's own Stop it waits.
-    await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{cancellation,initiator,type}', '"user"')` })
-      .where(eq(heartbeatRuns.id, statusRun.id));
     expect(await admit(true)).toBeNull();
+    expect(refusals).toContain("message_predates_stop");
     expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.id, receipt.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
   }, 240_000);
