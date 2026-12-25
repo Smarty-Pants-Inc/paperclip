@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
@@ -13,6 +13,8 @@ import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE } from "./status-arbiter.js";
+import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_HINT, NATIVE_HISTORY_CUT_NOTICE, NATIVE_HISTORY_CUT_WINDOW_MS } from "./native-history-cut.fork.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 /** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
@@ -20,15 +22,21 @@ export const CAP_START_RETRY_KEY = "capStartRetryOfRunId";
 /** On a continuation before its turn: a person's Stop on the finished run that it continues. That run's own result stays as it was. */
 const STOPPED_BEFORE_START_KEY = "sourceRunStop";
 
+/** The stops that the server continues itself, and whose continuation gives way to waiting input. */
+export const CONTINUED_STOPS: string[] = [NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_HISTORY_CUT_CODE];
+
 /** The run whose cap this attempt continues, until its first turn is reserved. Both links name the direct
  * predecessor, so a copy of this context in a later run binds nothing. */
 function capSource(run: Run): string | null {
   const context = run.contextSnapshot, source = context?.livenessContinuationSourceRunId;
   if (!run.retryOfRunId || typeof source !== "string" || run.resultJson?.firstTurnDispatchCommitted === true) return null;
-  const link = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE ? source : context?.[CAP_START_RETRY_KEY];
+  const link = CONTINUED_STOPS.includes(run.scheduledRetryReason ?? "") ? source : context?.[CAP_START_RETRY_KEY];
   return link === run.retryOfRunId ? source : null;
 }
 export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
+/** The tool-call limit's own stricter rule: no other lane may repeat a start of its continuation that failed. The history
+ * guard's continuation has no block of the agent behind it, so a failed start is repeated like any other run's. */
+export function beforeToolLimitTurn(run: Run) { return beforeCapTurn(run) && run.contextSnapshot?.livenessContinuationReason !== NATIVE_HISTORY_CUT_CODE; }
 
 /** A person's Stop on the run, also one that came after its turn had ended: {requestedAt, userId}. */
 const personStopSql = sql<{ userId?: string | null } | null>`coalesce(${heartbeatRuns.resultJson}->'personStop', ${heartbeatRuns.resultJson}->'personStopHeld',
@@ -46,7 +54,8 @@ const CLEANUP_WAIT_MS = 30 * 60_000;
 const CLEANUP_LATE_MESSAGE = "The run before stopped at a limit, and its clean-up did not finish within 30 minutes. Retry the task to go on.";
 
 /** What waits for the task beside the continuation. A hold is a person's or another task's to lift and wins over input. */
-async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, executionState: typeof issues.$inferSelect["executionState"]) {
+async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, executionState: typeof issues.$inferSelect["executionState"],
+  /** The start after a crash has its own rule for messages that wait. */ withoutMessages = false) {
   // Use the same authorities as a new turn. Governance includes linked
   // approvals (also revision requests); child reports can be held by a
   // dispatcher claim or a queued run, not only by the deferred queue.
@@ -64,6 +73,7 @@ async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, e
       and status = 'pending' and (dismissed_at is null or source_run_id = ${source}) limit 1`);
   if (question) return "hold";
   if (await hasUnstartedChildReport(tx, scope)) return "input";
+  if (withoutMessages) return null;
   // Input that only a run started otherwise may take along starts nothing itself: the continuation takes it.
   const [wake] = await tx.execute(sql`select 1 from ${agentWakeupRequests}
     where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
@@ -99,19 +109,37 @@ export async function stoppedTurnNote(db: Db, input: { companyId: string; issueI
   // Another person or task may have held it meanwhile: say nothing of what blocks the task.
   if (withdrawn?.instruction) return { ...withdrawn, instruction: withoutBlockClaim(withdrawn.instruction) };
   // Input that waited already when the limit was judged: no continuation was made at all (status-arbiter.ts).
-  const [yielded] = await db.select({ id: statusDecisions.id }).from(statusDecisions).where(and(eq(statusDecisions.companyId, input.companyId),
-    eq(statusDecisions.runId, turn.id), inArray(statusDecisions.reasonCode, [NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE, "native_child_completion_pending"]),
-    exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.companyId),
-      eq(heartbeatRunEvents.runId, turn.id), eq(heartbeatRunEvents.eventType, NATIVE_TOOL_CALL_LIMIT_NOTICE.eventType),
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'category' = ${NATIVE_TOOL_CALL_LIMIT_NOTICE.value}`))))).limit(1);
-  return yielded ? { reason: NATIVE_TOOL_CALL_LIMIT_CODE, instruction: withoutBlockClaim(NATIVE_TOOL_CALL_LIMIT_HINT) } : null;
+  const summary = sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'summary'`;
+  const [yielded] = await db.select({ historyCut: sql<boolean>`coalesce(${summary} ~ ${NATIVE_HISTORY_CUT_NOTICE.pattern}, false)` }).from(statusDecisions)
+    .innerJoin(heartbeatRunEvents, and(eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, statusDecisions.runId),
+      eq(heartbeatRunEvents.eventType, NATIVE_TOOL_CALL_LIMIT_NOTICE.eventType),
+      or(sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'category' = ${NATIVE_TOOL_CALL_LIMIT_NOTICE.value}`,
+        sql`${summary} ~ ${NATIVE_HISTORY_CUT_NOTICE.pattern}`)))
+    .where(and(eq(statusDecisions.companyId, input.companyId), eq(statusDecisions.runId, turn.id),
+      inArray(statusDecisions.reasonCode, [NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE, "native_child_completion_pending"])))
+    .orderBy(desc(heartbeatRunEvents.sourceSeq)).limit(1);
+  if (!yielded) return null;
+  return yielded.historyCut ? { reason: NATIVE_HISTORY_CUT_CODE, instruction: withoutBlockClaim(NATIVE_HISTORY_CUT_HINT) }
+    : { reason: NATIVE_TOOL_CALL_LIMIT_CODE, instruction: withoutBlockClaim(NATIVE_TOOL_CALL_LIMIT_HINT) };
 }
 const withoutBlockClaim = (instruction: string) => instruction.replace(/(?:;| and) nothing is blocked\./, ".");
 
+/** A run queued before the cap can start after it, do the work and leave a timer. Its decision keeps the task in
+ * progress, so neither the status version nor the last decision names it. The task then waits for that timer. */
+async function laterRunLeftTimer(tx: Db, companyId: string, issueId: string, source: string, cappedAt: Date | null) {
+  if (!cappedAt) return false;
+  const [later] = await tx.select({ id: statusDecisions.id }).from(statusDecisions).innerJoin(issues, eq(issues.id, statusDecisions.issueId))
+    .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId), ne(statusDecisions.runId, source),
+      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_waiting"),
+      gt(statusDecisions.appliedAt, cappedAt), isNotNull(issues.monitorNextCheckAt))).limit(1);
+  return Boolean(later);
+}
+
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
- * or reverse a later task decision. Only the original owner can restore its wait. */
-export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
+ * or reverse a later task decision. Only the original owner can restore its wait. "crash" checks the same, but for messages that
+ * wait: the start after a crash has its own rule for them. It never starts over a block that the capped run itself reported. */
+export async function capStart(tx: Db, run: Run, cause: "check" | "crash" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
   const source = capSource(run), issueId = run.issueId;
   if (!source || !issueId) return "ordinary";
@@ -130,16 +158,23 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"),
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
       eq(nativeRunFinalizations.phase, "committed"), eq(statusDecisions.applicationState, "applied"),
-      eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
-      sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
+      inArray(statusDecisions.reasonCode, CONTINUED_STOPS),
+      // The task as the decision left it: untouched, or put back in progress by it once the turn's own files were saved.
+      or(and(eq(workAssessments.priorStatusVersion, issues.statusVersion), sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`),
+        and(eq(issues.lastStatusDecisionId, statusDecisions.id), eq(issues.statusVersion, sql`${workAssessments.priorStatusVersion} + 1`))),
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
   // A person can press Stop on the run they still see, after the continuation was decided. It is meant for what follows too:
   // written on that run while it was still ending, or on this attempt once the run was over (stopContinuationOf).
   // The attempt then ends as one that a person stopped, so nothing else starts the task either.
   const [earlier] = await tx.select({ stop: personStopSql }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, source)));
   const stop = earlier?.stop ?? run.resultJson?.[STOPPED_BEFORE_START_KEY] as { userId?: string | null } | undefined;
-  if (stop) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-    ${JSON.stringify({ cancelledByActorType: "user", cancelledByUserId: stop.userId ?? null })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+  if (stop) {
+    const byPerson = { cancelledByActorType: "user", cancelledByUserId: stop.userId ?? null };
+    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+      ${JSON.stringify(byPerson)}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+    // The caller ends this attempt from the row it holds. Without the words there, recovery takes it for a stranded one and starts the task.
+    run.resultJson = { ...run.resultJson, ...byPerson };
+  }
   const ownsTask = !stop && prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
@@ -149,12 +184,16 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
     [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id) &&
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
-  const waiting = ownsTask ? await waitsForTask(tx, run, issueId, source, prior.executionState) : null;
-  if (cause === "check" && ownsTask && waiting === null) {
+  const waiting = ownsTask ? await waitsForTask(tx, run, issueId, source, prior.executionState, cause === "crash") : null;
+  if (ownsTask && waiting === null && (cause === "check" || cause === "crash" && !prior.externalBlock && !prior.action?.trim())) {
     if (sourceSettled) return "quiet";
     // The stopped run is still putting its things away. That is no reason to give up: the same attempt is tried again.
     if (["scheduled_retry", "queued"].includes(run.status) && prior.appliedAt && Date.now() - prior.appliedAt.getTime() < CLEANUP_WAIT_MS) return "cleanup";
   }
+  // The history guard interrupted work in progress; there is no block to restore. Whatever holds the task now also starts its
+  // next turn (or the sweep does, once it is lifted), and a refused start keeps its own reason.
+  const interrupted = run.contextSnapshot?.livenessContinuationReason === NATIVE_HISTORY_CUT_CODE;
+  if (interrupted && cause === "refusal") return "superseded";
   // Claim may have started sandbox setup. Fence reservation under these
   // locks, then let normal Stop settlement prove termination and drain input.
   if (run.status === "running") {
@@ -165,7 +204,8 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   }
   if (!ownsTask) return "superseded";
   // The waiting or arriving input's own run is the continuation (stoppedTurnNote). The task stays in progress for it.
-  if (waiting === "input" || (waiting === null && cause === "input")) return "handed_over";
+  if (waiting === "input" || (waiting === null && cause === "input") || (waiting === "hold" && interrupted)) return "handed_over";
+  if (await laterRunLeftTimer(tx, run.companyId, issueId, source, prior.appliedAt)) return "superseded";
   const reported = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
   // Say why it ends here. What the run itself had asked of somebody outside still stands beside it.
   const action = cause !== "check" || waiting !== null || run.status === "running" ? reported
@@ -241,6 +281,14 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
   & Partial<Pick<Run, "contextSnapshot">>, reconciliationActionId?: string | null) {
   if (!candidate.scheduledRetryReason || !candidate.issueId) return false;
   const issueId = candidate.issueId;
+  if (candidate.scheduledRetryReason === NATIVE_HISTORY_CUT_CODE) {
+    // A failed start of the history guard's continuation is repeated like any other run's. One that gave way to input is not
+    // while that input still waits: its own run is the continuation, and a general one would overtake it.
+    const [row] = await db.select({ run: heartbeatRuns, executionState: issues.executionState }).from(heartbeatRuns)
+      .innerJoin(issues, eq(issues.id, heartbeatRuns.issueId)).where(and(eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.id)));
+    const source = row && (row.run.errorCode === CAP_START_REFUSED || withdrawnBeforeTurn(row.run)) ? capSource(row.run) : null;
+    return source !== null && await waitsForTask(db, row!.run, issueId, source, row!.executionState) === "input";
+  }
   if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE) {
     // The second try has its own retry reason. Only its key says that it still carries a cap.
     // Every other retry passes here too, so read the key from the row. Ask the database only for a row without its context.
@@ -264,7 +312,10 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     // It has no third one: recovery's own next run knows nothing of the cap and would start over a later decision.
     const freshBoxNext = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.status === "failed" &&
       readPredecessorRetirementFallback(run.resultJson) !== null;
-    const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
+    // The provider fell while it opened the saved conversation. The system starts again in it, as after any other run's crash. That
+    // start checks the task's last decision itself, and the conversation is whole.
+    const crashed = run.status === "failed" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
+    const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : crashed ? "crash" : "contention");
     if (result === "quiet") return false;
     if ((result === "restored" || result === "handed_over") && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
@@ -314,4 +365,23 @@ export async function withdrawContinuationOfStoppedRun(db: Db, source: Pick<Run,
     await logActivityAfterCommit(tx, { companyId: next.companyId, actorType: "user", actorId: stopped.stop.userId ?? "board", action: "heartbeat.cancelled",
       entityType: "heartbeat_run", entityId: next.id, details: { agentId: next.agentId } });
   });
+}
+
+/** How often the history guard has cut this task's turns before `run` within the last hour: in all, which is what a person is
+ * told, and since a person last started a turn, which is what limits the server's own continuations.
+ * Counted from the runs themselves, because a sub-task's report or a timer can take the continuation's place and carries no count. */
+export async function historyCutsBefore(db: Db, run: Pick<Run, "id" | "companyId" | "agentId">, issueId: string, now = new Date()) {
+  const rows = await db.select({ id: heartbeatRuns.id,
+    // A Retry's link goes on into the server's own continuations; only a run that is not one of those was started by it.
+    byPerson: sql<boolean>`exists (select 1 from agent_wakeup_requests wake where wake.id = heartbeat_runs.wakeup_request_id and wake.requested_by_actor_type = 'user')
+      or (heartbeat_runs.scheduled_retry_reason is null and coalesce(heartbeat_runs.context_snapshot->>'taskRetryRequestId', '') <> '')`,
+    cut: sql<boolean>`exists (select 1 from heartbeat_run_events notice where notice.company_id = ${run.companyId} and notice.run_id = heartbeat_runs.id
+      and notice.event_type = ${NATIVE_HISTORY_CUT_NOTICE.eventType} and notice.payload->'prpEvent'->>'sourceKind' = 'runner'
+      and notice.payload->'prpEvent'->'payload'->>'summary' ~ ${NATIVE_HISTORY_CUT_NOTICE.pattern})` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, run.agentId),
+      or(eq(heartbeatRuns.id, run.id), gt(heartbeatRuns.finishedAt, new Date(now.getTime() - NATIVE_HISTORY_CUT_WINDOW_MS)))))
+    .orderBy(desc(heartbeatRuns.createdAt));
+  const before = (from: typeof rows) => from.filter(row => row.id !== run.id && row.cut).length;
+  const started = rows.findIndex(row => row.byPerson);
+  return { inHour: before(rows), sincePerson: before(started < 0 ? rows : rows.slice(0, started + 1)) };
 }

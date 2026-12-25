@@ -52,8 +52,8 @@ export type SearchDeps = { client: VectorsClient; embedder?: Embedder; bucket?: 
 export type SearchResult = { hits: SearchHit[]; withheld: number };
 /** Where a ranked query continues: the same request with this token, and the same query vector. */
 export type SearchContinuation = { nextToken: string; queryVector: Float32Array | null };
-/** One page of a ranked query: its hits, the withheld count, how many it returned in all, and its continuation. */
-export type SearchPage = SearchResult & { returned: number; next: SearchContinuation | null };
+/** One page of a ranked query: its hits, the withheld count and entries, how many it returned in all, and its continuation. */
+export type SearchPage = SearchResult & { withheldKeys: string[]; returned: number; next: SearchContinuation | null };
 
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 
@@ -180,6 +180,8 @@ export async function searchTracesPage(request: SearchRequest, deps: SearchDeps,
   };
   const all = (output.vectors ?? []).map(toHit);
   const hits = all.filter(hitIsShowable);
-  return { hits, withheld: all.length - hits.length, returned: all.length,
+  // For the server's log: which entries were withheld here. Only keys of the index's own form.
+  const withheldKeys = all.filter(hit => !hits.includes(hit)).map(hit => hit.key).filter(isPassageKey);
+  return { hits, withheld: all.length - hits.length, withheldKeys, returned: all.length,
     next: output.nextToken ? { nextToken: output.nextToken, queryVector } : null };
 }

@@ -261,6 +261,16 @@ Daytona snapshot for future leases.
   not at all, and a failed request on these routes is logged and reported without
   its text. The log also keeps only the type, code and stack frames of a database
   error, except where a log line quotes the error in words of its own.
+  An archived private project is closed while the key is set: it takes no new
+  task, no task moved into it, and no sub-task of a task in it. Such a request
+  gets the same `403`, and an import that would file a task there is refused
+  before it saves anything. An agent at work on an old task there cannot make a
+  task that names no parent, because that task would be private too. It can still
+  make one under an open task elsewhere, and that one is open. The old tasks there
+  can still be read, changed, closed and moved out, and the project takes tasks
+  again once it is out of the archive. What files there by itself stops and says
+  so: a routine's run fails with the reason, a scheduled post is cancelled, and an
+  email is not tried again.
 
 Unknown keys are logged and ignored, so one list can be rolled across a fleet
 of mixed app versions, and retired keys (like `instance.heartbeats`, whose
@@ -292,7 +302,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference` and `reasoningDisplayDefault`). The operator value substitutes for the
+`feedbackDataSharingPreference`, `reasoningDisplayDefault`, `planModeHidden` and `skillCommandsHidden`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -309,6 +319,14 @@ also hides the control and floors value-changing writes.
 Example: `PAPERCLIP_SETTING_DEFAULTS='{"reasoningDisplayDefault":"folded"}'`
 folds agents' reasoning in chats for everyone who has not set "Show reasoning"
 for that agent. A person's own choice wins. Without it, reasoning shows Inline.
+
+Example: `PAPERCLIP_SETTING_DEFAULTS='{"planModeHidden":true,"skillCommandsHidden":true}'`
+leaves two things out of the message boxes for everybody on this server: Plan
+mode (in the Add menu, behind "/" and on the keyboard), and the names of skills
+and routines behind "/". "/plan ..." written by hand is then an ordinary
+message, and a task that is in Plan mode takes the next message in Auto mode.
+This only changes what the page offers: agents keep their skills and routines,
+and the API still accepts Plan mode. Without it, both are offered.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy

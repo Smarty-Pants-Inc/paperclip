@@ -43,6 +43,7 @@ import {
   runOwnershipReconciliationPass,
   type OwnershipReport,
 } from "../recovery/ownership-invariant-report.js";
+import { readTaskClaudeCodeRetryBlock } from "../claude-code-version-failure.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
@@ -1096,11 +1097,13 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
     if (!violation.companyId || !violation.issueId) continue;
     const lost = violation.reason === USER_COMMENT_WITHOUT_WAKE;
     try {
-      const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
-        .where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
+      const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+        .from(issues).where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
       if (!issue?.assigneeAgentId) continue;
+      // Fork: the one blocked task on which a person's message is kept without a wake on purpose (the comment route).
+      if (await readTaskClaudeCodeRetryBlock(db, issue)) continue;
       const saved = await saveUndeliveredUserComments(db, { companyId: violation.companyId, issueId: violation.issueId,
-        agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "done"] : ["done"],
+        agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "blocked", "done"] : ["done"],
         ...(lost ? { executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."),
           reopenAgentClosedDone: true } : {}) });
       if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: violation.companyId!,
