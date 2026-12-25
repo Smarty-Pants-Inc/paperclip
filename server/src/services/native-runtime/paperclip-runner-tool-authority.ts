@@ -3739,6 +3739,7 @@ export class PaperclipRunnerToolAuthority {
       const decision = await authorizationService(tx).decide({
         actor: this.#privacyActor(context.run),
         action: "tasks:assign",
+        taskHandoff: "new",
         resource: { type: "issue", companyId: this.binding.companyId, ...scope },
         scope,
       });
@@ -3765,6 +3766,7 @@ export class PaperclipRunnerToolAuthority {
             ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
             : undefined;
       return {
+        authorizationReason: decision.reason,
         projectId,
         explicitProjectId,
         createExecutionPolicy,
@@ -3780,6 +3782,7 @@ export class PaperclipRunnerToolAuthority {
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
       const {
+        authorizationReason,
         projectId,
         explicitProjectId,
         createExecutionPolicy,
@@ -3931,6 +3934,7 @@ export class PaperclipRunnerToolAuthority {
           agentId: this.binding.agentId, runId: this.binding.runId, issueId: child.id,
           action: "issue.created", entityType: "issue", entityId: child.id,
           details: { identifier: child.identifier, title: child.title, parentId: child.parentId,
+            ...(child.assigneeAgentId ? { authorizationReason } : {}),
             assigneeAgentId: child.assigneeAgentId, assigneeUserId: child.assigneeUserId, status: childStatus, source: "paperclip_runner_protocol",
             ...(resolvedChannel ? { channel: resolvedChannel.path } : {}),
             ...("parentAdjusted" in child && child.parentAdjusted ? { parentAdjusted: child.parentAdjusted } : {}) },
@@ -4045,13 +4049,16 @@ export class PaperclipRunnerToolAuthority {
       });
       if (!target) throw new Error("paperclip_runner_task_not_found");
       const actor = this.#privacyActor(run);
+      let authorizationReason;
       for (const action of ["issue:read", "tasks:assign"] as const) {
-        const decision = await authorizationService(tx).decide({ actor, action, resource: {
+        const taskHandoff = action === "tasks:assign" && expectedOwner !== assigneeAgentId ? target : undefined;
+        const decision = await authorizationService(tx).decide({ actor, action, taskHandoff, resource: {
           type: "issue", companyId: this.binding.companyId, issueId: taskId, projectId: target.projectId,
           parentIssueId: target.parentId, assigneeAgentId: action === "tasks:assign" ? assigneeAgentId : target.assigneeAgentId,
           assigneeUserId: action === "tasks:assign" ? assigneeUserId : target.assigneeUserId, status: target.status,
         }, scope: { issueId: taskId, projectId: target.projectId, parentIssueId: target.parentId, assigneeAgentId, assigneeUserId } });
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+        if (action === "tasks:assign") authorizationReason = decision.reason;
       }
       if (assigneeAgentId) await assertAssignableAgent(tx, this.binding.companyId, assigneeAgentId, { kind: "work" });
       if (assigneeUserId) await this.#assertCompanyPerson(tx, assigneeUserId);
@@ -4059,7 +4066,7 @@ export class PaperclipRunnerToolAuthority {
         eq(chatConversations.companyId, this.binding.companyId), eq(chatConversations.issueId, taskId),
       )).limit(1);
       if (externalChat) throw new Error("paperclip_runner_reassignment_conversation_locked");
-      return target;
+      return { ...target, authorizationReason };
     };
     const validate = async (tx: Db, run: LockedMutationRun, target: typeof issues.$inferSelect) => {
       if (target.conversationAgentId) throw new Error("paperclip_runner_reassignment_conversation_locked");
@@ -4199,6 +4206,7 @@ export class PaperclipRunnerToolAuthority {
         agentId: this.binding.agentId, runId: this.binding.runId, issueId: taskId,
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
         details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint,
+          ...(changed && assigneeAgentId ? { authorizationReason: target.authorizationReason } : {}),
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
           // Fork: the history says who chose the task's model, as for an edit of the task.
           ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
