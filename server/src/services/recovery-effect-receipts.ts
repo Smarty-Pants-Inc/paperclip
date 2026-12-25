@@ -1,6 +1,7 @@
 import { and, desc, eq, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { classifyRemoteConnectionError, CONNECT_TIMEOUT_CODE } from "./remote-connection-failure.js";
 
@@ -148,7 +149,9 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     issueId: input.issueId, sourceRunIds: [input.runId] }))
     .map(source => source.id).filter(id => id !== input.runId));
   if (!ancestry.size) return null;
-  const sources = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson,
+  // Fork: the caller holds the task's, the run's and the agent's row meanwhile, and a task can have hundreds of runs: of what
+  // they saved only the receipts of API calls are read.
+  const sources = await db.select({ id: heartbeatRuns.id, result: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["apiToolReceipts"]),
     finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
