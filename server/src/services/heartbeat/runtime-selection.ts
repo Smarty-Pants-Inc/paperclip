@@ -952,7 +952,18 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             },
             contextSnapshot: context,
           }))
-        : measureRunPhase("runtime_selection.interactions", async () => materializeNativeInteractionResponses({
+        : measureRunPhase("runtime_selection.interactions", async () => {
+          // Ours: what a start that failed, or that the person's own parking held off, didn't bring (answers-not-brought.fork.ts). An outside chat's
+          // answer has a delivery of its own.
+          const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
+            { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
+          if (owed?.messageIds.length) {
+            const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
+            context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];
+            await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+              carriedQuestionCommentIds: context.carriedQuestionCommentIds })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+          }
+          return materializeNativeInteractionResponses({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
@@ -964,12 +975,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 ...(Array.isArray(context.interactionIds) ? context.interactionIds.filter(
                   (id): id is string => typeof id === "string",
                 ) : []),
-                // Ours: and what a failed start didn't bring (answers-not-brought.fork.ts). An outside chat's answer has a delivery of its own.
-                ...(context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? [] : await answersNotBrought(db,
-                  { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id })),
+                ...(owed?.cardIds ?? []),
               ]),
             ],
-          })),
+          });
+        }),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
         appTools: nativeReview || issueRef.workMode === "skill_test" ||
           ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
