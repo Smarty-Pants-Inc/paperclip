@@ -301,6 +301,27 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     expect((wake.comments ?? []).map(comment => comment.body)).toEqual(writeAgain ? [more] : stop ? [] : [WORDS]);
   }, 90_000);
 
+  it.each([false, true])("hands on a message named again by its author after Stop, unless stopped again: %s", async stoppedAgain => {
+    const t = await setup(), id = await message(t), heartbeat = heartbeatService(db);
+    const [original] = await runsOf(id), commentId = original!.contextSnapshot!.wakeCommentId as string;
+    const stop = (runId: string) => request(t.person).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).expect(200);
+    await stop(original!.id);
+    // Repeat the message request itself. A plain task Retry names the run, not the message.
+    await heartbeat.wakeup(t.workerId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: PERSON, payload: { issueId: id, commentId, mutation: "comment" },
+      contextSnapshot: { issueId: id, taskId: id, commentId, wakeCommentId: commentId, source: "issue.comment", wakeReason: "issue_commented" } });
+    await queued(id);
+    const retried = (await runsOf(id)).find(run => run.status === "queued")!;
+    expect(retried.contextSnapshot?.wakeCommentIds).toEqual([commentId]);
+    if (stoppedAgain) await stop(retried.id);
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
+    t.free();
+    const next = async () => (await runsOf(id)).find(run => run.agentId === t.otherAgentId);
+    await expect.poll(async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); return (await next())?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    const wake = (await next())!.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> };
+    expect((wake.comments ?? []).map(comment => comment.body)).toEqual(stoppedAgain ? [] : [WORDS]);
+  }, 90_000);
+
   it("hands the waiting messages on in the order the person chose", async () => {
     const t = await setup(), id = await message(t), list = `/api/issues/${id}/queued-comments`;
     const first = (await runsOf(id))[0]!.contextSnapshot!.wakeCommentId;
