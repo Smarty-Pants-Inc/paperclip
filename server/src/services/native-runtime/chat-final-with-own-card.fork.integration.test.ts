@@ -1145,11 +1145,15 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(await restoreHeldOnClosedCards(db, { companyId: settled.companyId, issueId: settled.issueId })).toEqual([]);
   }, 60_000);
 
-  it("an accepted confirmation retires nothing it held: both messages come back once on one wake, and the acceptance keeps its own wake (two runs)", async () => {
+  it("an accepted confirmation retires nothing it held: both messages come back once on one wake, and that wake carries the acceptance (one run)", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true,
       cardKind: "request_confirmation", cardPolicy: "wake_assignee_on_accept", cardUnbound: true });
     const decided = await decideOverHttp(settled, "accept");
-    expect(decided).toEqual({ successors: 2, opening: 1, steer: 1, inOrder: true, outcomeWakes: 1, outcomeInputs: 0, freshSession: false });
+    expect(decided).toEqual({ successors: 1, opening: 1, steer: 1, inOrder: true, outcomeWakes: 0, outcomeInputs: 0, freshSession: false });
+    const contexts = [...(await db.select().from(heartbeatRuns).where(and(chatRuns(settled), ne(heartbeatRuns.id, settled.runId)))).map(row => row.contextSnapshot),
+      ...(await db.select().from(agentWakeupRequests).where(and(chatWakes(settled), eq(agentWakeupRequests.status, "deferred_issue_execution"))))
+        .map(row => ((row.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext)] as Record<string, unknown>[];
+    expect(contexts.filter(context => context?.interactionId === settled.cardId).map(context => context.interactionStatus)).toEqual(["accepted"]);
   }, 60_000);
 
   // A person cancels or withdraws the card over HTTP while a later run of the chat holds the chat's execution: live, or queued for a third message

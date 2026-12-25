@@ -75,7 +75,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
-import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 export {
   eventMatchesFiltersAndAccess,
@@ -1086,7 +1086,8 @@ async function resolveInteractionOnIssue(
     // A confirmation's accept or reject gives held input back too, and keeps its own wake: the agent learns the decision from it.
     const restoredHere = cardReturnsHeldInput(updatedInteraction)
       && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
-    const heldInputRestored = restoredHere && cardMayReturnHeldInput(updatedInteraction);
+    // Ours: a plain yes or no rides on that input's wake instead, so that the agent has both in one turn.
+    const heldInputRestored = restoredHere && (cardMayReturnHeldInput(updatedInteraction) || decisionGoesWithHeldInput(updatedInteraction));
     // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
     // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
     const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)

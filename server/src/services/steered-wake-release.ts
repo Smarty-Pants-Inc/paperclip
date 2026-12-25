@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadI
 import { isUuidLike } from "@paperclipai/shared";
 import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { hasGovernedPayload } from "./issue-question-context.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
@@ -197,6 +198,18 @@ export function cardMayReturnHeldInput(card: { kind: string; status: string; sou
 }
 
 /**
+ * Whether the person's decision on a card goes with the messages that the card held: their request then carries the decision, and none is made for the
+ * decision alone. That is a plain yes or no on a card that wants the agent woken for it. A card with an action or a document of its own keeps the
+ * request that names them.
+ */
+export function decisionGoesWithHeldInput(card: { kind: string; status: string; continuationPolicy?: string | null; payload?: unknown }) {
+  const payload = record(card.payload);
+  return ["request_confirmation", "request_checkbox_confirmation"].includes(card.kind) && ["accepted", "rejected"].includes(card.status)
+    && (card.continuationPolicy === "wake_assignee" || (card.continuationPolicy === "wake_assignee_on_accept" && card.status === "accepted"))
+    && payload.target == null && !hasGovernedPayload(payload);
+}
+
+/**
  * Input that a turn's own card held (`cardHolds` on the run) comes back ONCE when that card has closed unanswered:
  * dismissed, cancelled, skipped, withdrawn or expired. Call it in the transaction that closes the card, and at every run end
  * of the chat. An answered card covers what it held: the answer's own wake carries it. A held input is not given back in a
@@ -213,7 +226,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   if (!scope.issueId && !scope.cardId) return [];
   const now = scope.now ?? new Date();
   const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status,
-      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id
+      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id,
+      card.continuation_policy as "continuationPolicy", card.payload
     from issue_thread_interactions card
     where card.company_id = ${scope.companyId}::uuid
       and ${scope.cardId ? sql`card.id = ${scope.cardId}::uuid` : sql`card.issue_id = ${scope.issueId!}::uuid`}
@@ -231,7 +245,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         where own.company_id = card.company_id and own.id = card.source_run_id
           and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null
           and not coalesce(own.result_json->'cardHoldSettlements' ? hold.key, false))`) as unknown as Array<{ card_id: string; run_id: string;
-    kind: string; status: string; outcome: string | null; by_user: boolean; source_comment_id: string | null }>;
+    kind: string; status: string; outcome: string | null; by_user: boolean; source_comment_id: string | null; continuationPolicy: string | null; payload: unknown }>;
   const restored: string[] = [];
   const cardWake = new Map<string, string>();
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
@@ -298,7 +312,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
       if (wake?.userId && !scope.wakes.has(wake.userId)) scope.wakes.set(wake.userId, wakeId);
     }
-    if (!card || card.status !== "cancelled" || card.outcome === "skipped" || !card.by_user) continue;
+    if (!card || !card.by_user || (!decisionGoesWithHeldInput(card) && (card.status !== "cancelled" || card.outcome === "skipped"))) continue;
     const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId))).for("update");
     if (!wake) continue;

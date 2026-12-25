@@ -110,7 +110,7 @@ import {
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
-import { cardMayReturnHeldInput, heldInputRestoredForCard } from "../services/steered-wake-release.js";
+import { cardMayReturnHeldInput, decisionGoesWithHeldInput, heldInputRestoredForCard } from "../services/steered-wake-release.js";
 import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } from "../services/native-runtime/native-controller-host-recovery.js";
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
@@ -2832,7 +2832,7 @@ async function queueResolvedInteractionContinuationWakeup(input: {
     return;
   // Input a chat turn held on this card came back in the close's own transaction: that restored wake is the agent's one
   // wake for this close. A failed read wakes as before (two owners at worst, never none).
-  if (cardMayReturnHeldInput(input.interaction)) {
+  if (cardMayReturnHeldInput(input.interaction) || decisionGoesWithHeldInput(input.interaction)) {
     const restored = await heldInputRestoredForCard(input.db, { companyId: input.issue.companyId, cardId: input.interaction.id })
       .catch((err) => {
         // Bounded and redacted: a database error can quote the values it was given.
