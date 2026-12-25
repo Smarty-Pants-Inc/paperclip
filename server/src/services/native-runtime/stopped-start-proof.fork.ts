@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, notExists } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
@@ -77,7 +77,8 @@ export async function runBeforeStoppedStarts(db: Db, selection: Selection, ended
   return run ? { run, stopped } : { run: newest, stopped: [] };
 }
 
-/** Fork: the conversation as this start found it is in the store: the current save is that of the run before it. */
+/** Fork: the run before this start can have saved the conversation before its own turn or while it was still in progress.
+ * Keep its current save only if no turn began or ended after that save. */
 export async function turnBeforeIsSaved(db: Db, { companyId, agentId, issueId, normalizedSessionId, runId }: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; runId: string }): Promise<boolean> {
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -85,6 +86,10 @@ export async function turnBeforeIsSaved(db: Db, { companyId, agentId, issueId, n
   const { run } = await runBeforeStoppedStarts(db, { companyId, agentId, issueId, normalizedSessionId, currentRunId: runId, beforeCreatedAt: current.createdAt });
   if (!run) return false;
   const [save] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
-    eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.runId, run.id), eq(nativeHarnessBackups.status, "current"))).limit(1);
+    eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.runId, run.id), eq(nativeHarnessBackups.status, "current"),
+    notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id), gt(heartbeatRunEvents.createdAt, nativeHarnessBackups.createdAt),
+      inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"]),
+    ))))).limit(1);
   return save !== undefined;
 }
