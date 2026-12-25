@@ -294,6 +294,72 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     expect(heard.filter(([agent]) => agent === "second")).toEqual([]);
   }, 90_000);
 
+  // The messages went along to an agent that hasn't begun yet, and the person deletes some of them. The agent begins all the same, and hears the rest.
+  const GONE = "Never mind.";
+  type Way = "thread" | "queue" | "at the save";
+  it.each<[string, string[], Way, "message" | "note" | "third"]>([
+    ["one of two", [GONE, WORDS], "thread", "message"], ["the last one of two", [WORDS, GONE], "thread", "message"], ["one of two, in the list of waiting messages", [GONE, WORDS], "queue", "message"],
+    ["the only one", [GONE], "thread", "message"], ["the only one, in the list of waiting messages", [GONE], "queue", "message"], ["both", [GONE, GONE], "thread", "message"],
+    ["the only one, while the hand-over is being saved", [GONE], "at the save", "message"], ["the note sent with the hand-over", [GONE], "thread", "note"],
+    ["one of two, by a third agent's turn", [GONE, WORDS], "thread", "third"],
+  ])("a message that is deleted after the hand-over doesn't keep the next agent from starting: %s", async (_name, words, way, how) => {
+    const t = await setup(), id = (await t.task()).id, heartbeat = heartbeatService(db), written: string[] = [];
+    const [third] = await db.insert(agents).values({ companyId: t.companyId, name: "Third worker", role: "engineer", status: "idle", adapterType: "process", permissions: {},
+      adapterConfig: { command: process.execPath, args: ["-e", "0"], cwd: tmpdir() }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } }).returning();
+    const busy = await db.insert(heartbeatRuns).values([t.otherAgentId, third!.id].map(agentId => ({ companyId: t.companyId, agentId, status: "running", startedAt: new Date() }))).returning();
+    const requests = () => db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id}`);
+    const waiting = async (agentId: string) => (await runsOf(id)).filter(run => run.agentId === agentId && run.status === "queued").map(run => run.contextSnapshot?.wakeCommentIds);
+    if (how !== "note") for (const body of words) {
+      written.push(await say(t.person, id, body));
+      // The next message joins the run of the first one. The page ends that run itself at the hand-over and names it to the next agent's run.
+      await expect.poll(async () => [await waiting(t.workerId), (await requests()).length], { timeout: 15_000 }).toEqual([[written], written.length]);
+    }
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId, ...(how === "note" ? { comment: GONE } : {}) });
+    if (how === "note") written.push((await db.select().from(issueComments).where(eq(issueComments.issueId, id)))[0]!.id);
+    await expect.poll(() => waiting(t.otherAgentId), { timeout: 15_000 }).toEqual([written]);
+    if (how === "third") { await patch(t.person, id, { assigneeAgentId: third!.id }); await expect.poll(() => waiting(third!.id), { timeout: 15_000 }).toEqual([written]); }
+    for (const [index, body] of words.entries()) if (body === GONE) {
+      const list = `/api/issues/${id}/queued-comments`;
+      if (way === "at the save") { await db.update(issueComments).set({ deletedAt: new Date(), body: "" }).where(eq(issueComments.id, written[index]!)); continue; }
+      const { queueId, revision } = way === "queue" ? (await request(t.person).get(list)).body : { queueId: null, revision: null };
+      const r = way === "queue" ? await request(t.person).delete(`${list}/${written[index]}`).send({ queueId, revision }) : await request(t.person).delete(`/api/issues/${id}/comments/${written[index]}`);
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+    }
+    for (const run of busy) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    t.free();
+    const next = async () => (await runsOf(id)).filter(run => run.agentId === (how === "third" ? third!.id : t.otherAgentId) && run.contextSnapshot?.wakeReason !== "missing_issue_comment");
+    await expect.poll(async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); return (await next()).filter(run => run.finishedAt).length; }, { timeout: 40_000 }).toBeGreaterThan(0);
+    const [run] = await next();
+    expect([run!.status, run!.errorCode], run!.error ?? "").toEqual(["succeeded", null]);
+    expect(((run!.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> } | undefined)?.comments ?? []).map(comment => comment.body)).toEqual(words.filter(body => body !== GONE));
+    expect((await now(id)).status).not.toBe("blocked");
+  }, 90_000);
+
+  it("a message that is deleted after the hand-over to a paused agent leaves nothing waiting, as when nobody had written", async () => {
+    const t = await setup(), id = await message(t);
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.otherAgentId));
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
+    const requests = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.otherAgentId))).map(wake => wake.status);
+    await expect.poll(requests, { timeout: 15_000 }).toEqual(["deferred_issue_execution"]);
+    const [written] = await db.select().from(issueComments).where(eq(issueComments.issueId, id));
+    const r = await request(t.person).delete(`/api/issues/${id}/comments/${written!.id}`); expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await requests()).toEqual(["cancelled"]);
+  }, 90_000);
+
+  it("a message that is edited after the hand-over reaches the next agent as it reads now", async () => {
+    const t = await setup(), id = await message(t), heartbeat = heartbeatService(db), list = `/api/issues/${id}/queued-comments`;
+    const [other] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.otherAgentId, status: "running", startedAt: new Date() }).returning();
+    await patch(t.person, id, { assigneeAgentId: t.otherAgentId });
+    const next = async () => (await runsOf(id)).filter(run => run.agentId === t.otherAgentId)[0];
+    await expect.poll(async () => (await next())?.contextSnapshot?.wakeCommentIds, { timeout: 15_000 }).toHaveLength(1);
+    const { queueId, revision, entries } = (await request(t.person).get(list)).body;
+    const r = await request(t.person).patch(`${list}/${entries[0].comment.id}`).send({ queueId, revision, body: "Please add May." }); expect(r.status, JSON.stringify(r.body)).toBe(200);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, other!.id));
+    t.free();
+    await expect.poll(async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); return (await next())?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    expect(((await next())!.contextSnapshot?.paperclipWake as { comments: Array<{ body: string }> }).comments.map(comment => comment.body)).toEqual(["Please add May."]);
+  }, 90_000);
+
   it("starts the agent when the person starts it on the task afterwards", async () => {
     const { t, id, waiting } = await play(dependency, async (t, id) => { await block(t, id); await start(t, id); });
     const own = async () => (await runsOf(id)).find(run => run.id !== waiting.id && run.invocationSource === "on_demand");

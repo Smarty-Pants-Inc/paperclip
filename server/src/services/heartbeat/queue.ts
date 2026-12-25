@@ -208,6 +208,7 @@ import {
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
+  startsWithoutMessages,
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
   WAKE_COMMENT_IDS_KEY,
@@ -2883,7 +2884,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
-              if (liveIds.length === 0) {
+              // Fork: an assignment starts the agent also when its messages were deleted in the meantime.
+              if (liveIds.length === 0 && (closed || !startsWithoutMessages(wake.reason))) {
                 const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
