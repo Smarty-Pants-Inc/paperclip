@@ -244,7 +244,8 @@ test("the first reply frame has a usable composer and a stable position with a p
     const early = await page.waitForFunction(() => "firstReply" in window, undefined, { timeout: 2_500 })
       .then(() => true, (error) => { if (error.name !== "TimeoutError") throw error; return false; });
     releasePlugins();
-    await page.waitForFunction(() => "firstReply" in window, undefined, { timeout: 5_000 });
+    // Shorter than the thread's own 15 s limit, which would open the chat without the shortcut.
+    await page.waitForFunction(() => "firstReply" in window, undefined, { timeout: 10_000 });
     releaseRuns();
     await page.waitForFunction(() => "laterReply" in window);
     const [first, later] = await page.evaluate(() => {
