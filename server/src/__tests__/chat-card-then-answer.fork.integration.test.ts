@@ -303,6 +303,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     await f.answer(card!.id);
     await f.settled();
     expect({ turns: turns.length, replies: (await f.replies()).slice(1), waiting: await f.waiting() }).toEqual({ turns: 2, replies: ["Blue it is."], waiting: 0 });
+    // What the first reply answered isn't new input again.
+    for (const words of ["Where do the beans go?", "And the peas?", "And when do I water?"]) expect(turns[1]!.opening).not.toContain(words);
   }, 120_000);
 
   it("a turn that answers twice around its card shows both answers, and each names the messages it answers", async () => {
@@ -426,6 +428,33 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second])).toEqual([]);
     expect({ turns: turns.length, waiting: await f.waiting() }).toEqual({ turns: 2, waiting: 0 });
   }, 150_000);
+
+  it("a turn that writes a note, reads two messages, asks and ends without an answer waits on its card with both messages", async () => {
+    const f = await chat();
+    const asked = Promise.withResolvers<void>();
+    script = async turn => {
+      if (turn.number > 1) { await turn.final("Beans north, peas south, water at seven, all in blue."); return; }
+      await turn.comment("Let me look at the beds.");
+      asked.resolve();
+      await turn.read(); await turn.read();
+      await turn.card("questions", "Which colour?");
+    };
+    const first = await f.send("Where do the beans go?");
+    await asked.promise;
+    const second = await f.sendInto("And the peas?");
+    const third = await f.sendInto("And when do I water?");
+    await waitForCondition("the card", async () => (await f.cards()).length > 0, 30_000);
+    await f.settled();
+    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turns[0]!.runId));
+    const held = Object.keys((run!.result?.cardHolds ?? {}) as object);
+    expect({ turns: turns.length, reason: run!.result?.finalizationReasonCode, notes: (await f.replies()).filter(text => text.includes("Let me look")).length <= 1, held: held.toSorted(), waiting: await f.waiting() })
+      .toEqual({ turns: 1, reason: "governed_response_waiting", notes: true, held: [first, second, third].toSorted(), waiting: 0 });
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    await f.answer(card!.id);
+    await f.settled();
+    expect({ turns: turns.length, replies: (await f.replies()).at(-1), owed: await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second, third]) }).toEqual({ turns: 2,
+      replies: "Beans north, peas south, water at seven, all in blue.", owed: [] });
+  }, 120_000);
 
   it("on a task a question still stops the turn at once", async () => {
     const f = await chat(false);
