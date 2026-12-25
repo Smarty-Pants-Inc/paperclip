@@ -1,6 +1,6 @@
 import { and, eq, exists, sql } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
-  statusDecisions, workAssessments, type Db } from "@paperclipai/db";
+  nativeRunResults, statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
@@ -30,7 +30,7 @@ export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
  * or reverse a later task decision. Only the original owner can restore its wait. "crash" checks the same, but for messages that
- * wait: the start after a crash has its own rule for them. It never starts over a block that the capped run itself reported. */
+ * wait: the start after a crash has its own rule for them. Only the system's report of the limit itself is not a separate block. */
 export async function capStart(tx: Db, run: Run, cause: "check" | "crash" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
   const source = capSource(run), issueId = run.issueId;
@@ -41,6 +41,11 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "crash" | "inp
     executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
     decisionId: statusDecisions.id, assessmentId: workAssessments.id, appliedAt: statusDecisions.appliedAt,
     externalBlock: sql<boolean>`${workAssessments.assessmentJson}->'blocker' @> '{"ownerKind":"external","scope":"task_wide"}'::jsonb`,
+    // The assessment names the owner, but only the result that produced it carries the reason.
+    capBlock: cause === "crash" ? sql<boolean>`${workAssessments.assessmentJson}#>>'{blocker,ownerKind}' = 'system'
+      and exists (select 1 from ${nativeRunResults} where ${nativeRunResults.id} = ${nativeRunFinalizations.resultId}
+        and ${nativeRunResults.companyId} = ${run.companyId} and ${nativeRunResults.runId} = ${source} and ${nativeRunResults.issueId} = ${issueId}
+        and ${nativeRunResults.resultJson}#>>'{result,blocker,reasonCode}' = 'run_tool_call_limit_reached')` : sql<boolean>`false`,
     action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .innerJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
@@ -61,7 +66,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "crash" | "inp
   ]);
   const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
-  if (sourceSettled && (cause === "check" || cause === "crash" && !prior.externalBlock && !prior.action?.trim())) {
+  if (sourceSettled && (cause === "check" || cause === "crash" && !prior.externalBlock && (!prior.action?.trim() || prior.capBlock))) {
     // Use the same authorities as a new turn. Governance includes linked
     // approvals (also revision requests); child reports can be held by a
     // dispatcher claim or a queued run, not only by the deferred queue.
@@ -188,7 +193,7 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
       readPredecessorRetirementFallback(run.resultJson) !== null;
     // The provider fell while it opened the saved conversation. The system starts again in it, as after any other run's crash. That
     // start checks the task's last decision itself, and the conversation is whole.
-    const crashed = run.status === "failed" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
+    const crashed = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.status === "failed" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
     const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : crashed ? "crash" : "contention");
     if (result === "quiet") return false;
     if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })

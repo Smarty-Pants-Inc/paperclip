@@ -5,7 +5,7 @@
 // real finalizer, arbiter and committer; nothing is mocked.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns, issueRelations,
   agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { createFreshIssueRunAdmission } from "../modules/wake-queue/application/fresh-issue-run.js";
@@ -38,6 +38,8 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { attentionService } from "../services/attention.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { capWakeRoutes } from "./helpers/cap-wake-routes.fork.js";
+import { joinSplitServers } from "./helpers/split-server.fork.js";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -511,13 +513,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   async function pendingCap(label: string, options: {
     companyId?: string; orphaned?: boolean; projectLater?: boolean; completedPrerequisite?: string;
+    report?: { blocker: Blocker } | { plainReply: true };
   } = {}) {
     const { companyId = sharedCompany.id, orphaned = false, projectLater = false, completedPrerequisite } = options;
     const worker = randomUUID();
     await db.insert(agents).values({ id: worker, companyId, name: `Worker ${label}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" },
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
-    const { issueId, runId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", claimPolicy: true,
+    const { issueId, runId, retries } = await capRun({ ...(options.report ?? { blocker: externalBlocker, refusedFinishes: "after" }), claimPolicy: true,
       disconnectAfterCommit: orphaned, projectLater, beforeFinish: async (task, source) => {
         await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
         if (completedPrerequisite) {
@@ -972,6 +975,80 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
         status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
     });
+
+  it.each([
+    { attempt: 1, report: "cap", continueTask: true },
+    { attempt: 1, report: "other system block", continueTask: false },
+    { attempt: 2, report: "plain reply", continueTask: false },
+    { attempt: 2, report: "cap", continueTask: false },
+  ])("a cap continuation crashes reopening Pi on try $attempt after reporting $report", async ({ attempt, report, continueTask }) => {
+    if (crossProcessWorkEnabled()) onTestFinished(await joinSplitServers(db, temporary.connectionString));
+    const companyId = randomUUID();
+    await seedCompany({ id: companyId, issuePrefix: `CAP${companyId.replaceAll("-", "").toUpperCase()}` });
+    const { worker, issueId, runId, cap, due, runs } = await pendingCap("reopen", { companyId, report: report === "plain reply"
+      ? { plainReply: true } : { blocker: report === "cap" ? capBlocker : { ...capBlocker, reasonCode: "work_incomplete", unblockAction: "Wait for the import." } } });
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
+    await release(runId, { companyId });
+    const box = { companyId, issueId, provider: "sandbox", leasePolicy: "reuse_by_environment", providerLeaseId: `box-${worker}` };
+    if (attempt === 2) await db.insert(environmentLeases).values({ ...box, heartbeatRunId: runId, status: "retained", cleanupStatus: "success" });
+    expect(await due()).toMatchObject({ outcome: "promoted" });
+    let reopening = cap;
+    if (attempt === 2) {
+      // The first start lost its old sandbox. Let the server schedule the fresh one itself.
+      const first = heartbeatService(db, { beforeRunAttempt: async id => {
+        await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
+      }, nativeSessionBackendFactory: () => {
+        throw new NativePredecessorRetirementUnprovenError(runId, box.providerLeaseId, new Error("the transfer was refused"));
+      } });
+      await first.resumeQueuedRunsForAgent(companyId, worker);
+      await first.drainActiveRunExecutions();
+      await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(eq(environmentLeases.heartbeatRunId, cap.id));
+      const next = (await runs()).filter(row => row.retryOfRunId === cap.id);
+      expect(next).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation" }]);
+      reopening = next[0]!;
+      expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: reopening.id,
+        now: reopening.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
+    }
+    // The same crash receipt as the Pi reopen case above, before reservation and before disposition.
+    const sessionId = (await runs()).find(row => row.id === runId)!.nativeSessionId!, id = reopening.id;
+    const identity = { companyId, issueId, agentId: worker, runId: id, sessionId };
+    const [task] = await db.update(issues).set({ executionRunId: id, checkoutRunId: id }).where(eq(issues.id, issueId)).returning();
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), errorCode: null, error: null, runtimeMode: "native",
+      nativeIssueId: issueId, nativePhase: "observed", driverKind: "pi_rpc", nativeSessionId: sessionId, responsibleUserId: userId, resultJson: {},
+      runnerProfileJson: { sessionCheckpoint: { identity, sessionId: randomUUID(), providerSessionId: randomUUID() } } }).where(eq(heartbeatRuns.id, id));
+    const cause = "native_provider_process_crashed", crashSession = await firstPiCrashSession(db, identity);
+    expect(crashSession).not.toBeNull();
+    await db.insert(agentTaskSessions).values({ companyId, agentId: worker, taskKey: issueId, adapterType: "paperclip_runner",
+      sessionParamsJson: { sessionId }, lastRunId: id }).onConflictDoNothing();
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: cause, error: "run.attach: thread/resume",
+      nativePhase: "terminal_failure", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+    await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "terminal_failure", failureCode: cause });
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause,
+      fingerprint: id, status: "active", ownerType: "system", returnOwnerAgentId: worker, nextAction: "Resume the session.",
+      evidence: { runId: id, crashSession, crashStatusVersion: task!.statusVersion, crashStatusDecisionId: task!.lastStatusDecisionId } });
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, id));
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    for (const now of [new Date(), new Date(Date.now() + 600_000)]) {
+      await reconcileSafeNativeReplacements(db, now);
+      await settleUnrecoverableExecutions(db, now);
+      await continueHeldExecutions(db, now);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    }
+    const after = (await runs()).filter(row => ![runId, cap.id, id].includes(row.id));
+    const cards = (await attentionService(db).list(companyId, { userId, view: "all" })).items
+      .filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issueId);
+    const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(current?.status).toBe(continueTask ? "in_progress" : "blocked");
+    if (continueTask) {
+      expect(after).toMatchObject([{ status: "queued", retryOfRunId: id, contextSnapshot: { wakeReason: "issue_recovery_action_restored" } }]);
+      expect(after[0]!.contextSnapshot?.forceFreshSession).not.toBe(true);
+      expect(cards).toEqual([]);
+    } else {
+      expect(after).toEqual([]);
+      expect(cards.length).toBeGreaterThan(0);
+    }
+  }, 180_000);
 
   it.each(["workspace delivery", "workspace admission", "fresh insert", "other adjudication", "operator", "prior operator", "reserved"])(
     "cap predecessor decides a successor without a fresh marker: %s", async route => {
