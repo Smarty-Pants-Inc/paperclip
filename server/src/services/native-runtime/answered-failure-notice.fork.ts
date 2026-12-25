@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNotNull, not, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { executionBlockerPredicate } from "../execution-blocker.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -16,7 +16,7 @@ import { preservedResultHasStop } from "./preserved-native-result-finalization.j
  * none to what the start carried itself, when that was not given back: that is still the person's to decide (settleAnsweredCrashStarts). */
 export async function settleAnsweredFailureNotice(db: Db, scope: { companyId: string; issueId: string; runId: string }) {
   const failed = alias(heartbeatRuns, "failed_start");
-  const answered = await db.select({ id: issueRecoveryActions.id, status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+  const matching = (reader: Pick<Db, "select">) => reader.select({ id: issueRecoveryActions.id, status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.issueId, scope.issueId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed"), isNotNull(nativeRunFinalizations.resultId)))
     // A result can also say that the turn failed: then nobody has answered.
@@ -40,9 +40,19 @@ export async function settleAnsweredFailureNotice(db: Db, scope: { companyId: st
         and coalesce(${failed.resultJson}->'crashInputReturned' <> 'true'::jsonb, true)
         and (${failed.contextSnapshot}->>'wakeCommentId' is not null or jsonb_array_length(coalesce(${failed.contextSnapshot}->'wakeCommentIds', '[]'::jsonb)) > 0))`))
     .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.nativeIssueId, scope.issueId)));
-  // Pi ends a stopped turn as a completed one. Nobody has answered then, and the card stays the way to an answer.
-  const stopped = ({ status, result }: (typeof answered)[number]) => status === "cancelled" || personStopOutcome(result) !== null
-    || preservedResultHasStop(result && { ...result, personStop: undefined });
-  for (const { id } of answered.filter(run => !stopped(run))) await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: scope.companyId, sourceIssueId: scope.issueId,
-    actionId: id, status: "resolved", outcome: "restored", resolutionNote: "A later run went on from this failed start and answered." });
+  // Most answers have no card. When there is one, take the task lock first, as a person's click does,
+  // then check the answer and card again and resolve in the same transaction.
+  if (!(await matching(db).limit(1)).length) return;
+  await db.transaction(async tx => {
+    const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
+    if (!issue) return;
+    const answered = await matching(tx).for("update", { of: [heartbeatRuns, issueRecoveryActions] });
+    // Pi ends a stopped turn as a completed one. Nobody has answered then, and the card stays the way to an answer.
+    const stopped = ({ status, result }: (typeof answered)[number]) => status === "cancelled" || personStopOutcome(result) !== null
+      || preservedResultHasStop(result && { ...result, personStop: undefined });
+    for (const { id } of answered.filter(run => !stopped(run))) await issueRecoveryActionService(db).resolveActiveForIssue({
+      companyId: scope.companyId, sourceIssueId: scope.issueId, actionId: id, status: "resolved", outcome: "restored",
+      resolutionNote: "A later run went on from this failed start and answered." }, tx);
+  });
 }
