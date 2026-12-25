@@ -42,6 +42,8 @@ import { canonicalJson, record } from "./codex-driver-values.js";
 const runnerDeliveryScope = new AsyncLocalStorage<CodexRunnerDelivery>();
 /** How many canonical events the driver has made of each Runner event so far. */
 const runnerDeliveryOrdinals = new WeakMap<CodexRunnerDelivery, number>();
+/** Fork: what tells this session's consumer that a turn or its run is over. */
+const ENDINGS: ReadonlySet<PrpEvent["eventType"]> = new Set(["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled", "run.terminal"]);
 /** The latest Runner event each session has begun mapping. */
 const runnerDeliveryFloors = new WeakMap<object, number>();
 
@@ -632,6 +634,9 @@ export abstract class CodexSessionState {
    * itself, the same event type and turn in the same position. Diagnostics
    * describe this controller, not the Runner event, so they name none and are
    * never withheld.
+   * Fork: nor is the end of a turn or of the run. A session maps it only when the
+   * checkpoint it began with did not know it: the server before was lost between
+   * the transcript and its save, and the consumer waits for that end.
    */
   #runnerDelivery(
     eventType: PrpEvent["eventType"],
@@ -650,7 +655,7 @@ export abstract class CodexSessionState {
       && output.eventType === eventType && output.turnId === turnId);
     if (held >= 0) {
       committed.splice(held, 1);
-      return null;
+      if (!ENDINGS.has(eventType)) return null; // Fork: see above.
     }
     return { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq, ordinal };
   }
