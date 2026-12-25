@@ -58,7 +58,7 @@ import { outOfSightTooLong, saveHoldsLastTurn } from "./saved-history-out-of-sig
 import { giveUpConversation } from "./unsaved-last-turn.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { leavesSandboxStateBehind } from "./last-saved-turn-pin.fork.js";
+import { leavesSandboxStateBehind, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { earlierSaveOfRun, lostSaveBehindRun, startsInSandboxOfLastSave } from "./earlier-save.fork.js";
@@ -11305,8 +11305,18 @@ async function refreshFinishedPerTurnRunnerdProjection(
       if (!sourceProof.finished) return refuse(`source_${sourceProof.refused}`);
       // Fork: a run made earlier can have been claimed later, after it waited. Only one that has ended has a place
       // before another; a late event of it changes nothing.
-      if (reference.runId !== sourceRunId && (!oldProof.run.finishedAt || !await startedAfter(tx as unknown as Db, {
-        companyId: input.execution.binding.companyId, runId: reference.runId, otherRunId: sourceRunId }))) return refuse("source_not_newer");
+      if (reference.runId !== sourceRunId) {
+        if (!oldProof.run.finishedAt) return refuse("source_not_newer");
+        const newer = await startedAfter(tx, {
+          companyId: input.execution.binding.companyId, runId: reference.runId, otherRunId: sourceRunId,
+        });
+        if (!newer) {
+          // A lost save deliberately goes back. Only the pinned journal may replace a turn this run leaves behind.
+          const pin = await readLastSavedTurnPin(tx, input.execution.binding.runId);
+          if (pin?.sandbox !== "save_lost" || !pin.backupId || pin.savedRunId !== sourceRunId ||
+              !pin.missingRunIds.includes(reference.runId)) return refuse("source_not_newer");
+        }
+      }
       for (const run of [oldProof.run, sourceProof.run]) {
         let previous: NativeExecutionInput;
         try { previous = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput); }

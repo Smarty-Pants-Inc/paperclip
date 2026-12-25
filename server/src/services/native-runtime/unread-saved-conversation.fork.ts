@@ -17,6 +17,7 @@ const WORDS = {
   away: "The agent's saved conversation can't be reached at the moment. Paperclip tries again by itself.",
   refused: "The file storage refuses to give out the agent's saved conversation at the moment. Paperclip tries again by itself.",
   gone: "The agent's saved conversation is missing or damaged in the file storage. Paperclip looks again by itself, 60 seconds later.",
+  earlier: "The last saved copy of the agent's conversation is missing or damaged. Paperclip will try an earlier copy.",
   sandbox: "The last saved copy of the agent's conversation is missing or damaged. Its sandbox still holds the conversation, but this start could not use it. "
     + "Paperclip tries again by itself.",
   doubted: "The file storage says that the agent's saved conversation is missing or damaged. Other conversations are affected too, or none could be "
@@ -45,8 +46,6 @@ export function unreadSaveAction(detail: Record<string, unknown> | null | undefi
 export const SAVED_CONVERSATION_LOST_REASON = "the saved copy of the earlier conversation is missing or damaged in the file storage";
 export const SAVED_CONVERSATION_LOST_HANDOFF = "Why this conversation is new: the saved copy of the one before is missing or damaged. The person has been told so. "
   + "The task and its files are the same; the history below is what is left of that conversation.";
-
-const earlierWords = ({ savedAt }: EarlierSave) => `The last saved copy of the agent's conversation is missing or damaged. Paperclip goes on by itself from the copy of ${savedAt}.`;
 
 /** When a save that is gone is believed: at a look this long after the first, with fewer than `atOnce` conversations gone in `within`. */
 export const LOST_SAVE = { secondLookMs: 60_000, atOnce: 3, withinMs: 10 * 60_000 };
@@ -167,7 +166,11 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
   if (kind === "gone" && (sandbox === "unclear" || await secondLook(db, run))) {
     if ((sandbox === "unclear" || await sandboxOfLastSaveStands(db, run, sandbox?.failed)) && !await askedPersonAboutSandbox(db, run)) {
       words = WORDS.sandbox;
-      if (await lastTry(db, run)) wayOn = await findEarlierSave(db, storage, run, saveIsGone).catch(() => null);
+      // A Retry can take the copy named on the card. Require the same proof as an automatic choice.
+      if (await lastTry(db, run)) {
+        wayOn = await storageIsSound(db, storage, run)
+          ? await findEarlierSave(db, storage, run, saveIsGone).catch(() => null) : null;
+      }
     } else if (!await storageIsSound(db, storage, run)) {
       words = WORDS.doubted;
       logger.error({ ...boundedErrorFields(error), ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
@@ -178,7 +181,7 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
     })) === "asked again") {
       earlier = null; // The mark stays "gone", so the next start looks for it again at once.
     } else if (earlier) {
-      words = earlierWords(earlier);
+      words = WORDS.earlier;
       logger.error({ ...boundedErrorFields(error), ...run, ...earlier }, "A saved conversation is missing or damaged in the file storage; the task goes on from an earlier save of it");
     } else {
       // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.

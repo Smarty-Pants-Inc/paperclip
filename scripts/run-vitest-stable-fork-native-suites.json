@@ -185,6 +185,7 @@
   "server/src/services/native-runtime/dead-runner-lets-go.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-without-answer.fork.integration.test.ts",
   "server/src/services/native-runtime/earlier-save-goes-on.fork.integration.test.ts",
+  "server/src/services/native-runtime/earlier-save-with-journal.fork.integration.test.ts",
   "server/src/services/native-runtime/crashed-start-gives-way.fork.integration.test.ts",
   "server/src/services/native-runtime/runner-port-taken.fork.integration.test.ts",
   "server/src/services/native-runtime/runner-silent-after-attach.fork.integration.test.ts",
