@@ -4784,7 +4784,7 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
 
 /** True when the journal's last turn.start (any status) completed and nothing after it asked the Runner to close: no
  * runner.drain, runner.suspend or runner.shutdown, in any state. The Runner may still have suspended itself on its
- * own idle timer, so this alone never opens the gate: the box must also read `ready` (boxRunnerReadsReady). */
+ * own idle timer, so this alone never opens the gate: the box must also read idle (boxRunnerReadsIdle). */
 function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boolean {
   if (!Array.isArray(control.commands)) return false;
   const commands = control.commands.map(record);
@@ -4795,15 +4795,18 @@ function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boole
     && !(Number(command.controllerSeq) < lastTurnSeq));
 }
 
-/** The box Runner's own state, read on the resumed sandbox: `ready` for exactly this Runner identity (the state the
- * resumed branch refuses as resumed_not_suspended). Any failed or other read is false. */
-async function boxRunnerReadsReady(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>,
+/** The box Runner's own state, read on the resumed sandbox, for exactly this Runner identity: `ready`, or what a Runner
+ * writes when its permit ends with no server to renew it (it stops its provider, saves its state and exits), with nothing
+ * in it that no server has. The resumed branch refuses both as resumed_not_suspended. Any failed or other read is false. */
+async function boxRunnerReadsIdle(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>,
   identity: RunnerdDurableIdentity): Promise<boolean> {
   if (!target.runner || typeof target.remoteCwd !== "string" || !target.remoteCwd) return false;
   try {
     const state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, identity.normalizedSessionId) });
-    return state.lifecycle === "ready" && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => state[field] === identity[field]);
+    return (state.lifecycle === "ready"
+        || runnerStateRequestsFreshBootstrap(state) && describeExitedRemoteRunner(state).runnerSettled === true)
+      && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => state[field] === identity[field]);
   } catch {
     return false;
   }
@@ -4835,8 +4838,8 @@ async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableId
   } catch {
     return false;
   }
-  // Never asked to close is not proof it did not suspend itself (its idle timer): only the box's own `ready` is.
-  if (!owed && !await boxRunnerReadsReady(target, identity)) return false;
+  // Never asked to close is not proof it did not suspend itself (its idle timer): only the box's own state is.
+  if (!owed && !await boxRunnerReadsIdle(target, identity)) return false;
   try {
     await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
       + (owed ? "warm Runner never received its close" : "warm Runner was never asked to close")
@@ -22882,7 +22885,7 @@ export function parseRemoteRunnerProcessIdentity(
 // The Runner's parked-checkpoint settlement list, plus the provider's idle
 // event/tool queues. Only the opt-in warm capture and its promotion use it.
 function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provider: Record<string, unknown>,
-  lifecycle: "ready" | "suspended" = "ready"): boolean {
+  lifecycle: "ready" | "suspended" | "recoverable_failure" = "ready"): boolean {
   return runner.schema === RUNNERD_STATE_SCHEMA && runner.lifecycle === lifecycle
     && Number.isSafeInteger(runner.nextSourceSeq) && (runner.nextSourceSeq as number) > 0
     && runner.ackedSourceSeq === (runner.nextSourceSeq as number) - 1
@@ -26054,7 +26057,8 @@ async function createRunnerdBackendWithinSessionClaim(
   let transientResumeProviderStateReadFailure: Error | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
-    accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
+    // Fork: idle_exited is for a Runner proven gone. It reads as idle_ready, or as one whose permit ended without a server.
+    accept: "suspended" | "idle_ready" | "idle_exited" | "idle_suspended" = "suspended",
     runnerOverride?: CommandManagedRuntimeRunner,
     // Fork: whether this read accepts the stored copy of a conversation that this session replaced.
     afterReplacement = false,
@@ -26183,7 +26187,9 @@ async function createRunnerdBackendWithinSessionClaim(
         allowReadyCleanupWindow: true,
         allowTrailingRecoveryProbes: true,
       }).ok;
-    if (runnerState.lifecycle !== (accept === "idle_ready" ? "ready" : "suspended") && !stagedReadyCleanup) {
+    const expectedLifecycle = accept === "idle_exited" && runnerStateRequestsFreshBootstrap(runnerState) ? "recoverable_failure"
+      : accept === "idle_ready" || accept === "idle_exited" ? "ready" : "suspended";
+    if (runnerState.lifecycle !== expectedLifecycle && !stagedReadyCleanup) {
       const notSuspendedRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
       if (source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId) {
         await inspectOwnUnpreparedBootstrap();
@@ -26229,8 +26235,7 @@ async function createRunnerdBackendWithinSessionClaim(
       if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
-    if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
-        accept === "idle_ready" ? "ready" : "suspended")) {
+    if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState, expectedLifecycle)) {
       return { complete: false, runnerState: null, providerSessionIdentity: null, incompleteReason: "not_suspended" };
     }
     // Only the in-place resume hands an ambiguous turn start to the restored
@@ -26996,7 +27001,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
                       await input.remoteWarmRecovery?.revalidate();
                       // Fork: this relaunch only suspends and saves, so it accepts what a save accepts.
-                      const state = await inspectRemoteHarnessState("live", "idle_ready", undefined, true);
+                      const state = await inspectRemoteHarnessState("live", "idle_exited", undefined, true);
                       if (!state.complete || state.runnerState?.runId !== predecessor.runId) {
                         throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
                       }
@@ -27338,7 +27343,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const inspectCheckpointState = () => {
       // Fork: a save can find the stored copy of a conversation that this session replaced.
       const inspect = () => inspectRemoteHarnessState("live",
-        warm ? "idle_ready" : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner, true);
+        warm ? (warm.custody ? "idle_ready" : "idle_exited") : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner, true);
       // Fork: this probe only tests paths and reads the two journals. An
       // unconfirmed archive command is NOT a probe and must not be repeated.
       return inspect().catch(error => {
