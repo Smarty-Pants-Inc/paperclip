@@ -21,6 +21,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
 import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
+import { STOPPED_RUN_INPUT_WAITS_KEY } from "../stopped-run-input-waits.fork.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
@@ -1657,6 +1658,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
+    const stoppedInputWaits = sql`(${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence} ? ${STOPPED_RUN_INPUT_WAITS_KEY})`;
     const waits = await db.select({
       id: agentWakeupRequests.id,
       companyId: agentWakeupRequests.companyId,
@@ -1672,7 +1674,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
-        executionBlockerPredicate(),
+        or(executionBlockerPredicate(), stoppedInputWaits),
       ))), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
@@ -1696,7 +1698,21 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // Match normal admission's deterministic current blocker selection. An
       // arbitrary historical action must not choose the retry's source run.
       const blocker = await getExecutionBlocker(db, wake.companyId, issueId);
-      const sourceId = blocker?.runId;
+      if (!blocker) {
+        // Fork: a stopped run's files were given up, and no server has looked since for the input that waited for that. It is looked for once.
+        for (const hold of await db.select({ id: issueRecoveryActions.id, runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions)
+          .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId), stoppedInputWaits))) {
+          const stopped = isUuidLike(hold.runId) ? await getRunExecutionWait(wake.companyId, hold.runId) : null;
+          if (stopped) await resumeRemoteStopComments(stopped).catch(err => {
+            scope.onError?.(err);
+            logger.warn({ err, runId: stopped.id }, "failed to resume saved input after a stopped run's files were given up");
+          });
+          await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - ${STOPPED_RUN_INPUT_WAITS_KEY}::text` })
+            .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.id, hold.id)));
+        }
+        continue;
+      }
+      const sourceId = blocker.runId;
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;

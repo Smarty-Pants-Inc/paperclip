@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  agents, agentWakeupRequests, companies, issueThreadInteractions, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { heartbeatService } from "./heartbeat.js";
+import { issueService } from "./issues.js";
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
 
 // Fork: a person stops a run and writes on. The message waits until the run's sandbox is proved stopped. Meanwhile the run's files are given up, and the
@@ -117,9 +118,11 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
   /** "saved late": written before the Stop, and its request was saved just after it. */
   type Written = "before" | "after" | "saved late";
   type Case = { chat: boolean; shared: string; left: Left; messages: Written[]; people?: number;
+    /** An answered card beside the messages, answered before them. */ card?: boolean;
+    /** What somebody does with the task before the files are given up. */ meanwhile?: (f: Awaited<ReturnType<typeof seed>>) => Promise<unknown>;
     /** The server ends right after the files are given up. The next one only makes its usual passes. */ dies?: boolean };
   /** The person's Stop as the board's route records it, and messages around it, written while nothing proves yet that the sandbox has stopped. */
-  async function stopped({ chat, shared, messages, people = 1, dies = false, left }: Case) {
+  async function stopped({ chat, shared, messages, people = 1, dies = false, left, card, meanwhile }: Case) {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared);
     const f = await seed("fenced", "user_stop", left === "open" ? "todo" : "blocked"), early = left === "blocked";
     if (chat) await db.update(issues).set({ conversationAgentId: f.agentId, conversationUserId: "board-user", conversationState: "active" }).where(eq(issues.id, f.issueId));
@@ -158,20 +161,47 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     };
     if (last) await pressNow();
     for (const [index, when] of messages.entries()) if (when === "saved late") await write(`Words ${index}`, "board-user", pressNow);
+    if (card) {
+      const [answered] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation", status: "accepted",
+        continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Go on?" }, result: { version: 1, outcome: "accepted" }, resolvedByUserId: "board-user",
+        resolvedAt: new Date(), createdByAgentId: f.agentId, sourceRunId: f.earlierRunId }).returning();
+      await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "board-user",
+        idempotencyKey: `interaction:${answered!.id}:accepted`,
+        payload: { issueId: f.issueId, interactionId: answered!.id, interactionKind: "request_confirmation", interactionStatus: "accepted", mutation: "interaction" },
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, interactionId: answered!.id, interactionKind: "request_confirmation", interactionStatus: "accepted",
+          wakeReason: "issue_commented", source: "issue.interaction.accept" } });
+    }
     for (const [index, when] of messages.entries()) if (when === "after") await write(`Words ${index}`, "board-user");
     const wakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId))).map(wake => [wake.status, (wake.payload?.executionWait as { reason?: string } | undefined)?.reason, Boolean((wake.payload?.executionWait as { recoveryActionId?: string } | undefined)?.recoveryActionId)]);
-    const starts = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).filter(row => row.id !== f.runId && row.id !== f.earlierRunId);
+    const starts = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).filter(row => row.id !== f.runId && row.id !== f.earlierRunId).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     const waited = await wakes();
     expect(await starts(), `every message waits: ${JSON.stringify(waited)}`).toEqual([]);
+    await meanwhile?.(f);
     // Now the sandbox is proved stopped, and the server gives the files up.
     await db.update(environmentLeases).set({ metadata: { ...unproved, remoteExecutionTermination } }).where(eq(environmentLeases.id, lease!.id));
     // The recovery's own pass, as the server runs it.
     await Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db, { drivers: [] }), dies ? async () => undefined : heartbeat.resumeRemoteStopComments, true) ?? []);
     const settled = await readFacts(f);
     expect(settled.hold, "the files are given up").toMatchObject({ status: "resolved", outcome: "restored", evidence: { retainedSourceFallback: { snapshotId: f.snapshotId } } });
-    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const look = async () => {
+      // A server looks again at a message that waits after half a minute.
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(eq(agentWakeupRequests.agentId, f.agentId));
+      for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    };
+    await look();
     const after = await readFacts(f);
-    return { f, comments, starts, after };
+    /** The runs that waited for a place end well, one after the other, and the server looks again after each. */
+    const finish = async () => {
+      for (let round = 0; round < 5; round++) {
+        const [next] = (await starts()).filter(row => row.status === "queued");
+        if (!next) return;
+        await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
+        await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, next.id));
+        await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+        await look();
+      }
+    };
+    return { f, comments, starts, after, finish };
   }
   const ways = ["", "true"].flatMap(shared => [false, true].map(chat => ({ shared, chat, where: chat ? "chat" : "task", how: shared ? "several servers" : "one server" })))
     .flatMap(way => [false, true].map(dies => ({ ...way, dies, then: dies ? "the server ends in between" : "the server goes on" })))
@@ -198,8 +228,56 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     expect(after.task).toMatchObject(left === "blocked" ? route : { status: "todo", unblockDescriptor: null });
   }, 60_000);
 
-  it.each(ways.flatMap(way => (way.chat ? [1] : [1, 2]).map(people => ({ ...way, people }))))("starts once when one message came before the Stop and one after it, of $people: $where, $how, the task $left, $then", async ({ chat, shared, people, dies, left }) => {
-    const { starts } = await stopped({ chat, shared, dies, left, messages: ["before", "after"], people });
-    expect((await starts()).map(row => row.status)).toEqual(["queued"]);
+  /** What a run was started with. */
+  const words = (row: typeof heartbeatRuns.$inferSelect) => [...new Set([row.contextSnapshot?.wakeCommentId, ...row.contextSnapshot?.wakeCommentIds as string[] ?? []])];
+  /** Two messages wait, and only the second one is from after the Stop: it starts, once. In a chat the messages keep their order, as whenever a person
+   * goes on there: the second one takes the first one along, each in a run of its own. */
+  const goesOn = async ({ starts, comments, finish }: Awaited<ReturnType<typeof stopped>>, chat: boolean) => {
+    expect((await starts()).map(row => [row.status, words(row).includes(comments[chat ? 0 : 1])])).toEqual([["queued", true]]);
+    await finish();
+    const heard = (await starts()).map(words);
+    expect(heard, "none is started twice, and on a task the older one gets no run of its own").toHaveLength(chat ? 2 : 1);
+    expect(heard.at(-1)).toContain(comments[1]);
+  };
+  it.each(ways.flatMap(way => (way.chat ? [1] : [1, 2]).map(people => ({ ...way, people }))))("goes on with the message from after the Stop when another came before it, of $people: $where, $how, the task $left, $then", async ({ chat, shared, people, dies, left }) => {
+    await goesOn(await stopped({ chat, shared, dies, left, messages: ["before", "after"], people }), chat);
+  }, 60_000);
+
+  it.each(ways)("goes on with the later message when another was written before the Stop and saved after it: $where, $how, the task $left, $then", async ({ chat, shared, dies, left }) => {
+    await goesOn(await stopped({ chat, shared, dies, left, messages: ["saved late", "after"] }), chat);
+  }, 60_000);
+
+  it.each(ways)("lets an answered card keep nothing back: $where, $how, the task $left, $then", async ({ chat, shared, dies, left }) => {
+    const { starts, comments, finish } = await stopped({ chat, shared, dies, left, card: true, messages: ["after"] });
+    expect((await starts()).map(row => [row.status, row.contextSnapshot?.wakeCommentId])).toEqual([["queued", comments[0]]]);
+    await finish();
+    expect((await starts()).map(row => [row.status, Boolean(row.contextSnapshot?.interactionId)]), "the card's answer comes after it").toEqual([["succeeded", false], ["succeeded", true]]);
+  }, 60_000);
+
+  const says = (hold: Awaited<ReturnType<typeof readFacts>>["hold"]) => hold.nextAction.includes("your message continues the task") ? "your message continues" : "you stopped it";
+  it.each(["done", "cancelled", "backlog"].flatMap(status => ["", "true"].map(shared => ({ status, shared }))))("starts the message as before, and promises nothing, when the task is $status before the files are given up, shared work \"$shared\"", async ({ status, shared }) => {
+    const { starts, comments, after } = await stopped({ chat: false, shared, left: "open", messages: ["after"], meanwhile: f => issueService(db).update(f.issueId, { status, actorUserId: "board-user" }) });
+    expect((await starts()).map(row => [row.status, row.contextSnapshot?.wakeCommentId])).toEqual([["queued", comments[0]]]);
+    expect([after.task.status, says(after.hold)]).toEqual([status, "you stopped it"]);
+  }, 60_000);
+
+  it.each([
+    ["a person", { actorUserId: "board-user" }], ["an agent", {}],
+  ] as const)("keeps a block that %s has just set, without a word who lifts it", async (who, actor) => {
+    const { after, starts } = await stopped({ chat: false, shared: "", left: "open", messages: ["after"], meanwhile: async f => {
+      // The Stop came a moment ago: by the time alone the block could be the stopped run's.
+      const now = new Date();
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(now.getTime() - 500) }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issueRecoveryActions).set({ createdAt: now }).where(eq(issueRecoveryActions.id, f.actionId));
+      await issueService(db).update(f.issueId, { status: "blocked", ...actor, ...(who === "an agent" ? { actorAgentId: f.agentId } : {}) });
+    } });
+    expect([after.task.status, says(after.hold)]).toEqual(["blocked", "you stopped it"]);
+    expect((await starts()).length).toBeLessThanOrEqual(1);
+  }, 60_000);
+
+  it("keeps the block and the way on while the agent is paused", async () => {
+    const { after, starts } = await stopped({ chat: false, shared: "", left: "blocked", messages: ["after"], meanwhile: f => db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId)) });
+    expect(await starts()).toEqual([]);
+    expect(after.task).toMatchObject(route);
   }, 60_000);
 });
