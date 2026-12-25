@@ -8,7 +8,12 @@ import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 /** The run context's list of the messages that only came along. A later Blocked of the person stops them as it stops the hand-over itself. */
 export const CAME_ALONG_KEY = "handedOverCommentIds";
 /** What a person does on the task's page that wakes its agent. */
-export const PERSON_TASK_WAKES = ["issue_assigned", "issue_status_changed", "issue_commented", "issue_reopened_via_comment"];
+const PERSON_TASK_WAKES = ["issue_assigned", "issue_status_changed", "issue_commented", "issue_reopened_via_comment"];
+/** A card's answer and a question on a document wake the agent under the reason of a message. They take no messages along: a deleted message
+ * would end their run before it begins, and what the person said there would be lost. The messages wait for the next thing that does. */
+const BRINGS_ONLY_ITSELF = ["interaction", "annotation_reaction"];
+export const takesMessagesAlong = (reason: string | null, payload: Record<string, unknown> | null): boolean =>
+  PERSON_TASK_WAKES.includes(reason ?? "") && !BRINGS_ONLY_ITSELF.includes(String(payload?.mutation));
 
 const HANDED_OVER = "The task was given to somebody else before this request was taken up";
 /** What the queue writes when the next agent's wake ends the waiting run of the one before (`releaseReassignedHolder`). The same hand-over. */
@@ -42,6 +47,7 @@ export async function handedOverMessageIds(db: Db, input: { issueId: string; age
       where later.company_id = ${agentWakeupRequests.companyId} and later.payload->>'issueId' = ${input.issueId}
         and later.requested_by_actor_type = 'user' and later.requested_by_actor_id = ${input.personId}
         and later.reason in (${sql.join(PERSON_TASK_WAKES.map(reason => sql`${reason}`), sql`, `)})
+        and coalesce(later.payload->>'mutation', '') not in (${sql.join(BRINGS_ONLY_ITSELF.map(mutation => sql`${mutation}`), sql`, `)})
         and (later.reason = 'issue_assigned' or later.agent_id <> ${agentWakeupRequests.agentId})
         and later.created_at > ${agentWakeupRequests.createdAt} and begun.started_at > later.created_at
         and not coalesce(later.payload#>'{_paperclipWakeContext,wakeCommentIds}' ?| array(select jsonb_array_elements_text(

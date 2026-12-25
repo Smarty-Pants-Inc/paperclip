@@ -17,6 +17,7 @@ import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, rese
   tickControllerInstanceLease } from "../services/controller-instance-lease.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -412,6 +413,58 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     const [written] = await db.select().from(issueComments).where(eq(issueComments.issueId, id));
     const r = await request(t.person).delete(`/api/issues/${id}/comments/${written!.id}`); expect(r.status, JSON.stringify(r.body)).toBe(200);
     expect(await requests()).toEqual(["cancelled"]);
+  }, 90_000);
+
+  /** Somebody else gives the task away while her message waits. The second agent has had its first turn, and works elsewhere when she says something there. */
+  async function messageLeftBehind(t: T) {
+    const id = await message(t), heartbeat = heartbeatService(db);
+    const written = (await runsOf(id))[0]!.contextSnapshot!.wakeCommentId as string;
+    await patch(t.board(OTHER), id, { assigneeAgentId: t.otherAgentId });
+    t.free();
+    const theirs = async () => (await runsOf(id)).filter(run => run.agentId === t.otherAgentId);
+    const settled = async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); };
+    await expect.poll(async () => { await settled(); return (await theirs())[0]?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.otherAgentId, status: "running", startedAt: new Date() }).returning();
+    const own = async (key: string) => (await theirs()).find(run => run.contextSnapshot?.[key]);
+    return { id, written, theirs, settled, own, begin: () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id)),
+      card: (kind: "confirmation" | "question" = "confirmation") => issueThreadInteractionService(db).create({ id, companyId: t.companyId }, kind === "confirmation"
+        ? { kind: "request_confirmation", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Shall I send it?" } }
+        : { kind: "ask_user_questions", continuationPolicy: "wake_assignee", addresseeUserId: PERSON, payload: { version: 1, questions: [{ id: "month", prompt: "Which month?",
+          selectionMode: "single", required: true, options: [{ id: "march", label: "March" }, { id: "april", label: "April" }] }] } }, { agentId: t.otherAgentId }) };
+  }
+  const heardIn = (run: typeof heartbeatRuns.$inferSelect | undefined) =>
+    ((run?.contextSnapshot?.paperclipWake as { comments?: Array<{ body: string }> } | undefined)?.comments ?? []).map(comment => comment.body);
+
+  it.each<[string, "accept" | "cancel" | "document", Way]>([
+    ["she accepts a card", "accept", "thread"], ["she accepts a card, and the message is deleted while that is being saved", "accept", "at the save"],
+    ["she takes a card back", "cancel", "thread"], ["she asks about a word in a document", "document", "thread"],
+  ])("what the person says besides a waiting message isn't lost when she deletes that message: %s", async (_name, what, way) => {
+    const t = await setup(), { id, written, settled, own, begin, card } = await messageLeftBehind(t);
+    if (what === "document") await heartbeatService(db).wakeup(t.otherAgentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", allowRunCoalescing: false,
+      requestedByActorType: "user", requestedByActorId: PERSON, payload: { issueId: id, annotationCommentId: randomUUID(), annotationReaction: "question", mutation: "annotation_reaction" },
+      contextSnapshot: { issueId: id, taskId: id, annotationCommentId: randomUUID(), annotationReaction: "question", annotationReactionUserId: PERSON,
+        source: "issue.document_annotation_reaction", wakeReason: "issue_commented" } });
+    else { const r = await request(t.person).post(`/api/issues/${id}/interactions/${(await card(what === "cancel" ? "question" : "confirmation")).id}/${what}`).send({}); expect(r.status, JSON.stringify(r.body)).toBe(200); }
+    const key = what === "document" ? "annotationCommentId" : "interactionId";
+    await expect.poll(async () => (await own(key))?.status, { timeout: 15_000 }).toBe("queued");
+    if (way === "at the save") await db.update(issueComments).set({ deletedAt: new Date(), body: "" }).where(eq(issueComments.id, written));
+    else { const r = await request(t.person).delete(`/api/issues/${id}/comments/${written}`); expect(r.status, JSON.stringify(r.body)).toBe(200); }
+    await begin();
+    await expect.poll(async () => { await settled(); return (await own(key))?.finishedAt; }, { timeout: 40_000 }).toBeTruthy();
+    const run = await own(key);
+    expect([run!.status, run!.errorCode, heardIn(run)], run!.error ?? "").toEqual(["succeeded", null, []]);
+  }, 90_000);
+
+  it("a message that waits goes along with the person's next one, after an answer that didn't bring it", async () => {
+    const t = await setup(), { id, theirs, settled, own, begin, card } = await messageLeftBehind(t), MORE = "And May, please.";
+    await request(t.person).post(`/api/issues/${id}/interactions/${(await card()).id}/accept`).send({}).expect(200);
+    await expect.poll(async () => (await own("interactionId"))?.status, { timeout: 15_000 }).toBe("queued");
+    await begin();
+    await expect.poll(async () => { await settled(); return (await own("interactionId"))?.status; }, { timeout: 40_000 }).toBe("succeeded");
+    await say(t.person, id, MORE);
+    await expect.poll(async () => { await settled(); return (await theirs()).filter(run => run.finishedAt).flatMap(heardIn); }, { timeout: 40_000 }).toContain(MORE);
+    const told = (await theirs()).filter(run => run.contextSnapshot?.wakeReason !== "missing_issue_comment").map(heardIn).filter(words => words.length);
+    expect(told).toEqual([[WORDS, MORE]]);
   }, 90_000);
 
   it("a message that is edited after the hand-over reaches the next agent as it reads now", async () => {
