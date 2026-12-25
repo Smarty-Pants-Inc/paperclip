@@ -13,12 +13,14 @@ import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_U
 import type { StorageService } from "../../storage/types.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 
+/** This start had the task's files already. What it waits for is only what the agent remembers. */
+const STILL_HERE = "Your messages and files are still here.";
 const WORDS = {
-  away: "The agent's saved conversation can't be reached at the moment. Paperclip tries again by itself.",
-  refused: "The file storage refuses to give out the agent's saved conversation at the moment. Paperclip tries again by itself.",
+  away: `The agent's saved conversation can't be reached at the moment. ${STILL_HERE} Paperclip tries again by itself.`,
+  refused: `The file storage refuses to give out the agent's saved conversation at the moment. ${STILL_HERE} Paperclip tries again by itself.`,
   gone: "The agent's saved conversation is missing or damaged in the file storage. Paperclip looks again by itself, 60 seconds later.",
   doubted: "The file storage says that the agent's saved conversation is missing or damaged. Other conversations are affected too, or none could be "
-    + "opened to compare, so the storage itself probably has a fault. No new conversation was started. Paperclip tries again by itself.",
+    + `opened to compare, so the storage itself probably has a fault. ${STILL_HERE} No new conversation was started. Paperclip tries again by itself.`,
   lost: "The agent's saved conversation is missing or damaged in the file storage. Paperclip goes on by itself in a new conversation.",
 };
 export const MOST_TRIES = 36;
