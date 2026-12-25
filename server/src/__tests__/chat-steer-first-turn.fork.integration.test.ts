@@ -214,7 +214,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const note = await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId });
     expect(note).toContain("not from the person");
     expect(note).toContain("an earlier message");
-    expect(note).toContain("Answer it too, in the same reply");
+    expect(note).toContain("answer it too.]");
     // The model already holds the opening in its conversation. The note never copies its text: a stored comment is
     // not masked the way the wake's own copy is, so quoting it could carry a registered secret to the model.
     expect(note).not.toContain("reply with ALPHA");
