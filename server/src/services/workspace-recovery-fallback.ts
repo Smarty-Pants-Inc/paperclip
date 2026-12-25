@@ -1,3 +1,4 @@
+import { currentControllerProcess } from "./controller-process-identity.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -78,6 +79,7 @@ export function retainedSourceFallbackNote(input: { runId: string; snapshotId: s
     : "They could not be read, so they are not available.";
   return `Paperclip could not verify the unsaved file changes of run ${input.runId}, so they were not applied. `
     + `This task continues from ${from}. ${files} Check which work from that run needs redoing. `
+    + "Before repeating an external action, first check whether it took effect. "
     + "Its completed external actions remain recorded and must not be repeated.";
 }
 
@@ -294,6 +296,8 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   const [environment] = await db.select().from(environments).where(eq(environments.id, lease.environmentId));
   if (!environment) return "unconfirmed";
   await input.ownership.assertHeld();
+  // Fork: as in workspace-recovery.ts, the claim names its server.
+  const claimHolder = { ...await currentControllerProcess(), attemptId: input.ownership.token };
   const pending = await db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
@@ -304,7 +308,7 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
     if (!prepared) return null;
     const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
       ${JSON.stringify({ pendingCleanupAttemptId: input.ownership.token, pendingCleanupInFlight: true,
-        pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` }).where(eq(environmentLeases.id, lease.id)).returning();
+        pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: claimHolder })}::jsonb` }).where(eq(environmentLeases.id, lease.id)).returning();
     return claimed ?? null;
   });
   if (!pending) return "unconfirmed";

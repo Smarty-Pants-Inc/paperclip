@@ -6,7 +6,7 @@ import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import { isWorkspaceGitObjectMissing, isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -373,10 +373,20 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
       + "The agent's result is kept; finish or abort the Git operation before saving the workspace. "
       + `Last cause: ${failureCause}`;
   }
+  if (saveRestCause === "git_object_missing") {
+    return "Saving the workspace stopped because a Git object is missing from a repository in the workspace. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; restore the missing object "
+      + `from a trusted copy of the repository, then follow the run's recovery action. Refused: ${failureCause}`;
+  }
   if (saveRestCause === "unsupported_git_setting") {
     return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
       + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
+  }
+  if (saveRestCause === "unreadable_file") {
+    return "Saving the workspace stopped because it has a file or folder that the save is not allowed to read. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; "
+      + `follow the run's recovery action. Last cause: ${failureCause}`;
   }
   // Ours: the run's own Runner reported the full disk (native-session-executor.ts marks the run), though the save's
   // last error does not name it.
@@ -964,6 +974,8 @@ export async function recordNativeFinalizationFailure(input: {
             ? "Restore the exact sandbox containing the unexported workspace changes, or resolve the task manually from durable evidence."
             : isWorkspaceGitOperationInProgress(readWorkspaceFailureCause(input.failureCause))
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
+            : isWorkspaceGitObjectMissing(readWorkspaceFailureCause(input.failureCause))
+              ? "Restore the missing Git object from a trusted copy of the repository, then retry saving the workspace; do not submit another provider turn."
             : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
               ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
               // No page offers a separate export-retry control (paperclipai/paperclip#15824): name the task's own recovery path.
@@ -2356,7 +2368,7 @@ export async function finalizeNativeRun(input: {
         : [authoritativeIssue.title, authoritativeIssue.description].filter(Boolean).join("\n");
       try {
         await validateNativeDeliverableEvidence(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id,
-          runId: run.id, objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
+          runId: run.id, objective, contextSnapshot: run.contextSnapshot, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
           enteringConfiguredReview: proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON }, result);
       } catch (error) {
         if (!(error instanceof NativeDeliverableEvidenceError)) throw error;

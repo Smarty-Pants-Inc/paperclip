@@ -155,6 +155,8 @@ export async function saveUndeliveredUserComments(db: Db, input: {
   source?: string | null; triggerDetail?: string | null;
   /** Names why the receipt waits and what promotes it. */
   executionWait?: Record<string, unknown>;
+  /** Fork: when the message asked for its wake; a later message must not overtake it. */
+  requestedAt?: Date;
   reopenAgentClosedDone?: boolean;
   explicitResumeCommentIds?: readonly string[];
 }): Promise<string | null> {
@@ -205,6 +207,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
     const [saved] = await tx.insert(agentWakeupRequests).values({
       companyId: input.companyId, agentId: input.agentId, source: input.source ?? "automation",
       triggerDetail: input.triggerDetail ?? "system", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedAt: input.requestedAt,
       requestedByActorType: agentResume ? "agent" : "user",
       requestedByActorId: agentResume ? resumingAgentId : input.requestedByActorId
         ?? [...remaining].reverse().map(id => live.find(row => row.id === id)?.authorUserId).find(Boolean) ?? null,
