@@ -14,6 +14,8 @@ export const REPLACE_BEFORE_REUSE_SCHEMA = "paperclip.replace-before-reuse.v1";
 
 export class NativePredecessorRetirementUnprovenError extends Error {
   readonly code = NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
+  /** Fork: the replaced sandbox is stopped and kept, never destroyed. */
+  keepSandbox?: true;
   constructor(
     readonly predecessorRunId: string | null,
     /** The sandbox that still holds the unretired owner, when known. */
@@ -77,6 +79,8 @@ export type ReplaceBeforeReuseMarker = {
   runId: string;
   predecessorRunId: string | null;
   recordedAt: string;
+  /** Fork: this sandbox can hold more than its saves: it is kept when another one takes its place. */
+  keepSandbox?: true;
 };
 
 export function readReplaceBeforeReuseMarker(metadata: Record<string, unknown> | null | undefined): ReplaceBeforeReuseMarker | null {

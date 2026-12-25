@@ -5,6 +5,7 @@ import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { savedDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
 import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -23,11 +24,13 @@ import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
+  dedicatedDbConnectionStats,
   heartbeatRuns,
   issueComments,
   issueTreeHolds,
   issueThreadInteractions,
   issues,
+  withDedicatedDbConnection,
   type Db,
 } from "@paperclipai/db";
 
@@ -187,6 +190,12 @@ export async function prepareConversationTurn(
       return { context, reset: false, conversation: false };
     // Chat prepares before checkout. Check the automatic decision under this
     // same lock, before activating the chat or taking any of its saved input.
+    // Fork: do not activate a chat or take input over a later decision.
+    // Leave the status transition to the recorded run's versioned checkout.
+    const saved = savedDecision(run);
+    const recorded = saved?.kind === "recorded";
+    if (recorded && !await savedReceiptCurrent(tx as unknown as Db, issue, run.agentId, saved, run.id, true))
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
         issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
@@ -332,7 +341,7 @@ export async function prepareConversationTurn(
       .update(issues)
       .set({
         conversationState: "active",
-        status: "in_progress",
+        ...(recorded ? {} : { status: "in_progress" }),
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id));
@@ -477,8 +486,8 @@ export async function settleConversationTurn(
           .limit(1)
       : [];
     const owedOpening = !pendingFollowup && wake ? await unansweredSteeredOpening(tx, run.companyId, run.id) : null;
-    const pending = pendingFollowup ?? (owedOpening && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
-      ? owedOpening : null);
+    let pending = Boolean(pendingFollowup);
+    for (const id of owedOpening?.commentIds ?? []) pending ||= !(await ownPendingCardHolds(tx, run.companyId, run.id, id));
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
@@ -837,10 +846,8 @@ export async function deliverConversationComments(
     if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
     return { invokable: false, reason: block.reason };
   };
-  for (;;) {
-    const delivered = await db.transaction(async (tx) => {
-      // Contenders release their connection while waiting so concurrent sends
-      // cannot exhaust the pool needed by normal wake admission.
+  const attemptDelivery = (lockDb: Db) => {
+    return lockDb.transaction(async (tx) => {
       const locks = await tx.execute(
         sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
       );
@@ -896,6 +903,12 @@ export async function deliverConversationComments(
       }
       return "delivered" as const;
     });
+  };
+  const useDedicatedConnection = dedicatedDbConnectionStats(db) !== null;
+  for (;;) {
+    const delivered = useDedicatedConnection
+      ? await withDedicatedDbConnection(db, attemptDelivery)
+      : await attemptDelivery(db);
     if (delivered !== "retry") {
       if (delivered === "delivered") {
         const { closeConversationResetHold, reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");

@@ -17,7 +17,7 @@ import {
 } from "./native-runner-checkpoint-crypto-pool.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
-import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
+import { runnerdStateAttachedWithoutTurn, runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -343,6 +343,19 @@ export async function validateNativeRunnerCheckpointOwner(
             .where(eq(nativeRunFinalizations.runId, heartbeatRuns.id))))) : [];
     const [unstartedSuccessor] = !successor && !preparingSuccessor && !waitingSuccessor && task?.executionRunId && task.executionRunId !== owner.runId
       ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
+    // Fork: a newer start of the task that runs another conversation writes nothing of this one, and its own save has a place
+    // of its own. The settled owner's last turn may still be saved while that start is at work, or when it is over. Not beside a
+    // start that no server holds: anybody can still take it up.
+    const [otherConversation] = !successor && !preparingSuccessor && !waitingSuccessor && !unstartedSuccessor && !newWork
+      && task?.executionRunId && task.executionRunId !== owner.runId
+      ? await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, task.executionRunId), eq(heartbeatRuns.companyId, owner.companyId),
+          eq(heartbeatRuns.nativeIssueId, owner.issueId),
+          or(isNotNull(heartbeatRuns.finishedAt), exists(tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+            eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, owner.companyId),
+            isNotNull(nativeRunFinalizations.leaseOwner), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))))),
+          sql`${heartbeatRuns.nativeSessionId} <> (select source.native_session_id from heartbeat_runs source
+            where source.id = ${owner.runId} and source.company_id = ${owner.companyId})`)) : [];
     // A follow-up that carried a settled predecessor's provider session (admission rebinds that checkpoint to it) and
     // then failed before the Runner did anything for it holds exactly the predecessor's saved state. Its warm owner's
     // close must still be able to save it: otherwise that owner can never be retired and every later run on the
@@ -350,7 +363,7 @@ export async function validateNativeRunnerCheckpointOwner(
     const carriedOnly = !current.resultId && !newWork && (owned as { phase?: unknown }).phase === "terminal_failure"
       && !await runnerOriginatedWork(tx, owner);
     if ((!current.resultId && !carriedOnly) || newWork || !task
-      || (task.executionRunId && task.executionRunId !== owner.runId && !successor && !preparingSuccessor && !waitingSuccessor && !unstartedSuccessor)) {
+      || (task.executionRunId && task.executionRunId !== owner.runId && !successor && !preparingSuccessor && !waitingSuccessor && !unstartedSuccessor && !otherConversation)) {
       throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
     }
   }
@@ -406,13 +419,20 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
   const history = coordinator?.recoveryHistory ?? [];
   const claimIndex = history.findLastIndex(entry => entry?.disposition !== "awaiting_evidence");
   const claimWait = sql`${nativeRunFinalizations.recoveryHistory}->${claimIndex}::int->'evidence'->'waitingForOwner'`;
-  const waitsOnlyForOwner = (waiting: SQL) => sql`(coalesce(${waiting}, 'null'::jsonb) = 'null'::jsonb
-    or (${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId}))`;
+  // Fork: a waiting run names the conversation's last run that succeeded. After a turn that failed or was stopped that is an earlier
+  // run than the one that holds the session here. The wait is for the same conversation on the same controller, so it is this owner's.
+  const namesEarlierRunOfConversation = (waiting: SQL) => sql`exists (select 1 from heartbeat_runs named
+    join heartbeat_runs source on source.company_id = named.company_id and source.agent_id = named.agent_id
+      and source.native_issue_id = named.native_issue_id and source.native_session_id = named.native_session_id
+    where named.id::text = ${waiting}->>'runId' and named.company_id = ${owner.companyId} and source.id = ${owner.runId}
+      and coalesce(named.started_at, named.created_at) <= coalesce(source.started_at, source.created_at))`;
+  const namesOwner = (waiting: SQL) => sql`(${waiting}->>'controllerBootId' = ${owner.bootId}
+    and (${waiting}->>'runId' = ${owner.runId} or ${namesEarlierRunOfConversation(waiting)}))`;
+  const waitsOnlyForOwner = (waiting: SQL) => sql`(coalesce(${waiting}, 'null'::jsonb) = 'null'::jsonb or ${namesOwner(waiting)})`;
   const noProcess = and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt));
   const preparing = and(isNull(nativeRunFinalizations.runId), eq(heartbeatRuns.runtimeMode, "legacy"),
     eq(heartbeatRuns.issueId, owner.issueId), eq(heartbeatRuns.executionStage, "preparing"), isNotNull(heartbeatRuns.controllerBootId),
     gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`), noProcess);
-  const namesOwner = (waiting: SQL) => sql`(${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId})`;
   // A same-run retry past its first provider attempt that did no provider work of its own carries this owner's session
   // untouched; unleased and waiting on exactly this owner (its run and boot), it is this owner's successor too.
   const untouchedRetryPastFirstAttempt = and(sql`${nativeRunFinalizations.attempt} > 0`,
@@ -862,6 +882,14 @@ export async function nativeRunnerCheckpointRemoteBootstrapEvidence(
   if (runnerdStateIsIncompleteBootstrap(saved.state)) return { proof: "bootstrap_incomplete", runnerInstanceId: saved.runnerInstanceId };
   return runnerdStateHasNoProviderTurn(saved.state)
     ? { proof: "session_opened_without_turn", runnerInstanceId: saved.runnerInstanceId } : null;
+}
+
+/** Fork: the journal of a run whose Runner opened the saved session and then got no order but to end. */
+export async function nativeRunnerAttachedWithoutTurn(
+  db: Pick<Db, "select">, binding: Binding, expected: { runnerInstanceId: string; normalizedSessionId: string },
+): Promise<boolean> {
+  const saved = await readBootstrapControllerState(db, binding, expected.normalizedSessionId);
+  return saved !== null && saved.runnerInstanceId === expected.runnerInstanceId && runnerdStateAttachedWithoutTurn(saved.state);
 }
 
 export async function nativeRunnerCheckpointNeverOpened(

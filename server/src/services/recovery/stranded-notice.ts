@@ -6,6 +6,7 @@ import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { savedFilesMissingText, WITHOUT_SAVED_FILES, type savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
@@ -25,19 +26,6 @@ export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
 
-/** Fork: the task's save is not there, and no other saved folder was found that proves the store to be the right one. A person decides. */
-export const REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION =
-  "This task's saved files can't be found, and no other saved files of this organization either. The storage is probably not set up "
-  + "right, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and the task goes on "
-  + "with its files. Press Retry only if you can do without them: it goes on in a new folder.";
-
-/** Fork: many folders have lost their newest save within an hour. What Retry then takes depends on what is there. */
-export const REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION =
-  "The newest saved files of this task can't be found, and the same happened to other tasks within the last hour. The storage itself "
-  + "probably has a problem, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and "
-  + "the task goes on with all its files. Press Retry only if you can't wait: the task then goes on from an older save, or in a new "
-  + "folder if there is none, and the newest changes don't come back by themselves.";
-
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
 
@@ -54,7 +42,8 @@ export type StrandedRecoveryNoticeSeed = {
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
 
 export function withoutRetryInstruction(text: string): string {
-  const kept = text.split(/(?<=[.!?])\s+/).filter(sentence => !/\bretry\b/i.test(sentence));
+  // Fork: nor is the other way offered, which ends its text.
+  const kept = text.split(WITHOUT_SAVED_FILES, 1)[0]!.trim().split(/(?<=[.!?])\s+/).filter(sentence => !/\bretry\b/i.test(sentence));
   return [...kept, SAVED_WORK_HELD_SENTENCE].join(" ");
 }
 
@@ -618,13 +607,13 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
     failedStage?: string | null;
     previousSessionUnconfirmed?: boolean;
-    /** Fork: the store didn't have the run's saved folder, and a person's Retry goes on without it. */
-    savedFilesMissing?: boolean | "many_at_once";
+    /** Fork: the store didn't have the run's saved folder, and a person decides. */
+    savedFilesMissing?: ReturnType<typeof savedFilesMissing>;
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
   const scanNotice = input.sourceRun?.savedFilesMissing
-    ? { title: "Saved files are missing", nextAction: input.sourceRun.savedFilesMissing === "many_at_once" ? REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION : REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+    ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
@@ -693,7 +682,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
-        input.recoveryCause === "configuration_incomplete" ||
+        input.recoveryCause === "configuration_incomplete" || Boolean(input.sourceRun?.savedFilesMissing) ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,

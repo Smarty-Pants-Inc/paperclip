@@ -29,6 +29,7 @@ import { registerDecisionPrioritizationWork } from "./services/decision-prioriti
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
+import { registerSavedConversationReading } from "./services/native-runtime/saved-conversation-reading.fork.js";
 import { registerNativeHarnessBackupExpirationWork } from "./services/native-runtime/native-harness-backup-expiration-work.js";
 import { registerGitHubConnectionEventWork, registerGitHubConnectionContinuityWork } from "./services/github-connection-work.js";
 import { registerProviderTraceRetentionWork } from "./services/provider-trace-retention-work.js";
@@ -175,6 +176,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
+import { startPreparedStatementReport } from "./services/prepared-statement-report.fork.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -1217,8 +1219,9 @@ async function startServerWithDatabaseTeardown(
       directDatabaseUrl: deploymentListenUrl, isWarmStandby,
     }) : null;
   const ownsNativeCommands = mayOwnRuns && (deploymentListenUrl !== null || crossProcessWork);
-  const cancellationDelivery = ownsNativeCommands ? registerNativeCancellationDelivery(db as any, deliveryWork,
-    { personStopRunCancellation: accountingHeartbeat }) : null;
+  // Fork: every server that owns runs takes over the held Stops of the one before it. On a plain server that is all this pass does.
+  const cancellationDelivery = mayOwnRuns ? registerNativeCancellationDelivery(db as any, deliveryWork,
+    { personStopRunCancellation: accountingHeartbeat, onlyHeldStops: !ownsNativeCommands }) : null;
   const runtimeResponseDelivery = ownsNativeCommands ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
   const steeringDelivery = mayOwnRuns && crossProcessWork ? registerBoardQueuedCommentSteering(db as any, deliveryWork) : null;
   await deploymentHints?.ready();
@@ -1287,6 +1290,7 @@ async function startServerWithDatabaseTeardown(
   });
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", () => eventLoopStallMonitor.stop());
+  server.once("close", startPreparedStatementReport(db, pluginMigrationDb));
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
@@ -1625,6 +1629,10 @@ async function startServerWithDatabaseTeardown(
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);
+  const savedConversationReading = registerSavedConversationReading(db as any, deliveryWork,
+    () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
+  trackHeartbeatSchedulerWork(savedConversationReading.ready);
+  server.on("close", savedConversationReading.stop);
   const providerTraceRetentionWork = registerProviderTraceRetentionWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
   trackHeartbeatSchedulerWork(providerTraceRetentionWork.ready);

@@ -1,6 +1,5 @@
 import { notifyIssueGraphRecovery, notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { logRecoveryAssignment } from "./issue-recovery-actions.js";
-import { handOffProviderCrash } from "./native-interruption-continuation.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
@@ -107,7 +106,8 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           eq(issueRecoveryActions.companyId, source.companyId),
           eq(issueRecoveryActions.sourceIssueId, source.issueId),
           eq(issueRecoveryActions.kind, "active_run_watchdog"),
-          inArray(issueRecoveryActions.cause, [...NATIVE_HANDOFF_CAUSES]),
+          // Fork: not a crash. Its message goes on by itself, and its own bound of 30 minutes tells a person.
+          inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES.filter(cause => cause !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE)),
           sql`${issueRecoveryActions.evidence}->>'runId' = ${next.sourceRunId}`,
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           eq(issueRecoveryActions.ownerType, "system"),
@@ -116,15 +116,11 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
         )).orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
         if (sibling && run && holdStillCurrent(task, run, sibling)) {
           const now = new Date();
-          if (sibling.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
-            await handOffProviderCrash(tx as unknown as Db, sibling, "recovery_exhausted", now);
-          } else {
-            const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-              .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
-            if (assigned) {
-              await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
-              await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
-            }
+          const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+            .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
+          if (assigned) {
+            await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
+            await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
           }
         }
       }
