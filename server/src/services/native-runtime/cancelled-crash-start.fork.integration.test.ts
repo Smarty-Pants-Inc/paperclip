@@ -91,6 +91,49 @@ describeEmbeddedPostgres("a crash's further start that was cancelled while it wa
     expect(runs[3]!.nativeSessionId === t.first.nativeSessionId, "the same conversation").toBe(!anew);
   }, 180_000);
 
+  /** Every start that waits is cancelled. */
+  async function cancelAll(t: Awaited<ReturnType<typeof waiting>>["t"]) {
+    const waits = (await t.runs()).filter(run => run.status === "queued");
+    expect(waits.length, "one waits").toBeGreaterThan(0);
+    for (const run of waits) await cancel(t, run, "a person");
+  }
+  // The person's /new is cancelled before any start has carried it out. It stays their word, whichever way it came in.
+  const asked = {
+    "after the Stop": async () => { const { t, run } = await waiting(); await cancel(t, run, "a person"); await say(t, "/new"); return t; },
+    "while the start waits": async () => { const { t } = await waiting(); await say(t, "/new"); return t; },
+    "after a Pause": async () => {
+      const { t } = await waiting();
+      await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
+      await t.heartbeat.cancelActiveForAgent(t.agentId);
+      await t.db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, t.agentId));
+      await say(t, "/new");
+      return t;
+    },
+    "before any further start": async () => { const t = await task(); await t.settle(); t.edits.holdClaim = true; await say(t, "/new"); return t; },
+  };
+  const goOn = {
+    "a message": (t: Awaited<ReturnType<typeof waiting>>["t"]) => say(t, WORDS),
+    "a Retry of the crashed run": (t: Awaited<ReturnType<typeof waiting>>["t"]) => retryRun(t, t.crashed.id),
+    "the task's Retry": async (t: Awaited<ReturnType<typeof waiting>>["t"]) => {
+      const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "local_implicit",
+        observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
+      expect(retry.accepted, JSON.stringify(retry)).toBe(true);
+      await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+    },
+  };
+  realProcessIt.each([...(Object.keys(asked) as (keyof typeof asked)[]).map(when => [when, "a message"] as const),
+    ["after the Stop", "a Retry of the crashed run"], ["after the Stop", "the task's Retry"], ["while the start waits", "the task's Retry"]] as const)(
+    "a /new %s is cancelled before it starts, and then %s begins the new conversation", async (when, what) => {
+    const t = await asked[when]();
+    await cancelAll(t);
+    await goOn[what](t);
+    await goesOn(t);
+    const runs = await t.runs(), seen = JSON.stringify(runs.map(r => [r.status, r.errorCode, r.contextSnapshot?.wakeReason, r.contextSnapshot?.forceFreshSession, r.nativeSessionId]));
+    expect(await t.opens(), seen).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
+    expect(runs.at(-1), seen).toMatchObject({ status: "succeeded" });
+    expect(runs.at(-1)!.nativeSessionId, "a new conversation").not.toBe(t.first.nativeSessionId);
+  }, 180_000);
+
   realProcessIt("a person stops the next start too, and their message goes on in the same conversation", async () => {
     const { t, run } = await waiting();
     await cancel(t, run, "a person");
