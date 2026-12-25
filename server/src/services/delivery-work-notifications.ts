@@ -64,6 +64,7 @@ export const DELIVERY_QUEUES = {
   automaticCompletionReviews: "automatic-completion-reviews",
   obsoletePolicyReviews: "obsolete-policy-reviews",
   cancelledWorkspacePreservation: "cancelled-workspace-preservation",
+  brokenOffTurns: "broken-off-turns",
   instructionCollection: "instruction-collection",
   directoryCleanup: "directory-cleanup",
   instructionCommit: "instruction-commit",

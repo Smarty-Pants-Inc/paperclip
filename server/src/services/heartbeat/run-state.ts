@@ -1972,6 +1972,8 @@ export function createHeartbeatRunState(db: Db) {
     expectedSession?: Pick<typeof agentTaskSessions.$inferSelect, "id" | "lastRunId">;
     /** Write only over the stub this run's own turns created, never insert: a Reset Sessions or a newer run wins. */
     ownedStubOf?: { runId: string; startedAt: Date | null };
+    /** Fork: a Runner's failed run writes only while no later run has the pointer, and doesn't bring back a session that was reset. */
+    failedNativeRun?: { runId: string; startedAt: Date | null; hadSession: boolean };
   }) {
     return db.transaction(async (tx) => {
       const [issue] = isCanonicalUuid(input.taskKey)
@@ -1982,7 +1984,11 @@ export function createHeartbeatRunState(db: Db) {
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
     const sessionRow = tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey)));
-    const existing = await (input.ownedStubOf ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);
+    const failed = input.adapterType === "paperclip_runner" && issue ? input.failedNativeRun : undefined;
+    const existing = await (input.ownedStubOf || failed ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);
+    if (failed && !existing && failed.hadSession) return null;
+    if (failed && existing && !await taskSessionLinkReplaceable(tx, existing.lastRunId, { companyId: input.companyId, agentId: input.agentId,
+      issueId: issue!.id, runId: failed.runId, startedAt: failed.startedAt })) return null;
     // The stub's turn source names its run (runner-goals.ts), as for the native task session publications.
     const owner = input.ownedStubOf;
     if (owner && (!existing || !issue || !existing.goalSourceId?.endsWith(`:${owner.runId}`)

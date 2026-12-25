@@ -2,7 +2,8 @@ import { and, desc, eq, exists, inArray, isNull, ne, notExists, or, sql } from "
 import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
-import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
+import { dependencyCheckoutVersion } from "../issue-dependency-wakeups.js";
+import { savedDecision } from "../saved-receipt-authority.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
 /**
@@ -63,12 +64,17 @@ export const crashTurnTaskFields = {
 export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, keyof typeof crashTurnTaskFields> | undefined,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "contextSnapshot" | "wakeupRequestId">) {
   const context = run.contextSnapshot ?? {};
-  const dependency = settledDependencyDecision(run);
-  if (!dependency && !automaticCrashResume(context)) return true;
+  // Fork: recorded recovery and dependency wakes both require their own checkout.
+  const saved = savedDecision(run);
+  const automatic = saved?.kind === "dependency" || saved?.kind === "recorded" ? saved : null;
+  if (!automatic && !automaticCrashResume(context)) return true;
   if (!task || task.id !== context.issueId || task.assigneeAgentId !== run.agentId ||
       task.executionRunId !== run.id || task.checkoutRunId !== run.id) return false;
-  return dependency ? task.status === "in_progress" && task.statusVersion === dependencyCheckoutVersion(dependency)
-    && task.lastStatusDecisionId === dependency.lastStatusDecisionId : crashDecisionCurrent(task, context);
+  // The adjacent savedRunCurrent verifies the version, including runnable moves by people or agents.
+  if (automatic?.kind === "recorded") return ["todo", "in_progress"].includes(task.status)
+    && task.lastStatusDecisionId === automatic.lastStatusDecisionId;
+  return automatic ? task.status === "in_progress" && task.statusVersion === dependencyCheckoutVersion(automatic)
+    && task.lastStatusDecisionId === automatic.lastStatusDecisionId : crashDecisionCurrent(task, context);
 }
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
@@ -237,11 +243,13 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     or(
       and(eq(issueRecoveryActions.status, "active"),
-        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE]),
+        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE]),
         // A newer same-run continuation written beside the system's save is
         // covered only while that save still systems. An exhausted save hands
         // the newest same-run hold to the board; it no longer covers this one.
         or(sql`not (${savedWorkspaceForRunCondition()})`, savedWorkspaceStillSystems())),
+      // Fork: a crash keeps its bound also after the save has given up: nothing else would tell a person then.
+      and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)),
       and(eq(issueRecoveryActions.status, "active"),
         inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
         // A run proven not to have changed a file needs no save: its last saved version is what the continuation uses.

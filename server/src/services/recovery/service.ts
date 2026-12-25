@@ -26,7 +26,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
-import { manyLostTheirSave, retryGoesOnWithout } from "../remote-workspace-missing-save-reason.fork.js";
+import { savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -50,6 +50,7 @@ import {
 } from "../claude-code-version-failure.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
+import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -5094,7 +5095,7 @@ export function recoveryService(
             resultJson: parseObject(input.latestRun.resultJson),
             ...failureStage,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
-            savedFilesMissing: manyLostTheirSave(input.latestRun.error) ? "many_at_once" : retryGoesOnWithout(input.latestRun.error) !== null,
+            savedFilesMissing: savedFilesMissing(input.latestRun.error),
           }
         : null,
     });
@@ -5943,7 +5944,8 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
-      if (activeRecoveryAction?.ownerType === "board") {
+      // Fork: nor may it race the person who decides on a task in Plan mode whose agent was reminded once and still saved no plan.
+      if (activeRecoveryAction?.ownerType === "board" || waitsForPersonsPlanChoice(issue, activeRecoveryAction, latestRun?.id)) {
         result.skipped += 1;
         continue;
       }

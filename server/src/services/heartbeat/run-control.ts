@@ -1,3 +1,4 @@
+import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -92,7 +93,7 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
-import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode, retryDeadlockVictim } from "../transient-lock-contention.js";
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
@@ -991,7 +992,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       let deferral: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          const retained = await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          if (!retained && cancelledRun.nativeIssueId) {
+            // An accepted result leaves its prepared files to the finalizer. Between tries it holds no
+            // execution lease, but stopping the sandbox now would make its next archive command fail.
+            // Finalization already wakes lease settlement on success or after the last failure.
+            const [saving] = await db.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations).where(and(
+              eq(nativeRunFinalizations.companyId, cancelledRun.companyId), eq(nativeRunFinalizations.runId, cancelledRun.id),
+              eq(nativeRunFinalizations.issueId, cancelledRun.nativeIssueId),
+              inArray(nativeRunFinalizations.phase, ["result_accepted", "workspace_finalizing", "retryable_failure"]),
+            ));
+            if (saving?.resultId) return;
+          }
           await settleStoppedSshWorkspace(db, cancelledRun, activeRunExecutions.has(input.runId));
           deferral = null;
           break;
@@ -1152,7 +1164,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const previous = readLeaseReleaseDeferral(lease.metadata);
       const attempts = (previous?.attempts ?? 0) + 1;
       const deferral: LeaseReleaseDeferral = { reason, attempts,
-        retryAt: nextLeaseReleaseRetryAt(previous, attempts),
+        retryAt: retryWithinWarmCloseHold(nextLeaseReleaseRetryAt(previous, attempts), lease),
         failingSince: previous?.failingSince ?? new Date().toISOString(),
         triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: nextLeaseReleaseBootIds(previous),
         providerResourceDisposition: providerResourceDisposition ?? null };
@@ -2264,7 +2276,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await retryDeadlockVictim(() => db.transaction(tx => fence(tx as unknown as Db)));
       } catch (error) {
         stopOwnership?.release();
         throw error;

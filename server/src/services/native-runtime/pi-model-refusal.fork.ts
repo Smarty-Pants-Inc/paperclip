@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpointHeader, NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES } from "./native-runner-checkpoint.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 
@@ -23,8 +24,10 @@ export async function piModelRefusalOwners(db: Db, binding: {
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
     eq(heartbeatRuns.nativeSessionId, attachment.normalizedSessionId), eq(heartbeatRuns.id, runId)));
   if (!current) return null;
+  // The refused run and its writer are before this run unless they worked after a turn of its own, whichever was made first.
+  const before = await workedAfter(db, { companyId, runId, otherRunId: refusedRunId, ownTurn: true }) ? current.createdAt : new Date();
   const selection = { companyId, agentId, issueId, normalizedSessionId: attachment.normalizedSessionId,
-    currentRunId: runId, beforeCreatedAt: current.createdAt };
+    currentRunId: runId, beforeCreatedAt: before };
   const physical = await findNativeSessionResumeRun(db, { ...selection, includeProgressBarrier: true });
   if (physical?.id !== attachment.runId) return null;
   const writer = await findNativeSessionResumeRun(db, selection);

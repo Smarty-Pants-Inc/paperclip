@@ -1603,6 +1603,15 @@
  ],
  "byDesign": [
   {
+   "title": "src/live/runnerd-codex-transport-adoption.test.ts > asks a connected adopted runner nothing while its liveness probe rejects; a frozen one is closed by the ping and refused (past-grace)",
+   "file": "packages/paperclip-runner/src/live/runnerd-codex-transport-adoption.test.ts",
+   "error": "Error: Test timed out in #ms.",
+   "at": "it.each([\"within-grace\", \"past-grace\", \"reset-by-success\"] as const)(",
+   "twin": "packages/paperclip-runner/src/live/runnerd-codex-transport-adopted-grace.fork.integration.test.ts > still gives up a long connected Runner when the grace after its first break is over",
+   "since": "2026-12-24",
+   "why": "A Runner that was connected for longer than the reconnect grace gets the whole grace when its connection breaks; upstream's test expects that one failed probe after such a break ends the run at once, and waits for that until its time is over."
+  },
+  {
    "title": "src/drivers/acpx/runtime-sandbox.test.ts > ACPX runtime sandbox > writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in",
    "file": "packages/paperclip-runner/src/drivers/acpx/runtime-sandbox.test.ts",
    "error": "AssertionError: expected { useG#Credits: false } to deeply equal { useG1Credits: true }",

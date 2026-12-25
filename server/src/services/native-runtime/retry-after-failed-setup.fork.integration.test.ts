@@ -3,11 +3,11 @@
 // executor and Runner; the provider is a stand-in at its plug-in's RPC edge.
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -34,18 +34,25 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    // The cases share a company. Work that an earlier one left waiting must not start in this one, with this one's boxes.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+  });
   afterEach(async () => { await t?.close(); });
 
-  /** The first box refuses the calls this names, until the returned function lets it work again. */
-  function refuse(when: (method: string, params: Record<string, unknown>) => boolean,
-    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" })) {
+  /** The first box, or every one, refuses the calls this names, until the returned function lets it work again. */
+  function refuse(when: (method: string, params: Record<string, unknown>) => boolean | Promise<boolean>,
+    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" }), everyBox = false) {
     const [box] = [...t.boxes.keys()], call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
     let refusing = true;
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, unknown>, ...rest: never[]) => {
       const lease = params.lease as { providerLeaseId?: string } | undefined;
-      if (refusing && (lease?.providerLeaseId ?? params.providerLeaseId) === box && when(method, params))
+      if (refusing && (everyBox || (lease?.providerLeaseId ?? params.providerLeaseId) === box) && await when(method, params))
         throw refusal();
+      // As the provider's plug-in does it: a release stops the box and says so. Without that word nobody may use the folder again.
+      if (everyBox && method === "environmentReleaseLease") method = "environmentStopLease";
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;
     return () => { refusing = false; };
@@ -85,8 +92,9 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   }
 
   const waiting = async () => (await t.runs()).some(run => ["queued", "running", "scheduled_retry"].includes(run.status));
+  /** Every pass waits for the turns themselves, so a slow turn is no fault here. The case's own limit ends it. */
   async function settled() {
-    await expect.poll(async () => { await t.drain(); return waiting(); }, { timeout: 40_000 }).toBe(false);
+    while (await waiting()) await t.drain();
     return t.runs();
   }
 
@@ -111,7 +119,8 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     app.use(errorHandler);
     const response = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
     expect(response.status, response.body.error).toBeLessThan(300);
-    await expect.poll(async () => (await t.drain()).at(-1)!.id, { timeout: 20_000 }).not.toBe(failed.id);
+    // The answer can come before the run is there. Its turn is waited for apart: the time a turn takes says nothing about the press.
+    await expect.poll(async () => (await t.runs()).at(-1)!.id, { timeout: 20_000 }).not.toBe(failed.id);
     return (await t.drain()).at(-1)!;
   }
 
@@ -228,11 +237,12 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await t.db.insert(agentTaskSessions).values(saved!);
   }
 
-  /** A second turn whose folder never leaves its box, and the message after it. */
-  async function unsavedFolder() {
+  /** A second turn whose folder never leaves its box, and the message after it. The provider refuses every box's transfers: a new box can't
+   * take the folder either, so the start for that message fails, whichever box it takes. */
+  async function unsavedFolder(refused = async () => true) {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    const working = refuse(transfers);
+    const working = refuse(async method => transfers(method) && await refused(), undefined, true);
     await t.say("The second turn, never saved.");
     await t.drain();
     await t.say(WORDS);
@@ -240,14 +250,30 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     return { first, working };
   }
 
+  /** The leases that one transaction wrote more than once to take a stopped sandbox. A second write checks the lease's foreign keys again, and waits there with the
+   * lease in hand. The failing start's own end holds one of those rows and waits for the lease: PostgreSQL then ends one of the two. */
+  async function takenWithTwoWrites() {
+    // The counter stands in the database, which the cases share. It goes at the end, and at the start if a case before broke off.
+    const takeDown = async () => { for (const counter of ["function if exists note_lease_write() cascade", "table if exists lease_writes"]) await t.db.execute(sql.raw(`drop ${counter}`)); };
+    await takeDown();
+    await t.db.execute(sql.raw("create table lease_writes (xact bigint not null, lease uuid not null)"));
+    await t.db.execute(sql.raw(`create function note_lease_write() returns trigger language plpgsql as $$
+      begin if new.status = 'pending_cleanup' then insert into lease_writes values (txid_current(), new.id); end if; return null; end $$`));
+    await t.db.execute(sql.raw("create trigger note_lease_write after update on environment_leases for each row execute function note_lease_write()"));
+    return async () => {
+      const twice = (await t.db.execute(sql.raw("select lease from lease_writes group by xact, lease having count(*) > 1"))).length;
+      await takeDown();
+      return twice;
+    };
+  }
+
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
-    const { first, working } = await unsavedFolder();
     const failedStart = async () => (await t.runs()).find(run => run.status === "failed" && run.runtimeMode === "legacy");
+    // The transfers work again as soon as the first start has failed. The server's next run can follow in the same pass, before the test looks.
+    const { first } = await unsavedFolder(async () => !await failedStart()), takenTwice = await takenWithTwoWrites();
     for (let n = 0; n < 12 && !(await failedStart()); n++) await fiveMinutesLater();
     const failed = await failedStart();
     expect(failed?.errorCode).toBe("remote_workspace_restore_failed");
-    expect(await t.heard(WORDS)).toBe(0);
-    working();
     for (let n = 0; n < 5 && await waiting(); n++) await fiveMinutesLater();
     const next = (await t.runs()).find(run => run.retryOfRunId === failed!.id);
     // Its previousRunId names an older run than the start it follows.
@@ -257,6 +283,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(await newSessionNotes(next!)).toEqual([LOST]);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
     expect(await t.heard(WORDS)).toBe(1);
+    expect(await takenTwice(), "leases written twice to take their sandbox").toBe(0);
   }, 240_000);
 
   boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
