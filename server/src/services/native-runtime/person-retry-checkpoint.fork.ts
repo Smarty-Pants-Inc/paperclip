@@ -9,6 +9,7 @@ import { createHeartbeatRunState } from "../heartbeat/run-state.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { nativeSha256 } from "./canonical.js";
 import { checkpointEvents, failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { lastStartedAt, openedAfterMade } from "./native-run-order.fork.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -102,14 +103,15 @@ export async function untouchedWriter(db: Db, input: Omit<Binding, "actor" | "ru
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
     recovery: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'nativeControllerRecovery' is not null`,
     phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId, lease: nativeRunFinalizations.leaseOwner,
+    openedLater: openedAfterMade(sourceId),
   }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId),
     eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.issueId, issueId)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runId ? ne(heartbeatRuns.id, runId) : undefined,
       sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+    .orderBy(desc(lastStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   const writerIndex = rows.findIndex(row => row.id === pointer.lastRunId);
   const writer = rows[writerIndex];
-  if (rows[0]?.id !== sourceId || !writer || writer.mode !== "native" || writer.session !== session ||
+  if (rows[0]?.id !== sourceId || rows.some(row => row.openedLater) || !writer || writer.mode !== "native" || writer.session !== session ||
     writer.phase !== "committed" || !writer.result || writer.resultJson?.[FRESH_CONTINUATION_SUPERSEDED_KEY] != null) return;
   const saved = object(writer.checkpoint);
   const identity = object(saved.identity);
