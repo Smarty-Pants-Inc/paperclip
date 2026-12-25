@@ -93,7 +93,7 @@ test("a page whose code is still loading shows that it loads, beside the sidebar
     await expect(page.locator(COMPOSER).last()).toBeVisible({ timeout: 30_000 });
     await page.getByRole("link", { name: /^Inbox/ }).first().click({ noWaitAfter: true });
     // The chat is gone, not only hidden: a hidden chat keeps drawing its live updates, and the new page waits for them.
-    await expect(page.locator(COMPOSER)).toHaveCount(0);
+    await expect(page.locator(COMPOSER)).toHaveCount(0, { timeout: 3_000 });
     await expect(page.getByRole("status").filter({ hasText: "Loading…" })).toBeVisible();
     await expect(page.getByRole("link", { name: /^Inbox/ }).first()).toBeVisible();
     release();
