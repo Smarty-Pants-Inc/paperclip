@@ -363,6 +363,12 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
       .set({ state: "resolved", updatedAt: now }).where(and(eq(sandboxCreationOperations.id, creationOperationId),
         eq(sandboxCreationOperations.companyId, lease.companyId), eq(sandboxCreationOperations.leaseId, lease.id),
         eq(sandboxCreationOperations.state, "cleanup_pending")));
+    // Fork: the files can have counted as saved before this answer. Then no recovery is left that would lift the hold.
+    if (stopped && settled?.leasePolicy === "retain_on_failure") {
+      const { settleRestoreHoldsAfterLateStop } = await import("./workspace-restore-hold-settlement.js");
+      const lifted = await settleRestoreHoldsAfterLateStop(tx as unknown as Db, { companyId: lease.companyId, runId: lease.heartbeatRunId! });
+      if (lifted.includes(settled.id)) return tx.select().from(environmentLeases).where(eq(environmentLeases.id, settled.id));
+    }
     return updated;
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;

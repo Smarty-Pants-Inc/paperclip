@@ -1715,6 +1715,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await settleRecoveredWorkspaceRestoreHolds(tx, { companyId, issueId: issue.id, runId: run.id, actionId: primaryId },
       { ...retired.authority.location, snapshotId: retired.authority.snapshotId });
   }
+  // Fork: the last stop can have been confirmed a moment ago, by a recovery that this decision ends before it completes.
+  const { settleRestoreHoldsAfterLateStop } = await import("./workspace-restore-hold-settlement.js");
+  await settleRestoreHoldsAfterLateStop(tx, { companyId, runId: run.id });
   const settleCoordinator = Boolean(
     coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase),
   );
