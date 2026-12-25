@@ -225,6 +225,8 @@ export async function reusableSandboxReplacementPlan(input: {
     return null;
   }
 
+  // Fork: its last Runner died with something else still at work in there, and what lies outside the task's folder is in no save.
+  if (input.unretiredOwnerRunId && readReplaceBeforeReuseMarker(lease.metadata)?.keepSandbox) return "keep";
   return "retire";
 }
 
