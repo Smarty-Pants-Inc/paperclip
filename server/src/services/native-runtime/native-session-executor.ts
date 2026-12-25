@@ -52,7 +52,7 @@ import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../enviro
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
-import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
+import { fellOpeningConversation, providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { outOfSightTooLong, saveHoldsLastTurn } from "./saved-history-out-of-sight.fork.js";
 import { giveUpConversation } from "./unsaved-last-turn.fork.js";
@@ -12339,7 +12339,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
 }
 
 /** Fork: the last save is lost, and this start got the very sandbox that it came from (earlier-save.fork.ts). Whether the conversation opens from there. */
-async function stateInSandboxOfLostSave(db: Db, execution: NativeExecutionInput, target: AdapterExecutionTarget | null | undefined): Promise<"opens" | { failed: string } | "unclear" | undefined> {
+async function stateInSandboxOfLostSave(db: Db, execution: NativeExecutionInput, target: AdapterExecutionTarget | null | undefined): Promise<"opens" | { failed: string; keep?: true } | "unclear" | undefined> {
   const id = target?.kind === "remote" && target.transport === "sandbox" && target.sandboxLeaseAcquisition?.outcome === "resumed" ? target.sandboxLeaseAcquisition.providerLeaseId : null;
   if (!id || target?.kind !== "remote" || target.transport !== "sandbox" || await earlierSaveOfRun(db, execution.binding) || !await startsInSandboxOfLastSave(db, execution.binding, id)) return undefined;
   if (!target.runner) return "unclear";
@@ -12348,11 +12348,17 @@ async function stateInSandboxOfLostSave(db: Db, execution: NativeExecutionInput,
     'if test ! -f "$1" || test ! -f "$2"; then echo absent; exit 0; fi; set -e; base64 < "$1" | tr -d "\\n"; echo; base64 < "$2" | tr -d "\\n"; echo',
     "paperclip-runner-lost-save", posix.join(directory, "runner-state.json"), posix.join(directory, runnerProviderStateFilename(execution))] }).catch(() => null);
   if (!read || read.exitCode !== 0 || read.timedOut) return "unclear";
+  const normalizedSessionId = nativeSessionKey(execution);
+  let runId: unknown;
   try {
     const [runner, providerState] = read.stdout.trim().split("\n").map(line => record(JSON.parse(Buffer.from(line, "base64").toString("utf8"))));
-    if (runner?.normalizedSessionId === nativeSessionKey(execution) && providerSessionIdentityIsPresent(remoteResumeProviderSessionIdentity({ execution, providerState: providerState! }))) return "opens";
-  } catch { /* Nothing that can be read as a state. */ }
-  return { failed: id };
+    if (runner?.normalizedSessionId !== normalizedSessionId || !providerSessionIdentityIsPresent(remoteResumeProviderSessionIdentity({ execution, providerState: providerState! }))) return { failed: id };
+    runId = runner.runId;
+  } catch { return { failed: id }; }
+  // The live state of a fallen start can only be set aside after comparing the conversation with the missing save.
+  // The sandbox still holds that conversation, but this start cannot open it.
+  if (typeof runId === "string" && await fellOpeningConversation(db, { ...execution.binding, normalizedSessionId, runId })) return { failed: id, keep: true };
+  return "opens";
 }
 
 async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecutionInput,

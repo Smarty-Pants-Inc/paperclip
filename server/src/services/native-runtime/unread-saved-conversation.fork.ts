@@ -157,7 +157,7 @@ export type UnreadStart = { leaseOwner?: string | null; claimed?: { leaseOwner: 
 /** The error to throw when the saved conversation of a start can't be read. Its coordinator ends here with the proof that this start never used
  * the conversation (preTurnFailure), so the next one opens that same one. A run that already had a turn is left to its own recovery. */
 export async function unreadSaveError(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }, start: UnreadStart,
-  error: unknown, /** This start got the sandbox of the save: what it holds doesn't open, or that isn't known. */ sandbox?: { failed: string } | "unclear"): Promise<unknown> {
+  error: unknown, /** This start got the sandbox of the save: what it holds doesn't open, or that isn't known. */ sandbox?: { failed: string; keep?: true } | "unclear"): Promise<unknown> {
   const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.claimed?.leaseOwner ?? start.leaseOwner;
   const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
     isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : inArray(nativeRunFinalizations.attempt, start.claimed?.attempt === 1 ? [0, 1] : [0]),
@@ -181,11 +181,11 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
       logger.error({ err: error, ...run, ...earlier }, "A saved conversation is missing or damaged in the file storage; the task goes on from an earlier save of it");
     } else {
       // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.
-      // So does its sandbox, when one stands that no start got: it holds the only copy.
+      // Keep the only copy, including one behind the state of a fallen start.
       const lost = await db.transaction(async tx => {
         const [marked] = await tx.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
           .returning({ runId: nativeRunFinalizations.runId });
-        if (marked) await keepSandboxOfMissingTurn(tx as unknown as Db, run, typeof sandbox === "object" ? sandbox.failed : undefined);
+        if (marked) await keepSandboxOfMissingTurn(tx as unknown as Db, run, typeof sandbox === "object" && !sandbox.keep ? sandbox.failed : undefined);
         return marked;
       });
       if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
