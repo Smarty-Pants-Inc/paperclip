@@ -4100,7 +4100,7 @@ function createSandboxEnvironmentDriver(
    */
   function putAwayWithoutStop(lease: EnvironmentLease, pluginId: string): boolean {
     const intent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as { warmSessionBackupOwed?: unknown } | undefined;
-    return intent?.warmSessionBackupOwed === true && reusableSandboxRetired(lease)
+    return intent?.warmSessionBackupOwed === true && reusableSandboxKeptAfterReplacement(lease)
       && lease.leasePolicy === "reuse_by_environment" && lease.metadata?.reuseLease === true
       && !pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")
       && pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentReleaseLease");

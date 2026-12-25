@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { activityLog, agentWakeupRequests, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -88,9 +88,9 @@ describeEmbeddedPostgres("the files of a refused save", () => {
     expect(t.boxes.size).toBe(2);
   }
 
-  boxIt.each([true, false])("stops the sandbox and ends the file hold after thirty more days (conversation saved by run end: %s)", async savedAtClose => {
+  boxIt.each([[true, false], [false, false], [false, true]])("stops the sandbox and ends the file hold after thirty more days (conversation saved by run end: %s, provider without a stop: %s)", async (savedAtClose, cannotStop) => {
     const t = await refusingSandboxTask(fixture);
-    const { db, heartbeat, issueId } = t;
+    const { db, heartbeat, issueId, provider, pluginWorkerManager } = t;
     try {
       const { box, second, old, run } = await refusedTurn(t);
       await comment(t);
@@ -105,11 +105,29 @@ describeEmbeddedPostgres("the files of a refused save", () => {
         await db.update(heartbeatRuns).set({ finishedAt: new Date(stamp.completedAt) }).where(eq(heartbeatRuns.id, second.id));
       } else {
         // A recovery that left the provider awake and did not confirm a stop.
+        provider.cannotStop = cannotStop;
         t.running.add(box);
         await db.update(environmentLeases).set({ status: "retained", releasedAt: null,
-          metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'` }).where(eq(environmentLeases.id, source.id));
+          metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
+            - ${cannotStop ? "nativeHarnessBackup" : ""}::text` }).where(eq(environmentLeases.id, source.id));
       }
       const sweep = () => heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      if (cannotStop) {
+        // E2B, Daytona and boxd: a sandbox that can't be paused at its release is deleted, unless the lease says that it holds a conversation.
+        const { call } = pluginWorkerManager;
+        let asks = 0;
+        const paused = vi.spyOn(pluginWorkerManager, "call").mockImplementation((async (...args: Parameters<typeof call>) => {
+          const [plugin, method, params] = args as unknown as [string, string, { providerLeaseId?: string; leaseMetadata?: Record<string, unknown> }];
+          if (method !== "environmentReleaseLease" || params.providerLeaseId !== box) return call(...args);
+          asks++;
+          if (params.leaseMetadata?.nativeHarnessBackup) throw new Error("the sandbox can't be paused");
+          return call(plugin, "environmentDestroyLease", params as never);
+        }) as typeof call);
+        try { await sweep(); } finally { paused.mockRestore(); }
+        expect.soft(asks).toBe(1);
+        expect(t.boxes.has(box), "a pause that fails").toBe(true);
+        await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` }).where(eq(environmentLeases.id, source.id));
+      }
       await sweep();
       expect.soft(t.running.has(box)).toBe(false);
       const end = new Date(Date.now() + 31 * DAY);
@@ -125,7 +143,9 @@ describeEmbeddedPostgres("the files of a refused save", () => {
       for (let i = 0; i < 3; i++) await sweep();
       expect([...t.boxes.keys()], "after the task is closed").toEqual([box]);
       expect(await removed()).toHaveLength(0);
-      expect.soft(await nextReplacedSandboxCleanupAt(db, 0)).toBe(savedAtClose ? +end + 30 * DAY : null);
+      // Without the word of a stop it is asked again.
+      if (cannotStop) expect.soft((await old()).metadata?.sandboxPutAway).toHaveProperty("until");
+      else expect.soft(await nextReplacedSandboxCleanupAt(db, 0)).toBe(savedAtClose ? +end + 30 * DAY : null);
       // However long: the only copy of a turn stays.
       for (const day of savedAtClose ? [31] : [31, 61, 400]) {
         await cleanUpReplacedSandboxes(db, new Date(+end + day * DAY));
@@ -136,7 +156,7 @@ describeEmbeddedPostgres("the files of a refused save", () => {
       const trace = { status: lease.status, reason: lease.failureReason, keys: Object.keys(lease.metadata ?? {}),
         end: (await run()).finishedAt, save: (lease.metadata?.nativeHarnessBackup as { completedAt?: string })?.completedAt,
         calls: t.cleanup.filter(call => call.providerLeaseId === box).map(call => call.method) };
-      expect.soft(Date.parse(trace.save ?? "") >= trace.end!.getTime(), JSON.stringify(trace)).toBe(savedAtClose);
+      if (!cannotStop) expect.soft(Date.parse(trace.save ?? "") >= trace.end!.getTime(), JSON.stringify(trace)).toBe(savedAtClose);
       expect.soft(t.boxes.has(box), JSON.stringify(trace)).toBe(!savedAtClose);
       if (!savedAtClose) expect.soft(t.cleanup.some(call => call.providerLeaseId === box && call.method === "environmentDestroyLease")).toBe(false);
       expect.soft(await removed()).toHaveLength(savedAtClose ? 1 : 0);
