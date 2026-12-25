@@ -16935,7 +16935,6 @@ export function createToolGatewayService(
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
           keepNoText: keepsNoResultText(tool),
-          patches: tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "read_pull_request", // Fork
           value: result,
           direction: "result",
           sensitiveMode: "redact",
