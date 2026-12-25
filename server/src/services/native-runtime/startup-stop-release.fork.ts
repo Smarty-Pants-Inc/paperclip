@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, lte } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { hasRecoveredCleanupStopReceipt, hasStoppedEphemeralPluginTaskCleanupReceipt } from "../remote-execution-termination.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { hasNativeProviderOrRunnerEvidence, isUnacknowledgedPersonRunOnlyStop, messageInterruptedRun } from "./pre-provider-person-stop.js";
 
@@ -50,7 +51,7 @@ export async function emptyStartupStopMayResume(db: Db, run: Source, issueId: st
 async function latestTaskRun(db: Db, companyId: string, issueId: string, agentId: string) {
   const [latest] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, nativeIssueId: heartbeatRuns.nativeIssueId,
-    runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, finishedAt: heartbeatRuns.finishedAt,
     resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["nativeCancellation", "cancellation",
       "cancelledByUserId", "cancelledByActorType", "queuedCommentInterruptQueueId", "queuedCommentInterruptTarget",
       "interruptionSource", "startupCancellation"]),
@@ -80,5 +81,16 @@ export async function startupStopHasLateWork(db: Db, companyId: string, issueId:
   if (!latest || latest.nativeIssueId !== issueId || latest.runtimeMode !== "native") return false;
   const deadline = latest.status === "failed" && latest.errorCode === "execution_finalization_deadline_exceeded" &&
     isUnacknowledgedPersonRunOnlyStop(latest);
-  return (deadline || undispatchedPersonStop(latest, issueId)) && hasNativeProviderOrRunnerEvidence(db, latest);
+  return (deadline || undispatchedPersonStop(latest, issueId)) && await hasNativeProviderOrRunnerEvidence(db, latest)
+    && !await askedForRunnerBeforeItsEnd(db, latest);
+}
+
+/** Fork: the server records its request for a Runner before anything of a start can work. With that record from before the run's end, the work was
+ * known when the Stop was settled: the task got its hold, or a person had already closed it. Whoever settled that decided about this work, so
+ * the next message is an ordinary one. */
+async function askedForRunnerBeforeItsEnd(db: Db, run: { id: string; companyId: string; finishedAt: Date | null }): Promise<boolean> {
+  if (!run.finishedAt) return false;
+  const [asked] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(), lte(heartbeatRunEvents.createdAt, run.finishedAt))).limit(1);
+  return asked !== undefined;
 }

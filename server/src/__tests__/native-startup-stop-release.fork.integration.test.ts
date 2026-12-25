@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, type Db,
@@ -21,6 +21,7 @@ import { decodeDurablePrpCheckpoint } from "../vendor/paperclip-runner/index.js"
 import { insertMigratedNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
 import { longTaskConversation } from "./helpers/long-task-conversation.js";
+import { shareWork } from "./helpers/shared-work.fork.js";
 
 function releaseFor(db: Db, companyId: string, issueId: string) {
   const heartbeat = heartbeatService(db);
@@ -67,6 +68,16 @@ const receipts: Array<Stop & { name: string }> = [
   { name: "before turn", stamped: true },
   { name: "dispatched", dispatched: true },
 ];
+
+/** What a hold keeps once a stopped run's remote files are saved. */
+const savedFilesEvidence = (runId: string, saveId: string) => ({
+  systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3, sourceRunId: runId,
+    generationId: randomUUID(), attemptId: randomUUID(), attempts: 1, retriesUsed: 0, revision: 3, state: "complete", phase: "reconcile_effects",
+    preservationOperationIds: [saveId], failure: null, intentId: null, deadlineAt: null, nextAttemptAt: null,
+    firstFailureAt: null, freshAttemptRunId: null, providerCooldownAt: null },
+  workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] },
+  workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "recovered", stage: "saving_receipts", attempt: 1, attemptLimit: 6, requestIds: [], retryable: true },
+});
 
 describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
   const h = createAttentionServiceHarness();
@@ -279,12 +290,7 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
       companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause, status: "resolved", outcome: "blocked",
       ownerType: "system", returnOwnerAgentId: workerId, resolvedAt: new Date(), fingerprint: `native-workspace:${runId}`,
       nextAction: "Keep the saved files.", evidence: { runId, automaticRecovery: { runId, replay: "blocked", policy: "preserve_without_replay_v1" },
-        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3, sourceRunId: runId,
-          generationId: randomUUID(), attemptId: randomUUID(), attempts: 1, retriesUsed: 0, revision: 3, state: "complete", phase: "reconcile_effects",
-          preservationOperationIds: [saveId], failure: null, intentId: null, deadlineAt: null, nextAttemptAt: null,
-          firstFailureAt: null, freshAttemptRunId: null, providerCooldownAt: null },
-        workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] },
-        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "recovered", stage: "saving_receipts", attempt: 1, attemptLimit: 6, requestIds: [], retryable: true },
+        ...savedFilesEvidence(runId, saveId),
         ...(status === "blocked" ? { nativeFailureBlock: { runId, statusVersion } } : {}) },
     }).returning();
     await db.insert(workspaceOperations).values({ id: saveId, companyId, issueId, heartbeatRunId: runId, phase: "workspace_recovery",
@@ -552,16 +558,21 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
 
 describeEmbeddedPostgres("admission after a native startup Stop", () => {
   const fixture = nativeRestartFixture();
+  let endWork = async () => {};
+  afterEach(async () => { await endWork(); endWork = async () => {}; vi.unstubAllEnvs(); });
 
-  async function started() {
+  /** With `shared`, this server shares its database with others: its delivery work starts the runs. */
+  async function started(shared = false) {
+    if (shared) vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const t = await longTaskConversation(fixture, { history: 0, bytes: 0, runs: 0, actionsPerRun: 0 });
+    if (shared) endWork = await shareWork(t.db, fixture.current.temporary.connectionString, t.heartbeat);
     const first = await t.send("Check the draft.");
     expect(first.run.nativeSessionId).toBeTruthy();
     return { ...t, first };
   }
 
-  async function stopped(stop: Stop) {
-    const t = await started();
+  async function stopped(stop: Stop, shared = false) {
+    const t = await started(shared);
     const { db, companyId, agentId, issueId, person, first } = t;
     const runId = randomUUID(), intentAuditId = randomUUID(), now = new Date(), pressed = new Date(now.getTime() - 100);
     const requestedAt = pressed.toISOString();
@@ -672,6 +683,78 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
       expect(await followUp(stop, true, true, reset)).toEqual(ordinary);
     }
   }, 300_000);
+
+  // The server had asked for this start's Runner before the Stop ended it, so what it left was known when the Stop was settled: the next
+  // message is an ordinary one, whether the task got a hold for it or not. Only work that shows after the end makes it begin anew.
+  for (const [servers, shared] of [["one server", false], ["one of several servers", true]] as const) realProcessIt.each([
+    ["goes on", "its hold is settled", {}], ["goes on", "a person closed its card as a false positive", {}],
+    ["goes on", "the task was already done when its Stop was settled", {}], ["goes on", "the hold of its unconfirmed Stop is settled", { deadline: true }],
+    ["goes on", "only its files were held, and they are saved", { stamped: true }], ["goes on", "the message waited until its files were saved", { stamped: true }],
+    ["begins anew", "its work shows only after the Stop, and nothing is held", {}],
+    ["begins anew", "its work shows only after its unconfirmed Stop was found empty", { deadline: true }],
+    ["begins anew", "its work shows only after its files were saved", { stamped: true }],
+  ] as const)(`the next message after a stopped start %s when %s (${servers})`, async (what, when, stop) => {
+    const t = await stopped(stop, shared), { db, companyId, issueId, agentId, person } = t, runId = t.run.id;
+    const late = what === "begins anew", files = when.includes("files"), waited = when.includes("waited"), done = when.includes("done");
+    const ofRun = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)), ofTask = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    const asksForRunner = async () => {
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "native.process_start_requested", stream: "system",
+        ...(late ? {} : { createdAt: t.pressed }) });
+      await db.update(heartbeatRuns).set({ nextEventSeq: 2 }).where(ofRun);
+    };
+    if (!late) await asksForRunner();
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body: "Check the revision.",
+      ...(waited ? { createdAt: new Date(t.pressed.getTime() + 50) } : {}) }).returning();
+    const commentId = comment!.id, payload = { issueId, commentId, mutation: "comment" };
+    const context = { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], source: "issue.comment", wakeReason: "issue_commented" };
+    let wakeId: string | undefined;
+    if (files) {
+      const saveId = randomUUID();
+      const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
+        status: "resolved", outcome: "blocked", ownerType: "system", returnOwnerAgentId: agentId, resolvedAt: new Date(), fingerprint: `native-workspace:${runId}`,
+        nextAction: "Keep the saved files.", evidence: { runId, automaticRecovery: { runId, replay: "blocked", policy: "preserve_without_replay_v1" }, ...savedFilesEvidence(runId, saveId) } }).returning();
+      await db.insert(workspaceOperations).values({ id: saveId, companyId, issueId, heartbeatRunId: runId, phase: "workspace_recovery",
+        status: "succeeded", finishedAt: new Date(), metadata: { recoveryActionId: hold!.id, storage: "remote_workspace" } });
+      await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId, phase: "workspace_finalize",
+        status: "succeeded", finishedAt: new Date(), metadata: { owningService: "workspace_recovery", preservationOperationIds: [saveId] } });
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(ofTask);
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_retry_cancelled" }).where(eq(nativeRunFinalizations.runId, runId));
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } }).where(ofRun);
+      if (waited) {
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, requestedAt: comment!.createdAt, requestedByActorType: "user", requestedByActorId: person,
+          source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+          payload: { ...payload, executionWait: { recoveryActionId: hold!.id, reason: "workspace_repair_required" }, _paperclipWakeContext: context } }).returning();
+        wakeId = wake!.id;
+      }
+    } else if (late) await t.release();
+    else if (done) {
+      await db.update(issues).set({ status: "done" }).where(ofTask);
+      await t.release();
+      expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)))).toEqual([]);
+      await db.update(issues).set({ status: "in_progress" }).where(ofTask);
+    }
+    else {
+      if ("deadline" in stop) await reconcileAbandonedExecutionControl(db);
+      else await t.release();
+      const held = await db.update(issueRecoveryActions).set({ status: "resolved", outcome: when.includes("false positive") ? "false_positive" : "restored", resolvedAt: new Date() })
+        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active"))).returning();
+      expect(held, "the Stop left a hold").toHaveLength(1);
+      await db.update(issues).set({ status: "in_progress", blockedTransitionAt: null }).where(ofTask);
+    }
+    if (late) await asksForRunner();
+    if (wakeId) {
+      const [run] = await db.select().from(heartbeatRuns).where(ofRun);
+      await t.heartbeat.resumeRemoteStopComments(run!, wakeId);
+    } else await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
+      payload, contextSnapshot: context });
+    await t.drain();
+    const runs = await t.runs(), next = runs.at(-1)!, turns = await t.turns();
+    expect(runs, "the message starts").toHaveLength(3);
+    expect(next.status, next.error ?? "").toBe("succeeded");
+    expect(next.contextSnapshot?.explicitUserContinuation, "an ordinary message").toBeUndefined();
+    expect({ sameConversation: next.nativeSessionId === t.first.run.nativeSessionId, sameThread: turns.at(-1)!.thread === turns[0]!.thread })
+      .toEqual({ sameConversation: !late, sameThread: !late });
+  }, 180_000);
 
   realProcessIt.each(receipts)("uses the responsible person's task conversation for a system wake: $name", async stop => {
     const t = await stopped(stop);
