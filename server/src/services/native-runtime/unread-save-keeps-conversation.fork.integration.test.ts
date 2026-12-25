@@ -74,11 +74,14 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     t = await refusingSandboxTask(fixture);
     // As a real provider does: a sandbox comes back with the folder it had.
     t.provider.reopenRecordedFolder = true;
-    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; },
-      crossProcessQueues: process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" });
-    const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
-    end = async () => { await signals.stop(); await coordinator.stop(); await t.close(); };
-    await signals.ready();
+    // With shared work the task's helper is such a server already.
+    if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") end = () => t.close();
+    else {
+      const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
+      const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
+      end = async () => { await signals.stop(); await coordinator.stop(); await t.close(); };
+      await signals.ready();
+    }
     // No case finds the wait of an earlier one, or counts its lost saves.
     await t.db.update(nativeRunFinalizations).set({ updatedAt: new Date(Date.now() - 60 * 60_000) }).where(sql`${nativeRunFinalizations.failureDetail} ? 'savedConversationUnread'`);
     for (const run of await t.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry")))
