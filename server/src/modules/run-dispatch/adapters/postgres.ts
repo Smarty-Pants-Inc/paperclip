@@ -15,7 +15,9 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-wo
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
+import { personBlockedWaitingRun } from "../../../services/native-runtime/person-block.fork.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
+import { NATIVE_HISTORY_CUT_CODE } from "../../../services/native-runtime/native-history-cut.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
@@ -161,6 +163,8 @@ type LoadGateFactsResult =
   | { agentFound: true; facts: ScheduledRetryFacts }
   | { agentFound: false; issueId: string | null };
 type LoadStalenessFactsInput = {
+  /** Fork: the run itself while it waits in the queue. */
+  waitingRun?: HeartbeatRun;
   saved: ReturnType<typeof savedDecision>;
   requireExecution: boolean;
   requiresRemovalCheckout: boolean;
@@ -225,7 +229,7 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
   // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
   // a person's block after scheduling still stops it.
-  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
+  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE || contextSnapshot?.livenessContinuationReason === NATIVE_HISTORY_CUT_CODE) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
@@ -233,7 +237,8 @@ function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: R
     "native_resume_refused_continuation", "interrupted_preparation",
     // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
     // later block or another run's lock stops it before dispatch.
-    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
+    // The history guard's continuation is owned the same way.
+    NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_HISTORY_CUT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 
@@ -939,6 +944,7 @@ export function createPostgresRunDispatchAdapter(
         : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
           ? "approval" : null,
       issueFound: issue !== null,
+      personBlockedSince: Boolean(issue && input.waitingRun && await personBlockedWaitingRun(dbOrTx, issue, input.waitingRun)),
       continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
@@ -1370,7 +1376,8 @@ export function createPostgresRunDispatchAdapter(
     const runIds = [run.id, ...(origin?.chainRunIds ?? [])];
     // A retry's context names the retry reason. Save the user's original wake
     // context together with every message the retry carried.
-    const context = origin ? withQueuedCommentIdsInRunContext(parseObject(origin.run.contextSnapshot), commentIds) : runContext;
+    // Fork: not the permission to go on after another run. It belongs to the run that never started, and the next one is asked anew.
+    const { explicitUserContinuation: _permission, ...context } = origin ? withQueuedCommentIdsInRunContext(parseObject(origin.run.contextSnapshot), commentIds) : runContext;
     if (!isUserCommentContinuationReason(readNonEmptyString(context.wakeReason))) return null;
     const payload = parseObject(wake.payload);
     const originalCommentId = readNonEmptyString(payload.commentId);
@@ -1572,6 +1579,7 @@ export function createPostgresRunDispatchAdapter(
     status: issues.status,
     statusVersion: issues.statusVersion,
     lastStatusDecisionId: issues.lastStatusDecisionId,
+    blockedTransitionAt: issues.blockedTransitionAt,
     assigneeAgentId: issues.assigneeAgentId,
     executionRunId: issues.executionRunId,
     checkoutRunId: issues.checkoutRunId,
@@ -1613,6 +1621,7 @@ export function createPostgresRunDispatchAdapter(
       }),
       loadStalenessFacts(
         {
+          ...(run.status === "queued" ? { waitingRun: run } : {}),
           saved: savedDecision(run), requireExecution: run.status === "running",
           requiresRemovalCheckout: run.status === "running" && Boolean(await removalForRun(tx, run)),
           runId: run.id,

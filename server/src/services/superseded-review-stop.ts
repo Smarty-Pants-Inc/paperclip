@@ -4,7 +4,7 @@
 import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { nativeStopExecutionHasStopped } from "./acknowledged-native-stop.js";
+import { nativeExecutionHasStopped } from "./acknowledged-native-stop.js";
 import { persistActivity } from "./activity-log.js";
 import { ReviewCommentsInseparable, separateReviewComments } from "./held-github-review.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -43,7 +43,7 @@ export async function supersededReviewStopProven(db: Db, run: StoppedRun): Promi
 /** The run's environments are released, and its process or its remote environment has a stop record. A process id that is
  * missing here proves nothing when the run was started on another host. */
 export async function stoppedExecutionProven(db: Db, run: StoppedRun): Promise<boolean> {
-  if (!await nativeStopExecutionHasStopped(db, run)) return false;
+  if (!await nativeExecutionHasStopped(db, run)) return false;
   return (!run.processPid && !run.processGroupId) || await remoteExecutionHasStopped(db, run.companyId, run.id)
     || await recordedLocalExecutionStopped(db, run);
 }
@@ -74,7 +74,8 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
     const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
       eq(issueRecoveryActions.sourceIssueId, scope.issueId), eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
       eq(issueRecoveryActions.fingerprint, `native-continuation:${scope.runId}`), effectiveReconciliationHoldPredicate(),
-      sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`)).for("update");
+      // Fork: a save can stand on this very hold. It keeps it while it runs; a complete one keeps nothing.
+      sql`(not (${issueRecoveryActions.evidence} ? 'systemRecovery') or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete')`)).for("update");
     for (const hold of holds) {
       await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: scope.companyId, sourceIssueId: scope.issueId,
         actionId: hold.id, status: "resolved", outcome: "cancelled", resolutionNote: NOTE }, tx);
