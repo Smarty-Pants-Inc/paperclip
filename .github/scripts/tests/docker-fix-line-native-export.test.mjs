@@ -48,11 +48,14 @@ test("fix-line exports the native Runner cache without delaying the image push",
   assert.equal(steps.filter((step) => /^        background: true$/m.test(step)).length, 1);
 });
 
-test("fix-line images are built by hand only, and only a fix-line tip build writes the shared cache", () => {
+test("images are built for a landed cut or by hand, and only a fix-line tip build writes the shared cache", () => {
   const triggers = workflow.split("\njobs:\n")[0];
-  assert.doesNotMatch(triggers, /^  push:/m, "a landing must not build and store another image");
+  assert.match(triggers, /^  push:\n    branches: \[fix-line, future-line\]\n    paths: \[release\/cut\.json\]\n/m, "an ordinary landing must not build and store another image");
   assert.match(triggers, /^  workflow_dispatch:$/m);
-  assert.doesNotMatch(workflow, /github\.event_name == 'push'/);
+  const build = workflow.split("\n  build-and-push:\n")[1];
+  assert.match(build, /^    needs: cut$/m);
+  assert.match(build, /^      \(github\.event_name == 'workflow_dispatch' \|\| needs\.cut\.result == 'success' && needs\.cut\.outputs\.build == 'true'\)$/m);
+  assert.doesNotMatch(build, /github\.event_name == 'push'/);
 
   const steps = jobSteps();
   const step = (name) => {
