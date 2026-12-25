@@ -16,7 +16,7 @@ import { withoutHiddenDraftConnectionActivity } from "../services/tool-access/co
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
-import { logActivity } from "../services/activity-log.js";
+import { logActivity, SESSION_RESET_ACTION } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -414,6 +414,8 @@ export function activityRoutes(db: Db) {
     if (normalizedAction === "join.requested" || normalizedAction.startsWith("primary_agent.")) {
       throw forbidden("Join claims and primary agent events cannot be submitted directly");
     }
+    // Fork: only the server writes the entry of a reset.
+    if (normalizedAction === SESSION_RESET_ACTION) throw forbidden("Session reset events cannot be submitted directly");
     // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
     if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
       throw forbidden("Connection content deletion case events cannot be submitted directly");

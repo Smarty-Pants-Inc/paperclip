@@ -1201,6 +1201,15 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect((await accept(who, token, agent.id)).body.primaryAgent.bound).toBe(true);
   });
 
+  it("only the server writes the entry of a session reset", async () => {
+    const { c, agent } = await offer("Val"), other = await newPerson("Sam");
+    expect((await accept(other, (await invite(admin(c), c, {})).body.token)).status).toBe(202);
+    for (const action of ["agent.runtime_session_reset", " Agent.Runtime_Session_Reset "]) {
+      expect((await postActivity(c, other, { action, entityType: "agent", entityId: agent.id, details: { taskKey: null } })).status).toBe(403);
+    }
+    expect((await postActivity(c, other, { action: "agent.noted", entityType: "agent", entityId: agent.id })).status).toBe(201);
+  });
+
   it.each(["named", "plain"])("does not deadlock a plain claim with a pending %s invite for the same person", async kind => {
     const one = await pending();
     if (kind === "plain") await db.update(invites).set({ primaryAgentId: null, primaryAgentNamedByUserId: null }).where(eq(invites.id, one.id));

@@ -6,17 +6,19 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { logger } from "../middleware/logger.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { attentionService } from "../services/attention.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
+import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { policyRefusalBlocksAgentComment } from "../services/issue-comment-wakeup.js";
 import { issueService } from "../services/issues.js";
 import { recordPersonScopedRead } from "../services/managed-ai-session-personal-use.js";
@@ -24,6 +26,7 @@ import { hasUnstartedChildReport } from "../services/native-runtime/native-child
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
+import { forgetRunSessions } from "../services/tool-access/connections/run-session-reset.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
@@ -961,9 +964,12 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect((await task(t)).status).not.toBe("blocked");
       expect(await cards(t)).not.toContainEqual(expect.stringMatching(/^What this task waited for is done/));
     };
-    const endOfBlocker = async (t: Seeded, other: string, peer: string) => {
-      await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
-      await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId, blockerIssueId: other, source: "workspace.finalize" });
+    const endOfBlocker = async (t: Seeded, other: string, peer: string, shared = "") => {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared);
+      try {
+        await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
+        await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId, blockerIssueId: other, source: "workspace.finalize" });
+      } finally { vi.unstubAllEnvs(); }
       await settle(t);
     };
 
@@ -1070,6 +1076,63 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       t.gate.refuses = undefined;
       await comments();
       await expectStartedAgain(t);
+    }, 120_000);
+
+    describe.each([["one server", ""], ["several servers share the work", "true"]])("the saved conversation goes without a person: the refusal stands, %s", (_servers, shared) => {
+      const lastRun = async (t: Seeded) => (await t.runs()).at(-1)!;
+      it.each<[string, (t: Seeded) => Promise<unknown>]>([
+        ["it expired", t => t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId))],
+        ["the agent's settings went to another provider and back", async t => { await t.saveSettings({ provider: "codex_app_server", model: "gpt-6.1-sol" }); await t.saveSettings({ provider: "pi_rpc", model: SOL }); }],
+        ["a tool connection that its run had used changed", async t => { const run = await lastRun(t); await forgetRunSessions(t.db, t.companyId, run.id, run); }],
+        ["a run was interrupted", async t => createHeartbeatRunState(t.db).clearTaskSessions(t.companyId, t.agentId, { taskKey: t.issueId, adapterType: "paperclip_runner", expectedRunId: (await lastRun(t)).id })],
+      ])("%s", async (_name, goes) => {
+        const { t, peer, other } = await heldWithBlocker();
+        expect(await t.pointer()).toBeDefined();
+        await goes(t);
+        expect(await t.pointer(), "the saved conversation").toBeUndefined();
+        expect.soft(await policyRefusalBlocksAgentComment(t.db, await task(t)), "an agent's comment is held back").toBe(true);
+        await endOfBlocker(t, other, peer, shared);
+        expect(models(t), "no turn with the refused text").toEqual([SOL, SOL, SOL]);
+        expect(await cards(t)).toContainEqual(expect.stringMatching(/^What this task waited for is done/));
+        // A person's fresh session has nothing left to clear, and counts all the same.
+        expect(await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId })).toMatchObject({ clearedTaskSessions: 0 });
+        expect(await policyRefusalBlocksAgentComment(t.db, await task(t))).toBe(false);
+      }, 120_000);
+    });
+
+    it.each<[string, (number: string) => string | null, boolean]>([["all of the agent's tasks", () => null, true], ["the task by its number", number => number, true], ["the task by its number in small letters", number => number.toLowerCase(), true],
+      ["another task", number => `${number}0`, false], ["a name that is no task", () => "__heartbeat__", false]])(
+      "a fresh session for %s", async (_name, taskKey, lifts) => {
+        const { t, peer, other } = await heldWithBlocker(), number = `R${t.issueId.slice(0, 8).toUpperCase()}-7`;
+        await t.db.update(issues).set({ identifier: number }).where(eq(issues.id, t.issueId));
+        await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: taskKey(number) });
+        await t.heartbeat.resetRuntimeSession(peer, { taskKey: t.issueId });
+        t.gate.refuses = undefined;
+        await endOfBlocker(t, other, peer);
+        expect(models(t)).toHaveLength(lifts ? 4 : 3);
+      }, 120_000);
+
+    it.each([["before the refusal", "duringTurn", true], ["after it, while the run still saves its files", "duringSave", false]] as const)("a fresh session begun %s", async (_name, at, stands) => {
+      const t = await begin(OPUS, [OPUS], []);
+      t.gate[at] = async () => { t.gate[at] = undefined; await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }); };
+      await t.run();
+      expect(t.gate[at], "a person pressed").toBeUndefined();
+      expect(models(t)).toEqual([OPUS, OPUS]);
+      expect((await task(t)).status).toBe("blocked");
+      expect(await policyRefusalBlocksAgentComment(t.db, await task(t))).toBe(stands);
+    }, 120_000);
+
+    it("the page's own button: one entry in the activity, with the person's name, and it lifts the refusal", async () => {
+      const { t } = await heldWithBlocker(), app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: true,
+        memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] }; next(); });
+      app.use("/api", agentRoutes(t.db));
+      app.use(errorHandler);
+      await request(app).post(`/api/agents/${t.agentId}/runtime-state/reset-session`).send({ taskKey: t.issueId }).expect(200);
+      expect(await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, t.agentId), eq(activityLog.action, "agent.runtime_session_reset"))))
+        .toMatchObject([{ actorType: "user", actorId: t.owner, entityType: "agent", entityId: t.agentId, details: { taskKey: t.issueId } }]);
+      expect(await policyRefusalBlocksAgentComment(t.db, await task(t))).toBe(false);
     }, 120_000);
 
     it.each([["under the other name that the adapter reads", (id: string) => ({ session_id: id })], ["with spaces around it", (id: string) => ({ sessionId: ` ${id} ` })]] as const)("none was started, and the saved session's id stands %s: an agent's comment does not start the task", async (_name, written) => {
