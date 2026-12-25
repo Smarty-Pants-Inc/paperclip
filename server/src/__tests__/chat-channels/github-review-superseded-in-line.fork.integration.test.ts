@@ -666,11 +666,43 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   it("gives a request its full attempts to start after it waited for its comments", async () => {
     const f = await supersededInLine({ form: FORMS[1], ...SAVED.review });
     const scope = { companyId: f.companyId, issueId: f.issueId, requestId: f.newestId! };
-    await f.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ chatResume: { attempts: 7,
-      reason: "review_comments_not_separated", nextAttemptAt: minute(-1).toISOString() } })}::jsonb` }).where(eq(agentWakeupRequests.id, f.newestId!));
-    for (let attempts = 1; attempts <= 5; attempts += 1)
+    const request = and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.id, f.newestId!));
+    // The first refused start may come before the saved time of the wait for the comments: it starts a count of its own.
+    await f.db.update(agentWakeupRequests).set({ createdAt: minute(-4 * 24 * 60), payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ chatResume: { attempts: 7,
+      reason: "review_comments_not_separated", nextAttemptAt: minute(24 * 60).toISOString() } })}::jsonb` }).where(request);
+    for (let attempts = 1; attempts <= 5; attempts += 1) {
       expect(await recordDeferredChatWakeDecline(f.db, scope, { retry: "resume_failed" })).toMatchObject({ outcome: "retry", reason: "resume_failed", attempts });
+      // The saved time of the next try comes: only a try from then on uses up a step.
+      await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+        '{chatResume,nextAttemptAt}', to_jsonb(${minute(-1).toISOString()}::text))` }).where(request);
+    }
     expect(await recordDeferredChatWakeDecline(f.db, scope, { retry: "resume_failed" }))
       .toMatchObject({ outcome: "settled", reason: "retry_exhausted:resume_failed" });
+  }, 60_000);
+
+  // The wait for the next start can be a day long. It must not hold back the comments, which have a schedule of their own.
+  it("starts the wait for the comments at its first step when they are not separated before the saved time of the next start", async () => {
+    const f = await supersededInLine({ form: FORMS[1], pushes: 1, files: false, people: 2, separationFails: 5 });
+    await f.environmentStops();
+    const request = and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.id, f.newestId!));
+    await f.db.update(agentWakeupRequests).set({ createdAt: minute(-8 * 60), payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ chatResume: { attempts: 5,
+      reason: "resume_failed", nextAttemptAt: minute(24 * 60).toISOString() } })}::jsonb` }).where(request);
+    // A notice that names the request skips the saved wait.
+    const early = async () => {
+      await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: f.newestId! });
+      const [row] = await f.db.select().from(agentWakeupRequests).where(request);
+      expect(row).toMatchObject({ status: "deferred_issue_execution", error: "review_comments_not_separated" });
+      return row!.payload!.chatResume as { attempts: number; reason: string; nextAttemptAt: string };
+    };
+    const first = await early();
+    expect(first).toMatchObject({ attempts: 1, reason: "review_comments_not_separated" });
+    expect(Date.parse(first.nextAttemptAt)).toBeLessThanOrEqual(minute(1).getTime());
+    // From then on, an early try of the same count keeps its step and its time.
+    expect(await early()).toEqual(first);
+    await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{chatResume,nextAttemptAt}', to_jsonb(${minute(-1).toISOString()}::text))` }).where(request);
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await startedIds(f)).toEqual([f.newestId]);
+    expect(await deliveredComments(f)).toEqual(f.commentIds.toSorted());
   }, 60_000);
 });

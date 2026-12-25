@@ -324,6 +324,15 @@ export async function recordDeferredChatWakeDecline(db: Db,
     const attempt = (reason: string | null) => 1 + (((earlier.reason === REVIEW_COMMENTS_NOT_SEPARATED)
       === (reason === REVIEW_COMMENTS_NOT_SEPARATED) && Number(earlier.attempts)) || 0);
     const now = new Date();
+    // Fork: only a try at or after the saved time uses up a step of the schedule. Every controller looks at the message,
+    // and a notice that names it skips the wait, so an earlier refusal keeps the saved step. This row is locked, so of
+    // several controllers that try at the saved time, one counts. The first refusal of the other count starts its own.
+    // An early refusal still uses up the first step if the next try then falls in the first hour: only then can it reopen a done task.
+    const savedNextAttemptAt = deferredChatWakeNextAttemptAt(receipt.payload);
+    if ("retry" in decline && attempt(decline.retry) > 1 && savedNextAttemptAt !== null && savedNextAttemptAt > now.getTime()
+      && (attempt(decline.retry) > 2 || now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[1]! > receipt.createdAt.getTime() + CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS)) {
+      return { outcome: "retry" as const, reason: decline.retry, attempts: attempt(decline.retry) - 1, nextAttemptAt: savedNextAttemptAt };
+    }
     let retry = "retry" in decline ? decline.retry : null;
     if (retry !== null && retry !== REVIEW_COMMENTS_NOT_SEPARATED && attempt(retry) > DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) retry = null;
     // Fork: a review's request is closed only when the comments that joined it have their own requests back. Until then
