@@ -83,7 +83,8 @@ describe("a manual Pause during a person's Stop", () => {
       leaseExpiresAt: new Date(Date.now() + 120_000), leaseOwner: "owner", phase: "observed" });
     const event = (seq: number, eventType: string) => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType,
       payload: { prpEvent: { turnId: "turn-1" } } });
-    await event(1, "turn.started");
+    if (scenario === "held") await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, runId));
+    else await event(1, "turn.started");
     const mine = extra === "queued" || extra === "returned" ? await message(owner) : null;
     const other = extra !== "none" && extra !== "own" ? await message(second) : null;
     if (extra === "queued") { await wake(mine!, owner); await wake(other!, member); }
@@ -135,9 +136,25 @@ describe("a manual Pause during a person's Stop", () => {
       await event(4, "turn.interrupted");
       const personStop = { userId: owner, requestedAt: new Date().toISOString() };
       await db.update(heartbeatRuns).set({ resultJson: { ...(await readRun()).resultJson, personStop } }).where(eq(heartbeatRuns.id, runId));
-      return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, third, original, readRun, later: undefined };
+      return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, third, original, readRun, later: undefined, settle: undefined };
     }
     const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
+    const deliver = async () => {
+      setNativeExecutionActive(runId, true);
+      try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
+      finally { setNativeExecutionActive(runId, false); }
+    };
+    if (scenario === "pending" || scenario === "held") {
+      expect(admitted.kind).toBe(scenario === "held" ? "hold" : "turn");
+      // The rest of this Stop, later: its owner starts the held first turn, and the interrupt lands.
+      const settle = async () => {
+        if (scenario === "held") { await event(1, "turn.started"); await deliver(); }
+        await event(4, "turn.interrupted");
+        await deliver();
+        if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine!, other!]);
+      };
+      return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, third, original, readRun, later: undefined, settle };
+    }
     if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
     let later: string | undefined;
     if (scenario.startsWith("joined")) {
@@ -154,16 +171,14 @@ describe("a manual Pause during a person's Stop", () => {
         payload: { prpEvent: { runId, turnId: "turn-1", itemId: "turn-1:stopped", payload: { kind: "agentMessage", channel: "final", text: "Stopped." } } } });
     }
     await event(scenario === "explicit then stop item" ? 5 : 4, "turn.interrupted");
-    setNativeExecutionActive(runId, true);
-    try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
-    finally { setNativeExecutionActive(runId, false); }
+    await deliver();
     expect(await answerPersonStop(db, companyId, runId, admitted)).toEqual({ turnId: "turn-1" });
     if (scenario === "missed") {
       const missed = await admitPersonStop(db, await readRun(), { userId: member, pressedAt: new Date().toISOString(), requestId: null });
       expect(missed.kind).toBe("no_op");
     }
     if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine!, other!]);
-    return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, third, original, readRun, later };
+    return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, third, original, readRun, later, settle: undefined };
   }
 
   it("does not replace an acknowledged Stop with a run cancellation on a different controller", async () => {
@@ -181,6 +196,21 @@ describe("a manual Pause during a person's Stop", () => {
       eventType: "turn.started", payload: { prpEvent: { turnId: "turn-2" } } });
     expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(false);
   }, 60_000);
+
+  it.each(["pending", "held", "never settled", "unconfirmed", "budget"] as const)(
+    "leaves a Stop its owner has not settled yet to that owner, for a manual Pause and a limited time: %s", async stage => {
+      const f = await stopped("none", stage === "held" ? "held" : "pending");
+      if (stage === "budget") await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as unknown as typeof db, f.companyId, f.agentId, true));
+      else await createAgentLifecycle(db).pauseAgent(f.agentId);
+      if (stage === "never settled") await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+        '{personStopPresses,0,pressedAt}', ${JSON.stringify(new Date(Date.now() - 31_000).toISOString())}::jsonb)` }).where(eq(heartbeatRuns.id, f.runId));
+      if (stage === "unconfirmed") await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+        '{personStopAttempts,0}', ${heartbeatRuns.resultJson}#>'{personStopAttempts,0}' || '{"state":"unconfirmed","fallback":"cancel_run"}'::jsonb)` })
+        .where(eq(heartbeatRuns.id, f.runId));
+      // False: the caller cancels the whole run, which is how a Stop nobody confirms still ends it.
+      expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(stage === "pending" || stage === "held");
+      expect((await f.readRun()).resultJson?.pauseTurnStop).toBeUndefined();
+    }, 60_000);
 
   it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only",
     "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "explicit steer only", "joined", "joined later", "missed",
@@ -494,8 +524,9 @@ describe("a manual Pause during a person's Stop", () => {
     } finally { await work.stop(); }
   });
 
-  it.each(["queued", "returned"] as const)("sends the other person's %s follow-up once after Resume", async extra => {
-    const f = await stopped(extra);
+  it.each([["queued", "acknowledged"], ["returned", "acknowledged"], ["queued", "pending"], ["returned", "pending"], ["queued", "held"]] as const)(
+    "sends the other person's %s follow-up once after Resume, with the Stop %s when the Pause comes", async (extra, stage) => {
+    const f = await stopped(extra, stage === "acknowledged" ? "" : stage);
     const lifecycle = createAgentLifecycle(db);
     await lifecycle.pauseAgent(f.agentId);
     const driver = createLifecycleDriver(db, {} as never);
@@ -503,6 +534,16 @@ describe("a manual Pause during a person's Stop", () => {
     try {
       const current = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!;
       const heartbeat = heartbeatService(db);
+      if (f.settle) {
+        // The Pause's worker is on another controller and comes first. The Stop's owner then ends the turn.
+        const paused = await driver.runHost(await current() as never).catch(error => error);
+        const run = await f.readRun();
+        expect(run.resultJson?.nativeCancellation).toBeUndefined();
+        expect(run.status).toBe("running");
+        expect(paused).toEqual({ pending: "run_not_terminal" });
+        await f.settle();
+        expect((await f.readRun()).resultJson?.personStopAttempts).toMatchObject([{ state: "acknowledged" }]);
+      }
       expect((await f.readRun()).resultJson?.personStop).toMatchObject({ returned: [f.mine] });
       // Provider terminal and release: the earlier, already answered opening stays with this run.
       const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",

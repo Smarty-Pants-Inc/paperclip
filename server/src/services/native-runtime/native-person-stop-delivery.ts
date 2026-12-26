@@ -108,6 +108,19 @@ export async function lastPersonStopPressAt(db: Db, run: { companyId: string; id
   return Number.isFinite(last) ? new Date(last) : null;
 }
 
+/** Since when the run's owner has had a Stop it has not settled: an interrupt still pending (from its dispatch,
+ * once sent), or a press held for the first turn. null: no Stop is open. */
+export function unsettledPersonStopSince(run: Pick<Run, "id" | "resultJson">): number | null {
+  const { presses, attempts } = readRecords(run.resultJson, run.id);
+  const since = presses.flatMap(press => {
+    const attempt = attempts.find(saved => saved.attemptId === press.attemptId);
+    const open = attempt ? attempt.state === "pending" : press.target === "hold";
+    const at = open ? Date.parse(attempt?.dispatchedAt ?? press.pressedAt) : NaN;
+    return Number.isFinite(at) ? [at] : [];
+  });
+  return since.length ? Math.min(...since) : null;
+}
+
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
 function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {

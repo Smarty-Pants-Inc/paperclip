@@ -37,7 +37,7 @@ it.each(["before release", "after release", "after Resume", "status note only"] 
   "Resume does not ask again for a posted answer, but still sends an unanswered question: %s", async order => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const member = randomUUID(), owner = randomUUID(), opening = randomUUID(), turnId = randomUUID();
-    const startedAt = new Date(Date.now() - 10_000);
+    const startedAt = new Date(Date.now() - 60_000);
     const scope = { companyId, agentId, runId }, nativeSessionId = randomUUID();
     const mine = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId));
     const read = async () => (await db.select().from(heartbeatRuns).where(mine))[0]!;
@@ -78,7 +78,8 @@ it.each(["before release", "after release", "after Resume", "status note only"] 
       await recordRunPresentationDecision(db, { companyId, issueId, runId, decision });
     };
     const service = heartbeatService(db), lifecycle = createAgentLifecycle(db);
-    const stop = await admitPersonStop(db, await read(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
+    // Its owner has left this Stop open for longer than a Pause waits for one, so the Pause cancels the run.
+    const stop = await admitPersonStop(db, await read(), { userId: owner, pressedAt: new Date(Date.now() - 31_000).toISOString(), requestId: null });
     expect(stop).toMatchObject({ kind: "turn", state: "pending" });
     if (order === "before release") await present();
     await lifecycle.pauseAgent(agentId);

@@ -9,7 +9,7 @@ import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
-import { admitPersonStop, answerPersonStop } from "./native-runtime/native-person-stop-delivery.js";
+import { admitPersonStop, answerPersonStop, unsettledPersonStopSince } from "./native-runtime/native-person-stop-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 
@@ -17,6 +17,8 @@ import { processMayOwnRuns } from "./server-process-role.js";
 // the finalizer's first retry.
 const ACCEPTED_RESULT_FINISH_MS = 30_000;
 const PAUSE_TURN_INTERRUPT_MS = 10_000;
+// How long a Pause leaves a person's Stop to the controller that has the turn. Its interrupt takes 10 s at most.
+const PERSON_STOP_SETTLE_MS = 30_000;
 
 export async function deferManualPauseForAcceptedResult(db: Db, runId: string, reason: string): Promise<boolean> {
   if (reason !== AGENT_PAUSE_STOP_REASON && reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
@@ -117,6 +119,10 @@ async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Pr
     const active = await readActiveNativeTurn(db, run.companyId, runId);
     if (!active || active === interrupt.turnId) return true;
   }
+  // The same before that controller has settled the Stop: cancelled here, the run would end as the Pause's.
+  // A Stop it cannot confirm cancels the run itself. One it never settles stops holding this pause back.
+  const unsettledSince = unsettledPersonStopSince(run);
+  if (unsettledSince !== null && Date.now() - unsettledSince < PERSON_STOP_SETTLE_MS) return true;
   if (await finishing()) return true;
   const saved = run.resultJson?.pauseTurnStop;
   if (saved) return (await clearMark(saved, true)).length === 0;
