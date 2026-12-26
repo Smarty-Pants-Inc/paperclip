@@ -2851,7 +2851,6 @@
     "server/src/__tests__/issue-agent-participation-recent-overflow.test.ts": 10111,
     "server/src/__tests__/issue-assigned-backlog-contract-routes.test.ts": 10748,
     "server/src/__tests__/issue-assignee-invokability-routes.test.ts": 9077,
-    "server/src/__tests__/issue-blocked-cancellation-routes.fork.integration.test.ts": 17061,
     "server/src/__tests__/issue-blocker-diagnostics-routes.test.ts": 13672,
     "server/src/__tests__/issue-blockers-resolved-live-run.fork.integration.test.ts": 43692,
     "server/src/__tests__/issue-chat-bootstrap-perf.test.ts": 4003,
