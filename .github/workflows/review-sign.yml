@@ -43,7 +43,7 @@ jobs:
     # Coalesce like events only. A landing, comment and review can still overlap:
     # the script reads again after writing. Skipped jobs must not displace waiting ones.
     concurrency:
-      group: review-sign-${{ github.event_name }}-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha || github.event.issue.number || 'drafts' }}
+      group: review-sign-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha || github.event.issue.number || github.event_name }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -59,8 +59,21 @@ jobs:
           ref: ${{ github.sha }} # for these events the newest commit on `master`
           persist-credentials: false
           sparse-checkout: .github/scripts
+      # The scheduled run builds a shared index in small batches. Only public
+      # branch movements and pull metadata go into it, never a verdict or token.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .review-history.json
+          key: review-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: review-history-v1-
       - name: Read and sign
+        id: sign
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node .github/scripts/review-sign.mjs
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'schedule' && steps.sign.outputs.changed == 'true'
+        with:
+          path: .review-history.json
+          key: review-history-v1-${{ github.run_id }}-${{ github.run_attempt }}

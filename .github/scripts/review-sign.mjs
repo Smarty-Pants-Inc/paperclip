@@ -1,6 +1,6 @@
 // Signs `review-trial` on the head of a pull request into fix-line or future-line. review-sign.yml runs this file as it stands
 // on `master`. It only asks GitHub's API: it never fetches or runs a file of a pull request.
-import { readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const LINES = ['fix-line', 'future-line'];
 // The two reviews: the check's name, and the App that has to have written it.
@@ -23,74 +23,171 @@ const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, RUN_URL } = process.env;
 const REVIEW = 'review-trial';
 const countName = (line) => line === 'future-line' ? 'ci-count-trial-future-line' : 'ci-count-trial';
 
-async function call(path, body) {
-  for (let attempt = 1; ; attempt++) {
-    const answer = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}${path}`, {
-      method: body ? 'POST' : 'GET',
-      headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json' },
-      body: body && JSON.stringify(body),
-    });
-    if (answer.ok) return answer.json();
-    const text = `${body ? 'POST' : 'GET'} ${path}: ${answer.status} ${await answer.text()}`;
-    if (answer.status < 500 || attempt === 3) throw Object.assign(new Error(text), { status: answer.status });
-    await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
-  }
+const { action, check_run: check, workflow_run: run, issue, schedule } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+const landing = run?.event === 'push';
+let budget = landing ? 60 : 30;
+const fresh = new Map();
+const observed = new Map();
+let remaining = Infinity;
+async function get(path, cache = fresh) {
+  if (!cache.has(path)) cache.set(path, await call(path));
+  return cache.get(path);
 }
-async function* pages(path, key) {
+async function call(path, body, withCursor = false) {
+  if (remaining < 1) throw new Error('GitHub rate limit exhausted.');
+  if (--budget < 0) throw new Error('Review sign request budget exhausted.');
+  const answer = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json' },
+    body: body && JSON.stringify(body),
+  });
+  if (!answer.ok) {
+    const message = (await answer.json().catch(() => ({}))).message ?? '';
+    const limited = answer.status === 429 || answer.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(message);
+    throw new Error(`${limited ? 'GitHub rate limit exhausted' : 'GitHub request failed'}: ${answer.status} ${path}: ${message}`);
+  }
+  if (answer.headers.has('x-ratelimit-remaining')) remaining = Number(answer.headers.get('x-ratelimit-remaining'));
+  const rows = await answer.json();
+  if (!withCursor) return rows;
+  const next = /<([^>]+)>; rel="next"/.exec(answer.headers.get('link'))?.[1];
+  const after = next && new URL(next).searchParams.get('after');
+  if ((next || rows.length === 100) && !after) throw new Error('Missing GitHub activity cursor.');
+  return { rows, after };
+}
+async function* pages(path, key, cache) {
   for (let page = 1; ; page++) {
-    const answer = await call(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    const answer = await get(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, cache);
     const part = key ? answer[key] : answer;
     yield* part;
     if (part.length < 100) return;
   }
 }
-async function list(path, key) {
+async function list(path, key, cache) {
   const all = [];
-  for await (const one of pages(path, key)) all.push(one);
+  for await (const one of pages(path, key, cache)) all.push(one);
   return all;
 }
-const commit = (sha) => call(`/git/commits/${sha}`);
-const tipOf = async (line) => (await call(`/git/ref/heads/${line}`)).object.sha;
+// A commit cannot change. Never cache a mutable result like a check or a tip here.
+const commits = new Map();
+function commit(sha) {
+  if (!commits.has(sha)) commits.set(sha, call(`/git/commits/${sha}`));
+  return commits.get(sha);
+}
+const tipOf = async (line) => (await get(`/git/ref/heads/${line}`)).object.sha;
 
 const passed = (text) => ({ state: 'success', text });
 const waits = (text) => ({ state: 'pending', text });
 
-// Neither the opaque check id nor check.pull_requests identifies the request that started
-// a review. /commits/{sha}/pulls omits closed, unmerged requests. Look across *all* bases.
-// A different head now isn't enough either: it might have advanced or been replaced.
-async function ambiguous(pull, started, open) {
-  async function possible(other) {
-    if (other.number === pull.number || Date.parse(other.created_at) > started || Date.parse(other.closed_at) < started) return false;
-    if (other.head.sha === pull.head.sha) return true;
-    if (Date.parse(other.updated_at) < started) return false;
-    const events = await list(`/issues/${other.number}/events`);
-    if (events.some((e) => ['head_ref_force_pushed', 'head_ref_restored'].includes(e.event) && Date.parse(e.created_at) >= started)) return true;
-    try {
-      const { status } = await call(`/compare/${pull.head.sha}...${other.head.sha}?per_page=1`);
-      return status !== 'diverged' && status !== 'behind';
-    } catch (error) {
-      if (error.status === 404 || error.status === 422) return true; // history unavailable
-      throw error;
+// A busy week can be over a hundred pages. Only scheduled jobs extend the
+// shared history. On every use, read the new end through an overlap with the
+// saved range. A cold or disconnected range never proves a review unique.
+const file = '.review-history.json';
+const saved = existsSync(file) ? JSON.parse(readFileSync(file)) : {};
+const month = Math.floor(Date.now() / 86400000) * 86400000 - 30 * 86400000;
+
+async function pullHistory(limit) {
+  // All states, most recently changed first. Closed unmerged requests are
+  // not promised by /commits/{sha}/pulls. Keep one row per request.
+  const old = saved.pulls ?? [];
+  const pulls = new Map();
+  let page = 1;
+  let through = Infinity;
+  while (limit-- > 0) {
+    const rows = await call(`/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`);
+    for (const p of rows) {
+      pulls.set(p.number, {
+        number: p.number, ref: p.head.ref, head: p.head.sha, base: p.base.ref,
+        open: p.state === 'open', draft: p.draft, created: Date.parse(p.created_at), updated: Date.parse(p.updated_at),
+        closed: p.closed_at ? Date.parse(p.closed_at) : null,
+      });
     }
+    through = rows.length < 100 ? 0 : Date.parse(rows.at(-1).updated_at);
+    if (!through) break;
+    if (old.length && through < old[0].updated) {
+      for (const p of old) if (!pulls.has(p.number)) pulls.set(p.number, p);
+      through = Math.min(through, saved.pullFloor);
+    }
+    if (!through || (!schedule && through < old[0]?.updated)) break;
+    page = Math.max(page + 1, Math.floor(pulls.size / 100) + 1);
   }
-  for (const other of open) if (await possible(other)) return true;
-  for await (const other of pages('/pulls?state=closed&sort=updated&direction=desc')) {
-    if (other.closed_at && Date.parse(other.updated_at) < started) break;
-    if (await possible(other)) return true;
-  }
-  return false;
+  return { pulls: [...pulls.values()].sort((a, b) => b.updated - a.updated), pullFloor: through };
 }
 
-async function review({ name, app }, pull, since, open) {
-  const runs = await list(`/commits/${pull.head.sha}/check-runs?check_name=${encodeURIComponent(name)}&app_id=${app}&filter=all`, 'check_runs');
-  const newest = runs
-    .filter((run) => run.app?.id === app && run.name === name && run.head_sha === pull.head.sha)
+async function activityHistory(limit) {
+  // GitHub paginates repository activity by cursor, not page number.
+  // Store changes newest first. To recover a branch at a review's start,
+  // roll it back to "before" the first subsequent change, not its ancestor.
+  const changes = [];
+  let cursor;
+  let joined = false;
+  let first;
+  let floor;
+  do {
+    const path = '/activity?per_page=100&direction=desc' + (cursor ? '&after=' + encodeURIComponent(cursor) : '');
+    const { rows, after } = await call(path, null, true);
+    first ??= rows[0]?.id;
+    cursor = after;
+    floor = after ? Date.parse(rows.at(-1).timestamp) : 0;
+    for (const row of rows) {
+      if (!joined && saved.first && row.id === saved.first) {
+        changes.push(...saved.changes);
+        cursor = saved.cursor;
+        floor = saved.floor;
+        joined = true;
+        break;
+      }
+      if (row.ref.startsWith('refs/heads/')) {
+        changes.push({ ref: row.ref.slice(11), before: row.before, time: Date.parse(row.timestamp) });
+      }
+    }
+  } while (schedule && cursor && floor > month && --limit > 0);
+  return { changes: changes.filter((c) => c.time >= month), first, cursor, floor: Math.max(month, floor) };
+}
+
+let history;
+async function refresh() {
+  const pulls = await pullHistory(schedule ? 4 : 2);
+  const activity = await activityHistory(schedule ? 11 : 1);
+  history = { ...pulls, ...activity };
+}
+
+async function newestCheck(head, { name, app }) {
+  const runs = await list(`/commits/${head}/check-runs?check_name=${encodeURIComponent(name)}&app_id=${app}&filter=all`, 'check_runs');
+  return runs
+    .filter((run) => run.app?.id === app && run.name === name && run.head_sha === head)
     .sort((a, b) => b.id - a.id)[0];
+}
+
+async function review({ name, app }, pull) {
+  const newest = await newestCheck(pull.head.sha, { name, app });
   if (newest?.status !== 'completed') return waits(`Waits for ${name}.`);
+  const moves = (await list(`/issues/${pull.number}/events`)).filter((event) => ['base_ref_changed', 'automatic_base_change_succeeded'].includes(event.event));
+  const since = Math.max(...[pull, ...moves].map((event) => Date.parse(event.created_at)));
   const started = Date.parse(newest.started_at);
   if (started < since) return waits(`${name} read this head before it came to ${pull.base.ref}. It has to read it again.`);
   if (!(started > since)) return waits(`Cannot date ${name} after #${pull.number} came to ${pull.base.ref}. Request a fresh review here.`);
-  if (await ambiguous(pull, started, open)) return waits(`Cannot tie ${name} to #${pull.number}. Keep this head on one pull request and request a fresh review here.`);
+  if (!history) await refresh();
+  if (!(started > history.floor && started > history.pullFloor)) {
+    return waits(`History does not cover ${name}. Re-run after the scheduled updates or request a fresh review here.`);
+  }
+  const atStart = new Map();
+  for (const change of history.changes) {
+    if (change.time < started) break;
+    atStart.set(change.ref, change.before);
+  }
+  if (atStart.has(pull.head.ref) && atStart.get(pull.head.ref) !== pull.head.sha) {
+    return waits(`#${pull.number} did not have this head when ${name} started. Request a fresh review here.`);
+  }
+  for (const other of history.pulls) {
+    if (other.number === pull.number || other.created > started || (other.closed && other.closed < started)) continue;
+    const head = atStart.get(other.ref) ?? other.head;
+    if (head !== pull.head.sha) continue;
+    // A request may have been closed during the review and reopened later.
+    const events = await list(`/issues/${other.number}/events`);
+    const previous = events.filter((e) => ['closed', 'reopened'].includes(e.event) && Date.parse(e.created_at) < started).at(-1);
+    if (previous?.event === 'closed') continue;
+    return waits(`#${other.number} also had this head when ${name} started. Request a fresh review on #${pull.number} alone.`);
+  }
   const ended = { score: newest.output.title, at: newest.completed_at };
   if (newest.conclusion !== 'success') return { state: 'failure', text: `${name} hasn't passed: ${newest.output.title || newest.conclusion}.`, ...ended };
   return { ...passed(`${name} has passed.`), ...ended };
@@ -121,16 +218,19 @@ async function whySecond(pull) {
     }
   }
   // GitHub lists 3,000 files at most.
-  return seen < pull.changed_files ? 'more files than GitHub lists' : null;
+  const detail = await get(`/pulls/${pull.number}`);
+  return seen < detail.changed_files ? 'more files than GitHub lists' : null;
 }
 
 // Does it take back the line's newest landing, and nothing else? Then the merged tree is the tree from before that landing.
 // A head that holds the line's tip merges to its own tree, so the head's tree is the one to compare.
 async function pureRevert(pull) {
   const line = pull.base.ref;
+  // The association's base.sha can still be the base from when the PR opened.
   const tip = await commit(await tipOf(line));
   if (tip.parents.length !== 2) return null; // every landing here is a merge of one pull request
-  const [before, head] = await Promise.all([commit(tip.parents[0].sha), commit(pull.head.sha)]);
+  const before = await commit(tip.parents[0].sha);
+  const head = await commit(pull.head.sha);
   if (head.tree.sha !== before.tree.sha || head.tree.sha === tip.tree.sha) return null;
   if ((await call(`/compare/${tip.sha}...${head.sha}?per_page=1`)).status !== 'ahead') return null;
   return passed(`Takes back exactly the newest landing on ${line}, ${tip.sha.slice(0, 8)}. It still has to be read.`);
@@ -152,13 +252,18 @@ async function latest(head, names) {
 async function sourceCount(head, line) {
   const name = countName(line);
   const newest = (await latest(head, [name])).get(name);
+  for (const path of fresh.keys()) {
+    if (path.startsWith(`/commits/${head}/statuses?`)) {
+      observed.set(path, (rows) => rows.find((s) => s.context.toLowerCase() === name));
+    }
+  }
   if (newest?.creator?.login !== 'github-actions[bot]') return 'pending';
   return newest.state === 'error' ? 'failure' : newest.state;
 }
 
 // Walk the signed first-parent chain. Each merge names its source: do not substitute
 // a different request that now happens to point to the same second parent.
-async function queueCopy(pull, open, watched) {
+async function queueCopy(pull, watched) {
   const line = pull.base.ref;
   const inside = [];
   let at = pull.head.sha;
@@ -168,33 +273,39 @@ async function queueCopy(pull, open, watched) {
     const number = Number(/^Merge of PR (\d+)$/.exec(made.message?.trim())?.[1]);
     if (!own || !number || made.parents.length !== 2) return waits(`The merge queue didn't make a recognized merge at ${at.slice(0, 8)}.`);
     const head = made.parents[1].sha;
-    watched.add(head);
-    const [one, ...more] = open.filter((other) => other.head.sha === head);
+    const [one, ...more] = await inspect(head, watched);
     if (one?.number !== number || more.length || one.base.ref !== line || isQueue(one)) {
       return waits(`The merge queue's copy of ${head.slice(0, 8)}, which isn't the head of #${number} alone into ${line}.`);
     }
-    const verdict = await judge(one, open);
+    const verdict = await judge(one);
     if (verdict.state !== 'success') return { ...verdict, text: `The merge queue's copy of #${number}. ${verdict.text}` };
     inside.push(one);
     at = made.parents[0].sha;
-  } while (!['identical', 'behind'].includes((await call(`/compare/${line}...${at}?per_page=1`)).status));
+  } while (!['identical', 'behind'].includes((await get(`/compare/${line}...${at}?per_page=1`)).status));
 
-  const counts = await Promise.all(inside.map((one) => sourceCount(one.head.sha, line)));
+  const counts = [];
+  for (const one of inside) counts.push(await sourceCount(one.head.sha, line));
   const state = counts.includes('failure') ? 'failure' : counts.every((s) => s === 'success') ? 'success' : 'pending';
   const sources = inside.map((one) => `#${one.number}`).join(' and ');
   return { ...passed(`The merge queue's copy of ${sources}, which passed.`), count: { state, text: `Count for ${sources} into ${line}: ${state}.` } };
 }
 
-async function judge(listed, open) {
-  // The list response lacks changed_files, needed to recognize a truncated file list.
-  const pull = await call(`/pulls/${listed.number}`);
-  if (identity(pull) !== identity(listed)) return waits(`#${listed.number} changed. Check its current head again.`);
+async function judge(pull) {
+  const verdict = await reading(pull);
+  if (verdict.state === 'success') return verdict;
   const revert = await pureRevert(pull);
-  if (revert) return revert;
-  const moves = (await list(`/issues/${pull.number}/events`)).filter((event) => ['base_ref_changed', 'automatic_base_change_succeeded'].includes(event.event));
-  const since = Math.max(...[pull, ...moves].map((event) => Date.parse(event.created_at)));
-  const first = await review(FIRST, pull, since, open);
+  if (revert) observed.set(`/git/ref/heads/${pull.base.ref}`, (x) => x.object.sha);
+  return revert ?? verdict;
+}
+
+async function reading(pull) {
+  const first = await review(FIRST, pull);
   if (first.state === 'pending') return first;
+  let why;
+  if (first.state === 'success') {
+    why = await whySecond(pull);
+    if (!why) return passed(first.text);
+  }
   const { read, byName } = await secondReading(pull, first);
   let text = first.text;
   if (first.state !== 'success') {
@@ -203,44 +314,64 @@ async function judge(listed, open) {
     if (!read || (low && !byName)) return { ...first, text: `${first.text} It needs "Second reading: yes"${low ? ', "let in by name",' : ''} for this commit.` };
     text = low ? `Let in by name: Paperclip Review ${first.score}.` : `Paperclip Review ${first.score}, and "Second reading: yes" for this commit.`;
   }
-  const why = await whySecond(pull);
+  why ??= await whySecond(pull);
   if (!why) return passed(text);
-  const second = await review(SECOND, pull, since, open);
+  const second = await review(SECOND, pull);
   if (second.state === 'failure') return { ...second, text: `Changes ${why}. ${second.text}` };
   if (read) return passed(first.state === 'success' ? 'Paperclip Review has passed, and "Second reading: yes" for this commit.' : text);
   if (!secondReaderMayRead(pull)) return waits(`Changes ${why}. It needs "Second reading: yes" for this commit.`);
   return second.state === 'success' ? passed('Both reviews have passed.') : waits(`Changes ${why}. ${second.text}`);
 }
 
-const openPulls = () => list('/pulls?state=open');
-const identity = (p) => JSON.stringify([p.number, p.state, p.head.sha, p.head.ref, p.base.ref, p.title, secondReaderMayRead(p)]);
+async function inspect(head, watched, cache = fresh) {
+  const rows = await list(`/commits/${head}/pulls`, null, cache);
+  const pulls = rows.filter((p) => p.head.sha === head && p.state === 'open');
+  watched.set(head, pulls.map(identity).sort().join('\n'));
+  return pulls;
+}
+const identity = (p) => JSON.stringify([p.number, p.state, p.head.sha, p.head.ref, p.base.ref, p.base.sha, p.title, secondReaderMayRead(p)]);
 const onLine = (p) => LINES.includes(p.base.ref);
 
 // A status belongs to a commit, not a request. Recheck uniqueness across all bases
 // and the inputs of every source, not just the outer draft, before publishing.
 async function evaluate(head) {
-  const open = await openPulls();
-  const pulls = open.filter((p) => p.head.sha === head);
+  // Review start and check creation often describe the very same new
+  // head. A still-running review doesn't need two identical pending writes.
+  // Never use this shortcut for a pass, a queue verdict or a completion.
+  if ((action === 'created' && check?.name === FIRST.name && check.head_sha === head) ||
+      (run?.event === 'pull_request' && run.head_sha === head)) {
+    const last = (await latest(head, [REVIEW])).get(REVIEW);
+    if (last?.creator?.login === 'github-actions[bot]' && last.state === 'pending' &&
+        last.description === `Waits for ${FIRST.name}.` && ['queued', 'in_progress'].includes((await newestCheck(head, FIRST))?.status)) return;
+  }
+  const watched = new Map();
+  const pulls = await inspect(head, watched);
   const pull = pulls.find((p) => onLine(p) && isQueue(p)) ?? pulls.find(onLine);
   if (!pull) {
     console.log(`Nothing is signed: no open pull request into ${LINES.join(' or ')} has the head ${head.slice(0, 8)}.`);
     return;
   }
 
-  const watched = new Set([head]);
   const queue = isQueue(pull);
-  let verdict = pulls.length > 1
+  const verdict = pulls.length > 1
     ? waits(`${pulls.map((one) => `#${one.number}`).sort().join(' and ')} have the same head. Only one of them may be open.`)
-    : queue ? await queueCopy(pull, open, watched) : await judge(pull, open);
+    : queue ? await queueCopy(pull, watched) : await judge(pull);
   const names = queue ? [REVIEW, countName(pull.base.ref)] : [REVIEW];
   const current = await latest(head, names);
-  const now = await openPulls();
+  return { head, pull, watched, verdict, names, current };
+}
+
+async function verify({ head, pull, watched, verdict, names, current }, cache) {
+  const checked = new Map();
+  const now = await inspect(head, checked, cache);
   if (!now.some((p) => p.number === pull.number && p.head.sha === head && onLine(p))) {
     console.log(`Nothing is signed: #${pull.number} has changed meanwhile.`);
     return;
   }
-  const snapshot = (rows) => rows.filter((p) => watched.has(p.head.sha)).map(identity).sort().join('\n');
-  if (snapshot(open) !== snapshot(now)) verdict = waits('A pull request changed during review. Check the current heads again.');
+  for (const sha of watched.keys()) {
+    if (sha !== head) await inspect(sha, checked, cache);
+    if (watched.get(sha) !== checked.get(sha)) verdict = waits('A pull request changed during review. Check the current heads again.');
+  }
   // A negative decision must replace *both* old successes, not just omit a write.
   const writes = [];
   for (const context of names) {
@@ -248,55 +379,114 @@ async function evaluate(head) {
     const description = text.slice(0, 139);
     const last = current.get(context);
     if (last?.creator?.login === 'github-actions[bot]' && last.state === state && last.description === description) continue;
-    writes.push({ state, context, description, target_url: RUN_URL });
+    writes.push({ head, status: { state, context, description, target_url: RUN_URL } });
   }
   return writes;
 }
 
-async function signHead(head) {
-  // Comments, landings and review events need not share an Actions concurrency
-  // group. Recompute after a write, including comments, tip, count and sources.
+// Re-read the mutable inputs that can overtake a write. A status we just
+// posted isn't itself an input. Only a change needs another full decision.
+async function changed(plans) {
+  // A lone pending check cannot be made green by a title or label change.
+  // Its review can still finish while we write, so always re-read the check.
+  const watched = new Map(plans.flatMap((plan) =>
+    plan.names.length === 1 && plan.verdict.text === `Waits for ${FIRST.name}.` ? [] : [...plan.watched],
+  ));
+  const checked = new Map();
+  const reread = new Map();
+  let different = false;
+  for (const [head, snapshot] of watched) {
+    await inspect(head, checked, reread);
+    if (checked.get(head) !== snapshot) different = true;
+  }
+  for (const [path, original] of fresh) {
+    // If the head or title already changed, let the next pass fetch just the
+    // checks that the new decision needs.
+    if (different) break;
+    const select = observed.get(path) ?? (path.includes('/check-runs?') || path.includes('/comments?') ? (x) => x : null);
+    if (select && JSON.stringify(select(await get(path, reread))) !== JSON.stringify(select(original))) different = true;
+  }
+  fresh.clear();
+  for (const [path, result] of reread) fresh.set(path, result);
+  return different;
+}
+
+// A source and all its queue copies share a read pass. Stage all decisions
+// before the first write. Re-read after publication to catch an overtake.
+async function publish(heads) {
   for (let pass = 0; pass < 2; pass++) {
-    const writes = await evaluate(head);
-    if (!writes?.length) return;
-    for (const status of writes) {
+    const plans = [];
+    for (const head of heads) {
+      const plan = await evaluate(head);
+      if (plan) plans.push(plan);
+    }
+    const checked = new Map();
+    const writes = [];
+    for (const plan of plans) writes.push(...(await verify(plan, checked) ?? []));
+    if (!writes.length) return;
+    if (writes.length > remaining) throw new Error('Insufficient GitHub rate limit remaining for statuses.');
+    if (writes.length > budget) throw new Error('Insufficient review sign request budget for statuses.');
+    for (const { head, status } of writes) {
       console.log(`${status.context} on ${head.slice(0, 8)}: ${status.state}. ${status.description}`);
       await call(`/statuses/${head}`, status);
     }
+    if (pass || !(await changed(plans))) return;
+    // A single queue ref can itself contain several heads. Only the
+    // correction of a raced multi-head verdict can need a second batch.
+    if (!landing && !schedule && heads.size === 1 && plans[0].watched.size > 1) budget += 30;
+    observed.clear();
   }
 }
 
-// A landing invalidates reverts of the previous tip, even on a draft.
-async function landed(sha, line, open, heads) {
+// A revert of the previous tip has that tip as an ancestor but does not
+// contain the new landing. Do not re-sign the entire ready queue.
+async function landed(sha, line, heads) {
   const newest = await commit(sha);
   const last = await commit(newest.parents[0].sha);
   const before = await commit(last.parents[0].sha);
-  const tookBack = async (pull) => Date.parse(pull.updated_at) >= Date.parse(last.committer.date) && (await commit(pull.head.sha)).tree.sha === before.tree.sha;
-  for (const pull of open) {
-    if (pull.base.ref === line && (!pull.draft || await tookBack(pull))) heads.add(pull.head.sha);
+  const contains = async (tip) => (await list(`/commits/${tip}/pulls`))
+    .filter((p) => p.base.ref === line && p.state === 'open');
+  const after = new Set((await contains(sha)).map((p) => p.head.sha));
+  for (const p of await contains(last.sha)) {
+    if (!after.has(p.head.sha) && (await commit(p.head.sha)).tree.sha === before.tree.sha) heads.add(p.head.sha);
   }
 }
 
-const { check_run: check, workflow_run: run, issue, schedule } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
-const open = await openPulls();
 const heads = new Set();
-if (issue) heads.add((await call(`/pulls/${issue.number}`)).head.sha);
-else if (check) heads.add(check.head_sha);
-else if (run?.event === 'push') await landed(run.head_sha, run.head_branch, open, heads);
-else if (run?.event === 'pull_request') heads.add(run.head_sha);
-
-// Look at every open queue copy, not just children of the event SHA: the
-// source may have moved away. Count sign runs on master, not the source SHA.
-for (const pull of open.filter(onLine)) {
-  if (isQueue(pull) || (schedule && open.some((p) => p.number !== pull.number && p.head.sha === pull.head.sha))) heads.add(pull.head.sha);
-}
-let failed;
-for (const head of heads) {
-  try {
-    await signHead(head);
-  } catch (error) {
-    console.log(`${head}: ${error.message}`); // the others still get their turn
-    failed = error;
+if (schedule) {
+  await refresh();
+  const open = history.pulls.filter((p) => p.open);
+  const seen = new Set();
+  const shared = new Set();
+  for (const p of open) {
+    if (seen.has(p.head)) shared.add(p.head);
+    seen.add(p.head);
   }
+  for (const p of open) {
+    if (LINES.includes(p.base) && (shared.has(p.head) || p.ref.startsWith('mergify/merge-queue/'))) heads.add(p.head);
+  }
+  // Recover missed starts one ready head at a time, not on every landing.
+  // Backfill has priority; leave room even on a quiet, still-cold round.
+  const ready = open.filter((p) => !p.draft && LINES.includes(p.base) && !heads.has(p.head));
+  if (!heads.size && ready.length && budget > 15 && history.pullFloor === 0) {
+    const next = ready[Math.floor(Date.now() / 600000) % ready.length];
+    const last = (await latest(next.head, [REVIEW])).get(REVIEW);
+    if (!last || last.description?.startsWith('History does not cover ')) heads.add(next.head);
+  }
+  if (process.env.GITHUB_OUTPUT && JSON.stringify(saved) !== JSON.stringify(history)) {
+    writeFileSync(file, JSON.stringify(history));
+    appendFileSync(process.env.GITHUB_OUTPUT, 'changed=true\n');
+  }
+} else {
+  if (issue) heads.add((await call(`/pulls/${issue.number}`)).head.sha);
+  else if (check) heads.add(check.head_sha);
+  else if (landing) await landed(run.head_sha, run.head_branch, heads);
+  else if (run?.event === 'pull_request') heads.add(run.head_sha);
+  // A new source head is no longer an ancestor of the old draft. Discover
+  // queue refs directly; verify the bot and signed merge chain as before.
+  const refs = await call('/git/matching-refs/heads/mergify/merge-queue/');
+  for (const ref of refs) heads.add(ref.object.sha);
 }
-if (failed) throw failed;
+// A sweep of multiple heads can include a whole stack of dependent drafts.
+if (!landing && (heads.size > 1 || (schedule && heads.size))) budget += 30;
+await publish(heads);
