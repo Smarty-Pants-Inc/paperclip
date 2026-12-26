@@ -68,7 +68,7 @@ import {
   listCatalogSkillsOrEmpty,
   readCatalogSkillFile,
 } from "../services/skills-catalog.js";
-import { assertNamedPrivacy } from "../services/new-private-root.js";
+import { assertNamedPrivacy, assertPlacesOpen } from "../services/new-private-root.js";
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -951,6 +951,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       }
       // A board request must be decided before the test snapshots a new version of the skill.
       if (skillProjectId && !actor.runId) await assertNamedPrivacy(db, companyId, { projectId: skillProjectId });
+      await assertPlacesOpen(db, companyId, { projectIds: [skillProjectId] });
       const result = await svc.createTestRun(companyId, skillId, req.body, skillActor(req), {
         createHarnessIssue: async (harnessIssue) => {
           const created = await issues.create(companyId, {

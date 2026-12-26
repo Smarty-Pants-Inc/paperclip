@@ -662,7 +662,7 @@ export function DesignGuide() {
           <SubSection title="Selection and feedback">
             <p className="text-sm text-muted-foreground">
               Use gray for hover, keyboard highlights and selection in both themes. Keep focus rings blue.
-              Only the viewer’s own messages use the solid chat blue.
+              Only the viewer’s own messages, or a chat owner’s in that chat, use the solid chat blue.
               Primary actions use the foreground and background pair.
             </p>
             <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
