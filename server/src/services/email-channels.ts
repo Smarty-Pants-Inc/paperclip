@@ -90,6 +90,7 @@ export type EmailActor = {
   /** Fork: for a read, the link thread the caller's run works on (AuthorizationActor). A send leaves it out: its digest holds the actor. */
   linkThreadId?: string | null;
   localImplicit?: boolean;
+  ignoreInstanceAdmin?: boolean;
 };
 export type EmailCredentialActor = EmailActor & {
   requester: SupportSessionActor | null;
@@ -535,15 +536,17 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             eq(companyMemberships.status, "active"),
           ),
         );
-      const [admin] = await db
-        .select()
-        .from(instanceUserRoles)
-        .where(
-          and(
-            eq(instanceUserRoles.userId, actor.userId),
-            eq(instanceUserRoles.role, "instance_admin"),
-          ),
-        );
+      const [admin] = actor.ignoreInstanceAdmin
+        ? []
+        : await db
+            .select()
+            .from(instanceUserRoles)
+            .where(
+              and(
+                eq(instanceUserRoles.userId, actor.userId),
+                eq(instanceUserRoles.role, "instance_admin"),
+              ),
+            );
       if (!membership || (membership.membershipRole === "viewer" && !admin))
         throw forbidden("User no longer has company write access");
     }
@@ -1612,7 +1615,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       throw notFound("Email conversation not found");
     const sourceIssueId = conversation?.issueId ?? input.parentIssueId!;
     const sourceTask = await authorize(endpoint, sourceIssueId, actor, true);
-    const digest = hash({ input, actor });
+    // Fork: the digest is compared with one that an earlier version stored. A field that a later version adds to the actor stays out.
+    const digest = hash({ input, actor: { ...actor, ignoreInstanceAdmin: undefined } });
     const [previous] = await db
       .select()
       .from(emailSends)

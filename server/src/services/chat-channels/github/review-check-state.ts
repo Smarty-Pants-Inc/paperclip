@@ -1,11 +1,10 @@
 import { githubRetryDecisionPending } from "./retry-decision.fork.js";
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
+import { and, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
+import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
-import { PROVIDER_POLICY_REFUSAL } from "../../native-runtime/native-provider-failure.js";
 import { closedBeforeRun, closedInboundWakeQuery } from "./response-run-state.js";
 import { preparedStatement, preparedStatements } from "../../prepared-statements.js";
 
@@ -15,8 +14,6 @@ type PublishedAssessmentShape = "base" | "issue" | "exclude" | "issue_exclude";
 // Its grace runs from the durable finish time, never from a worker restart.
 const LOSS_GRACE_MS = 10_000;
 const RETRY_CHAIN_LIMIT = 16;
-/** Fork: how many of the task's runs since the review's first are read for the review's own. What goes on from it comes soon after it. */
-const TASK_RUNS_LIMIT = 200;
 
 const publishedAssessmentCandidatesStatements = preparedStatements((db, shape: PublishedAssessmentShape) =>
   db
@@ -125,53 +122,18 @@ const runByIdStatement = preparedStatement((db) =>
     .prepare("github_review_check_run_by_id"),
 );
 
-// Fork: a run goes on with an earlier one as its retry, or as the server's own continuation after a failed or refused turn.
-const earlierRunId = sql<string | null>`coalesce(${heartbeatRuns.retryOfRunId}::text, ${heartbeatRuns.contextSnapshot} #>> '{nativeStatusRetry,sourceRunId}')`;
-
-/** Fork: that continuation is saved with the decision, before its run exists. It names the run that it goes on with. */
-const owedContinuationsStatement = preparedStatement((db) =>
-  db.select({ sourceRunId: sql<string | null>`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,nativeStatusRetry,sourceRunId}'` }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, sql.placeholder("companyId")), sql`${agentWakeupRequests.requestedByActorId} = 'native-status-committer'`,
-    sql`${agentWakeupRequests.status} in ('queued', 'claimed')`, sql`${agentWakeupRequests.payload}->>'issueId' = ${sql.placeholder("issueId")}`,
-    sql`${agentWakeupRequests.payload}->>'retryCause' = 'native_run_failed'`)).prepare("github_review_check_owed_continuations"),
-);
-
-// By the task's own column: only a native run has a typed refusal, and heartbeat_runs_company_native_issue_created_idx finds these
-// few rows, from the review's run on. A read by the task in the context depends on a much larger index, and walks the whole table without it.
-const taskRunsStatement = preparedStatement((db) =>
-  db.select({ id: heartbeatRuns.id, earlierRunId, reason: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationReasonCode'` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), eq(heartbeatRuns.nativeIssueId, sql.placeholder("issueId")),
-      sql`${heartbeatRuns.createdAt} >= (select review_run.created_at from heartbeat_runs review_run where review_run.id = ${sql.placeholder("runId")} and review_run.company_id = ${sql.placeholder("companyId")})`))
-    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(TASK_RUNS_LIMIT)
-    .prepare("github_review_check_task_runs"),
-);
-
-/** Fork: the review's own run and what goes on from it, newest first. Other work on the same task, such as a person's message
- * there, is not the review. */
-export async function runsOfReview(db: Db, companyId: string, issueId: string, runId: string) {
-  const runs = await taskRunsStatement(db).execute({ companyId, issueId, runId }), read = new Set(runs.map(run => run.id)), own = new Set([runId]);
-  for (const run of runs) {
-    // A run between them that was not a native one is not among these: it is looked up by its id.
-    let earlier = run.earlierRunId;
-    for (let hop = 0; earlier && !own.has(earlier) && !read.has(earlier) && hop < RETRY_CHAIN_LIMIT; hop++)
-      earlier = (await runRetryOfStatement(db).execute({ runId: earlier, companyId }))[0]?.retryOfRunId ?? null;
-    if (earlier && own.has(earlier)) own.add(run.id);
-  }
-  return runs.filter(run => own.has(run.id)).reverse();
-}
-
 // The live runs of the review's task that retry an earlier run. Their status
 // list and task expression match `heartbeat_runs_company_live_ctx_issue_idx`.
 const liveRetryAttemptsStatement = preparedStatement((db) =>
   db
-    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, retryOfRunId: earlierRunId }) // Fork: or continue it.
+    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, retryOfRunId: heartbeatRuns.retryOfRunId })
     .from(heartbeatRuns)
     .where(
       and(
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
         sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${sql.placeholder("issueId")}`,
-        sql`${earlierRunId} is not null`, // Fork: a retry or a continuation.
+        isNotNull(heartbeatRuns.retryOfRunId),
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -181,7 +143,7 @@ const liveRetryAttemptsStatement = preparedStatement((db) =>
 
 const runRetryOfStatement = preparedStatement((db) =>
   db
-    .select({ retryOfRunId: earlierRunId }) // Fork: or the run it continues.
+    .select({ retryOfRunId: heartbeatRuns.retryOfRunId })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
     .prepare("github_review_check_run_retry_of"),
@@ -212,12 +174,7 @@ async function liveRetryOfReviewRun(
       parentId = (await runRetryOfStatement(db).execute({ runId: parentId, companyId }))[0]?.retryOfRunId ?? null;
     }
   }
-  if (pending) return "deciding";
-  // Fork: a continuation that the review's own runs are owed.
-  const owed = await owedContinuationsStatement(db).execute({ companyId, issueId });
-  if (!owed.length) return undefined;
-  const own = new Set([run.id, ...(await runsOfReview(db, companyId, issueId, run.id)).map(one => one.id)]);
-  return owed.some(({ sourceRunId }) => sourceRunId && own.has(sourceRunId)) ? "deciding" : undefined;
+  return pending ? "deciding" : undefined;
 }
 
 const deliveryCommentsStatement = preparedStatement((db) =>
@@ -449,9 +406,6 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     state === "running" || state === "queued"
       ? "in_progress"
       : "completed";
-  // Fork: the provider refused the review's text, and no other model could take it.
-  const refused = state === "error" && !!review && !!run
-    && (await runsOfReview(db, action.companyId, review.issueId, run.id))[0]?.reason === PROVIDER_POLICY_REFUSAL;
-  return { disposition: "publish" as const, source, review, run, terminal, state, status, refused,
+  return { disposition: "publish" as const, source, review, run, terminal, state, status,
     retryDecisionPending: retry === "deciding" };
 }

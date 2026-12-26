@@ -92,11 +92,10 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(box.verifyUploaded).not.toHaveBeenCalled();
   });
 
-  // The command that deletes the target fails once, after the first unpacking has failed. Two such failures, with a real rm:
-  // pack-delete-after-unpacking.fork.integration.test.ts.
-  const failingDeletes = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number) => {
+  // The command that deletes the target fails after the first unpacking has failed: the second one, or those named.
+  const failingDeletes = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number, failing = [2]) => {
     const real = box.execute.getMockImplementation()!; let deletes = 0;
-    box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && ++deletes === 2
+    box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && failing.includes(++deletes)
       ? { exitCode, signal: null, pid: null, startedAt: null, timedOut: false, stdout: "", stderr: "rm: cannot remove 'provider-pack': Directory not empty" }
       : real(input));
     return () => deletes;
@@ -114,6 +113,12 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     // The failure that goes out is tar's: the server takes a failed delete as final, and no later run would start by itself.
     await expect(box.upload()).rejects.toThrow(new Error(FAILED));
     expect([deletes(), await box.tars(), waited]).toEqual([2, 1, [PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]]);
+  });
+
+  it("two deletes that rm reports as failed after such a try end the run with tar's failure", async () => {
+    const box = await sandbox("v1", 1), deletes = failingDeletes(box, 1, [2, 3]);
+    await expect(box.upload()).rejects.toThrow(new Error(FAILED));
+    expect([deletes(), await box.tars(), waited]).toEqual([3, 1, [...PROVIDER_PACK_EXTRACTION_PAUSES_MS]]);
   });
 
   it("logs numbers and tar's one known sentence, never the sandbox's own words", async () => {

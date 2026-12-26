@@ -114,12 +114,7 @@ Successful REST reads can wait up to two seconds for a slot, with at most two
 waiting reads per company and eight per server process. A release lets an eligible
 read finish its existing response. If the queue is full or the wait expires, the
 read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
-responses still fail immediately at slot contention. The large result of an
-assigned app tool waits up to 30 seconds, because the tool has already run; these
-waiting results do not count against the bounds for reads, and a stop of the run
-ends the wait. If the result still cannot be saved, the call is answered with
-`responseCaptureError`, `resultBytes`, `maxResultBytes` and guidance, and the
-tool is not run again. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
+responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
 unattached reservations. Admission uses a company database lock, so runs and
 server processes share the same quota. Existing snapshots from before this
 change count too. Attaching an asset converts its reservation to actual stored
