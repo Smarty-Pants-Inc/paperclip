@@ -406,3 +406,320 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     for (const task of [of("04b"), worked, of("13")]) await patch(task, { status: "cancelled" });
   });
 }
+
+// The lists, panels and pages that ask for less than a whole task, or merge one read into another, draw the same sign
+// as the task's own page, and lose it without a reload when the person has answered.
+
+const ASKS = {
+  "Pick the day": RED_ANSWER,
+  "Send the offer": `red · Person: ${SEND}`,
+  "Pay the deposit": RED_APPROVAL,
+  "Check the draft": RED_APPROVAL,
+  "Print the menus": BLUE,
+} as const;
+type Ask = keyof typeof ASKS;
+type Asked = Record<Ask, Task & { title: any }>;
+
+// A task's sign is a glyph, or a status chip with the words in it.
+const ANY_SIGN = `${SIGN}, span.status-chip`;
+
+async function signs(scope: Locator, tasks: Asked): Promise<Record<string, string>> {
+  const read: Record<string, string> = {};
+  for (const [name, task] of Object.entries(tasks)) {
+    const link = scope.locator(`a[href$="/issues/${task.identifier}"], a[href*="/issues/${task.identifier}?"]`).first();
+    const glyph = link.locator(`xpath=ancestor-or-self::*[.//*[(local-name()="svg" and @role="img" and contains(@style, "--status-task-icon-")) or contains(concat(" ", @class, " "), " status-chip ")]][1]`)
+      .locator(ANY_SIGN).first();
+    read[name] = await glyph.evaluate((node) => {
+      const chip = node.classList.contains("status-chip");
+      const colour = /--status-task-(?:icon-)?([a-z_]+)/.exec(node.getAttribute("style") ?? "")?.[1] ?? "";
+      const label = (chip ? node.textContent : node.getAttribute("aria-label")) ?? "";
+      // A chip paints a covered wait in the running hue.
+      return { colour: chip && label.startsWith("Blocked · ") ? "in_queue" : colour, label };
+    }, undefined, { timeout: 4_000 }).then(words).catch(() => "no sign");
+  }
+  return read;
+}
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`red follows the task into every list, panel and page, and leaves with the answer (${device})`, async ({ browser, request, baseURL, storageState }, info) => {
+    test.setTimeout(900_000);
+    const phone = device === "phone";
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: false });
+
+    const company = await json(await request.post("/api/companies", { data: { name: `Lists ${Date.now()}` } }));
+    const prefix = company.issuePrefix;
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const get = async (url: string) => json(await request.get(url));
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const project = await post(`/api/companies/${company.id}/projects`, { name: "Autumn fair" });
+    const worker = await post(`/api/companies/${company.id}/agents`, {
+      name: "Worker", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", projectId: project.id, ...data });
+
+    const tasks = {} as Asked;
+    for (const title of Object.keys(ASKS) as Ask[]) tasks[title] = await create({ title });
+    const all = Object.values(tasks);
+    const worked = await create({ title: "Book the tent" });
+    await patch(worked, { assigneeAgentId: worker.id });
+    await expect.poll(async () => (await get(`/api/issues/${worked.id}/live-runs`)).map((run: { status: string }) => run.status),
+      { timeout: 60_000 }).toContain("running");
+
+    const question = await post(`/api/issues/${tasks["Pick the day"].id}/interactions`, QUESTION);
+    await patch(tasks["Pick the day"], { status: "blocked" });
+    await patch(tasks["Send the offer"], { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    const approval = await post(`/api/companies/${company.id}/approvals`,
+      { type: "request_board_approval", payload: { title: "Pay the deposit" }, issueIds: [tasks["Pay the deposit"].id] });
+    await patch(tasks["Pay the deposit"], { status: "blocked" });
+    await patch(tasks["Check the draft"], { assigneeUserId: "local-board", status: "in_review" });
+    await patch(tasks["Print the menus"], { status: "blocked", blockedByIssueIds: [worked.id] });
+
+    // A task that names the five (Related tasks), and a sub-task of each (the parent pill and the ancestors).
+    const hub = await create({ title: "Run the fair", description: all.map((task) => task.identifier).join(" and ") });
+    const children = {} as Record<Ask, Task>;
+    for (const title of Object.keys(ASKS) as Ask[]) children[title] = await create({ title: `Note for: ${title}`, parentId: tasks[title].id });
+
+    const responsibility = await post(`/api/companies/${company.id}/responsibilities`, { title: "The fair" });
+    const emptyOne = await post(`/api/companies/${company.id}/responsibilities`, { title: "The venue" });
+    const card = { id: randomUUID() };
+    const stalls = await post(`/api/companies/${company.id}/record-databases`, { path: "fair/stalls", name: "Stalls" });
+    const record = await post(`/api/companies/${company.id}/record-databases/${stalls.id}/records`, { title: "Cake stall" });
+    for (const task of all) await post(`/api/companies/${company.id}/records/${record.id}/issues`, { issueId: task.id });
+    const requirement = await post(`/api/companies/${company.id}/requirements`, { key: "stall-ready", title: "The stall is ready", kind: "quality", reviewConfig: { reviewerKind: "human" } });
+    const attached = await json(await request.put(`/api/companies/${company.id}/records/${record.id}/requirements`,
+      { data: { items: [{ requirementId: requirement.requirement.id }] } }));
+    expect(attached, "the requirement is on the record").toBeTruthy();
+    const routine = await post(`/api/companies/${company.id}/routines`, { title: "Check the stalls", assigneeAgentId: worker.id, projectId: project.id });
+    await post(`/api/responsibilities/${responsibility.id}/links`, { routineId: routine.id });
+
+    // Rows that no request of a person writes: the card's watched tasks, the requirement's tasks and the routine's runs.
+    const sql = await database();
+    try {
+      // A card's summary is written by the company's summarizer agent; this one has its watched tasks already.
+      await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+        values (${card.id}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+          statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+          'active', ${sql.json(all.map((task) => task.id))})`;
+      const [attachedRow] = await sql`select id from record_requirements where record_id = ${record.id}`;
+      for (const task of all) {
+        await sql`insert into issue_requirement_links (company_id, issue_id, record_requirement_id, role)
+          values (${company.id}, ${task.id}, ${attachedRow!.id}, 'fulfills')`;
+        await sql`insert into routine_runs (company_id, routine_id, source, status, linked_issue_id)
+          values (${company.id}, ${routine.id}, 'manual', 'completed', ${task.id})`;
+      }
+    } finally {
+      await sql.end();
+    }
+
+    const context = () => browser.newContext({ baseURL, storageState, viewport });
+    const seen: Record<string, Record<string, string>> = {};
+    const expected: Record<string, string> = ASKS;
+    const open: { name: string; page: Page; read: () => Promise<Record<string, string>> }[] = [];
+    const main_ = (page: Page) => page.locator("#main-content");
+
+    /** Opens a view on a page of its own, live, and reads its signs. It stays open for the answers. */
+    const view = async (name: string, url: string, arrange: (page: Page) => Promise<Locator>, keep = true) => {
+      const page = await (await context()).newPage();
+      await openLive(page, url);
+      const scope = await arrange(page).catch(async (error) => { await picture(page, info, `${device}-failed-${name}`); throw error; });
+      await expect.soft(scope.locator(`a[href*="/issues/${tasks["Print the menus"].identifier}"]`).first(), name).toBeAttached({ timeout: 30_000 });
+      const read = () => signs(scope, tasks);
+      seen[name] = await read();
+      await page.evaluate(() => { (window as any).__notReloaded = true; });
+      await picture(page, info, `${device}-${name}-asked`);
+      expect.soft(seen[name], `${name}, ${device}`).toEqual(expected);
+      if (keep) open.push({ name, page, read });
+      else await page.context().close();
+    };
+    const within = (locator: (page: Page) => Locator) => async (page: Page) => {
+      const scope = locator(page);
+      await expect(scope.first()).toBeVisible({ timeout: 60_000 });
+      return scope;
+    };
+
+    /** What each request says for the five: every request that names one sends the server's answer with it. */
+    const feeds: Record<string, Record<string, unknown>> = {};
+    const note = (feed: string, rows: any[], id = (row: any) => row.id) => {
+      for (const [title, task] of Object.entries(tasks)) {
+        const row = rows.find((candidate) => id(candidate) === task.id);
+        (feeds[title] ??= {})[feed] = !row ? "no row" : !("actionRequired" in row) ? "field left out" : row.actionRequired?.action ?? "null";
+      }
+    };
+    // Before the tasks are filed under a responsibility, they are its loose work.
+    await view("loose-work", `/${prefix}/responsibilities?view=full`, async (page) => {
+      const section = page.locator('section[aria-labelledby="loose-work-heading"]');
+      await section.getByRole("button", { name: /^show all/i }).last().click({ timeout: 60_000 });
+      return section;
+    }, false);
+    note("loose work", (await get(`/api/companies/${company.id}/responsibilities`)).loose.tasks);
+    for (const task of all) await post(`/api/responsibilities/${responsibility.id}/links`, { issueId: task.id });
+    await view("responsibility", `/${prefix}/responsibilities/${responsibility.id}`, within(main_));
+    // The profile lists the tasks that changed last.
+    for (const task of all) await patch(task, { priority: "high" });
+    await view("profile", `/${prefix}/u/local-board`, async (page) => {
+      await expect(main_(page).getByText(/recent/i).first()).toBeVisible({ timeout: 60_000 });
+      return main_(page);
+    });
+    // The sidebar merges each task's own read into its lists: a project's tasks, and Recents.
+    await view("sidebar-project", `/${prefix}/projects/${project.urlKey}/issues`, async (page) => {
+      if (phone) await page.getByRole("button", { name: /open sidebar/i }).first().click();
+      const toggle = page.locator("button.design-sidebar-project-toggle").filter({ hasText: "Autumn fair" }).first();
+      if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+      return page.locator(`[id="${await toggle.getAttribute("aria-controls")}"]`);
+    });
+    for (const task of all) await post(`/api/companies/${company.id}/recent-tasks/me`, { issueId: task.id });
+    await view("recents", `/${prefix}/dashboard`, async (page) => {
+      await openRecents(page, phone);
+      return recents(page);
+    });
+    await view("status-card", `/${prefix}/status/${card.id}`, async (page) => {
+      await page.getByRole("tab", { name: /watched/i }).click({ timeout: 60_000 });
+      return page.getByRole("tabpanel");
+    });
+    await view("dashboard", `/${prefix}/dashboard`, within((page) => page.locator("div")
+      .filter({ has: page.locator('h3:text-is("Recent Tasks")') }).last()));
+    await view("project-list", `/${prefix}/projects/${project.urlKey}/issues`, async (page) => {
+      await page.getByRole("button", { name: "List view" }).first().click();
+      return main_(page);
+    });
+    await view("inbox", `/${prefix}/inbox/all`, within(main_));
+
+    // One sub-task's page for each task: its parent pill.
+    for (const title of Object.keys(ASKS) as Ask[]) {
+      const page = await (await context()).newPage();
+      await openLive(page, `/${prefix}/issues/${children[title].identifier}`);
+      await openProperties(page);
+      const row = page.locator("[data-property-row]").filter({ hasText: /^Parent/ }).first();
+      const read = async () => signs(row, { [title]: tasks[title] } as unknown as Asked);
+      (seen["parent pill"] ??= {})[title] = (await read())[title]!;
+      await page.evaluate(() => { (window as any).__notReloaded = true; });
+      if (title === "Pick the day") await picture(page, info, `${device}-parent-pill-asked`);
+      open.push({ name: `parent pill: ${title}`, page, read });
+    }
+    expect.soft(seen["parent pill"], `parent pill, ${device}`).toEqual(expected);
+
+    // One level further down, the Tasks panel lists the task among the ancestors.
+    for (const title of Object.keys(ASKS) as Ask[]) {
+      const step = await create({ title: `Step for: ${title}`, parentId: children[title].id });
+      const page = await (await context()).newPage();
+      await openLive(page, `/${prefix}/issues/${step.identifier}`);
+      await openProperties(page);
+      await page.getByRole("button", { name: "Open a new tab" }).first().click();
+      await page.getByRole("option", { name: /^Tasks/ }).or(page.getByRole("menuitem", { name: /^Tasks/ })).first().click();
+      const list = page.getByRole("list", { name: "Ancestor tasks, root to parent" });
+      await expect(list).toBeVisible({ timeout: 30_000 });
+      const read = async () => signs(list, { [title]: tasks[title] } as unknown as Asked);
+      (seen.ancestors ??= {})[title] = (await read())[title]!;
+      await page.evaluate(() => { (window as any).__notReloaded = true; });
+      if (title === "Pick the day") await picture(page, info, `${device}-ancestors-asked`);
+      open.push({ name: `ancestors: ${title}`, page, read });
+    }
+    expect.soft(seen.ancestors, `ancestors, ${device}`).toEqual(expected);
+
+    // Records on: the record, its requirement, the responsibility's work and its routine.
+    await flags({ enableRecords: true });
+    await view("record-tasks", `/${prefix}/records/item/${record.id}`, within((page) => main_(page).locator("ul").filter({ has: page.locator(`a[href*="/issues/${tasks["Print the menus"].identifier}"]`) }).first()));
+    await view("record-requirement", `/${prefix}/records/item/${record.id}`, async (page) => {
+      const item = main_(page).locator("li, div").filter({ has: page.getByRole("button", { name: "The stall is ready" }) })
+        .filter({ has: page.locator(`a[href*="/issues/${tasks["Print the menus"].identifier}"]`) }).last();
+      await expect(item).toBeVisible({ timeout: 60_000 });
+      return item;
+    });
+    await view("work", `/${prefix}/responsibilities/${responsibility.id}`, within((page) => page.locator('section[aria-label="Work"]')));
+    await view("routine", `/${prefix}/responsibilities/${responsibility.id}`, async (page) => {
+      await main_(page).getByText("Check the stalls").first().click({ timeout: 60_000 });
+      const drawer = page.getByRole("dialog");
+      await expect(drawer.getByText("Recent tasks")).toBeVisible({ timeout: 30_000 });
+      return drawer;
+    });
+
+    const follower = await create({ title: "Open the gates", blockedByIssueIds: all.map((task) => task.id) });
+    note("blockers in a list", (await get(`/api/companies/${company.id}/issues?includeBlockedBy=true&q=gates`))
+      .find((row: any) => row.id === follower.id).blockedBy);
+    note("related work", (await get(`/api/issues/${hub.id}`)).relatedWork.outbound.map((item: any) => item.issue));
+    note("ancestors", await Promise.all(Object.values(children).map(async (child) => (await get(`/api/issues/${child.id}`)).ancestors[0])));
+    note("responsibility", (await get(`/api/responsibilities/${responsibility.id}`)).tasks);
+    note("profile", (await get(`/api/companies/${company.id}/users/local-board/profile`)).recentIssues);
+    note("status card", (await get(`/api/status-cards/${card.id}/dry-run`)).mentionedIssues);
+    note("record", (await get(`/api/companies/${company.id}/records/${record.id}`)).linkedIssues, (row) => row.issueId);
+    note("record requirement", (await get(`/api/companies/${company.id}/records/${record.id}/requirements`)).requirements.flatMap((item: any) => item.linkedTasks));
+    const overview = await get(`/api/responsibilities/${responsibility.id}/coordination`);
+    note("work", overview.tasks);
+    note("routine", overview.routines.flatMap((item: any) => item.recentTasks));
+    fs.writeFileSync(info.outputPath(`${device}-lists.json`), JSON.stringify({ seen, feeds }, null, 2));
+    for (const [title, words_] of Object.entries(ASKS)) {
+      const server = words_.startsWith("red · Person: ") ? words_.slice("red · Person: ".length) : "null";
+      // "recent" lists are cut to a few rows; a feed that does not hold a task says nothing about it.
+      const got = Object.fromEntries(Object.entries(feeds[title]!).filter(([, value]) => value !== "no row"));
+      expect.soft(got, `feeds of ${title}`).toEqual(Object.fromEntries(Object.keys(got).map((feed) => [feed, server])));
+    }
+
+    // The person answers all four, with every view still open. None of them is reloaded.
+    await post(`/api/issues/${tasks["Pick the day"].id}/interactions/${question.id}/respond`, { answers: [{ questionId: "day", optionIds: ["mon"] }] });
+    await patch(tasks["Send the offer"], { status: "todo", unblockDescriptor: null });
+    await post(`/api/approvals/${approval.id}/approve`, {});
+    await patch(tasks["Check the draft"], { status: "done" });
+    const answered: Record<string, Record<string, string>> = {};
+    for (const { name, page, read } of open) {
+      await page.bringToFront();
+      const red = async () => Object.entries(await read()).filter(([, value]) => value.startsWith("red")).map(([title]) => title);
+      await expect.soft.poll(red, { message: `${name}: still red after the answers`, timeout: 30_000 }).toEqual([]);
+      answered[name] = await read();
+      // "No red" must not pass because the rows are gone. A finished task leaves some lists, and the profile is cut short.
+      const rows = Object.values(answered[name]!);
+      const shown = rows.filter((value) => value !== "no sign").length;
+      expect.soft(shown, `${name}: the rows are still there`).toBeGreaterThanOrEqual(name === "profile" ? 3 : Math.ceil(rows.length * 0.8));
+      const running = answered[name]!["Print the menus"];
+      if (running !== undefined && (name !== "profile" || running !== "no sign")) expect.soft(running, `${name}: running work stays blue`).toBe(BLUE);
+      expect.soft(await page.evaluate(() => (window as any).__notReloaded), `${name} was not reloaded`).toBe(true);
+      await picture(page, info, `${device}-${name.replace(/[^a-z-]+/gi, "-")}-answered`);
+      await page.context().close();
+    }
+    fs.writeFileSync(info.outputPath(`${device}-lists-answered.json`), JSON.stringify(answered, null, 2));
+
+    await patch(worked, { status: "cancelled" });
+    await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+  });
+}
+
+// Related work is listed in the classic task interface only.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`related work draws the same sign, and loses the red with the answer (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(300_000);
+    await page.setViewportSize(viewport);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableClassicTaskInterface: true });
+    const company = await json(await request.post("/api/companies", { data: { name: `Related ${Date.now()}` } }));
+    const classic = (on: boolean) => request.put(`/api/companies/${company.id}/workspace-preferences/me`,
+      { data: { coordinatorWorkspaceEnabled: !on } }).then(json);
+    await classic(true);
+    const create = async (data: object) => json(await request.post(`/api/companies/${company.id}/issues`, { data: { status: "todo", ...data } }));
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const tasks = {} as Asked;
+    for (const title of ["Pick the day", "Send the offer"] as const) tasks[title] = await create({ title });
+    const question = await json(await request.post(`/api/issues/${tasks["Pick the day"].id}/interactions`, { data: QUESTION }));
+    await patch(tasks["Pick the day"], { status: "blocked" });
+    await patch(tasks["Send the offer"], { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    const hub = await create({ title: "Run the fair", description: Object.values(tasks).map((task) => task.identifier).join(" and ") });
+
+    await openLive(page, `/${company.issuePrefix}/issues/${hub.identifier}`);
+    await page.getByRole("tab", { name: "Related work" }).click({ timeout: 60_000 });
+    const read = () => signs(page.getByRole("tabpanel"), tasks);
+    await expect.soft.poll(read, { message: "related work, asked", timeout: 30_000 })
+      .toEqual({ "Pick the day": RED_ANSWER, "Send the offer": `red · Person: ${SEND}` });
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    await picture(page, info, `${device}-related-work-asked`);
+    await json(await request.post(`/api/issues/${tasks["Pick the day"].id}/interactions/${question.id}/respond`,
+      { data: { answers: [{ questionId: "day", optionIds: ["mon"] }] } }));
+    await patch(tasks["Send the offer"], { status: "todo", unblockDescriptor: null });
+    await expect.soft.poll(async () => Object.values(await read()).filter((value) => value.startsWith("red") || value === "no sign"),
+      { message: "related work, answered", timeout: 30_000 }).toEqual([]);
+    expect.soft(await page.evaluate(() => (window as any).__notReloaded), "not reloaded").toBe(true);
+    await picture(page, info, `${device}-related-work-answered`);
+    await flags({ enableClassicTaskInterface: false });
+    await classic(false);
+  });
+}

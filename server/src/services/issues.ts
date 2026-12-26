@@ -6883,7 +6883,7 @@ async function blockedByMapForIssues(
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
-        displayStatus: issueDisplayStatusSql(),
+        ...issueStatusProjectionFields(companyId),
         priority: issues.priority,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
@@ -6897,6 +6897,7 @@ async function blockedByMapForIssues(
           inArray(issueRelations.relatedIssueId, issueIdChunk),
         ),
       );
+    await settleActionRequired(dbOrTx, companyId, rows, (row: any) => row.relatedId);
 
     for (const row of rows) {
       const blockedBy = map.get(row.currentIssueId);
@@ -6907,6 +6908,7 @@ async function blockedByMapForIssues(
         title: row.title,
         status: row.status as IssueRelationIssueSummary["status"],
         displayStatus: row.displayStatus,
+        actionRequired: row.actionRequired,
         priority: row.priority as IssueRelationIssueSummary["priority"],
         assigneeAgentId: row.assigneeAgentId,
         assigneeUserId: row.assigneeUserId,
@@ -17775,6 +17777,14 @@ export function issueService(db: Db) {
         }
       }
 
+      // The parent pill and the Tasks panel draw each ancestor's sign.
+      const signRows = raw.length === 0 ? [] : await db
+        .select({ id: issues.id, companyId: issues.companyId, ...issueStatusProjectionFields() })
+        .from(issues)
+        .where(inArray(issues.id, raw.map((a) => a.id)));
+      if (signRows[0]) await settleActionRequired(db, signRows[0].companyId, signRows, (row) => row.id);
+      const signs = new Map(signRows.map((row) => [row.id, row]));
+
       // Batch-fetch referenced projects and goals
       const projectIds = [
         ...new Set(
@@ -17910,6 +17920,8 @@ export function issueService(db: Db) {
 
       return raw.map((a) => ({
         ...a,
+        displayStatus: signs.get(a.id)?.displayStatus,
+        actionRequired: signs.get(a.id)?.actionRequired,
         project: a.projectId ? (projectMap.get(a.projectId) ?? null) : null,
         goal: a.goalId ? (goalMap.get(a.goalId) ?? null) : null,
       }));

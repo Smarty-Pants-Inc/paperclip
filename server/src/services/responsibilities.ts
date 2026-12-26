@@ -90,6 +90,7 @@ import { archivePrimaryMirror, recordPrimaryReading, type MetricActor } from "./
 import { assertDatabasePermission, type RecordServiceActor } from "./records/common.js";
 import { resolveDatabaseOrThrow } from "./records/databases.js";
 import { routineService } from "./routines.js";
+import { issueStatusProjectionFields, settleActionRequired } from "./issue-display-status.js";
 
 type ResponsibilityRow = typeof responsibilities.$inferSelect;
 type LinkRow = typeof responsibilityLinks.$inferSelect;
@@ -1087,6 +1088,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
+        ...issueStatusProjectionFields(companyId),
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         projectId: issues.projectId,
@@ -1106,6 +1108,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         .orderBy(asc(routines.title), asc(routines.id))
         .limit(RESPONSIBILITY_LOOSE_LIST_LIMIT),
     ]);
+    await settleActionRequired(db, companyId, taskList, (task) => task.id);
     return {
       projectCount: Number(projectList[0]?.totalCount ?? 0),
       openTaskCount: Number(taskList[0]?.totalCount ?? 0),
@@ -1424,6 +1427,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
+        ...issueStatusProjectionFields(row.companyId),
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         projectId: issues.projectId,
@@ -1490,6 +1494,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           .where(isNotNull(issues.projectId))
           .groupBy(issues.projectId),
       ]);
+      await settleActionRequired(db, row.companyId, [...directTaskRows, ...projectTaskRows], (task) => task.id);
       // How each routine's latest run went, from the routines module: a fixed number of queries, whatever the count.
       const routineIds = [...directRoutineRows, ...projectRoutineRows].map((routine) => routine.id);
       const routineFacts = routineIds.length > 0 ? await routinesModule().automationFacts(row.companyId, routineIds) : new Map();

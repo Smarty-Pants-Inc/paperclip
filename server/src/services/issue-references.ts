@@ -13,10 +13,12 @@ import type {
   IssueReferenceSourceKind,
   IssueRelatedWorkItem,
   IssueRelatedWorkSummary,
+  IssueSignFields,
   IssueRelationIssueSummary,
 } from "@paperclipai/shared";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { issueStatusProjectionFields, settleActionRequired } from "./issue-display-status.js";
 
 const SOURCE_KIND_ORDER: Record<IssueReferenceSourceKind, number> = {
   title: 0,
@@ -57,12 +59,14 @@ function toIssueSummary(row: {
   relatedIssuePriority: IssueRelationIssueSummary["priority"];
   relatedIssueAssigneeAgentId: string | null;
   relatedIssueAssigneeUserId: string | null;
-}): IssueRelationIssueSummary {
+} & IssueSignFields): IssueRelationIssueSummary {
   return {
     id: row.relatedIssueId,
     identifier: row.relatedIssueIdentifier,
     title: row.relatedIssueTitle,
     status: row.relatedIssueStatus,
+    displayStatus: row.displayStatus,
+    actionRequired: row.actionRequired,
     priority: row.relatedIssuePriority,
     assigneeAgentId: row.relatedIssueAssigneeAgentId,
     assigneeUserId: row.relatedIssueAssigneeUserId,
@@ -358,6 +362,7 @@ export function issueReferenceService(db: Db) {
             relatedIssueIdentifier: issues.identifier,
             relatedIssueTitle: issues.title,
             relatedIssueStatus: issues.status,
+            ...issueStatusProjectionFields(issue.companyId),
             relatedIssuePriority: issues.priority,
             relatedIssueAssigneeAgentId: issues.assigneeAgentId,
             relatedIssueAssigneeUserId: issues.assigneeUserId,
@@ -378,6 +383,7 @@ export function issueReferenceService(db: Db) {
             relatedIssueIdentifier: issues.identifier,
             relatedIssueTitle: issues.title,
             relatedIssueStatus: issues.status,
+            ...issueStatusProjectionFields(issue.companyId),
             relatedIssuePriority: issues.priority,
             relatedIssueAssigneeAgentId: issues.assigneeAgentId,
             relatedIssueAssigneeUserId: issues.assigneeUserId,
@@ -394,7 +400,9 @@ export function issueReferenceService(db: Db) {
           )),
       ]);
 
-      const mapRows = (rows: Array<{
+      await settleActionRequired(dbOrTx, issue.companyId, [...outboundRows, ...inboundRows], (row) => row.relatedIssueId);
+
+      const mapRows = (rows: Array<IssueSignFields & {
         relatedIssueId: string;
         relatedIssueIdentifier: string | null;
         relatedIssueTitle: string;

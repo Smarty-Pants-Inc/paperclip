@@ -2426,9 +2426,21 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
     queryKey: ["issues", "detail"],
     predicate: (query) => {
       const cached = readRecord(query.state.data);
-      return !!cached && !changed.has(readString(cached.id) ?? "") && (embeds(cached.blockedBy) || embeds(cached.blocks));
+      // Its ancestors (the parent pill) and its related work draw signs too.
+      const related = readRecord(cached?.relatedWork);
+      const relatedTasks = [related?.outbound, related?.inbound].flatMap(items => Array.isArray(items) ? items.map(item => item.issue) : []);
+      return !!cached && !changed.has(readString(cached.id) ?? "")
+        && (embeds(cached.blockedBy) || embeds(cached.blocks) || embeds(cached.ancestors) || embeds(relatedTasks));
     },
   });
+}
+
+/** Views that draw tasks' signs from requests of their own. Only the mounted ones refetch. */
+function invalidateTaskSignViews(queryClient: QueryClient, companyId: string) {
+  for (const queryKey of [queryKeys.responsibilities.all, queryKeys.coordination.all, queryKeys.records.all(companyId),
+    ["user-profile", companyId], ["status-cards"]]) {
+    queryClient.invalidateQueries({ queryKey });
+  }
 }
 
 /** Task changes a subtask card draws (status, assignee, title, decision label); comments and tool activity are not. */
@@ -2781,6 +2793,7 @@ function invalidateActivityQueries(
       if (cardChanged) queryClient.invalidateQueries({ queryKey: ["company-search", companyId] });
       if (action && (cardChanged || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action))) {
         invalidateIssueDetailsEmbeddingRelation(queryClient, [entityId, ...issueRefs]);
+        invalidateTaskSignViews(queryClient, companyId);
       }
       const nativeStatusDecision =
         (action === "issue.updated" || action === "issue.status_decision_recorded") &&
@@ -3014,6 +3027,13 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "approval") {
+    // A decided approval stops waiting on its linked tasks, and a signed-in page's event does not name them.
+    if (action && /^approval\.(approved|rejected|cancelled)$/.test(action)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
+      queryClient.invalidateQueries({ queryKey: ["issues", "detail"] });
+      invalidateVisibleRowDetails(queryClient, companyId);
+      invalidateTaskSignViews(queryClient, companyId);
+    }
     queryClient.invalidateQueries({
       queryKey: queryKeys.approvals.list(companyId),
     });

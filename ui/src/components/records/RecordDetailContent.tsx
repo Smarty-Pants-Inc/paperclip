@@ -70,6 +70,7 @@ import {
   getRecordRelationItems,
   safeExternalHref,
 } from "./record-utils";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const RELATIONSHIP_LABELS: Record<RecordIssueLinkRelationship, string> = {
   related: "Related",
@@ -132,7 +133,7 @@ export function RecordLinkedTasksSection({
                     >
                       {displayId}
                     </Link>
-                    <IssueStatusBadge status={task.status} />
+                    <IssueStatusBadge {...taskStatusIconProps(task)} />
                     <Link
                       to={taskHref}
                       disableIssueQuicklook

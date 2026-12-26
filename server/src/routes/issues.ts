@@ -9203,7 +9203,6 @@ export function issueRoutes(
         externalConversationState: row.externalConversationState,
         ...(navigation ? {
           parentId: row.parentId,
-          personReview: row.status === "in_review" && Boolean(row.assigneeUserId),
           ...navigation.get(row.id),
         } : {}),
         ...(attention ? { blockerAttention: attention } : {}),

@@ -115,7 +115,7 @@ export interface IssueAncestorGoal {
   status: string;
 }
 
-export interface IssueAncestor {
+export interface IssueAncestor extends IssueSignFields {
   id: string;
   identifier: string | null;
   title: string;
@@ -646,6 +646,9 @@ export interface IssueActionRequired {
   action: string;
 }
 
+/** What a task's sign is drawn from, beside its status. */
+export type IssueSignFields = Pick<Issue, "displayStatus" | "actionRequired">;
+
 /** Wake context of `issue_blocker_stalled`: the stalled issue and the recovery action it waits on. */
 export interface IssueBlockerStalledWakeContext {
   stalledIssueId: string;
@@ -926,8 +929,6 @@ export type IssueSummary = Pick<
   externalConversationState: "active" | "waiting" | null;
   /** Present for blocked tasks so summary views resolve the same status glyph as detail views. */
   blockerAttention?: IssueBlockerAttention;
-  /** Navigation only: the task is in review and assigned to a person. */
-  personReview?: boolean;
   /** Navigation-only projection. Counts include only readable direct children. */
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */

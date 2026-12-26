@@ -25,6 +25,14 @@ export function issueStatusProjectionFields(companyId?: string) {
   };
 }
 
+/** The sign's fields for a list that names tasks without checking who may open them: it says no more about those. */
+export function readableSignFields(companyId: string, readable: SQL) {
+  return {
+    displayStatus: issueDisplayStatusSql(),
+    actionRequired: sql<ProjectedActionRequired | null>`CASE WHEN ${readable} THEN ${issueActionRequiredSql(companyId)} END`,
+  };
+}
+
 /** `unsettled` is internal: `settleActionRequired` removes it before a response leaves. */
 type ProjectedActionRequired = IssueActionRequired & { unsettled?: boolean };
 

@@ -4,9 +4,6 @@ import type { Issue, IssueBlockerAttention } from "@paperclipai/shared";
 export interface TaskStatusPresentationInput {
   status: string;
   id?: string;
-  assigneeUserId?: string | null;
-  /** True only for an in-review task assigned to a person; never carries the person's id. */
-  personReview?: boolean;
   displayStatus?: string | null;
   externalConversationState?: "active" | "waiting" | null;
   blockerAttention?: IssueBlockerAttention | null;
@@ -56,8 +53,7 @@ function personAction(input: TaskStatusPresentationInput): string | null {
     return "action" in required && typeof required.action === "string" && required.action.trim()
       ? required.action.trim() : "Take the requested action";
   }
-  // A review assigned to a person waits for that person's verdict.
-  return input.status === "in_review" && (input.personReview || input.assigneeUserId) ? "Decide approval" : null;
+  return null;
 }
 
 /**
@@ -100,20 +96,11 @@ export function resolveTaskStatusPresentation(input: TaskStatusPresentationInput
   return { glyphStatus: visibleStatus, label: taskStatusLabel(visibleStatus), ariaLabel: taskStatusLabel(visibleStatus) };
 }
 
-function hasAssigneeId(value: unknown): boolean {
-  return typeof value === "string" && value.length > 0;
-}
-
 /** Spread this on every task status surface so no view drops human-wait evidence. */
-export function taskStatusIconProps(task: TaskStatusPresentationInput & { metadata?: Record<string, unknown> }): TaskStatusPresentationInput {
-  // An explicit assignment (null included) decides; a second projection without one keeps the bit.
-  const personReview = task.assigneeUserId !== undefined
-    ? hasAssigneeId(task.assigneeUserId)
-    : hasAssigneeId(task.metadata?.assigneeUserId) || task.personReview;
+export function taskStatusIconProps(task: TaskStatusPresentationInput): TaskStatusPresentationInput {
   return {
     id: task.id,
     status: task.status,
-    ...(task.status === "in_review" && personReview ? { personReview: true } : {}),
     displayStatus: task.displayStatus ?? null,
     externalConversationState: task.externalConversationState ?? null,
     blockerAttention: task.blockerAttention ?? null,
