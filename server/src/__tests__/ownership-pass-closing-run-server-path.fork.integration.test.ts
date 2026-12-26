@@ -183,8 +183,8 @@ describe("a run the server is still closing, on a real server process", () => {
         (await runs()).find(row => row.id !== offered.observedRunId && row.status === "failed"));
       const judgedFrom = log().length;
       expect(failed.errorCode).toBe("environment_provider_unavailable");
-      // Only a Retry that keeps the task's folder is started again. A task in a sandbox keeps it; a local task whose first
-      // start broke has none, so this one row is written as the server writes it for the sandbox.
+      // Only a Retry that goes on in the task's own folder is started again. This task has none yet, so the server chose a
+      // new one. The test writes the other choice: the one the server makes when it can keep the task's folder.
       const kept = await db.execute(sql`update agent_wakeup_requests set payload = jsonb_set(payload, '{taskRetry,strategy}', '"continue"')
         where run_id = ${failed.id} and payload->'taskRetry'->>'strategy' = 'fresh_isolated_workspace' returning id`);
       expect(kept).toHaveLength(1);
