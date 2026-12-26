@@ -4,7 +4,7 @@ import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modul
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
-import { assertAgentLocalRunSlotFree, assertServerRunSlotFree } from "../heartbeat/run-slot-admission.js";
+import { assertAgentLocalRunSlotFree, assertServerRunSlotFree, claimedPlace } from "../heartbeat/run-slot-admission.js";
 import { claimNativeReviewExecutionLock, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 /** The run, wake, and issue lock form one reviewer admission claim. */
@@ -13,6 +13,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
   agentNameKey: string | null;
   claimedAt: Date;
   claimValues: PgUpdateSetSource<typeof heartbeatRuns>;
+  extraPlaceOnly?: boolean; // Fork: assertServerRunSlotFree.
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const context = input.run.contextSnapshot as Record<string, unknown> | null;
   const issueId = context?.issueId;
@@ -42,17 +43,18 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
       // Review validation below also rejects a missing agent.
       await assertAgentLocalRunSlotFree(tx, run);
     });
+    let extraPlace = false;
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
       companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,
       // Server lock after the review's reads and before its issue write, the order of an
       // ordinary claim. A refusal throws and unwinds the whole claim.
-      beforeIssueWrite: claimTx => assertServerRunSlotFree(claimTx, run),
+      beforeIssueWrite: async claimTx => { extraPlace = await assertServerRunSlotFree(claimTx, run, input.extraPlaceOnly); },
     });
     if (!locked) return null;
     await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
     const [claimed] = await tx.update(heartbeatRuns).set({
-      ...input.claimValues, status: "running", startedAt: run.startedAt ?? input.claimedAt,
+      ...input.claimValues, ...claimedPlace(run.runtimeMode, extraPlace), status: "running", startedAt: run.startedAt ?? input.claimedAt,
       updatedAt: input.claimedAt,
     }).where(eq(heartbeatRuns.id, run.id)).returning();
     // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.

@@ -7,7 +7,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { CARD_ANSWER_EXTRA_RUNS, cardAnswerRunSql, memberOwnAgentSql, personalRunSql } from "./run-slot-admission.js";
+import { extraPlaceFree, memberOwnAgentSql, onExtraPlaceSql, priorityRunSql, readReservedRunIds, reservedRunSql } from "./run-slot-admission.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -82,7 +82,7 @@ function createProcessRunDispatch(db: Db) {
   // does not free a start in the current step.
   const rampRefusals = new Set<string>();
   let rampOverflow = false;
-  const priorityDeadlines = new Map<string, number>();
+  const memberOwnDeadlines = new Map<string, number>();
   const affinityDeadlines = new Map<string, { at: number; hint: string }>();
   const deadlineListeners = new Set<() => void>();
   let claims: Promise<void> | null = null;
@@ -135,102 +135,138 @@ function createProcessRunDispatch(db: Db) {
     rampTimer.unref?.();
   }
 
-  // Personal work retains precedence when it also has an answer. Only a primary agent
-  // (not a personal chat) shares the answer's next-step deadline.
-  type Priority = "primary" | "chat" | "answer" | "ordinary";
-  function prioritySql() {
-    return sql<Priority>`case when ${personalRunSql()} then
-        case when ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)} then 'primary' else 'chat' end
-      when ${cardAnswerRunSql()} then 'answer' else 'ordinary' end`;
-  }
-
-  // Check the decision and the owned count in one snapshot inside the serial chain,
-  // not before waiting for other claims. For warm affinity this is just a placement hint.
-  async function ownedSlot(limit: number, candidateId: string, controllerBootId = bootId) {
+  // A finalization is unique by run ID. Probe it only for a running native run,
+  // retaining the controller-process fallback for both absent and null owners.
+  async function atCapacity(limit: number, controllerBootId = bootId, candidateId?: string) {
     const r = heartbeatRuns, f = nativeRunFinalizations;
-    // A finalization is unique by run ID. Probe it only for a running native run,
-    // retaining the controller-process fallback for both absent and null owners.
     const full = sql`exists (select 1 from ${r}
-      where ${r.status} = 'running' and not ${memberOwnAgentSql(r.companyId, r.agentId)}
+      where ${r.status} = 'running' and not ${memberOwnAgentSql(r.companyId, r.agentId)} and not ${onExtraPlaceSql()}
         and case ${r.runtimeMode}
           when 'legacy' then ${r.controllerBootId} = ${controllerBootId}::uuid
           when 'native' then coalesce((select ${f.controllerBootId} from ${f}
             where ${f.runId} = ${r.id} and ${f.companyId} = ${r.companyId}),
             ${r.controllerProcess}->>'bootId') = ${controllerBootId}
           else false end
-      offset ${limit - 1}::bigint + case when candidate.priority = 'answer' then ${CARD_ANSWER_EXTRA_RUNS} else 0 end)`;
-    const [slot] = await db.execute<{ priority: Priority; full: boolean }>(sql`
-      with candidate as materialized (select ${prioritySql()} as priority from ${r} where ${r.id} = ${candidateId})
-      select priority, case when priority in ('primary', 'chat') then false else ${full} end as full from candidate`);
-    return slot;
+      offset ${limit - 1}::bigint)`;
+    // NULL means reserved: skip the count and run outside the serial claim chain.
+    const check = candidateId === undefined ? full : sql`case when exists (select 1 from ${r}
+      where ${r.id} = ${candidateId} and ${reservedRunSql()}) then null else ${full} end`;
+    const [row] = await db.execute<{ full: boolean | null }>(sql`select ${check} as full`);
+    return row.full;
   }
 
   return {
     /** True when PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS limits this process's running runs. */
     capped: cap !== null,
-    async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
+    async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: (extraPlaceOnly?: boolean) => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
-      const key = `${scope.companyId}:${scope.id}`;
-      const startPersonal = async () => {
-        priorityDeadlines.delete(key);
+      // Keep the separate reservation read for the entire lifetime of a
+      // configured ramp. A primary agent and a chat follow different rules
+      // there. Only combine on an idle, unramped lane, before any await.
+      const combine = ramp === null && claims === null;
+      const reserved = !combine && (await readReservedRunIds(db, [scope.id])).has(scope.id);
+      const memberOwnKey = `${scope.companyId}:${scope.id}`; // Fork: the deadline below belongs to one run of one company.
+      // Fork: a member-own-agent run rides the active start ramp too; other
+      // reserved runs still pass, and a member-own run passes the cap once the
+      // ramp has reached it.
+      const memberOwn = reserved && ramp !== null && rampBinding()
+        && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, scope.id), memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId))).limit(1)).length > 0;
+      // A reserved run (reservedRunSql) passes whether or not there is room, so it does not wait behind other claims.
+      if (reserved && !memberOwn) {
+        memberOwnDeadlines.delete(memberOwnKey);
         const result = canClaim() ? await attempt() : null;
+        // Fork: every start since boot counts, including a reserved run that passes.
         if (ramp !== null && result !== null && result !== undefined) startsSinceBoot++;
         return { full: false as const, result };
-      };
-      // On a busy lane personal runs need not wait behind other claims. A primary
-      // agent still joins the chain while the ramp binds. Never fast-track an answer.
-      if (claims !== null) {
-        const r = heartbeatRuns;
-        const [personal] = await db.select({ id: r.id }).from(r).where(and(eq(r.id, scope.id), personalRunSql(),
-          rampBinding() ? sql`not ${memberOwnAgentSql(r.companyId, r.agentId)}` : undefined));
-        if (personal) return startPersonal();
       }
       const next = (claims ?? Promise.resolve()).then(async () => {
         if (!canClaim()) return { full: false as const, result: null };
         const hint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
-        const generation = settlements;
-        const slot = await ownedSlot(cap, scope.id);
-        if (!slot) return { full: false as const, result: null };
         const now = Date.now();
         const binding = rampBinding(now);
-        if (slot.priority === "chat" || (slot.priority === "primary" && !binding)) return "reserved" as const;
-        const priority = slot.priority === "primary" || slot.priority === "answer";
-        const deadline = binding && priority ? priorityDeadlines.get(key) : undefined;
+        if (memberOwn) {
+          if (!binding) {
+            // Fork: once the ramp reaches the owned cap, member-own runs pass as reserved.
+            memberOwnDeadlines.delete(memberOwnKey);
+            const result = canClaim() ? await attempt() : null;
+            if (result !== null && result !== undefined) startsSinceBoot++;
+            return { full: false as const, result };
+          }
+          const deadline = memberOwnDeadlines.get(memberOwnKey);
+          if (deadline !== undefined && now >= deadline) {
+            // Fork: a member-own run the ramp refused is admitted at its next
+            // step deadline whatever the start count.
+            const result = canClaim() ? await attempt() : null;
+            if (result !== null && result !== undefined) {
+              memberOwnDeadlines.delete(memberOwnKey);
+              startsSinceBoot++;
+            }
+            return { full: false as const, result };
+          }
+          if (deadline !== undefined) {
+            addRampRefusal(hint);
+            armRampWake(now);
+            return { full: true as const, result: null };
+          }
+        }
+        const generation = settlements;
         const step = binding ? rampStep(now) : null;
         // Fork: the ramp bounds starts since boot against start + step*k, not
         // running rows, so a run that finishes early cannot free another start
         // in the same step.
-        // A refused priority run is due next step even if other starts used that step.
-        // A deadline never exempts an answer from the owned count.
-        const rampFull = binding && (deadline === undefined ? startsSinceBoot >= rampEffectiveLimit(step!) : now < deadline);
-        if (rampFull || slot.full) {
-          if (rampFull) {
-            // A settlement during the count frees capacity, not a start in this step.
-            if (priority) priorityDeadlines.set(key, rampStepEndsAt(now));
+        let rampFull = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        // Fork: a run that an extra place is free for rides the ramp as a member-own run does: refused once, it is due at the next step.
+        if (rampFull && !memberOwn && await extraPlaceFree(db, scope.id)) {
+          const due = memberOwnDeadlines.get(memberOwnKey);
+          if (due === undefined) memberOwnDeadlines.set(memberOwnKey, rampStepEndsAt(now));
+          else rampFull = now < due;
+        }
+        // Fork: the ramp never widens the owned cap. Runs this boot took over fill it without a start of
+        // their own; a member-own run passes the cap, as it does without a ramp.
+        const full = rampFull || (!memberOwn && await atCapacity(cap, bootId, combine ? scope.id : undefined));
+        if (full === null) return "reserved" as const;
+        // Fork: on a full process such a run may start, but on an extra place only. The claim takes it under the server's lock.
+        const extraPlace = full && !rampFull && !memberOwn && await extraPlaceFree(db, scope.id);
+        if (full && !extraPlace) {
+          if (settlements !== generation) wakeScope(hint);
+          else if (rampFull) {
+            // Fork: a step that passes while this check is in flight must wake
+            // now, not wait for the next step.
             if (rampStep() > step!) wakeScope(hint);
             else {
+              if (memberOwn) {
+                // Fork: a member-own run the ramp refuses gets the next step
+                // boundary as its deadline.
+                memberOwnDeadlines.set(memberOwnKey, rampStepEndsAt(now));
+              }
               addRampRefusal(hint);
               armRampWake(now);
             }
-          } else if (settlements !== generation) wakeScope(hint);
-          else if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
+          } else if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
           else if (!capacityRefusals.has(hint)) capacityOverflow = true;
           return { full: true as const, result: null };
         }
         capacityRefusals.delete(hint);
-        const result = canClaim() ? await attempt() : null;
+        const result = canClaim() ? await attempt(extraPlace) : null;
+        // Another claim took the extra place meanwhile: look again when a run of this process ends, as after a refusal here.
+        if (extraPlace && !result && capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
         if (result !== null && result !== undefined) {
           startsSinceBoot++;
-          priorityDeadlines.delete(key);
+          memberOwnDeadlines.delete(memberOwnKey);
         }
         return { full: false as const, result };
       });
       // Release only this link; a later claim may already have taken the tail.
+      // A combined reserved result is possible only without a ramp. Run it
+      // outside the serial chain, just like a separately checked reservation.
       const release = () => { if (claims === tail) claims = null; };
       const tail = next.then(release, release);
       claims = tail;
       const outcome = await next;
-      return outcome === "reserved" ? startPersonal() : outcome;
+      return outcome === "reserved"
+        ? { full: false as const, result: canClaim() ? await attempt() : null }
+        : outcome;
     },
     settled() {
       if (cap === null) return;
@@ -273,7 +309,7 @@ function createProcessRunDispatch(db: Db) {
       if (at <= Date.now()) return false;
       // Peers share the configured owned-run limit. This is a placement hint only: the owner still checks
       // its own slots when it claims. A member's agent or personal chat can claim even on a full peer.
-      if (cap !== null && (await ownedSlot(cap, run.id, prior.owner))?.full) {
+      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id], priorityRunSql())).has(run.id)) {
         // A different run can fill the freed slot before environment release. Preserve the original grace:
         // the peer cannot see the owner's in-process settling guard.
         at = Math.min(at, since + FULL_OWNER_GRACE_MS);

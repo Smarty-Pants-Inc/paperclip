@@ -18,7 +18,9 @@ async function start(url: string) {
   // The controller exits at this barrier; it must not launch the queued work.
   const gate = new Promise<void>(() => {});
   const service = heartbeatService(db, { beforeRunAttempt: () => gate });
-  process.on("message", (batch: Array<{ companyId: string; agentId: string }>) => {
+  process.on("message", (batch: Array<{ companyId: string; agentId: string }> | { env: Record<string, string> }) => {
+    // Fork: a setting that is read anew at every pass changes in the running process.
+    if ("env" in batch) { Object.assign(process.env, batch.env); process.send!({ done: true }); return; }
     void Promise.all(batch.map(({ companyId, agentId }) => service.resumeQueuedRunsAfterDrain({ companyId, agentId })))
       .then(() => process.send!({ done: true }), fail("drain"));
   });
