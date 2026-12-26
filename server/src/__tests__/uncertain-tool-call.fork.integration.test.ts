@@ -9,9 +9,7 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { credentialDestinations } from "../services/connection-credential-destination.js";
-import { unresolvedRecoveryToolInvocation } from "../services/recovery-effect-receipts.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
-import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const FENCED = "recovery_effect_outcome_unresolved";
@@ -137,15 +135,15 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       await healthy();
       return { first, finishedAt, next: await run(first.id) };
     };
-    const change = (actorType: "user" | "agent", createdAt: Date) => db.insert(activityLog).values({ companyId, actorType,
-      actorId: actorType === "agent" ? agentId : "board", action: "issue.comment_added", entityType: "issue", entityId: issueId, createdAt });
+    const change = (actorType: "user" | "agent", createdAt: Date, action = "issue.comment_added") => db.insert(activityLog).values({ companyId, actorType,
+      actorId: actorType === "agent" ? agentId : "board", action, entityType: "issue", entityId: issueId, createdAt });
     return { companyId, agentId, issueId, connection: connection!, run, continued, change, healthy, gateway };
   }
 
   const fenced = { status: 409, reasonCode: FENCED };
   const notes = () => remote.calls.map(call => (call.arguments as { text: string }).text);
 
-  it.each([[true, "saves on"], [false, "waits for a person"]] as const)("after the server had lost its session (404), a connection with repeatableWrites: %s %s", async (marked, _outcome) => {
+  it.each([[true, "saves on"], [false, "still refuses changes after a comment"]] as const)("after the server had lost its session (404), a connection with repeatableWrites: %s %s", async (marked, _outcome) => {
     const { run, change } = await task({ toolName: "retain", config: marked ? { repeatableWrites: true } : {} });
     const first = await run();
     await first.call("before the restart");
@@ -157,6 +155,9 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       await expect(next.call("another")).rejects.toMatchObject(fenced);
       expect(notes()).toEqual(["before the restart"]);
       await change("user", new Date(finishedAt.getTime() + 1_000));
+      await expect(next.call("lost")).rejects.toMatchObject(fenced);
+      expect(notes()).toEqual(["before the restart"]);
+      return;
     }
     await expect(next.call("another")).resolves.toMatchObject({ status: "completed" });
     await expect(next.call("lost")).resolves.toMatchObject({ status: "completed" });
@@ -285,11 +286,15 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
   it("tells the agent what it may do, and leaves a row for the call it held back", async () => {
     const { continued, companyId, change } = await task();
     const { first, finishedAt, next } = await continued("silence", 300);
+    await change("user", new Date(finishedAt.getTime() + 1_000));
     const refusal = await next.call("earlier").then(() => { throw new Error("the call went through"); }, error => error as ToolGatewayHttpError);
     expect(refusal).toMatchObject(fenced);
     expect(refusal.message).toMatch(/not sent/);
-    expect(refusal.message).toMatch(/comment/);
+    expect(refusal.message).toContain("Read the current state first");
+    expect(refusal.message).toContain("tell the person on this task exactly what is still to be done");
+    expect(refusal.message).toContain("This tool stays closed for changes on this task");
     const [earlier] = await db.select().from(toolInvocations).where(eq(toolInvocations.runId, first.id));
+    expect(refusal.message).toContain(earlier!.startedAt!.toISOString());
     const rows = await db.select().from(toolInvocations).where(eq(toolInvocations.runId, next.id));
     expect(rows).toEqual([expect.objectContaining({ status: "denied", errorCode: FENCED, policyDecision: "deny", startedAt: null,
       idempotencyKey: null, argumentsHash: earlier!.argumentsHash, toolName: earlier!.toolName, connectionId: earlier!.connectionId })]);
@@ -299,23 +304,24 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       expect.objectContaining({ outcome: "denied", reasonCode: FENCED, metadata: expect.objectContaining({ unresolvedInvocationId: earlier!.id }) })]);
     expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.action, "tool_gateway.call_denied")))).toHaveLength(1);
-    // The row claims nothing: the very same call goes through once a person has spoken.
-    await change("user", new Date(finishedAt.getTime() + 1_000));
-    await expect(next.call("earlier")).resolves.toMatchObject({ status: "completed" });
-    expect(notes()).toEqual(["earlier", "earlier"]);
+    expect(notes()).toEqual(["earlier"]);
   });
 
-  it("lets the call through only when a person has commented on the task after that run's end", async () => {
-    const { continued, change } = await task();
-    const { finishedAt, next } = await continued("silence", 300);
-    await change("user", new Date(finishedAt.getTime() - 1_000));
-    await change("agent", new Date(finishedAt.getTime() + 1_000));
-    await expect(next.call("earlier")).rejects.toMatchObject(fenced);
-    await change("user", new Date(finishedAt.getTime() + 2_000));
-    await expect(next.call("earlier")).resolves.toMatchObject({ status: "completed" });
+  it.each(["issue.comment_added", "issue.updated"])("does not send the same call again after a person acts on the task (%s)", async action => {
+    const { run, change } = await task();
+    const first = await run();
+    remote.answers("silence");
+    await expect(first.call("earlier", 300)).rejects.toBeInstanceOf(ToolGatewayHttpError);
+    const finishedAt = await first.fail();
+    await change("user", new Date(finishedAt.getTime() + 1_000), action);
+    remote.answers("ok");
+    const next = await run(first.id);
+    const result = await next.call("earlier").catch(error => error);
+    expect(notes()).toEqual(["earlier"]);
+    expect(result).toMatchObject(fenced);
   });
 
-  it("asks once when a person last acted, however many earlier calls are open", async () => {
+  it("still names the newest uncertain call after a person comments, however many earlier calls are open", async () => {
     const { companyId, agentId, issueId, connection, run, change } = await task();
     let previous: string | null = null, toolName = "";
     const ids: string[] = [];
@@ -327,19 +333,14 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       ids.push(row!.id);
       await earlier.fail(new Date(Date.now() - 30_000 + index * 1_000));
     }
-    const next = await run(previous), recorder = recordingDb(db);
-    const ask = async () => {
-      recorder.statements.length = 0;
-      const id = await unresolvedRecoveryToolInvocation(recorder.db, { companyId, issueId, runId: next.id, connectionId: connection.id, toolName, risk: "write" });
-      return { id, acts: recorder.statements.filter(statement => /from "activity_log"/.test(statement)).length, statements: recorder.statements.length };
-    };
-    const [end] = await db.select({ at: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, previous!));
-    expect(await ask()).toEqual({ id: ids.at(-1), acts: 1, statements: 5 });
-    // After all of them but the last one.
-    await change("user", new Date(end!.at!.getTime() - 500));
-    expect(await ask()).toEqual({ id: ids.at(-1), acts: 1, statements: 5 });
-    await change("user", new Date(end!.at!.getTime() + 500));
-    expect(await ask()).toEqual({ id: null, acts: 1, statements: 5 });
+    const next = await run(previous);
+    const refusal = { ...fenced, details: { unresolvedInvocationId: ids.at(-1) } };
+    await change("user", new Date(Date.now() - 60_000));
+    await change("agent", new Date());
+    await expect(next.call("another")).rejects.toMatchObject(refusal);
+    await change("user", new Date());
+    await expect(next.call("another")).rejects.toMatchObject(refusal);
+    expect(notes()).toEqual([]);
   });
 
   it("never holds back a save into a connection we marked as repeatable, the same words included", async () => {

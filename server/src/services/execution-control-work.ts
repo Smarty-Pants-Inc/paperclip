@@ -7,6 +7,7 @@ import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadli
 import { obsoleteExecutionConversationHold, unresolvedExecutionDispositions } from "./execution-recovery-resolution.js";
 import { heldExecutionsAwaitingFreshContinuation, nextFreshContinuationCheckAt } from "./fresh-continuation-fallback.js";
 import { hasPendingNativeReplacements, nextNativeOwnershipProofDeadlineAt } from "./native-runtime/native-safe-replacement.js";
+import { nextOwnerlessRunAt } from "./execution-control-reconciliation.js";
 import { nextAbandonedNativeOwnerReleaseAt } from "./native-runtime/native-failed-run-owner-release.js";
 import { hasPendingPauseResume } from "./issue-tree-resume.js";
 import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
@@ -81,14 +82,15 @@ export function executionControlSchedule(db: Db) {
   };
   return {
     async finalization() {
-      const [native, legacy, abandonedOwner] = await Promise.all([
+      const [native, legacy, abandonedOwner, ownerless] = await Promise.all([
         db.select({ at: nativeRunFinalizations.controlDeadlineAt }).from(nativeRunFinalizations)
           .where(isNotNull(nativeRunFinalizations.controlDeadlineAt)).orderBy(asc(nativeRunFinalizations.controlDeadlineAt)).limit(1),
         db.select({ at: heartbeatRuns.executionControlDeadlineAt }).from(heartbeatRuns)
           .where(isNotNull(heartbeatRuns.executionControlDeadlineAt)).orderBy(asc(heartbeatRuns.executionControlDeadlineAt)).limit(1),
         nextAbandonedNativeOwnerReleaseAt(db),
+        nextOwnerlessRunAt(db),
       ]);
-      return deadline([native[0]?.at, legacy[0]?.at, abandonedOwner]);
+      return deadline([native[0]?.at, legacy[0]?.at, abandonedOwner, ownerless]);
     },
     async workspaceRecovery() {
       const at = await nextWorkspaceRecoveryAt(db);

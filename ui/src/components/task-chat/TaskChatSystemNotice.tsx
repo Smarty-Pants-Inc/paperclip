@@ -21,6 +21,7 @@ import {
 } from "@/components/SystemNotice";
 import { humanizeSystemNotice } from "@/lib/system-notice-humanizer";
 import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-comment";
+import { formatNoticeTimes } from "@/lib/notice-time.fork";
 import { timeAgo } from "@/lib/timeAgo";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./adjacent-errors";
@@ -70,7 +71,7 @@ export function TaskChatSystemNotice({
   const [detailsOpen, setOpen] = useState(Boolean(item.presentation?.detailsDefaultOpen));
   const open = persistent || detailsOpen;
   const detailsId = useId();
-  const body = useProviderLimitMessage(item.text);
+  const body = formatNoticeTimes(useProviderLimitMessage(item.text));
   const { title: humanizedTitle, tone, detail } = humanizeSystemNotice({
     body,
     presentation: item.presentation,
