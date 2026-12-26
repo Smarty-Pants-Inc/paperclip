@@ -2,7 +2,7 @@ import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
-import type { IssueSummary } from "@paperclipai/shared";
+import type { AnswerForPerson, IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import type { IssueContextUsage } from "@paperclipai/shared";
 import type {
@@ -681,6 +681,9 @@ export const issuesApi = {
     ),
   listInteractions: (id: string) =>
     api.get<IssueThreadInteraction[]>(`/issues/${id}/interactions`, { fresh: true, cache: "no-store" }),
+  /** What a person's primary agent said when it answered this card for them. */
+  answersForPerson: (id: string, interactionId: string) =>
+    api.get<{ answers: AnswerForPerson[] }>(`/issues/${id}/interactions/${interactionId}/answers-for-person`),
   listAcceptedPlanDecompositions: (id: string) =>
     api.get<AcceptedPlanDecompositionSummary[]>(
       `/issues/${id}/accepted-plan-decompositions`,

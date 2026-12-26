@@ -355,6 +355,8 @@ export const queryKeys = {
     status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,
   },
   issues: {
+    answersForPerson: (issueId: string, interactionId: string) =>
+      ["issues", issueId, "answers-for-person", interactionId] as const,
     recoveryActions: (id: string, actionId: string | null, runId: string | null) =>
       ["issues", id, "recovery-actions", actionId, runId] as const,
     allRecoveryActions: (id: string) => ["issues", id, "recovery-actions"] as const,
@@ -685,6 +687,8 @@ export const queryKeys = {
       ["approvals", "comments", approvalId] as const,
     issues: (approvalId: string) =>
       ["approvals", "issues", approvalId] as const,
+    answersForPerson: (approvalId: string) =>
+      ["approvals", "answers-for-person", approvalId] as const,
   },
   access: {
     invites: (companyId: string, state: string = "all", limit: number = 20) =>

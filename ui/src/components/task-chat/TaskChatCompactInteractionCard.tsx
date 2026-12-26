@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
+import { AnswersForPerson } from "@/components/AnswersForPerson";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
@@ -1993,6 +1994,11 @@ export function TaskChatCompactInteractionCard({
     interaction.payload.target?.type === "issue_document" &&
     interaction.payload.target.key === "plan";
 
+  // No receipt here says who answered. When a person's own primary agent did it for them: that, its reason and their words.
+  const answeredForThem = presentation === "timeline" && interaction.resolvedForUserId
+    ? <AnswersForPerson namesWho item={{ issueId: interaction.issueId, interactionId: interaction.id }} viewerId={currentUserId}
+      personLabel={(userId) => userLabelMap?.get(userId)} /> : null;
+
   if (coordinatorEnabled && interaction.kind === "suggest_tasks") {
     return <CoordinatorTaskCommitment interaction={interaction}>
       {interaction.status === "pending" ? <div className="p-4 space-y-3">
@@ -2011,16 +2017,22 @@ export function TaskChatCompactInteractionCard({
     && interaction.kind !== "request_item_verdicts"
     && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
-    return <CoordinatorInteractionReceipt interaction={interaction} />;
+    return <>
+      <CoordinatorInteractionReceipt interaction={interaction} />
+      {answeredForThem}
+    </>;
   }
 
   if (interaction.kind === "request_decision_view") {
     return (
-      <DecisionViewCard
-        interaction={interaction}
-        onSubmitDecision={onSubmitInteractionDecision}
-        onCancelDecision={onCancelInteraction}
-      />
+      <>
+        <DecisionViewCard
+          interaction={interaction}
+          onSubmitDecision={onSubmitInteractionDecision}
+          onCancelDecision={onCancelInteraction}
+        />
+        {answeredForThem}
+      </>
     );
   }
 
@@ -2065,6 +2077,7 @@ export function TaskChatCompactInteractionCard({
           externalReferences={externalReferences}
           compact
         />
+        {answeredForThem}
       </>
     );
   }

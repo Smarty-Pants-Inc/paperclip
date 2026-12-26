@@ -1,4 +1,4 @@
-import type { Approval, ApprovalComment, Issue } from "@paperclipai/shared";
+import type { AnswerForPerson, Approval, ApprovalComment, Issue } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
 export const approvalsApi = {
@@ -24,5 +24,7 @@ export const approvalsApi = {
   listComments: (id: string) => api.get<ApprovalComment[]>(`/approvals/${id}/comments`),
   addComment: (id: string, body: string) =>
     api.post<ApprovalComment>(`/approvals/${id}/comments`, { body }),
+  /** What a person's primary agent said with each decision it made on this approval for them. */
+  answersForPerson: (id: string) => api.get<{ answers: AnswerForPerson[] }>(`/approvals/${id}/answers-for-person`),
   listIssues: (id: string) => api.get<Issue[]>(`/approvals/${id}/issues`),
 };
