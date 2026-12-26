@@ -22,8 +22,11 @@ export function monitorPoliciesEqual(
 
 /** Fork: whether two stored policies differ in anything but the monitor. A new, moved or removed timer alone does not count. */
 export function policiesDifferBesidesMonitor(left: unknown, right: unknown) {
-  const [before, after] = [left, right].map(policy => stripMonitorFromExecutionPolicy(normalizeIssueExecutionPolicy(policy)));
-  return !isDeepStrictEqual(before, after);
+  const before = normalizeIssueExecutionPolicy(left);
+  const after = normalizeIssueExecutionPolicy(right);
+  // Stripping the only monitor collapses a policy to null. Compare modes while both policies still exist.
+  if (before && after && before.mode !== after.mode) return true;
+  return !isDeepStrictEqual(stripMonitorFromExecutionPolicy(before), stripMonitorFromExecutionPolicy(after));
 }
 
 export function applyActorMonitorScheduledBy(
