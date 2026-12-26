@@ -187,7 +187,14 @@ type Box = Awaited<ReturnType<typeof startBox>>;
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
   let refusing = false, refused = 0;
-  const storage = createMaintenanceS3Boundary({ refusePut: key => refusing && key.includes("/native-harness-backups/") && ++refused > 0 });
+  let atNextRead: (() => Promise<unknown>) | undefined;
+  const storage = createMaintenanceS3Boundary({ refusePut: key => refusing && key.includes("/native-harness-backups/") && ++refused > 0,
+    beforeGet: async key => {
+      if (!key.includes("/native-harness-backups/")) return;
+      const during = atNextRead;
+      atNextRead = undefined;
+      await during?.();
+    } });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -202,8 +209,11 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
-  /** While it refuses, no saved conversation gets into the store. `refused` counts them. */
-  return { refuseSaves: (on: boolean) => { refusing = on; }, refused: () => refused };
+  return {
+    /** While it refuses, no saved conversation gets into the store. `refused` counts them. */
+    refuseSaves: (on: boolean) => { refusing = on; }, refused: () => refused,
+    /** This happens while the next download of a saved conversation waits for its first byte. */
+    duringNextRead: (happens: () => Promise<unknown>) => { atNextRead = happens; } };
 }
 
 export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>,

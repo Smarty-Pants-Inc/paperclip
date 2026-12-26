@@ -1,11 +1,12 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, lstatSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
@@ -305,6 +306,8 @@ export const NATIVE_HARNESS_UPLOAD_STALLED = "native_harness_storage_upload_stal
 export const NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED = "native_harness_storage_restore_deadline_exceeded";
 /** Fork: how often one restore starts over because a newer save landed while it was downloading. */
 const NATIVE_HARNESS_RESTORE_TRIES = 3;
+/** Fork: the pause between two tries to get the lock under which a save becomes current. A save holds it for milliseconds. */
+const PUBLICATION_LOCK_RETRY_MS = 50;
 export const NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED = "native_harness_storage_persist_deadline_exceeded";
 
 async function withDownloadProgressDeadline<T>(
@@ -418,6 +421,7 @@ export async function restoreDurableNativeHarnessBackup(input: {
       if (signal?.aborted) atAbort = { ...progress };
       else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
       for (let tries = 1; ; tries++) {
+        signal?.throwIfAborted();
         const restored = await restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
         if (restored !== "superseded") return restored;
         // Fork: only another save that landed meanwhile leads here, and the one deadline covers every try.
@@ -434,25 +438,22 @@ export async function restoreDurableNativeHarnessBackup(input: {
 }
 
 /**
- * Fork: runs `work` under the lock under which a save of this session becomes current. The wait for the lock can't be
- * interrupted, so a Stop or a deadline ends the restore without it: `work` then never runs, not even once the lock is free.
+ * Fork: runs `work` under the lock under which a save of this session becomes current. While another one holds the lock,
+ * this waits without a database connection, so a Stop or the deadline ends the wait at once and leaves nothing behind.
  */
 async function underPublicationLock<T>(input: { db: Db; companyId: string; scopeDigest: string; signal?: AbortSignal },
   work: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>): Promise<T> {
   const { signal } = input;
-  signal?.throwIfAborted();
-  let stop: (() => void) | undefined;
-  const stopped = new Promise<never>((_resolve, reject) => { stop = () => reject(signal!.reason); });
-  signal?.addEventListener("abort", stop!, { once: true });
-  const done = input.db.transaction(async tx => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${input.companyId}:${input.scopeDigest}`}, 0))`);
-    signal?.throwIfAborted();
-    // From here on the work is short and is waited for, so that nobody clears up beside it.
-    signal?.removeEventListener("abort", stop!);
-    return work(tx);
-  });
-  try { return await Promise.race([done, stopped]); }
-  finally { signal?.removeEventListener("abort", stop!); }
+  for (;;) {
+    const done = await input.db.transaction(async tx => {
+      signal?.throwIfAborted();
+      const [lock] = await tx.execute<{ taken: boolean }>(
+        sql`select pg_try_advisory_xact_lock(hashtextextended(${`${input.companyId}:${input.scopeDigest}`}, 0)) as taken`);
+      return lock?.taken ? { result: await work(tx) } : null;
+    });
+    if (done) return done.result;
+    await delay(PUBLICATION_LOCK_RETRY_MS, undefined, { signal }).catch(error => { signal?.throwIfAborted(); throw error; });
+  }
 }
 
 async function isStillCurrent(db: Pick<Db, "select">, id: string): Promise<boolean> {
@@ -460,31 +461,71 @@ async function isStillCurrent(db: Pick<Db, "select">, id: string): Promise<boole
     .where(and(eq(nativeHarnessBackups.id, id), eq(nativeHarnessBackups.status, "current")))).length > 0;
 }
 
-async function readLocalManifest(backupRoot: string): Promise<{ bytes: Buffer; sha256: string } | null> {
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+type LocalSave = { bytes: Buffer; sha256: string; file: string };
+/** Which manifest lies in `current`. Another save there has another file, even if it says the same. */
+function localManifestFile(backupRoot: string): string | null {
+  const found = lstatSync(join(backupRoot, "current", "manifest.json"), { throwIfNoEntry: false });
+  return found ? [found.dev, found.ino, found.size, found.mtimeMs, found.ctimeMs].join(":") : null;
+}
+async function readLocalSave(backupRoot: string): Promise<LocalSave | null> {
+  const file = localManifestFile(backupRoot);
+  if (!file) return null;
   const bytes = await readFile(join(backupRoot, "current", "manifest.json")).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null; throw error;
   });
-  return bytes && { bytes, sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
+  return bytes && { bytes, file, sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
+}
+
+function parsedRecord(text: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch { return null; }
+}
+/** The last turn in a saved folder: its run, and how many events its Runner had numbered by then. */
+async function lastSavedTurn(root: string): Promise<{ runId: string; runnerInstanceId: unknown; nextSourceSeq: unknown } | null> {
+  const text = await readFile(join(root, "runner", "runner-state.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error;
+  });
+  const state = text === null ? null : parsedRecord(text);
+  return typeof state?.runId === "string" && UUID.test(state.runId)
+    ? { runId: state.runId, runnerInstanceId: state.runnerInstanceId, nextSourceSeq: state.nextSourceSeq } : null;
 }
 
 /**
- * Fork: the save on this server's disk, if it is whole, belongs to the same session as the stored one, was completed after
- * it and never got into the store. A promoted warm turn is one whose upload had failed. Nothing else has its last turn.
- * A save that the store has had is never one, whatever its time says: there the store knows the order.
+ * Fork: the save on this server's disk, if it is whole, never got into the store and holds a later turn of this session
+ * than the stored one. A promoted warm turn is such a save when its upload had failed: nothing else has that turn.
+ *
+ * What is later is the order of the runs in the database, as for a save, and within one run the count of the Runner's
+ * events. The times in the manifests come from the clocks of different servers and decide nothing. What can't be shown to
+ * be later is not. But if the copy can't be read, this throws: the restore then ends by name, and the copy stays.
  */
 async function laterUnstoredLocalSave(input: { db: Db; companyId: string; scopeDigest: string; backupRoot: string; signal?: AbortSignal },
-  local: { bytes: Buffer; sha256: string }, stored: Record<string, unknown>): Promise<Record<string, unknown> | null> {
-  let manifest: Record<string, unknown>;
-  try { manifest = JSON.parse(local.bytes.toString("utf8")) as Record<string, unknown>; } catch { return null; }
-  const { normalizedSessionId, runnerInstanceId, sourceProviderLeaseId, completedAt } = manifest ?? {};
-  if (typeof normalizedSessionId !== "string" || normalizedSessionId !== stored.normalizedSessionId
-    || typeof runnerInstanceId !== "string" || typeof sourceProviderLeaseId !== "string"
-    || !(Date.parse(String(completedAt)) > Date.parse(String(stored.completedAt)))) return null;
+  local: LocalSave, stored: { runId: string; root: string }): Promise<Record<string, unknown> | null> {
+  const manifest = parsedRecord(local.bytes.toString("utf8"));
+  const { normalizedSessionId, runnerInstanceId, sourceProviderLeaseId } = manifest ?? {};
+  if (!manifest || typeof normalizedSessionId !== "string" || !UUID.test(normalizedSessionId)
+    || typeof runnerInstanceId !== "string" || typeof sourceProviderLeaseId !== "string") return null;
   const [known] = await input.db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(scope(input),
     eq(nativeHarnessBackups.manifestSha256, local.sha256), inArray(nativeHarnessBackups.status, ["current", "superseded"]))).limit(1);
   if (known) return null;
-  return await nativeHarnessBackupIsWhole(join(input.backupRoot, "current"), { manifestSha256: local.sha256, normalizedSessionId,
-    runnerInstanceId, sourceProviderLeaseId }, input.signal ?? new AbortController().signal) ? manifest : null;
+  const current = join(input.backupRoot, "current"), turn = await lastSavedTurn(current);
+  if (!turn) return null;
+  const startedAfter = async (runId: string) => (await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, turn.runId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId),
+    sql`${heartbeatRuns.createdAt} > (select created_at from heartbeat_runs where id = ${runId}::uuid and company_id = ${input.companyId}::uuid)`,
+  )).limit(1)).length > 0;
+  if (turn.runId !== stored.runId) { if (!await startedAfter(stored.runId)) return null; }
+  else {
+    // The run that stored it can have done so before its own turn, with the turn of the run before.
+    const storedTurn = await lastSavedTurn(stored.root);
+    if (!storedTurn) return null;
+    if (storedTurn.runId !== turn.runId ? !await startedAfter(storedTurn.runId)
+      : storedTurn.runnerInstanceId !== turn.runnerInstanceId || !(Number(turn.nextSourceSeq) > Number(storedTurn.nextSourceSeq))) return null;
+  }
+  return await nativeHarnessBackupIsWhole(current, { manifestSha256: local.sha256, normalizedSessionId, runnerInstanceId,
+    sourceProviderLeaseId }, input.signal ?? new AbortController().signal) ? manifest : null;
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
@@ -499,7 +540,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   progress.byteSize = ref.byteSize;
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
   const current = join(input.backupRoot, "current");
-  const localManifest = await readLocalManifest(input.backupRoot);
+  const localManifest = await readLocalSave(input.backupRoot);
   if (localManifest && !input.replaceLocal && localManifest.sha256 === ref.manifestSha256) {
     if (canonicalProviderPackJson(JSON.parse(localManifest.bytes.toString("utf8")).providerArtifacts)
       !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
@@ -527,7 +568,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
     await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
     const actual = await digest(archive, input.signal);
     assertNativeHarnessPlaintext(actual, wrapped);
-    const checkMs = lap();
+    let checkMs = lap();
     const restored = join(scratch, "restored");
     progress.phase = "unpack";
     await restoreNativeHarnessArchive(archive, restored, input.signal);
@@ -536,16 +577,24 @@ async function restoreCurrentNativeHarnessBackup(input: {
     const restoredManifest = JSON.parse(manifest.toString("utf8"));
     if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
     const unpackMs = lap();
-    // Only now is it known when the stored save was completed: its row doesn't say.
-    const local = await readLocalManifest(input.backupRoot);
-    const later = local && !input.replaceLocal ? await laterUnstoredLocalSave(input, local, restoredManifest) : null;
+    const local = await readLocalSave(input.backupRoot);
+    const later = local && await laterUnstoredLocalSave(input, local, { runId: row.runId, root: restored }).catch(error => {
+      input.signal?.throwIfAborted();
+      // Another save took its place while it was read. The next try looks at that one.
+      if (localManifestFile(input.backupRoot) !== local.file) return "superseded" as const;
+      throw new Error("native_harness_storage_local_save_unreadable", { cause: error });
+    });
+    checkMs += lap();
+    if (later === "superseded") return later;
     progress.phase = "provider_artifacts";
     if (later) {
       if (!await isStillCurrent(input.db, row.id)) return "superseded";
       if (later.providerArtifacts) await restoreNativeProviderArtifacts({ ...input,
         receipt: later.providerArtifacts as NativeProviderArtifactReceipt, targetRoot: join(current, "provider-artifacts") });
-      logger.warn({ companyId: input.companyId, scopeDigest: input.scopeDigest, storedCompletedAt: restoredManifest.completedAt,
-        localCompletedAt: later.completedAt }, "This server's own save of the session is later than the stored one and was never stored; keeping it");
+      input.signal?.throwIfAborted();
+      logger.warn({ companyId: input.companyId, scopeDigest: input.scopeDigest, storedRunId: row.runId },
+        "This server's own save of the session has a later turn than the stored one and was never stored; keeping it");
+      input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs: lap(), publishMs: 0 });
       return true;
     }
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
@@ -564,7 +613,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
       // current under this lock and reaches the disk after that, so none can come between this look and the renames.
       const placed = await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
         backupRoot: input.backupRoot, pendingRoot: pending, place: rename => underPublicationLock(input, async tx => {
-          if (!await isStillCurrent(tx, row.id) || (await readLocalManifest(input.backupRoot))?.sha256 !== local?.sha256) return false;
+          if (!await isStillCurrent(tx, row.id) || localManifestFile(input.backupRoot) !== (local?.file ?? null)) return false;
           input.signal?.throwIfAborted();
           await rename();
           return true;
