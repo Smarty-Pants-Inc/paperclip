@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { agents, issueComments, issues, ownerAnswerStatements, type Db } from "@paperclipai/db";
 import type { AnswerForPerson } from "@paperclipai/shared";
+import { withoutMessageId } from "./activity-message-ids.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { knownTouches, reservingTouches } from "./item-mark.js";
 
@@ -37,4 +38,17 @@ export async function answersForPerson(db: Db, reader: AuthorizationActor, item:
     return { agentId, agentName, forUserId, askerTouches, touches, reason, answeredAt: createdAt.toISOString(),
       words: hadWords ? { message: chat ? { issueId: chat, commentId: citedCommentId! } : null } : null };
   });
+}
+
+/**
+ * Activity rows as this reader may see them: the id of a person's message only where the reader may open the chat it stands in.
+ * The saved rows stay whole. The same array comes back when nothing is left out.
+ */
+export async function withoutUnopenableMessageIds<T extends { details: Record<string, unknown> | null }>(db: Db, reader: AuthorizationActor, companyId: string, rows: T[]): Promise<T[]> {
+  const named = (row: T) => typeof row.details?.originCommentId === "string" ? row.details.originCommentId : null;
+  const ids = rows.flatMap((row) => named(row) ?? []);
+  if (ids.length === 0) return rows;
+  const mayOpen = await messagesReaderMayOpen(db, reader, companyId, ids);
+  if (ids.every((id) => mayOpen.has(id))) return rows;
+  return rows.map((row) => { const id = named(row); return id && !mayOpen.has(id) ? { ...row, details: withoutMessageId(row.details) } : row; });
 }

@@ -85,6 +85,7 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
+import { withoutMessageId } from "./activity-message-ids.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -3633,7 +3634,7 @@ export function buildHostServices(
         return rows.map((row) => ({
           ...row,
           details: row.details && typeof row.details === "object"
-            ? sanitizeRecord(row.details)
+            ? withoutMessageId(sanitizeRecord(row.details))
             : row.details ?? null,
         }));
       },
