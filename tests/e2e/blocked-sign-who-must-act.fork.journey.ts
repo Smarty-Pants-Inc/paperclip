@@ -735,6 +735,236 @@ test("an agent that can open only the child is not told who must act on the pare
   await reader.dispose();
 });
 
+// The reads that draw the five views' signs.
+const COUNTED = /^\/api\/(companies\/[^/]+\/(records\/|record-databases|users\/[^/]+\/profile|responsibilities)|responsibilities\/|status-cards\/|heartbeat-runs\/[^/]+\/issues)/;
+type Five = { name: string; url: string; page: Page; scope: () => Promise<Locator>; reads: string[]; socket?: WebSocket; at: number };
+
+/** A record, a profile, a responsibility, a status card and a finished run that all hold the same tasks. */
+async function holdEverywhere(request: APIRequestContext, company: { id: string; issuePrefix: string }, agentId: string, held: { id: string }[]) {
+  const post = async (url: string, data: object) => json(await request.post(url, { data }));
+  const responsibility = await post(`/api/companies/${company.id}/responsibilities`, { title: "The fair" });
+  const stalls = await post(`/api/companies/${company.id}/record-databases`, { path: "fair/stalls", name: "Stalls" });
+  const record = await post(`/api/companies/${company.id}/record-databases/${stalls.id}/records`, { title: "Cake stall" });
+  for (const task of held) {
+    await post(`/api/companies/${company.id}/records/${record.id}/issues`, { issueId: task.id });
+    await post(`/api/responsibilities/${responsibility.id}/links`, { issueId: task.id });
+  }
+  const card = randomUUID();
+  const run = randomUUID();
+  const sql = await database();
+  try {
+    await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+      values (${card}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+        statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+        'active', ${sql.json(held.map((task) => task.id))})`;
+    await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+      values (${run}, ${company.id}, ${agentId}, 'issue', ${held[0]!.id}, 'succeeded', ${sql.json({ issueId: held[0]!.id })},
+        now() - interval '2 minutes', now() - interval '1 minute')`;
+    for (const task of held) {
+      await sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id)
+        values (${company.id}, 'agent', ${agentId}, 'issue.updated', 'issue', ${task.id}, ${agentId}, ${run})`;
+    }
+  } finally {
+    await sql.end();
+  }
+  const prefix = company.issuePrefix;
+  return { responsibility, record, card, run, urls: [
+    ["record", `/${prefix}/records/item/${record.id}`],
+    ["profile", `/${prefix}/u/local-board`],
+    ["responsibility", `/${prefix}/responsibilities/${responsibility.id}`],
+    ["status card", `/${prefix}/status/${card}`],
+    ["tasks touched", `/${prefix}/agents/${agentId}/runs/${run}`],
+  ] as const };
+}
+
+/** The part of each view that lists the tasks. */
+async function listOf(name: string, page: Page): Promise<Locator> {
+  if (name === "record") return page.locator("#main-content");
+  if (name === "profile") return page.locator("section").filter({ has: page.locator('h2:text-is("Recent tasks")') });
+  if (name === "responsibility") return page.locator('section[aria-label="Work"]');
+  if (name === "status card") {
+    await page.getByRole("tab", { name: /watched/i }).click({ timeout: 60_000 });
+    return page.getByRole("tabpanel");
+  }
+  await expect(page.getByText(/^Tasks Touched/).first()).toBeVisible({ timeout: 60_000 });
+  return page.locator("div.space-y-2").filter({ has: page.getByText(/^Tasks Touched/) }).last();
+}
+
+async function openFive(fresh: () => Promise<Page>, urls: readonly (readonly [string, string])[]): Promise<Five[]> {
+  const views: Five[] = [];
+  for (const [name, url] of urls) {
+    const page = await fresh();
+    const view: Five = { name, url, page, scope: () => listOf(name, page), reads: [], at: 0 };
+    page.on("request", (sent) => {
+      const { pathname } = new URL(sent.url());
+      if (sent.method() === "GET" && COUNTED.test(pathname)) { view.reads.push(pathname); view.at = Date.now(); }
+    });
+    views.push(view);
+  }
+  return views;
+}
+
+/** Waits until no page has read any of these for three seconds. */
+async function settle(views: Five[]) {
+  await expect.poll(() => Date.now() - Math.max(...views.map((view) => view.at)), { timeout: 60_000 }).toBeGreaterThan(3_000);
+}
+
+/** Makes a change, waits until every page has heard of that task, and then until the reads stop. */
+async function changeHeardByAll(views: Five[], taskId: string, change: () => Promise<unknown>) {
+  for (const view of views) view.reads.length = 0;
+  const heard = views.map((view) => view.socket!.waitForEvent("framereceived",
+    { predicate: (frame) => String(frame.payload).includes(taskId), timeout: 60_000 }));
+  await change();
+  await Promise.all(heard);
+  for (const view of views) view.at = Date.now();
+  await settle(views);
+}
+
+// A sign can change because of something that happens to another task, a comment, a run or a recovery.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`open views follow a wait that ends or begins, a comment, a cancelled tree, a run and a recovery (${device})`, async ({ browser, request, baseURL, storageState }, info) => {
+    test.setTimeout(900_000);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: true });
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const get = async (url: string) => json(await request.get(url));
+    const company = await post("/api/companies", { name: `Waits ${Date.now()}` });
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", ...data });
+    const gate = info.outputPath("the-run-may-end");
+    const agent = (name: string, script: string) => post(`/api/companies/${company.id}/agents`, {
+      name, adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", script], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    // One agent works until it is told to stop; the other fails at once.
+    const worker = await agent("Worker", `setInterval(() => { if (require("fs").existsSync(${JSON.stringify(gate)})) process.exit(0); }, 100)`);
+    const failing = await agent("Failing one", "process.exit(1)");
+
+    const boardWaits = (action: string, more: object = {}) =>
+      ({ status: "blocked", unblockDescriptor: { owner: "board", action }, ...more });
+    const tasks = {
+      cleaner: await create({ title: "Clean the hall" }),
+      order: await create({ title: "Order the chairs" }),
+      day: await create({ title: "Pick the day" }),
+      lights: await create({ title: "Rent the lights" }),
+      venue: await create({ title: "Pick the venue" }),
+      food: await create({ title: "Order the food" }),
+    };
+    const mop = await create({ title: "Find a mop", parentId: tasks.cleaner.id });
+    await patch(tasks.cleaner, boardWaits("Book the cleaner"));
+    const count = await create({ title: "Count the guests" });
+    await patch(tasks.order, boardWaits("Sign the order", { blockedByIssueIds: [count.id] }));
+    await post(`/api/issues/${tasks.day.id}/interactions`, QUESTION);
+    await patch(tasks.day, { status: "blocked" });
+    const stage = await create({ title: "Set up the stage" });
+    await patch(tasks.lights, { parentId: stage.id });
+    await patch(tasks.lights, { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    await patch(tasks.venue, { assigneeAgentId: worker.id });
+    await expect.poll(async () => (await get(`/api/issues/${tasks.venue.id}/live-runs`)).map((run: { status: string }) => run.status),
+      { timeout: 60_000 }).toContain("running");
+    await patch(tasks.venue, boardWaits("Pick the venue"));
+    const { urls } = await holdEverywhere(request, company, worker.id, Object.values(tasks));
+
+    const context = () => browser.newContext({ baseURL, storageState, viewport });
+    const views = await openFive(async () => (await context()).newPage(), urls);
+    const row = async (scope: Locator, task: Task) => (await signs(scope, { row: task } as unknown as Asked) as Record<string, string>).row!;
+    const red = (action: string) => new RegExp(`^red · Person: ${action}$`);
+    const blue = /^blue · waiting$/;
+    const todo = /· Todo$/;
+    const cancelled = /· Cancelled$/;
+    const gone = /^no sign$/;
+    type Expected = RegExp | ((view: string) => RegExp);
+    const on = (expected: Expected, view: string) => typeof expected === "function" ? expected(view) : expected;
+
+    let touched = 0;
+    let comment = { id: "" };
+    let sibling = { id: "" };
+    /** Loads the five pages afresh, makes one change away from the pages, and reads them without a reload. */
+    const step = async (name: string, task: Task, before: Expected, change: () => Promise<unknown>, after: Expected) => {
+      // The profile lists the tasks that changed last.
+      await patch(task, { priority: ["low", "high"][touched++ % 2] });
+      const scopes = await Promise.all(views.map(async (view) => {
+        view.socket = await openLive(view.page, view.url);
+        const scope = await view.scope();
+        await expect.soft.poll(() => row(scope, task), { message: `${view.name}, before ${name}`, timeout: 30_000 }).toMatch(on(before, view.name));
+        await view.page.evaluate(() => { (window as any).__notReloaded = true; });
+        return scope;
+      }));
+      await change();
+      await Promise.all(views.map(async (view, index) => {
+        await expect.soft.poll(() => row(scopes[index]!, task), { message: `${view.name}, after ${name}`, timeout: 20_000 }).toMatch(on(after, view.name));
+        expect.soft(await view.page.evaluate(() => (window as any).__notReloaded), `${view.name} was not reloaded`).toBe(true);
+        await picture(view.page, info, `${device}-${name.replace(/[^a-z]+/gi, "-")}-${view.name.replace(/ /g, "-")}`);
+      }));
+    };
+
+    await step("the last sub-task closes", tasks.cleaner, blue, () => patch(mop, { status: "done" }), red("Book the cleaner"));
+    await step("a new sub-task starts the wait again", tasks.cleaner, red("Book the cleaner"),
+      async () => { sibling = await create({ title: "Find a broom", parentId: tasks.cleaner.id }); }, blue);
+    await step("that sub-task is deleted", tasks.cleaner, blue,
+      async () => json(await request.delete(`/api/issues/${sibling.id}`)), red("Book the cleaner"));
+    await step("the last blocker closes", tasks.order, blue, () => patch(count, { status: "done" }), red("Sign the order"));
+    await step("a person answers in a comment", tasks.day, red("Answer question"),
+      async () => { comment = await post(`/api/issues/${tasks.day.id}/comments`, { body: "Monday, please." }); }, blue);
+    await step("that comment is deleted", tasks.day, blue,
+      async () => json(await request.delete(`/api/issues/${tasks.day.id}/comments/${comment.id}`)), red("Answer question"));
+    // A responsibility's Work list holds only unfinished tasks, so a cancelled one leaves it.
+    const whenCancelled = (view: string) => view === "responsibility" ? gone : cancelled;
+    await step("the parent is cancelled with its sub-tasks", tasks.lights, red(SEND),
+      () => post(`/api/issues/${stage.id}/tree-holds`, { mode: "cancel" }), whenCancelled);
+    // Cancelling cleared who had to unblock it, and restoring does not bring that back: the server says nobody.
+    await step("the parent is restored", tasks.lights, whenCancelled,
+      () => post(`/api/issues/${stage.id}/tree-holds`, { mode: "restore" }), blue);
+    await step("the run ends", tasks.venue, blue, async () => { fs.writeFileSync(gate, "now"); }, red("Pick the venue"));
+    await step("a recovery is opened for a person", tasks.food, todo,
+      () => patch(tasks.food, { assigneeAgentId: failing.id }), red("Resolve recovery"));
+
+    for (const view of views) await view.page.context().close();
+    await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+  });
+}
+
+// Where no blocked task is shown, nothing that happens to another task can change a sign.
+test("views that show no blocked task read nothing again when another task changes", async ({ browser, request, baseURL, storageState }, info) => {
+  test.setTimeout(300_000);
+  const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+  await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: true });
+  const post = async (url: string, data: object) => json(await request.post(url, { data }));
+  const company = await post("/api/companies", { name: `Calm ${Date.now()}` });
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", ...data });
+  const agent = await post(`/api/companies/${company.id}/agents`, { name: "Worker", adapterType: "process", adapterConfig: { command: process.execPath } });
+  // Older than the profile's newest eight, and in none of the views.
+  const elsewhere = await create({ title: "Water the plants" });
+  const tree = await create({ title: "Sweep the yard" });
+  await create({ title: "Sweep the path", parentId: tree.id });
+  for (let n = 1; n <= 8; n++) await create({ title: `Fold the chairs ${n}` });
+  const held = [await create({ title: "Pick the day" }), await create({ title: "Order the chairs" })];
+  const { urls } = await holdEverywhere(request, company, agent.id, held);
+  const context = () => browser.newContext({ baseURL, storageState, viewport: { width: 1440, height: 1500 } });
+  const views = await openFive(async () => (await context()).newPage(), urls);
+  for (const view of views) {
+    view.socket = await openLive(view.page, view.url);
+    const scope = await view.scope();
+    await expect.soft.poll(async () => (await signs(scope, { row: held[0]! } as unknown as Asked) as Record<string, string>).row, { message: `${view.name}, loaded` }).toMatch(/· Todo$/);
+  }
+  for (const [what, change] of [
+    ["renamed", () => patch(elsewhere, { title: "Water the plants twice" })],
+    ["commented on", () => post(`/api/issues/${elsewhere.id}/comments`, { body: "Done by noon." })],
+    ["finished", () => patch(elsewhere, { status: "done" })],
+  ] as const) {
+    await settle(views);
+    await changeHeardByAll(views, elsewhere.id, change);
+    for (const view of views) expect.soft(view.reads, `${view.name}: read again when another task was ${what}`).toEqual([]);
+  }
+  // A cancelled tree names only its root, so a page cannot tell which of its tasks went with it. Written down, not judged.
+  await settle(views);
+  await changeHeardByAll(views, tree.id, () => post(`/api/issues/${tree.id}/tree-holds`, { mode: "cancel" }));
+  fs.writeFileSync(info.outputPath("reads-after-another-tree-was-cancelled.json"),
+    JSON.stringify(Object.fromEntries(views.map((view) => [view.name, view.reads])), null, 2));
+  for (const view of views) await view.page.context().close();
+  await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+});
 // What changes away from a task reaches the views that show it, and what changes elsewhere leaves them alone.
 for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
   test(`open views follow a linked approval and an answer, and ignore other tasks (${device})`, async ({ browser, request, baseURL, storageState }, info) => {
@@ -805,20 +1035,15 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
       await sql.end();
     }
 
-    // Each view on a live page of its own, with a count of the reads it makes of records, profiles,
-    // responsibilities, status cards and a run's tasks.
-    const counted = /^\/api\/(companies\/[^/]+\/(records\/|record-databases|users\/[^/]+\/profile|responsibilities)|responsibilities\/|status-cards\/|heartbeat-runs\/[^/]+\/issues)/;
-    const views: { name: string; url: string; page: Page; scope: () => Promise<Locator>; reads: string[]; socket?: WebSocket; at: number }[] = [];
-    const add = async (name: string, url: string, scope: (page: Page) => Promise<Locator>) => {
-      const page = await fresh();
-      const view = { name, url, page, scope: () => scope(page), reads: [] as string[], socket: undefined as WebSocket | undefined, at: 0 };
-      page.on("request", (sent) => {
-        const { pathname } = new URL(sent.url());
-        if (sent.method() === "GET" && counted.test(pathname)) { view.reads.push(pathname); view.at = Date.now(); }
-      });
-      views.push(view);
-      return view;
-    };
+    // Each view on a live page of its own, with a count of the reads it makes.
+    const views = await openFive(fresh, [
+      ["record", `/${prefix}/records/item/${record.id}`],
+      ["profile", `/${prefix}/u/local-board`],
+      ["responsibility", `/${prefix}/responsibilities/${responsibility.id}`],
+      ["status card", `/${prefix}/status/${card.id}`],
+      ["tasks touched", `/${prefix}/agents/${agent.id}/runs/${run}`],
+    ]);
+    const [recordView, profileView, responsibilityView, cardView, runView] = views as [Five, Five, Five, Five, Five];
     const load = async (view: (typeof views)[number]) => {
       view.socket = await openLive(view.page, view.url);
       const scope = await view.scope();
@@ -826,34 +1051,25 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
       await view.page.evaluate(() => { (window as any).__notReloaded = true; });
       return scope;
     };
-    const recordView = await add("record", `/${prefix}/records/item/${record.id}`,
-      async (page) => page.locator("#main-content ul").filter({ has: page.locator(`a[href*="/issues/${tasks["Pay the deposit"].identifier}"]`) }).first());
-    const profileView = await add("profile", `/${prefix}/u/local-board`, async (page) => page.locator("#main-content"));
-    const responsibilityView = await add("responsibility", `/${prefix}/responsibilities/${responsibility.id}`,
-      async (page) => page.locator('section[aria-label="Work"]'));
-    const cardView = await add("status card", `/${prefix}/status/${card.id}`, async (page) => {
-      await page.getByRole("tab", { name: /watched/i }).click({ timeout: 60_000 });
-      return page.getByRole("tabpanel");
-    });
-    const runView = await add("tasks touched", `/${prefix}/agents/${agent.id}/runs/${run}`, async (page) => {
-      await expect(page.getByText(/^Tasks Touched/).first()).toBeVisible({ timeout: 60_000 });
-      return page.locator("div.space-y-2").filter({ has: page.getByText(/^Tasks Touched/) }).last();
-    });
     const scopes = new Map<string, Locator>();
     for (const view of views) scopes.set(view.name, await load(view));
 
-    // Another task changes. Each page hears of it; none reads any of these again.
-    const quiet = () => expect.poll(() => Date.now() - Math.max(...views.map((view) => view.at)), { timeout: 60_000 }).toBeGreaterThan(3_000);
-    await quiet();
-    for (const view of views) view.reads.length = 0;
-    const heard = views.map((view) => view.socket!.waitForEvent("framereceived",
-      { predicate: (frame) => String(frame.payload).includes(elsewhere.id), timeout: 60_000 }));
-    for (const view of views) view.at = Date.now();
-    await patch(elsewhere, { title: "Water the plants twice" });
-    await Promise.all(heard);
-    for (const view of views) view.at = Date.now();
-    await quiet();
-    for (const view of views) expect.soft(view.reads, `${view.name}: read again for another task`).toEqual([]);
+    // Another task is edited or commented on. Each page hears of it; none reads any of these again.
+    for (const [what, change] of [
+      ["renamed", () => patch(elsewhere, { title: "Water the plants twice" })],
+      ["described", () => patch(elsewhere, { description: "The ones by the door." })],
+      ["given a priority", () => patch(elsewhere, { priority: "high" })],
+      ["commented on", () => post(`/api/issues/${elsewhere.id}/comments`, { body: "Done by noon." })],
+    ] as const) {
+      await settle(views);
+      await changeHeardByAll(views, elsewhere.id, change);
+      for (const view of views) expect.soft(view.reads, `${view.name}: read again when another task was ${what}`).toEqual([]);
+    }
+    // A change of its status may reach these views: each shows a blocked task, which might wait on it.
+    await settle(views);
+    await changeHeardByAll(views, elsewhere.id, () => patch(elsewhere, { status: "done" }));
+    fs.writeFileSync(info.outputPath(`${device}-reads-after-status-change.json`),
+      JSON.stringify(Object.fromEntries(views.map((view) => [view.name, view.reads])), null, 2));
 
     // A run's tasks lose the red with the answer.
     const touched = scopes.get("tasks touched")!;
