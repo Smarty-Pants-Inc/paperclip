@@ -2038,7 +2038,7 @@ async function prepareHeartbeatWorkspaceLocked(
         ?? ownUnsavedSandbox;
       const cloneScope = async () => trustPreset.kind === "low_trust_review" && !remoteRecovery && remoteSourceState.value
         && await lowTrustCloneNeedsUnusedSandbox(db, { workspace: persistedExecutionWorkspace, source: remoteSourceState.value.source, runId: run.id,
-          issueId: issueId ?? null, agentId: agent.id })
+          issueId: issueId ?? null, agentId: agent.id, environmentId: selectedEnvironmentId ?? localEnvironment.id })
         ? { unusedSandboxOnly: true } : {};
       const ordinaryScope = retainedSandbox ? {} : await cloneScope();
       const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {

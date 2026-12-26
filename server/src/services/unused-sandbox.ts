@@ -57,18 +57,23 @@ async function sessionsInSandbox(db: Db, { companyId, provider, providerLeaseId 
   return [...sessions.values()].map(session => ({ ...session, save: session.sessionId ? saves.get(session.sessionId) ?? null : null }));
 }
 
-/** Whether one of these runs recorded a turn, or one after this save. A Runner that lives for one turn saves before its
- * run ends, so the end of a run says nothing here. A start that never got to a turn left nothing behind. */
-async function turnRecorded(db: Db, companyId: string, runIds: string[], after?: string) {
+/** Whether one of these runs recorded one of these events, or one after this save. */
+async function recorded(db: Db, companyId: string, runIds: string[], events: string[], after?: string) {
   if (!runIds.length) return false;
   const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
-    inArray(heartbeatRunEvents.runId, runIds), inArray(heartbeatRunEvents.eventType, PROVIDER_TURN_EVENT_TYPES),
+    inArray(heartbeatRunEvents.runId, runIds), inArray(heartbeatRunEvents.eventType, events),
     after ? gt(heartbeatRunEvents.createdAt, new Date(after)) : undefined)).limit(1);
   return turn !== undefined;
 }
 
+/** A turn counts from the moment it was handed over: the server can stop before it hears of its start. A Runner that lives
+ * for one turn saves before its run ends, so the end of a run says nothing here. A start that never got to a turn left
+ * nothing behind. */
 async function anyTurnUnsaved(db: Db, companyId: string, sessions: SandboxSession[]) {
-  for (const { runIds, save } of sessions) if (await turnRecorded(db, companyId, runIds, save?.completedAt)) return true;
+  const { TURN_STARTED_EVENTS } = await import("./heartbeat/restart-interrupted-turn.js");
+  for (const { runIds, save } of sessions) {
+    if (await recorded(db, companyId, runIds, [...TURN_STARTED_EVENTS, ...PROVIDER_TURN_EVENT_TYPES], save?.completedAt)) return true;
+  }
   return false;
 }
 
@@ -125,7 +130,19 @@ export async function retireClonePredecessors(db: Db, lease: EnvironmentLease, w
   if (!refs.length || !lease.provider || !lease.providerLeaseId || !lease.environmentId
     || lease.executionWorkspaceId !== workspaceId || lease.heartbeatRunId !== runId) return;
   const { retireReplacedReusableSandboxLease } = await import("./reusable-sandbox-resume-replacement.js");
-  let arrived: boolean | undefined;
+  let here: SandboxSession[] | undefined;
+  /** Whether a sandbox can go, asked once for each: a sandbox has a lease row for each run that used it. */
+  const free = new Map<string, boolean>();
+  const canGo = async (prior: Sandbox) => {
+    const sessions = await sessionsInSandbox(db, prior);
+    if (await anyTurnUnsaved(db, lease.companyId, sessions) || await anotherTaskGoesOn(db, sessions, lease.issueId)) return false;
+    // The saved folder alone does not show that the session arrived: a run can end before its Runner took it over, or a
+    // new session can have begun instead. Only a turn of the same session here shows it.
+    const own = sessions.find(session => session.save && session.issueId === lease.issueId);
+    if (!own) return true;
+    here ??= await sessionsInSandbox(db, lease);
+    return recorded(db, lease.companyId, here.find(session => session.sessionId === own.sessionId)?.runIds ?? [], PROVIDER_TURN_EVENT_TYPES);
+  };
   for (const ref of refs) {
     if (ref.providerLeaseId === lease.providerLeaseId) continue;
     const [prior] = await db.select().from(environmentLeases).where(and(
@@ -135,12 +152,8 @@ export async function retireClonePredecessors(db: Db, lease: EnvironmentLease, w
       eq(environmentLeases.leasePolicy, "reuse_by_environment"), inArray(environmentLeases.status, ["released", "retained"]),
     )).for("update");
     if (!prior || prior.metadata?.agentId !== lease.metadata?.agentId) continue;
-    const sessions = await sessionsInSandbox(db, prior);
-    if (await anyTurnUnsaved(db, lease.companyId, sessions) || await anotherTaskGoesOn(db, sessions, lease.issueId)) continue;
-    // The saved folder alone does not show that the session arrived. A run can end before its Runner took it over.
-    if (sessions.some(session => session.save && session.issueId === lease.issueId)
-      && !(arrived ??= await turnRecorded(db, lease.companyId, (await sessionsInSandbox(db, lease))
-        .filter(session => session.issueId === lease.issueId).flatMap(session => session.runIds)))) continue;
+    if (!free.has(ref.providerLeaseId)) free.set(ref.providerLeaseId, await canGo(prior));
+    if (!free.get(ref.providerLeaseId)) continue;
     await retireReplacedReusableSandboxLease({ db, lease: prior as EnvironmentLease, companyId: lease.companyId,
       heartbeatRunId: runId, replacementLeaseId: lease.id, turnsSaved: true });
   }

@@ -120,19 +120,22 @@ The task stays in its sandbox if its files are unsaved or the saved folder is
 missing from storage. It also stays while that sandbox can hold the only copy of
 a turn. Tasks that share a folder share its sandbox, so each session that worked
 there is judged by its own last save, never by another session's. A session
-without a save counts as unsaved once it has recorded a turn. The task's own
+without a save counts as unsaved once a turn was handed to it. The task's own
 session must also have a save that the server can read, and it must be the last
 save of that sandbox, because only that one can be restored elsewhere. The same questions go to
 every other sandbox that the agent has for the folder, such as its older one
 after the task was with another agent. And a sandbox stays while a session of
-another open task goes on in it.
+another open task goes on in it. Another agent's sandbox plays no part: this
+agent neither leaves nor removes it.
 The controller first gives a warm Runner a chance to save. If the sandbox must
 stay, a clone needing a login is refused. Retry after the work is saved, or use
-a new task for that repository.
+a new task for that repository. In a folder that tasks share, and after a reset
+of a session with an unsaved turn, a retry often cannot help: each run of the
+task needs the clone, so none can save there first. Use a new task then.
 
 Otherwise the task can continue with its saved folder and session in a new
-sandbox. The old one stays through restore, until the agent has worked in the
-new sandbox and that work is saved; this can be a later run's save. A missing
+sandbox. The old one stays through restore, until the same session has done a
+turn in the new sandbox and that work is saved; this can be a later run's save. A missing
 save during the move does not authorize removal. Before each removal the
 controller asks again, in the database alone, whether a turn is unsaved. Cleanup
 respects file holds and waits if the old run or another lease uses the sandbox

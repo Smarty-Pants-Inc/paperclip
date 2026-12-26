@@ -509,16 +509,16 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
   /** Turns of one task as the heartbeat takes them: reserve the workspace, get a sandbox, clone into it, run the agent, save, let go. */
   async function taskTurns(seeded: Run, input: { oneRunnerPerTurn?: boolean } = {}) {
     const { companyId } = seeded;
-    const { heartbeat, environmentId, projectId, taskId, commands, directory } = await sandboxedWorker(seeded, { reuseLease: true, ...input });
+    const { heartbeat, environmentId: home, projectId, taskId, commands, directory } = await sandboxedWorker(seeded, { reuseLease: true, ...input });
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers }), workspaces = executionWorkspaceService(db);
     const orchestrator = environmentRunOrchestrator(db, { pluginWorkerManager: workers, environmentRuntime: runtime });
     const boundTo = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!.executionWorkspaceId;
     const turn = async (input: { agent?: string; further?: string[]; late?: string; keepSandbox?: true; stopBeforeSave?: "sandbox lost" | "sandbox kept";
       /** The turn runs in a Runner. Its session is never saved, or only before the run's last turn, or only an earlier session is. */
       leavesSession?: "never saved" | "saved midway" | "an earlier one saved" | "saved whole"; endsWhilePreparing?: true;
-      /** The session that the turn goes on in, another task in the same folder, another agent. */
-      session?: string; task?: string; agentId?: string }) => {
-      const issueId = input.task ?? taskId, agentId = input.agentId ?? seeded.agentId, runId = randomUUID(), end = (status: "succeeded" | "failed") =>
+      /** The session that the turn goes on in, another task in the same folder, another agent, another environment. */
+      session?: string; task?: string; agentId?: string; environmentId?: string; /** The only events that the turn's Runner recorded. */ events?: string[] }) => {
+      const environmentId = input.environmentId ?? home, issueId = input.task ?? taskId, agentId = input.agentId ?? seeded.agentId, runId = randomUUID(), end = (status: "succeeded" | "failed") =>
         db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
         responsibleUserId: seeded.userId, contextSnapshot: { issueId } });
@@ -528,11 +528,15 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       try {
         const reserved = await reserveRemoteWorkspace({ db, companyId, issueId, runId, agentId, environmentId, projectId, projectWorkspaceId: null,
           existingWorkspaceId: await boundTo(issueId), source });
-        const unusedSandboxOnly = !input.keepSandbox && await lowTrustCloneNeedsUnusedSandbox(db, { workspace: reserved, source, runId, issueId, agentId });
+        const unusedSandboxOnly = !input.keepSandbox && await lowTrustCloneNeedsUnusedSandbox(db, { workspace: reserved, source, runId, issueId, agentId, environmentId });
         const run = { companyId, issueId, heartbeatRunId: runId, adapterType: "paperclip_runner" };
         const { environment, lease } = await orchestrator.acquireForRun({ ...run, agentId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(),
           persistedExecutionWorkspace: reserved as never, executionWorkspaceSettings: null, unusedSandboxOnly });
         if (input.endsWhilePreparing) return void await end("failed");
+        if (input.events) {
+          await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+          await db.insert(heartbeatRunEvents).values(input.events.map((eventType, index) => ({ companyId, runId, agentId, seq: index + 1, eventType })));
+        }
         if (input.leavesSession) {
           await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
           await db.insert(heartbeatRunEvents).values([{ companyId, runId, agentId, seq: 1, eventType: PROCESS_IDENTITY_RECORDED },
@@ -588,7 +592,15 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     /** A second task of the project that works in the first one's folder. */
     const secondTask = async () => (await db.insert(issues).values({ companyId, projectId, title: "Second task", status: "in_progress", assigneeAgentId: seeded.agentId,
       responsibleUserId: seeded.userId, executionWorkspaceId: await boundTo(taskId), executionWorkspacePreference: "reuse_existing" }).returning())[0]!.id;
-    return { turn, taskId, secondTask, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
+    const anotherAgent = async () => {
+      const [first] = await db.select().from(agents).where(eq(agents.id, seeded.agentId));
+      return (await db.insert(agents).values({ ...first!, id: randomUUID(), name: "Second worker" }).returning())[0]!.id;
+    };
+    const anotherEnvironment = async () => {
+      const [first] = await db.select().from(environments).where(eq(environments.id, home));
+      return (await db.insert(environments).values({ ...first!, id: randomUUID(), name: `other-${randomUUID()}` }).returning())[0]!.id;
+    };
+    return { turn, taskId, secondTask, anotherAgent, anotherEnvironment, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
       commands,
       /** The object of the task's last save goes from the store, as when somebody deletes it there. */
       loseLastSave: async () => {
@@ -675,6 +687,49 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect(await kept()).toEqual([boxes[1]]);
   }, 120_000);
 
+  it("keeps the old sandbox until its own session has done a turn in the new one, not a session that began there", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "true", leavesSession: "saved whole", session });
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole" });
+    const boxes = await clones();
+    expect(new Set(boxes).size).toBe(2);
+    expect((await kept()).sort()).toEqual([...boxes].sort());
+    await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole", session });
+    expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it("keeps the sandbox of a turn that was accepted and never heard of again, and leaves that of a start without a turn", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+    await turn({ agent: "true", events: ["harness.ready", "session.started"] });
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], events: ["harness.ready", "session.started", "turn.accepted"] });
+    const boxes = await clones();
+    expect(new Set(boxes).size).toBe(2);
+    expect(await kept()).toEqual([boxes[1]]);
+    await addToProject(OUTSIDE);
+    await expect(turn({ agent: "true", further: [SECOND, OUTSIDE] })).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it.each(["never saved", "saved whole"] as const)("leaves its own sandbox while another agent's open task has one for the same folder, which stays: its session %s", async leavesSession => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject, secondTask, anotherAgent } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "true", leavesSession: "saved whole", session });
+    const [own] = await clones();
+    await turn({ task: await secondTask(), agentId: await anotherAgent(), agent: "true", leavesSession });
+    const theirs = (await kept()).filter(box => box !== own);
+    expect(theirs).toHaveLength(1);
+    await addToProject(SECOND);
+    await turn({ agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND], leavesSession: "saved whole", session });
+    expect((await kept()).sort()).toEqual([...theirs, (await clones()).at(-1)!].sort());
+  }, 120_000);
+
   it("removes the old sandbox also when the store can't be read while the clean-up runs", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
@@ -743,14 +798,18 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect(await kept()).toEqual([boxes[1]]);
   }, 120_000);
 
-  it("does not leave the agent's own older sandbox with an unsaved turn when the task comes back from another agent", async () => {
+  it.each([
+    ["with an unsaved turn when the task comes back from another agent", "never saved", false],
+    ["with an unsaved turn when the other agent worked in another environment", "never saved", true],
+    ["whose session's save the store has lost", "saved whole", true],
+  ] as const)("does not leave the agent's own older sandbox %s", async (_label, leavesSession, elsewhere) => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
-    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
-    await turn({ agent: "echo turn > $HOME/only-copy", leavesSession: "never saved" });
-    const [own] = await clones(), [first] = await db.select().from(agents).where(eq(agents.id, seeded.agentId));
-    const [other] = await db.insert(agents).values({ ...first!, id: randomUUID(), name: "Second worker" }).returning();
-    await turn({ agentId: other!.id, agent: "test ! -e $HOME/only-copy", leavesSession: "saved whole" });
+    const { turn, clones, kept, addToProject, anotherAgent, anotherEnvironment } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "echo turn > $HOME/only-copy", leavesSession, session });
+    const [own] = await clones();
+    await turn({ agentId: await anotherAgent(), environmentId: elsewhere ? await anotherEnvironment() : undefined, agent: "test ! -e $HOME/only-copy", leavesSession: "saved whole" });
+    if (leavesSession === "saved whole") await rm(path.join(root, "runner-state", createHash("sha256").update(session).digest("hex")), { recursive: true });
     await addToProject(SECOND);
     await expect(turn({ agent: "true", further: [SECOND] })).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
     // Without that clone the agent goes on where its turn is.

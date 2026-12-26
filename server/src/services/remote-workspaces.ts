@@ -699,8 +699,8 @@ async function savedFolderPresent(db: Db, workspace: Workspace, snapshotId: stri
 /** Placement only. The clone still checks both permissions and the actual
  * sandbox immediately before obtaining a login. */
 export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace: Workspace | null; source: RemoteWorkspaceSource; runId: string;
-  issueId: string | null; agentId: string }) {
-  const { workspace, source, runId, issueId, agentId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+  issueId: string | null; agentId: string; environmentId: string }) {
+  const { workspace, source, runId, issueId, agentId, environmentId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata);
   if (authority?.dirty) return false;
   const pending = (source.repositories ?? [])
     .filter(repo => !workspace || !authority?.snapshotId || !isSavedWorkspaceRepository(workspace, authority, repo))
@@ -712,14 +712,15 @@ export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace
   if (!workspace || !authority?.location) return true;
   if (authority.snapshotId && !await savedFolderPresent(db, workspace, authority.snapshotId)) return false;
 
-  // The run leaves the sandbox with the folder, and every other one that this agent has for it: after the task was with
-  // another agent, its own older one. Each has to be free to go.
-  const { environmentId, leaseId } = authority.location;
+  // The run leaves every sandbox that this agent has for the folder in the run's environment, also its older one after
+  // the task was with another agent. Each has to be free to go. Another agent's sandbox is neither left nor removed.
   const { listReusableSandboxLeaseCandidates } = await import("./environment-runtime.js");
   const own = await listReusableSandboxLeaseCandidates(db, { companyId: workspace.companyId, environmentId, executionWorkspaceId: workspace.id,
     issueId, agentId, heartbeatRunId: runId });
-  const left = new Map([authority.location, ...own.map(lease => ({ environmentId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId! }))]
-    .map(location => [location.providerLeaseId, location]));
+  // The last one can still be on its way out of the run before, and is not in that list then.
+  const last = authority.location.environmentId === environmentId ? await currentSandboxHolder(db, workspace.companyId, authority.location) : undefined;
+  const left = new Map([...(last?.metadata?.agentId === agentId ? [last] : []), ...own]
+    .map(lease => [lease.providerLeaseId!, { environmentId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId! }]));
   for (const location of left.values()) {
     const mustStay = async () => {
       const lease = await currentSandboxHolder(db, workspace.companyId, location);
@@ -731,7 +732,7 @@ export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace
       db, forceStopUnsettled: false, reason: "the task's next run clones a repository in a new sandbox" }).catch(() => undefined);
     const reason = await mustStay();
     if (reason) {
-      logger.warn({ runId, leaseId: location.leaseId, folderLeaseId: leaseId, reason }, "kept a task's sandbox; a clone there gets no login");
+      logger.warn({ runId, leaseId: location.leaseId, reason }, "kept a task's sandbox; a clone there gets no login");
       return false;
     }
   }
