@@ -67,7 +67,7 @@ suite("masked copies of a native run's result", () => {
       emittedAt: new Date().toISOString(), payload });
     await port.appendEvent(event(1, "run.result.proposed", result as unknown as Record<string, unknown>));
     await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
-    await port.completeRun({ result, terminal, callerResultId: `${runId}:result` });
+    await port.completeRun({ result, terminal, turnId: "turn-1", callerResultId: `${runId}:result` });
     return { issueId, runId };
   }
 
@@ -183,10 +183,11 @@ suite("masked copies of a native run's result", () => {
     expect(copy).toContain("[content omitted]");
   }, 120_000);
 
-  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {
+  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>,
+    summary = answer) {
     const { issueId, runId } = await completedRun({
       finalReply: answer,
-      result: { reportedWorkDisposition: "yielded", summary: answer,
+      result: { reportedWorkDisposition: "yielded", summary,
         continuation: { kind: "response_wake", summary: "Wait for the Board's reply.", idempotencyKey: "masked-copies-board" } },
       // A Board comment woke the run, and the agent posted its answer itself before yielding the same answer.
       before: async ({ issueId, runId }) => {
@@ -206,6 +207,32 @@ suite("masked copies of a native run's result", () => {
     expect(decision?.reasonCode).toBe("board_response_waiting");
     return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
   }
+
+  // The run keeps a report past 4,096 bytes as a preview: the whole characters that fit, then a marker.
+  const preview = (text: string) => {
+    const bytes = Buffer.from(text);
+    let end = 4_096;
+    while ((bytes[end]! & 0xc0) === 0x80) end -= 1;
+    return `${bytes.subarray(0, end).toString()}…[truncated]`;
+  };
+  const long = "Checked the migration. ".repeat(400).trim();
+  // A four-byte letter from byte 4,094, so that the 4,096th byte falls inside it.
+  const straddling = `${"a".repeat(4_094)}𝔸${" and the rest.".repeat(100)}`;
+  const question = "Shall I ship it on Friday?";
+  const otherReport = "Read the release notes. ".repeat(400).trim();
+  const marked = "The log line ends in …[truncated]";
+
+  it.each([
+    ["a long answer that is also the report, once", long, preview(long), long],
+    ["the same with a letter of several bytes at the cut, once", straddling, preview(straddling), straddling],
+    ["a short answer that is also the report, once", question, question, question],
+    ["a question that stands only in the report, after the message", "I checked it.", question, `I checked it.\n\n${question}`],
+    ["another long report, cut, after the message", long, preview(otherReport), `${long}\n\n${preview(otherReport)}`],
+    ["a report that ends in the marker by itself, after the message", long, marked, `${long}\n\n${marked}`],
+  ])("gives the Board %s", async (_case, message, summary, comment) => {
+    const posted = await boardAnswer(message, async () => {}, summary);
+    expect(posted.map(one => one.body)).toEqual([comment]);
+  }, 120_000);
 
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
     const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";
