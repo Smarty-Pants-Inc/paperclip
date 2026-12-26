@@ -3,7 +3,6 @@ import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeHarnessBac
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { persistActivity } from "../activity-log.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
-import { runnerGotNoOrder } from "../native-runtime/runner-orders.fork.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import { transferRetryAfterMs } from "../native-runtime/transfer-refusal.fork.js";
 import {
@@ -36,10 +35,7 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
   const retirement = findNativePredecessorRetirementUnproven(error);
   const failure = retirement ?? beforeProviderTurn;
   if (!failure) return null;
-  // Fork: the start can have launched the predecessor's Runner again only to ask whether it still answers. A Runner that
-  // got no order of this run did no work for it.
-  if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })
-    && !await runnerGotNoOrder(db, { companyId: run.companyId, runId: run.id })) return null;
+  if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })) return null;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
   if (result) return null;

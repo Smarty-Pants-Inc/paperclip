@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
@@ -6,7 +5,7 @@ import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
 import type { accessService } from "./access.js";
 import { authorizationDeniedDetails, type AuthorizationActor } from "./authorization.js";
-import { applyIssueMonitorPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, redactIssueMonitorExternalRef, setIssueExecutionPolicyMonitorScheduledBy, stripMonitorFromExecutionPolicy } from "./issue-execution-policy.js";
+import { applyIssueMonitorPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, redactIssueMonitorExternalRef, setIssueExecutionPolicyMonitorScheduledBy } from "./issue-execution-policy.js";
 
 type NormalizedExecutionPolicy = ReturnType<typeof normalizeIssueExecutionPolicy>;
 
@@ -18,12 +17,6 @@ export function monitorPoliciesEqual(
     JSON.stringify(left?.monitor ?? null) ===
     JSON.stringify(right?.monitor ?? null)
   );
-}
-
-/** Fork: whether two stored policies differ in anything but the monitor. A new, moved or removed timer alone does not count. */
-export function policiesDifferBesidesMonitor(left: unknown, right: unknown) {
-  const [before, after] = [left, right].map(policy => stripMonitorFromExecutionPolicy(normalizeIssueExecutionPolicy(policy)));
-  return !isDeepStrictEqual(before, after);
 }
 
 export function applyActorMonitorScheduledBy(

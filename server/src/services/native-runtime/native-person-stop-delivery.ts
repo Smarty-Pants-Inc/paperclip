@@ -180,8 +180,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const [finishing] = await tx.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations)
       .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
     if (finishing?.resultId) {
-      // Fork: as the route's mark does, say that the first press found the answer already accepted.
-      const confirmed: Stop = { ...mark, ...(records.mark?.requestedAt === undefined ? { afterResult: true } : {}) };
+      const confirmed: Stop = { ...mark };
       delete confirmed.pending;
       delete confirmed.deferred;
       await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: confirmed, attempts,

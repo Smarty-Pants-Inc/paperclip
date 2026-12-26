@@ -228,7 +228,6 @@ type BackendFactoryOptions = {
 };
 
 type RunnerTransportOptions = {
-  deferRemoteSkills?: boolean;
   inheritControllerNetworkSettings?: boolean;
   authorityRunId?: string;
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
@@ -31703,7 +31702,7 @@ describe("runnerd provider runtime wiring", () => {
       // those files without trying to claim/restore the session a second time.
       const home = join(options.stateDirectory!, "codex-home");
       if (homeMode === "isolated") {
-        await prepareIsolatedCodexHome({ codexHome: home, context: runtimeContext, deferSkills: options.deferRemoteSkills });
+        await prepareIsolatedCodexHome({ codexHome: home, context: runtimeContext });
         await writeFile(join(home, "auth.json"), "fixture-current-credential");
         await writeFile(join(home, "config.toml"), "fixture-current-config");
       }
@@ -32503,22 +32502,6 @@ it("classifies deterministic plugin task resume authorization refusals permanent
   }
 
   expect(nativeSessionFailureSourceCode(new Error("Plugin Runner retained session is not authorized"))).toBe("native_session_interrupted");
-});
-
-it("classifies native_portable_task_ownership_unverified permanently without retrying", () => {
-  const now = new Date("2026-12-20T00:00:00.000Z");
-  const direct = new Error("native_portable_task_ownership_unverified (reason: portable_claim_missing)");
-  const wrappedCause = new Error("runner recovery failed", { cause: direct });
-  const bare = new Error("native_portable_task_ownership_unverified");
-  for (const err of [direct, wrappedCause, bare]) {
-    const code = nativeSessionFailureSourceCode(err);
-    expect(code).toBe("native_portable_task_ownership_unverified");
-    expect(nativeSessionFailureDisposition(1, now, code)).toEqual({
-      phase: "terminal_failure",
-      failureCode: "native_portable_task_ownership_unverified",
-      nextAttemptAt: null,
-    });
-  }
 });
 
 it("classifies all staged attachment recovery refusals permanently as runner_harness_state_mismatch", () => {

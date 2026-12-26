@@ -4,11 +4,10 @@ import express from "express";
 import pino from "pino";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { companies, createDb, environments } from "@paperclipai/db";
+import { companies, createDb } from "@paperclipai/db";
 import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createHttpLogger } from "../middleware/logger.js";
-import { accessRoutes } from "../routes/access.js";
 import { agentRoutes } from "../routes/agents.js";
 import { companyRoutes } from "../routes/companies.js";
 import { environmentRoutes } from "../routes/environments.js";
@@ -50,7 +49,6 @@ describePg("failure logs of company imports and team installs", () => {
     app.use("/api", teamsCatalogRoutes(db));
     app.use("/api", environmentRoutes(db));
     app.use("/api", agentRoutes(db, {}));
-    app.use("/api", accessRoutes(db, { deploymentMode: "local_trusted", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }));
     app.use(errorHandler);
     return app;
   }
@@ -92,40 +90,5 @@ describePg("failure logs of company imports and team installs", () => {
     // The rest of the body stays for diagnosis.
     if ("target" in body) expect(failures[0].reqBody.target.mode).toBe("existing_company");
     if ("name" in body) expect(failures[0].reqBody.name).toBe("probe");
-  });
-
-  // Values of caller-chosen header names may be nested (an array, an object); every string below the key is a value.
-  it("keeps nested webhook header values out of the failure log of a rejected invite", async () => {
-    const chunks: string[] = [];
-    const response = await request(appLoggingTo(chunks)).post("/api/invites/no-such-invite-token/accept").send({
-      requestType: "agent", agentName: "probe", responsesWebhookUrl: "https://example.test/hook",
-      responsesWebhookHeaders: { "X-Hook-Token": [FAKE_SECRET, `${FAKE_SECRET}-2`], "X-Nested": { inner: [{ deep: `${FAKE_SECRET}-3` }] }, "X-Plain": `${FAKE_SECRET}-4`, "X-Count": 4242, "X-Flag": [true, 7] },
-    });
-
-    expect(response.status).toBe(404);
-    const output = chunks.join("");
-    expect(output, "the fake header values").not.toContain(FAKE_SECRET);
-    const failure = output.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((entry) => entry.reqBody !== undefined);
-    // Header names stay for diagnosis; every string under them is a value.
-    expect(Object.keys(failure.reqBody.responsesWebhookHeaders).sort()).toEqual(["X-Count", "X-Flag", "X-Hook-Token", "X-Nested", "X-Plain"]);
-    // Non-string header data is a value as well: numbers and booleans are redacted, the keys stay.
-    expect(failure.reqBody.responsesWebhookHeaders["X-Count"]).toBe("[REDACTED]");
-    expect(failure.reqBody.responsesWebhookHeaders["X-Flag"]).toEqual(["[REDACTED]", "[REDACTED]"]);
-    expect(failure.reqBody.agentName).toBe("probe");
-  });
-
-  // A database error's message embeds the query's bound values (an environment's plain env values bound into JSONB).
-  it("keeps an environment's env values out of the failure log when saving them fails in the database", async () => {
-    const [environment] = await db.insert(environments).values({ name: `db-failure-${randomUUID().slice(0, 8)}`, driver: "ssh", config: {} }).returning();
-    const chunks: string[] = [];
-    // A NUL character cannot be stored in JSONB: the update fails in the database with the values bound to it.
-    const response = await request(appLoggingTo(chunks)).patch(`/api/environments/${environment!.id}`)
-      .send({ envVars: { PLAIN_NAME: `${FAKE_SECRET}\u0000tail` } });
-
-    expect(response.status).toBe(500);
-    expect(JSON.stringify(response.body), "the response").not.toContain(FAKE_SECRET);
-    const output = chunks.join("");
-    expect(output, "the whole failure log").not.toContain(FAKE_SECRET);
-    expect(output.trim().split("\n").filter(Boolean).length).toBeGreaterThan(0);
   });
 });

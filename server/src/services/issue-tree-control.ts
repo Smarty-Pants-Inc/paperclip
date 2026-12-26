@@ -701,8 +701,8 @@ export function issueTreeControlService(db: Db) {
     };
   }
 
-  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[], options?: { anyActivePauseHold?: boolean }): Promise<Set<string>> {
-    if (issueIds.length === 0 || !(options?.anyActivePauseHold ?? await hasActivePauseHold(db, companyId))) return new Set();
+  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[]): Promise<Set<string>> {
+    if (issueIds.length === 0 || !await hasActivePauseHold(db, companyId)) return new Set();
     const result = await db.execute<{ issueId: string }>(sql`
       with recursive chain(start_id, id, depth, path) as (
         select requested.id, requested.id, 1, array[requested.id]

@@ -295,10 +295,7 @@ type UnverifiedStatement = {
   peerUserId: string;
 };
 
-/**
- * Reads a statement's form and claims without trusting them: the half they name is looked up, nothing is changed.
- * Each caller reads the list of link servers after its lookup and before any key is fetched.
- */
+/** Reads a statement's form and claims without trusting them: the half they name is looked up, nothing is changed. */
 function readStatement(db: Db, assertion: string): UnverifiedStatement {
   const invalid = (message: string) => new PrimaryAgentLinkTrustError("assertion_invalid", message);
   const parts = assertion.split(".");
@@ -324,7 +321,8 @@ function readStatement(db: Db, assertion: string): UnverifiedStatement {
   const own = primaryAgentLinkOwnOrigin(db);
   if (!own || claims.aud !== `${own}${PRIMARY_AGENT_LINK_EXCHANGE_PATH}`) throw invalid("The statement is for another server.");
   if (!claims.sub.startsWith(PRIMARY_AGENT_LINK_SUBJECT_PREFIX)) throw invalid("The statement does not name a person.");
-  if (!UUID.test(claims.to_company)) throw new PrimaryAgentLinkTrustError("no_link", "No link matches.");
+  // Before anything is looked up or fetched, and with the answer an unknown link gets.
+  if (!UUID.test(claims.to_company) || !primaryAgentLinkServerApproved(db, peerServer)) throw new PrimaryAgentLinkTrustError("no_link", "No link matches.");
   return {
     parts: parts as [string, string, string],
     kid: header.kid,
@@ -336,14 +334,13 @@ function readStatement(db: Db, assertion: string): UnverifiedStatement {
 }
 
 async function findHalf(db: Db, statement: UnverifiedStatement) {
-  const listed = primaryAgentLinkServerApproved(db, statement.peerServer);
   const [link] = await db.select().from(primaryAgentLinks).where(and(
     eq(primaryAgentLinks.companyId, statement.claims.to_company),
     eq(primaryAgentLinks.peerServer, statement.peerServer),
     eq(primaryAgentLinks.peerCompanyId, statement.peerCompanyId),
     eq(primaryAgentLinks.peerUserId, statement.peerUserId),
   ));
-  return listed && link ? link : null;
+  return link ?? null;
 }
 
 /** Verifies signature, lifetime and body binding against the key set at the locally recorded peer address. */
@@ -578,7 +575,7 @@ async function handleAccountLinkExchangeWithOutcome(
   const [claim] = await db.select().from(primaryAgentAccountLinks).where(and(
     eq(primaryAgentAccountLinks.companyId, statement.claims.to_company), eq(primaryAgentAccountLinks.claimTokenHash, sha256Hex(token)),
   ));
-  if (!claim || !primaryAgentLinkServerApproved(db, statement.peerServer)) return unauthenticated(refusal(403, "claim_invalid", "The claim token is not valid."));
+  if (!claim) return unauthenticated(refusal(403, "claim_invalid", "The claim token is not valid."));
   if (statement.peerServer !== claim.peerServer || statement.peerCompanyId !== claim.peerCompanyId
     || statement.peerUserId !== claim.peerUserId || statement.claims.to_company !== claim.companyId
     || statement.claims.to_user !== claim.userId) {
