@@ -183,14 +183,15 @@ describe("a run the server is still closing, on a real server process", () => {
         (await runs()).find(row => row.id !== offered.observedRunId && row.status === "failed"));
       const judgedFrom = log().length;
       expect(failed.errorCode).toBe("environment_provider_unavailable");
+      // The sweep gives the task up, or books its next look and comes back at that time.
+      await until("the lock sweep to judge the task", async () => await gaveUp() || log().slice(judgedFrom).split("\n").some(line =>
+        line.includes('"stale-issue-locks"') && line.includes(issue.id) && line.includes('"deadline"')));
+      expect.soft(await gaveUp()).toBe(false);
       // Only a Retry that goes on in the task's own folder is started again. This task has none yet, so the server chose a
       // new one. The test writes the other choice: the one the server makes when it can keep the task's folder.
       const kept = await db.execute(sql`update agent_wakeup_requests set payload = jsonb_set(payload, '{taskRetry,strategy}', '"continue"')
         where run_id = ${failed.id} and payload->'taskRetry'->>'strategy' = 'fresh_isolated_workspace' returning id`);
       expect(kept).toHaveLength(1);
-      // The sweep gives the task up, or books its next look and comes back at that time.
-      await until("the lock sweep to judge the task", async () => await gaveUp() || log().slice(judgedFrom).split("\n").some(line =>
-        line.includes('"stale-issue-locks"') && line.includes(issue.id) && line.includes('"deadline"')));
     } finally {
       release();
       await hold;
