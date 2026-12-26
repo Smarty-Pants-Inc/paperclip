@@ -7,7 +7,10 @@ const DESCRIPTION = "What saying yes to this card touches. money: a payment, a p
 
 const SENTENCE = " Say in touches what saying yes to the card touches, by its true value each time, also for suggested tasks and repository "
   + "access: the person's own agent answers a card about money, words that leave the organization, access or deleting only with that "
-  + "person's own words.";
+  + "person's own words. A card with one of these four that names nobody is for people only, whatever resolverPolicy says. If another agent "
+  + "may decide this, name that agent: with call_api, POST /api/issues/{id}/interactions, addresseeAgentId. When a person types their answer "
+  + "to such a card and recording it is refused, or you do not record it, tell them where they wrote it: \"This card is still open. Please "
+  + "decide on the card itself.\"";
 
 /**
  * Ours. The tool as an agent is given it: with the field in which it says what its card touches. Only here, in the list that

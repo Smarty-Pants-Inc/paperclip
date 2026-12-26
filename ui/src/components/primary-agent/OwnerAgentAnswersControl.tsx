@@ -59,7 +59,8 @@ export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | 
           </p>
           <p>
             Rights given another way, such as an admin&apos;s grant or the org&apos;s Inbox policy, are separate from this
-            switch. So are cards that anyone may answer: any agent can answer those, whether this is on or off.
+            switch. So are cards that anyone may answer: any agent can answer those, whether this is on or off, unless the
+            agent that asked marked the card as being about money, words that leave your org, access or deleting.
           </p>
         </div>
       </div>

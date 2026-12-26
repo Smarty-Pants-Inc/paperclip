@@ -1,14 +1,17 @@
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { companies, heartbeatRuns, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import {
   normalizeIssueThreadInteractionResolverPolicy, resolveConfirmationFromCommentSchema,
   type InteractionResolverGovernance, type IssueThreadInteractionKind, type ResolveConfirmationFromComment,
 } from "@paperclipai/shared";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { assertIssueThreadInteractionResolverAudience } from "./issue-thread-interaction-resolution.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { knownTouches, reservingTouches, TELL_STILL_OPEN, TELL_STILL_OPEN_AFTER_NEWER } from "./item-mark.js";
+import { itemStoodBefore } from "./item-present-form.js";
+import { credentialMayAnswer } from "./message-credential.js";
 
 type ResolutionActor = Parameters<ReturnType<typeof issueThreadInteractionService>["acceptInteraction"]>[3];
 
@@ -19,6 +22,11 @@ type ResolutionActor = Parameters<ReturnType<typeof issueThreadInteractionServic
  * agent itself requested as human_only may record the latest reply of the user
  * this run or conversation serves. Company caps, governed actions, quality and
  * independent-review gates still reject this agent, even when the text says yes.
+ *
+ * Ours: on a card that its asker marked (money, words that leave the organization, access, deleting) the mark counts like
+ * that `human_only`, and the reply has to be the person's own: from their chat, by a sign-in that may answer, and later than
+ * the card as it is now. Whenever such a reply does not decide a card that is still open, the refusal has the agent tell the
+ * person so, without a word on who sent it.
  */
 export async function resolveConfirmationFromComment(db: Db, args: {
   companyId: string;
@@ -52,8 +60,12 @@ export async function resolveConfirmationFromComment(db: Db, args: {
       eq(issueThreadInteractions.issueId, issue.id),
     )).for("update");
     if (!card) throw notFound("Interaction not found");
+    const marked = reservingTouches(knownTouches(card.touches)).length > 0;
+    /** The checks below are asked while the card is open: a record that is sent again gets its first result. */
+    const markedAndOpen = marked && card.status === "pending";
+    const told = (message: string) => markedAndOpen ? `${message}.${TELL_STILL_OPEN}` : message;
     if (card.kind !== "request_confirmation" && card.kind !== "request_checkbox_confirmation") {
-      throw unprocessable("Only confirmation cards can be answered from a conversation");
+      throw unprocessable(told("Only confirmation cards can be answered from a conversation"));
     }
     const payload = card.payload as unknown as Record<string, unknown>;
     if (payload.toolAction || payload.secretProposal || payload.connectionAuthorization) {
@@ -67,15 +79,15 @@ export async function resolveConfirmationFromComment(db: Db, args: {
       || !comment.authorUserId || comment.authorAgentId || comment.createdByRunId
       || comment.sourceTrust?.disposition === "quarantined"
       || comment.createdAt < card.createdAt || comment.body.trim() === "/new") {
-      throw unprocessable("The answer must be a user message posted after this confirmation on the same task");
+      throw unprocessable(told("The answer must be a user message posted after this confirmation on the same task"));
     }
     if ((issue.conversationUserId && comment.authorUserId !== issue.conversationUserId)
       || (run.responsibleUserId && comment.authorUserId !== run.responsibleUserId)) {
-      throw forbidden("The answer is not from this conversation's user");
+      throw forbidden(markedAndOpen ? told("This message does not decide the card") : "The answer is not from this conversation's user");
     }
     if (issue.conversationAgentId) {
       if (run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) {
-        throw conflict("Conversation session changed");
+        throw conflict(told("Conversation session changed"));
       }
       if (issue.conversationBoundaryCommentId) {
         const [boundary] = await tx.select().from(issueComments).where(and(
@@ -83,7 +95,7 @@ export async function resolveConfirmationFromComment(db: Db, args: {
           eq(issueComments.issueId, issue.id),
         ));
         if (!boundary || card.createdAt <= boundary.createdAt || comment.createdAt <= boundary.createdAt) {
-          throw conflict("A new conversation cannot answer a previous session's confirmation");
+          throw conflict(told("A new conversation cannot answer a previous session's confirmation"));
         }
       }
     }
@@ -91,7 +103,20 @@ export async function resolveConfirmationFromComment(db: Db, args: {
       eq(issueComments.companyId, args.companyId), eq(issueComments.issueId, issue.id),
       eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt),
     )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-    if (latest?.id !== comment.id) throw conflict("A newer user message must be considered before resolving this confirmation");
+    if (latest?.id !== comment.id) {
+      throw conflict(`A newer user message must be considered before resolving this confirmation${markedAndOpen ? `.${TELL_STILL_OPEN_AFTER_NEWER}` : ""}`);
+    }
+    // A plan review that its mark leaves open to agents takes the reply as it always did.
+    const needsTheirOwnReply = card.effectiveResolverPolicy !== "anyone" || card.addresseeUserId !== null;
+    if (markedAndOpen && needsTheirOwnReply) {
+      if (!issue.conversationAgentId) throw forbidden(told("On a task, a typed reply does not decide a card about money, words that leave the organization, access or deleting"));
+      if (!credentialMayAnswer(comment.senderCredential)) throw forbidden(told("This message does not decide the card"));
+      const [later] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.id, comment.id), eq(issueComments.companyId, args.companyId),
+        sql`(${itemStoodBefore({ companyId: args.companyId, runId: args.actor.runId, forUserId: comment.authorUserId,
+          source: { kind: "card", id: card.id, payload } }, sql`date_trunc('milliseconds', ${issueComments.createdAt})`)})`));
+      if (!later) throw forbidden(told("The card came up or changed after this message, so the message does not decide it"));
+    }
 
     const svc = issueThreadInteractionService(tx);
     const current = await svc.getForIssue(issue, card.id);
@@ -101,19 +126,25 @@ export async function resolveConfirmationFromComment(db: Db, args: {
     // A current company cap of human_only also keeps the card on-card, even
     // when it tied with the agent's request and so did not become its source.
     const boundUserId = card.addresseeUserId ?? issue.conversationUserId ?? run.responsibleUserId ?? null;
-    const [company] = card.effectiveResolverPolicy === "human_only"
+    const relayed = card.effectiveResolverPolicy === "human_only" || (marked && needsTheirOwnReply);
+    const [company] = relayed
       ? await tx.select({ governance: companies.interactionResolverGovernance }).from(companies)
         .where(eq(companies.id, args.companyId))
       : [];
     const cap = (company?.governance as InteractionResolverGovernance | null | undefined)?.[card.kind as IssueThreadInteractionKind]?.cap;
     const companyRequiresHuman = cap !== undefined && normalizeIssueThreadInteractionResolverPolicy(cap) === "human_only";
-    const relayedHumanUserId = card.effectiveResolverPolicy === "human_only" && !payload.qualityReview && !companyRequiresHuman
+    const relayedHumanUserId = relayed && !payload.qualityReview && !companyRequiresHuman
       && boundUserId !== null && comment.authorUserId === boundUserId ? comment.authorUserId : null;
     const actor = { ...args.actor, relayedHumanUserId };
-    assertIssueThreadInteractionResolverAudience({
-      actor: { type: "agent", agentId: args.actor.agentId, runId: args.actor.runId, relayedHumanUserId },
-      interaction: card, additionalRestriction: args.actor.resolverPolicyRestriction,
-    });
+    try {
+      assertIssueThreadInteractionResolverAudience({
+        actor: { type: "agent", agentId: args.actor.agentId, runId: args.actor.runId, relayedHumanUserId },
+        interaction: card, additionalRestriction: args.actor.resolverPolicyRestriction,
+      });
+    } catch (error) {
+      if (error instanceof HttpError) error.message = told(error.message);
+      throw error;
+    }
     const expected = input.decision === "accept" ? "accepted" : "rejected";
     const selected = input.selectedOptionIds;
     if (card.kind === "request_checkbox_confirmation" && input.decision === "accept" && selected === undefined) {

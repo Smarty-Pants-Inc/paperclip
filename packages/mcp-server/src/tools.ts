@@ -165,7 +165,8 @@ const TOUCHES_VALUES = "money: a payment, a purchase or anything that costs some
   + "files that go to somebody outside. access: a right, a key, a password, a sign-in or a connection. deleting: data or work that is gone "
   + "afterwards. none_of_these: none of the four; it stands alone.";
 /** Required here, where whoever asks reads the tool anew each time. The API takes an item without it, which is then reserved. */
-const touchesField = itemTouchesSchema.describe(`What saying yes touches, by its true value. ${TOUCHES_VALUES}`);
+const touchesField = itemTouchesSchema.describe(`What saying yes touches, by its true value. ${TOUCHES_VALUES} A card with one of the first four that names nobody is for people only. `
+  + "If another agent may decide this, name that agent: POST /issues/{id}/interactions with addresseeAgentId, through paperclipApiRequest.");
 
 const createAskUserQuestionsToolSchema = z.object({
   issueId: issueIdSchema,

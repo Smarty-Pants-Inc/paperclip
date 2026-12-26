@@ -294,6 +294,7 @@ import {
   evaluateOwnerPrimaryAgentAnswer,
   type OwnerPrimaryAgentInteractionCard,
 } from "../services/owner-primary-agent-answers.js";
+import { knownTouches, reservingTouches, TELL_STILL_OPEN } from "../services/item-mark.js";
 import { answersForPerson } from "../services/owner-answer-read.js";
 import { ownerAnswerStatement, saveOwnerAnswerStatement, type CheckedOwnerStatement } from "../services/owner-answer-statement.js";
 import { logActivityAfterCommit } from "../services/activity-log.js";
@@ -6998,6 +6999,7 @@ export function issueRoutes(
       status: string;
       createdAt: Date | string;
       payload?: unknown;
+      touches?: unknown;
     },
     runId: string | null,
     // Candidate only: resolveConfirmationFromComment re-verifies the comment
@@ -7105,10 +7107,16 @@ export function issueRoutes(
         ? decision.details.addresseeUserId
         : null;
       const addresseeName = addresseeUserId ? await addresseeDisplayName(addresseeUserId) : null;
+      // Ours: a typed reply that does not decide a marked card that is still open: the person is told so, unless the card waits for
+      // somebody else, which the refusal says already. `undefined`: no reply was recorded, this is an answer on a card's own route.
+      const tellStillOpen = relayedHumanUserId !== undefined && interaction.status === "pending"
+        && reservingTouches(knownTouches(interaction.touches)).length > 0
+        && (!interaction.addresseeUserId || interaction.addresseeUserId === relayedHumanUserId);
+      const refusal = addresseeName ? addressedHumanOnlyDenialMessage(addresseeName, decision.details?.askerIsNotAddressee === true) : decision.message;
       return denyIssueThreadInteractionResolution(res, {
         status: decision.status,
         code: decision.code,
-        message: addresseeName ? addressedHumanOnlyDenialMessage(addresseeName, decision.details?.askerIsNotAddressee === true) : decision.message,
+        message: tellStillOpen ? `${refusal.replace(/\.$/, "")}.${TELL_STILL_OPEN}` : refusal,
         details: {
           effectiveResolverPolicy: decision.effectiveResolverPolicy,
           ...(decision.details ?? {}),

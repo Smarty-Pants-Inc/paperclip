@@ -4,7 +4,7 @@ import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { closedPlace } from "./new-private-root.js";
-import { touchesToSave } from "./item-mark.js";
+import { markIsForPeople, touchesToSave } from "./item-mark.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -386,7 +386,7 @@ export async function askOnIssue(
         status: "pending",
         continuationPolicy,
         requestedResolverPolicy: resolverPolicy,
-        effectiveResolverPolicy: resolverPolicy,
+        effectiveResolverPolicy: markIsForPeople({ touches: input.touches, addresseeAgentId }) ? "human_only" : resolverPolicy,
         resolverPolicyProvenance: "inherited",
         effectiveResolverPolicySource: "requested",
         idempotencyKey: input.idempotencyKey ?? null,
@@ -616,7 +616,7 @@ export async function confirmOnIssue(
         status: "pending",
         continuationPolicy,
         requestedResolverPolicy: resolverPolicy,
-        effectiveResolverPolicy: resolverPolicy,
+        effectiveResolverPolicy: markIsForPeople({ touches: input.touches }) ? "human_only" : resolverPolicy,
         resolverPolicyProvenance: "inherited",
         effectiveResolverPolicySource: "requested",
         idempotencyKey: input.idempotencyKey ?? null,
