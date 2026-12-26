@@ -1,4 +1,3 @@
-import type { LoadedRun } from "../../../services/heartbeat/loaded-run.js";
 import type { GateDecision } from "../domain/policy.js";
 import type {
   CancelStaleQueuedRunOutcome,
@@ -36,6 +35,9 @@ export type PromoteOrCancelDueRetryInput = {
   now: Date;
 };
 
+/** A run as an earlier read returned it, with the version of its stored row. The run is opaque here; the adapter gives it its type. */
+export type LoadedRunSnapshot = { readonly run: object; readonly rowVersion: string };
+
 export type CancelStaleQueuedRunInput = {
   runId: string;
   companyId: string;
@@ -43,7 +45,7 @@ export type CancelStaleQueuedRunInput = {
   expectedStatus: "queued" | "running";
   issueId?: string;
   /** The run as the caller has just loaded it. It saves a second read of the wide row when nothing wrote it since. */
-  loaded?: LoadedRun | null;
+  loaded?: LoadedRunSnapshot | null;
 };
 
 export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
