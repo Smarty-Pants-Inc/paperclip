@@ -1,0 +1,79 @@
+name: Review sign
+
+# Sets the status `review-trial` on the head of each open pull request into fix-line or future-line. review-sign.mjs says when it
+# passes: after Paperclip Review, for some changes after the second reader too, and at once for a pull request that takes
+# back exactly the newest landing. A review of 4/5 or 3/5 passes with the line "Second reading: yes for <full commit>,
+# review <n>/5." from our own App on the pull request, one of 2/5 or 1/5 only if that line ends with ", let in by name.".
+# In every other case the check says what is missing.
+#
+# It starts when a review starts or ends, on such a line, and when "Review start" on the lines has seen a new head, a move to
+# another branch, a new title or a landing. GitHub blocks `pull_request_target` in public repositories by default, so it isn't used:
+# https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target
+#
+# It runs the script as it stands on `master`, and only asks GitHub's API. No file of a pull request is fetched or run.
+#
+# Count sign writes with GITHUB_TOKEN, so listen for its completion, not just status events.
+# Review start on a line cannot see every close, retarget away or new pull into a side branch.
+on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+  status:
+  check_run:
+    types: [created, completed]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [Review start, Count sign]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Read the reviews and sign
+    # The Apps are those of the two reviews, and the user is that of our own App.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'status' && (github.event.context == 'ci-count-trial' || github.event.context == 'ci-count-trial-future-line')) ||
+      (github.event_name == 'check_run' && startsWith(github.event.check_run.name, 'Paperclip Review') &&
+      contains(fromJSON('[6092669, 6340618]'), github.event.check_run.app.id)) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' &&
+      github.event.comment.user.id == 333979660 && contains(github.event.comment.body, 'Second reading: ')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.display_title != 'Nothing to sign')
+    # Coalesce like events only. A landing, comment and review can still overlap:
+    # the script reads again after writing. Skipped jobs must not displace waiting ones.
+    concurrency:
+      group: review-sign-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha || github.event.issue.number || github.event_name }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }} # for these events the newest commit on `master`
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # The scheduled run builds a shared index in small batches. Only public
+      # branch movements and pull metadata go into it, never a verdict or token.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .review-history.json
+          key: review-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: review-history-v1-
+      - name: Read and sign
+        id: sign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/review-sign.mjs
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'schedule' && steps.sign.outputs.changed == 'true'
+        with:
+          path: .review-history.json
+          key: review-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
