@@ -27,7 +27,7 @@ describe("a person's card answer on a full server", () => {
   }, 400_000);
   afterAll(async () => { await server?.stop(); if (dir) rmSync(dir, { recursive: true, force: true }); }, 60_000);
 
-  type Run = { runId: string; status: string; startedAt: string | null };
+  type Run = { runId: string; status: string; startedAt: string | null; finishedAt: string | null };
   const runs = (task: string) => server.avery<Run[]>("read runs", "GET", `/api/issues/${task}/runs`);
   const states = async (task: string) => (await runs(task)).map(run => run.status).sort();
   const begun = async (task: string) => (await runs(task)).filter(run => run.startedAt);
@@ -72,6 +72,46 @@ describe("a person's card answer on a full server", () => {
     await until("the answer's own run starts", async () => (await begun(fresh)).length === 1, 60_000);
     expect(await states(filling)).toEqual(["running"]);
     expect(await begun(byPerson)).toHaveLength(1);
+    for (const one of [byAgent, byOther, plain]) expect(await begun(one)).toEqual([]);
+
+    // The fresh answer holds one extra place. Fill three more with partial reviews;
+    // each card is still pending, but has a real decision on the first item.
+    const review = async () => {
+      const issue = await task(worker);
+      await until("a review run waits", async () => (await states(issue)).includes("queued"));
+      const path = `/api/issues/${issue}/interactions`;
+      const { id } = await server.avery("ask for verdicts", "POST", path, {
+        kind: "request_item_verdicts", continuationPolicy: "wake_assignee", resolverPolicy: "anyone",
+        payload: { version: 1, prompt: "Review both", items: [{ id: "one", label: "One" }, { id: "two", label: "Two" }] },
+      });
+      const partial = await server.avery("approve first", "POST", `${path}/${id}/verdicts`, { verdicts: [{ id: "one", verdict: "approve" }] });
+      expect(partial.status).toBe("pending");
+      return issue;
+    };
+    const extras = [fresh];
+    for (let n = 0; n < 3; n++) {
+      const issue = await review();
+      await until("another answered task starts", async () => (await states(issue)).includes("running"));
+      extras.push(issue);
+    }
+    const fifth = await review();
+    // A primary agent still passes. Its start gives dispatch a positive control at the ceiling.
+    const personal = await task(own);
+    const [ownRun] = await until("the personal agent starts", async () => { const now = await begun(personal); return now.length === 1 && now; });
+    put("tell", ownRun!, JSON.stringify({ url: server.base + await card(plain), body: answer }));
+    await until("the personal agent has answered", async () => existsSync(join(dir, `told-${ownRun!.runId}`)));
+    expect(readFileSync(join(dir, `told-${ownRun!.runId}`), "utf8")).toBe("200");
+    for (const issue of [filling, ...extras]) expect(await states(issue)).toEqual(["running"]);
+    expect(await states(fifth)).toEqual(["queued"]);
+
+    put("end", holder!);
+    const [next] = await until("settlement lets the fifth answer start", async () => {
+      const now = await begun(fifth);
+      return now.length === 1 && now;
+    });
+    const ended = (await runs(filling)).find(run => run.runId === holder!.runId);
+    expect(ended?.finishedAt).toBeTruthy();
+    expect(Date.parse(next!.startedAt!)).toBeGreaterThanOrEqual(Date.parse(ended!.finishedAt!));
     for (const one of [byAgent, byOther, plain]) expect(await begun(one)).toEqual([]);
   }, 400_000);
 });
