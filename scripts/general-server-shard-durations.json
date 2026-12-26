@@ -3161,7 +3161,6 @@
     "server/src/services/instruction-copy-queue-scopes.fork.integration.test.ts": 32027,
     "server/src/services/native-runtime/antigravity-account-refusal.integration.test.ts": 18725,
     "server/src/services/native-runtime/antigravity-warm-resume.test.ts": 4319,
-    "server/src/services/native-runtime/approved-plan-chat-card.fork.integration.test.ts": 9629,
     "server/src/services/native-runtime/assigned-mcp-tools-search.test.ts": 10913,
     "server/src/services/native-runtime/blocked-fingerprint.fork.integration.test.ts": 14825,
     "server/src/services/native-runtime/canonical-digest.integration.test.ts": 4060,
