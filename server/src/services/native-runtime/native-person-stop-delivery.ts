@@ -11,6 +11,10 @@ import { cancellationIntentId } from "./native-cancellation-request.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck,
   type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
+/** Fork: runs whose held Stop this process waits for itself (routes/agents.ts, a server of its own). Their Stop goes to the provider from there. It
+ * is never taken out: the mark of a held Stop stays on the run, and a second delivery would interrupt the turn twice. */
+export const personStopsHeldHere = new Set<string>();
+
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Run = typeof heartbeatRuns.$inferSelect;
 /** One interrupt of one turn. Presses on that turn share it; it changes only through its own guarded step. */
@@ -92,6 +96,16 @@ export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) 
   }
   return effective.map(press => press.userId === mark?.userId && mark?.requestedAt && !Number.isFinite(Date.parse(press.pressedAt))
     ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
+}
+
+/** Fork: when a person last pressed Stop on this run, of the presses that took effect. Read from the row itself: the run that a caller holds can be a
+ * shortened one without the presses, and its mark keeps only the first. Null without such a press, or when its time is not readable. */
+export async function lastPersonStopPressAt(db: Db, run: { companyId: string; id: string }): Promise<Date | null> {
+  const [row] = await db.select({ resultJson: sql<Run["resultJson"]>`(select jsonb_object_agg(key, value) from jsonb_each(${heartbeatRuns.resultJson})
+    where key in ('personStop', 'personStopHeld', 'personStopPresses', 'personStopAttempts'))` }).from(heartbeatRuns)
+    .where(and(scope(run.companyId, run.id), sql`jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'`));
+  const last = row ? Math.max(...effectivePersonStopPresses({ id: run.id, resultJson: row.resultJson }).map(press => Date.parse(press.pressedAt))) : Number.NaN;
+  return Number.isFinite(last) ? new Date(last) : null;
 }
 
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press

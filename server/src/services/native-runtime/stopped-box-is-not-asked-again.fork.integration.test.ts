@@ -60,6 +60,8 @@ describeEmbeddedPostgres("a message after the server has stopped a silent Runner
           throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat request failed: the box is stopped" });
         }
       }
+      // Somebody has woken it, and the stand-in is told so in the provider's own way: it refuses commands to a stopped sandbox, too.
+      if (asleep.has(id)) await call(plugin, "environmentResumeLease", params);
       const answer = await call(plugin, method, params);
       if (method === "environmentStopLease") asleep.add(id);
       if (method === "environmentResumeLease") asleep.delete(id);
