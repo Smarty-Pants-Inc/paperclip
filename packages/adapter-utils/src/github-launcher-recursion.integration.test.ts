@@ -127,8 +127,10 @@ process.stdout.write(process.env.GH_TOKEN || "");`;
     ["gh", ["pr", "list"], "example-org/fetch"],
     ["git", ["fetch"], "example-org/fetch"],
     ["git", ["pull"], "example-org/fetch"],
+    // paperclip:allow-git-push: the stand-in prints the fixture token instead of pushing to origin.
     ["git", ["push"], "example-org/fetch-push"],
     ["git", ["fetch", "other"], "second-org/other"],
+    // paperclip:allow-git-push: the stand-in prints the fixture token instead of pushing to the named remote.
     ["git", ["push", "other"], "second-org/other-push"],
   ])("finds the repository of %s %j", async (program, args, expected) => {
     const { run, launcher } = await fixture(passesOn);
