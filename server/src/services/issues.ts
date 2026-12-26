@@ -5056,7 +5056,7 @@ async function terminalExplicitBlockersByRoot(
             ne(issues.status, "done"),
           ),
         );
-      await settleActionRequired(dbOrTx, companyId, rows, (row: { relatedId: string }) => row.relatedId);
+      await settleActionRequired(dbOrTx as Db, companyId, rows, (row: { relatedId: string }) => row.relatedId);
 
       for (const row of rows) {
         const existingEdges = edgesByIssueId.get(row.currentIssueId) ?? [];
@@ -8342,7 +8342,7 @@ async function listBlockedInboxIssues(
     ),
   }));
   if (rows.length === 0) return [];
-  await settleActionRequired(dbOrTx, companyId, rows, (row: { id: string }) => row.id);
+  await settleActionRequired(dbOrTx, companyId, rows, (row: any) => row.id);
 
   // Both attention maps read external review waits for overlapping issues.
   const readExternalReviewWaits = createExternalReviewWaitReader(dbOrTx, companyId);
@@ -9232,7 +9232,7 @@ export function issueService(db: Db) {
         ),
     );
 
-    await settleActionRequired(dbOrTx, companyId, relationRows, (row: { relatedId: string }) => row.relatedId);
+    await settleActionRequired(dbOrTx as Db, companyId, relationRows, (row: { relatedId: string }) => row.relatedId);
     for (const row of relationRows) {
       const target = empty.get(row.currentIssueId);
       if (!target) continue;
