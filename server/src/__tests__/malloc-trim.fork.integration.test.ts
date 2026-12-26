@@ -1,18 +1,17 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-// The real server, started as its own process, with the real addon compiled as the image compiles it. The test reads
-// the server's log and, from the system, which files the server has loaded.
+// The real server, started as its own process. The test reads the server's log and, from the system, which files the
+// server has loaded.
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
-const nodeHeaders = join(dirname(process.execPath), "../include/node");
 
 type Line = { msg?: string; mallocTrim?: { ms: number; beforeMiB: number; afterMiB: number } };
 
@@ -93,22 +92,14 @@ const started = (line: Line) => Boolean(line.msg?.includes("Server startup recov
 
 describe.skipIf(!support.supported || !glibc)("a server that gives its freed memory back", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let folder: string;
-  let addon: string;
 
   beforeAll(async () => {
-    folder = await mkdtemp(join(tmpdir(), "malloc-trim-addon-"));
-    addon = join(folder, "malloc-trim.node");
-    execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", `-I${nodeHeaders}`, join(serverRoot, "native/malloc-trim.c"), "-o", addon]);
     database = await startEmbeddedPostgresTestDatabase("malloc-trim-");
   }, 120_000);
-  afterAll(async () => {
-    await database?.cleanup();
-    if (folder) await rm(folder, { recursive: true, force: true });
-  }, 60_000);
+  afterAll(async () => { await database?.cleanup(); }, 60_000);
 
   it("trims at the interval and logs the time and the memory of each call", async () => {
-    const server = await startServer(database.connectionString, { PAPERCLIP_MALLOC_TRIM_INTERVAL_MS: "1000", PAPERCLIP_MALLOC_TRIM_ADDON: addon });
+    const server = await startServer(database.connectionString, { PAPERCLIP_MALLOC_TRIM_INTERVAL_MS: "1000" });
     try {
       const trimmed = (line: Line) => line.msg === "malloc trim";
       const first = await server.line(0, trimmed);
@@ -119,26 +110,17 @@ describe.skipIf(!support.supported || !glibc)("a server that gives its freed mem
         expect(line.mallocTrim!.ms).toBeGreaterThanOrEqual(0);
         expect(line.mallocTrim!.afterMiB).toBeGreaterThan(0);
       }
-      expect(await server.loadedFiles()).toContain(addon);
+      expect(await server.loadedFiles()).toMatch(/koffi.*\.node$/m);
       // It serves while it trims.
       expect((await fetch(`${server.origin}/api/health`)).status).toBe(200);
     } finally { await server.stop(); }
   }, 300_000);
 
   it("does nothing until the interval is set", async () => {
-    const server = await startServer(database.connectionString, { PAPERCLIP_MALLOC_TRIM_ADDON: addon });
+    const server = await startServer(database.connectionString, {});
     try {
       await server.line(0, started);
-      expect(await server.loadedFiles()).not.toContain(addon);
-    } finally { await server.stop(); }
-  }, 300_000);
-
-  it("starts without the addon and says so", async () => {
-    const server = await startServer(database.connectionString, { PAPERCLIP_MALLOC_TRIM_INTERVAL_MS: "1000" });
-    try {
-      await server.line(0, line => Boolean(line.msg?.startsWith("malloc trim is on, but its addon did not load")));
-      await server.line(0, started);
-      expect((await fetch(`${server.origin}/api/health`)).status).toBe(200);
+      expect(await server.loadedFiles()).not.toMatch(/koffi.*\.node$/m);
     } finally { await server.stop(); }
   }, 300_000);
 });
