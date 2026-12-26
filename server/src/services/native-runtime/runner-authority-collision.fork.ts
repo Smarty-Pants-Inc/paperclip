@@ -30,6 +30,12 @@ type Run = { db: Db; execution: NativeExecutionInput; savedHistories?: () => Pro
 type RunName = { db: Db; execution: { binding: Pick<NativeExecutionInput["binding"], "companyId" | "agentId" | "issueId" | "runId">;
   provider: Pick<NativeExecutionInput["provider"], "kind">; session: Pick<NativeExecutionInput["session"], "normalizedSessionId"> } };
 
+/** Pi also keeps turn-<id>.json beside the folders. There is no session.jsonl under a regular file. */
+function missingConversationFile(error: NodeJS.ErrnoException) {
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+  throw error;
+}
+
 /** Fork: the conversation files in this session's save, or none when the save is not of this session. */
 export async function savedConversationFiles(backup: string, sessionId: string | undefined): Promise<SavedFile[]> {
   const missing = (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; };
@@ -39,7 +45,7 @@ export async function savedConversationFiles(backup: string, sessionId: string |
   const files: SavedFile[] = [];
   for (const name of names) {
     const path = posix.join("pi-sessions", name, "session.jsonl"), saved = join(backup, "runner", path);
-    if (!(await stat(saved).catch(missing))?.isFile()) continue;
+    if (!(await stat(saved).catch(missingConversationFile))?.isFile()) continue;
     const hash = createHash("sha256");
     let bytes = 0;
     for await (const chunk of createReadStream(saved) as AsyncIterable<Buffer>) { hash.update(chunk); bytes += chunk.length; }
@@ -65,7 +71,7 @@ export async function besideTheSave(saved: string, copy: string, sessionId: stri
   for (const { path, bytes, sha256 } of await savedConversationFiles(saved, sessionId)) {
     if (!bytes) continue;
     const file = join(copy, "runner", path), hash = createHash("sha256");
-    if (!(await stat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; }))?.isFile()) return "older";
+    if (!(await stat(file).catch(missingConversationFile))?.isFile()) return "older";
     for await (const chunk of createReadStream(file, { end: bytes - 1 }) as AsyncIterable<Buffer>) hash.update(chunk);
     if (hash.digest("hex") === sha256) continue;
     const known: { id: string; begins: boolean }[] = [];
