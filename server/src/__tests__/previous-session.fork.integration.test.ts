@@ -758,19 +758,20 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       expect(follow.inputs).toHaveLength(1);
       const input = follow.inputs[0]!.raw!;
       console.info("retry", { stop, loss, failed: run.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
-        namesLost: input.includes(run.id), results: follow.reads.map(entry => entry.result.code), audits: (await c.audits(retry.id)).length });
+        results: follow.reads.map(entry => entry.result.code), audits: (await c.audits(retry.id)).length });
       expect(follow.opens[0]!.offered).toBe(true);
       // Selection policy: the interrupted conversation wins, not the older sealed one.
-      expectHandoff(handoffOf(follow.inputs[0]!.text!), [run.id, first.id], "Your previous session exists but cannot be opened because there is no sealed backup.");
+      const message = "Your previous session exists but cannot be opened because there is no sealed backup.";
+      const ids = [run.id, first.id];
+      expectHandoff(handoffOf(follow.inputs[0]!.text!), ids, message);
       expect(input.includes(first.id)).toBe(false);
-      expect(follow.reads.map(entry => entry.result)).toEqual([{ outcome: "failed", code: "no_backup",
-        message: "Your previous session exists but cannot be opened because there is no sealed backup." }]);
+      expect(follow.reads.map(entry => entry.result)).toEqual([{ outcome: "failed", code: "no_backup", message }]);
       expect(await c.audits(retry.id)).toHaveLength(0);
       for (const marker of [markers.first!, markers.second!]) {
         expect(input.includes(marker)).toBe(false);
         expect(JSON.stringify(follow.reads).includes(marker)).toBe(false);
       }
-      return;
+      return { input, ids, message };
     }
     const finished = await c.ended(c.issueId, rows.length);
     const after = await records(run.id), now = await owner(c);
@@ -799,7 +800,10 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     "a running peer takes over: %s", async stop => { await takeover(await company(), stop); }, CASE_MS);
 
   it.each(["pending", "received", "between"] as const)(
-    "remote Runner lost: %s", async stop => { await takeover(await company(), stop, "gone"); }, CASE_MS);
+    "remote Runner lost: %s", async stop => {
+      const { input, ids, message } = (await takeover(await company(), stop, "gone"))!;
+      expectHandoff(input, ids, message);
+    }, CASE_MS);
   it("sandbox restarted during a pending read", async () => { await takeover(await company(), "pending", "restart"); }, 2 * CASE_MS);
 
   it("a later turn dies: the retry reads only the last sealed turn", async () => {
@@ -825,7 +829,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect((await c.events(lost.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual([false]);
     const input = follow.inputs[0]!.raw!;
     console.info("retry after a later turn", { lost: lost.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
-      namesLost: input.includes(lost.id), results: follow.reads.map(row => row.result.nextOffset ?? row.result.code ?? "end"), audits: (await c.audits(retry.id)).length,
+      results: follow.reads.map(row => row.result.nextOffset ?? row.result.code ?? "end"), audits: (await c.audits(retry.id)).length,
       sealed: (await c.backups(lost.id)).length });
     // The lost turn is not sent again, and the conversation that it was in gets no more input.
     expect((await records(lost.id)).inputs).toHaveLength(1);
@@ -852,7 +856,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await c.comment("Check the second span.", secondUser);
     const next = await c.ended(c.issueId, 3), { inputs, opens } = await records(next.id), input = inputs[0]!.raw!, text = inputs[0]!.text!;
     expect(next.responsibleUserId).toBe(secondUser.id);
-    const handoff = text.slice(0, text.indexOf("## Paperclip Wake Payload"));
+    const handoff = handoffOf(text);
     expect(handoff.startsWith("## Fresh session handoff")).toBe(true);
     expect(handoff.split(refusal)).toHaveLength(2);
     for (const run of [lost, retry]) expect(handoff.includes(run.id) || handoff.includes(run.nativeSessionId!)).toBe(false);
@@ -1026,7 +1030,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     ["damage", "verify_failed", "the backup failed verification"],
     ["away", "storage_unavailable", "storage is unavailable or the read timed out"],
     ["refuse", "no_backup", "there is no sealed backup"],
-  ] as const)("a store fault returns only the fixed refusal: %s", async (mode, code, why) => {
+  ] as const)("a store fault returns only the fixed refusal: %s", async (mode, code, storageReason) => {
     const c = await company();
     if (mode === "refuse") fault = mode;
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1040,17 +1044,19 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     const current = await c.ended(c.issueId, 2), after = await records(current.id);
     expect(faultCount).toBeGreaterThan(0);
     expect(after.opens.map(row => row.offered)).toEqual([true]);
-    const message = "Your previous session exists but cannot be opened because " + why + ".";
+    const message = "Your previous session exists but cannot be opened because " + storageReason + ".";
     expectHandoff(after.inputs[0]!.raw!, [first.id], mode === "refuse" ? message : instruction);
-    // The person's own turn that could not be saved: the reason for the new conversation stands beside why the old one can't be opened.
-    expect(handoffOf(after.inputs[0]!.text!).includes(why)).toBe(mode === "refuse");
+    expect(handoffOf(after.inputs[0]!.text!).includes(unsavedReason)).toBe(mode === "refuse");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
     expect(await c.audits(current.id)).toHaveLength(0);
   }, CASE_MS);
 
-  // The store refuses the copy of the last turn. Why the next conversation is new may be said only where the earlier one may be named.
-  const why = "Why this conversation is new: the last turn of the one before could not be saved.";
-  const handoffOf = (text: string) => text.slice(0, text.indexOf("## Paperclip Wake Payload"));
+  const unsavedReason = "Why this conversation is new: the last turn of the one before could not be saved.";
+  function handoffOf(text: string) {
+    const end = text.indexOf("## Paperclip Wake Payload");
+    expect(end).toBeGreaterThan(0);
+    return text.slice(0, end);
+  }
   async function unsavedTurn(c: Company) {
     fault = "refuse";
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1067,8 +1073,9 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await c.comment("Check the second span.", secondUser);
     const next = await c.ended(c.issueId, 2), text = (await records(next.id)).inputs[0]!.text!;
     expect(next.responsibleUserId).toBe(secondUser.id);
-    console.info("unsaved, another person", { next: next.id, why: handoffOf(text).includes(why), sentence: handoffOf(text).includes(refusal) });
-    expect(handoffOf(text).includes(why)).toBe(false);
+    const handoff = handoffOf(text);
+    console.info("unsaved, another person", { next: next.id, why: handoff.includes(unsavedReason), sentence: handoff.includes(refusal) });
+    expect(handoff.includes(unsavedReason)).toBe(false);
     await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
@@ -1086,11 +1093,12 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     fault = undefined;
     expect((await records(waited!.id)).processes).toHaveLength(0);
     const next = await c.ended(c.issueId, (await c.runs(c.issueId)).findIndex(run => run.id === waited!.id) + 2), text = (await records(next.id)).inputs[0]!.text!;
+    const handoff = handoffOf(text);
     console.info("after a run that only waited", { waited: waited!.id, next: next.id, samePerson: waited!.responsibleUserId === next.responsibleUserId,
-      why: handoffOf(text).includes(why), sentence: handoffOf(text).includes(refusal) });
+      why: handoff.includes(unsavedReason), sentence: handoff.includes(refusal) });
     expect(next.responsibleUserId).toBe(waited!.responsibleUserId);
-    expect(handoffOf(text).startsWith("## Fresh session handoff")).toBe(true);
-    expect(handoffOf(text).includes(why)).toBe(false);
+    expect(handoff.startsWith("## Fresh session handoff")).toBe(true);
+    expect(handoff.includes(unsavedReason)).toBe(false);
     return next;
   }
   /** This Runner outlives its turn. The next case gets a new server and a free port. */
@@ -1159,7 +1167,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await takeover(await company(), "pending", "alive", true);
   }, CASE_MS);
 
-  it("a server frozen before the offer opens nothing after another one took the run", async () => {
+  it("a single provider open when a peer takes over from a server frozen before the offer", async () => {
     const c = await company(), first = await c.firstTurn(), a = server!, look = await gate("look");
     await c.comment("Inspect the second span.");
     await look.reached; // The server has claimed the run and looks for the provider in its box.
