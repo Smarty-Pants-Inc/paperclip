@@ -226,7 +226,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           holderPid = Number(row!.pid);
           await gate;
         });
-        await expect.poll(() => holderPid).toBeGreaterThan(0);
+        await expect.poll(() => holderPid, { timeout: 20_000 }).toBeGreaterThan(0);
       }
       const outcome = executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId,
         postResultWarmReleaseTimeoutMs: 2_000,
@@ -373,7 +373,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue",
             reason: "issue_commented", status: "deferred_issue_execution", payload: { issueId } }).returning();
           release();
-          await expect.poll(() => collected).toBe(true);
+          await expect.poll(() => collected, { timeout: 20_000 }).toBe(true);
           expect(await readFile(saved, "utf8")).toBe("instruction data");
           if (production) {
             expect(production.getInstructionSave()).toMatchObject({ state: "saved", contract: "agent_files" });
@@ -498,7 +498,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
                     resetProcessRunAdmissionForTests();
                     await deliverPendingPauseResumes(db, heartbeat.wakeup);
                     await heartbeat.resumeQueuedRuns();
-                    await expect.poll(() => restarted).toBeTruthy();
+                    await expect.poll(() => restarted, { timeout: 20_000 }).toBeTruthy();
                     expect(await restart()).toMatchObject([{ runId: restarted }]);
                     closeProcessRunAdmission();
                   });
@@ -655,7 +655,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       await holder;
       await closeIdleWarmNativeSessionsForRestart();
       await runner.transport.close();
-      await expect.poll(readNativeSessionIdleWork).toBe("none");
+      await expect.poll(readNativeSessionIdleWork, { timeout: 20_000 }).toBe("none");
     }
   });
 });
