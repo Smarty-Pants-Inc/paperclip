@@ -24,6 +24,8 @@ import { notifyGitHubCompanyChange } from "./github-connection-notifications.js"
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { prepareEmergencySandboxStop } from "./sandbox-stop-and-retain.js";
+import { endWarmWindowForEmergencyStop } from "./warm-sandbox-expiry.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -193,6 +195,20 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     verifiedStopped,
     checkedAt,
   };
+}
+
+/** A reusable sandbox holds its task's conversation: it is stopped and keeps its disk, after its session is closed. True: that is
+ * on its way, or the run's own release came first. False: this lease takes the ordinary cleanup. */
+async function stopAndKeepReusableSandbox(db: Db, scope: { companyId: string; leaseId: string }): Promise<boolean> {
+  // Each write holds only while the lease is as read, so read it again after a lost race.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const [lease] = await db.select().from(environmentLeases)
+      .where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
+    if (!lease || (lease.status !== "active" && lease.status !== "retained")) return true;
+    if (lease.leasePolicy !== "reuse_by_environment") return false;
+    if (lease.status === "active" ? await prepareEmergencySandboxStop(db, lease) : await endWarmWindowForEmergencyStop(db, scope)) return true;
+  }
+  return false;
 }
 
 export async function emergencyStopCompany(
@@ -423,6 +439,7 @@ export async function emergencyStopCompany(
   const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
   for (const lease of captured.activeLeases) {
     try {
+      if (lease.providerLeaseId && await stopAndKeepReusableSandbox(db, { companyId, leaseId: lease.id })) continue;
       if (lease.providerLeaseId) {
         await releaseLease(lease.id, "pending_cleanup", {
           failureReason: "company_emergency_stop",
