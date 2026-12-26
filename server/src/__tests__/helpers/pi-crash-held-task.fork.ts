@@ -6,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { activityLog, agents, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
 import { piCrashFixture } from "./pi-crash-continuation.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -74,6 +74,12 @@ export function heldTaskFixture() {
 }
 
 export type Held = Awaited<ReturnType<ReturnType<typeof heldTaskFixture>>>;
+
+export const stored = async (t: Held) => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+/** The task had this policy before its provider ended. */
+export const had = (t: Held, policy: { monitor: { nextCheckAt: string } } & Record<string, unknown>) => t.db.update(issues).set({
+  executionPolicy: { mode: "normal", commentRequired: true, stages: [], ...policy }, monitorNextCheckAt: new Date(policy.monitor.nextCheckAt),
+}).where(eq(issues.id, t.issueId));
 
 export async function expectResumedOnce(t: Held, wakes: boolean) {
   expect.soft(await t.cancelledHolds()).toBe(0);
