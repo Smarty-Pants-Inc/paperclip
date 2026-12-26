@@ -724,7 +724,7 @@ export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace
   for (const location of left.values()) {
     const mustStay = async () => {
       const lease = await currentSandboxHolder(db, workspace.companyId, location);
-      return lease ? sandboxMustStay(db, lease, { runId, issueId }) : null;
+      return lease ? sandboxMustStay(db, lease, { runId, issueId, agentId }) : null;
     };
     if (!await mustStay()) continue;
     const { closeWarmNativeSessionsForEnvironment } = await import("./native-runtime/native-session-executor.js");

@@ -534,7 +534,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
           persistedExecutionWorkspace: reserved as never, executionWorkspaceSettings: null, unusedSandboxOnly });
         if (input.endsWhilePreparing) return void await end("failed");
         if (input.events) {
-          await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+          await db.update(heartbeatRuns).set({ nativeSessionId: input.session ?? randomUUID() }).where(eq(heartbeatRuns.id, runId));
           await db.insert(heartbeatRunEvents).values(input.events.map((eventType, index) => ({ companyId, runId, agentId, seq: index + 1, eventType })));
         }
         if (input.leavesSession) {
@@ -699,6 +699,43 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect((await kept()).sort()).toEqual([...boxes].sort());
     await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole", session });
     expect(await kept()).toEqual([boxes[1]]);
+  }, 120_000);
+
+  it("clones a third repository although an older session was opened in the second sandbox and did no turn there", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true }), older = randomUUID(), session = randomUUID();
+    await turn({ agent: "true", leavesSession: "saved whole", session: older });
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], events: ["harness.ready", "session.resumed"], session: older });
+    await addToProject(OUTSIDE);
+    // While that session is the task's last one, it could not go on from its save elsewhere.
+    const both = { agent: "cat .paperclip-repositories/further-1/README.md", further: [SECOND, OUTSIDE] };
+    await expect(turn(both)).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole", session });
+    await turn({ ...both, leavesSession: "saved whole", session });
+    const boxes = [...new Set(await clones())];
+    expect(boxes).toHaveLength(3);
+    // The older session's sandbox stays until the task is done. The newer one's goes.
+    expect((await kept()).sort()).toEqual([boxes[0], boxes[2]].sort());
+    expect(github.live.size).toBe(0);
+  }, 120_000);
+
+  it("does not keep a task from its clone for a sandbox that is gone at the provider, unsaved turn or not", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+    await turn({ agent: "true", leavesSession: "saved whole" });
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], events: ["turn.started"] });
+    const gone = (await clones())[1]!;
+    await addToProject(OUTSIDE);
+    await rm(gone, { recursive: true, force: true });
+    await db.update(environmentLeases).set({ status: "expired", metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+      remoteExecutionTermination: { state: "destroyed", confirmedAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.providerLeaseId, path.basename(gone)));
+    await turn({ agent: "cat .paperclip-repositories/further-1/README.md", further: [SECOND, OUTSIDE] });
+    expect(new Set(await clones()).size).toBe(3);
+    expect(github.live.size).toBe(0);
   }, 120_000);
 
   it("keeps the sandbox of a turn that was accepted and never heard of again, and leaves that of a start without a turn", async () => {

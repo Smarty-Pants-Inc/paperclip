@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { EnvironmentLease, RemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -93,10 +93,24 @@ async function anotherTaskGoesOn(db: Db, sessions: SandboxSession[], issueId: st
   return others.some(id => !finished.some(issue => issue.id === id));
 }
 
+/** Whether this agent's work on the task went on in another session after this save. Nobody restores the save then. */
+async function newerSessionWorked(db: Db, companyId: string, run: { issueId: string | null; agentId: string }, save: NativeHarnessBackupStamp) {
+  if (!run.issueId) return false;
+  const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRuns)
+    .innerJoin(heartbeatRunEvents, and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, run.issueId), eq(heartbeatRuns.agentId, run.agentId),
+      ne(heartbeatRuns.nativeSessionId, save.normalizedSessionId), inArray(heartbeatRunEvents.eventType, PROVIDER_TURN_EVENT_TYPES),
+      gt(heartbeatRunEvents.createdAt, new Date(save.completedAt)))).limit(1);
+  return turn !== undefined;
+}
+
 /** Why a task can't leave this sandbox for a new one, or null. Its own session goes on in the new one from a save, so
- * that save has to be readable, and one that the restore there accepts: the last one of this sandbox, with no later work. */
-export async function sandboxMustStay(db: Db, lease: typeof environmentLeases.$inferSelect, run: { runId: string; issueId: string | null }) {
+ * that save has to be readable, and one that the restore there accepts: the last one of this sandbox, with no later work.
+ * That is asked only of the session that the task is in now: an older one needs no more than that its turns are saved. */
+export async function sandboxMustStay(db: Db, lease: typeof environmentLeases.$inferSelect, run: { runId: string; issueId: string | null; agentId: string }) {
   const { companyId, providerLeaseId } = lease, unsaved = "it holds a turn that is not saved";
+  // The provider confirmed that the sandbox is gone: there is nothing left to keep.
+  if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return null;
   const { warmSessionBackupOwed } = await import("./environment-runtime.js");
   if (await warmSessionBackupOwed(db, lease, { earlierRuns: true })) return unsaved;
   if (!lease.provider || !providerLeaseId) return unsaved;
@@ -105,11 +119,12 @@ export async function sandboxMustStay(db: Db, lease: typeof environmentLeases.$i
   if (await anotherTaskGoesOn(db, sessions, run.issueId)) return "another open task works in it";
   const own = sessions.find(session => session.save && session.issueId === run.issueId);
   if (!own?.save) return null;
-  if (readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, providerLeaseId)?.manifestSha256 !== own.save.manifestSha256) return "its last save is another one";
+  const last = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, providerLeaseId)?.manifestSha256 === own.save.manifestSha256;
   const { providerWorkAfterBackup } = await import("./native-runtime/native-retired-backup-source.js");
   const { verifyRecoverableNativeHarnessBackup } = await import("./native-runtime/native-harness-backup-storage.js");
-  return await providerWorkAfterBackup(db, { companyId, normalizedSessionId: own.save.normalizedSessionId, currentRunId: run.runId, completedAt: own.save.completedAt })
-    || !await verifyRecoverableNativeHarnessBackup({ db, companyId, providerLeaseId, stamp: own.save }).catch(() => false) ? unsaved : null;
+  if (last && !await providerWorkAfterBackup(db, { companyId, normalizedSessionId: own.save.normalizedSessionId, currentRunId: run.runId, completedAt: own.save.completedAt })
+    && await verifyRecoverableNativeHarnessBackup({ db, companyId, providerLeaseId, stamp: own.save }).catch(() => false)) return null;
+  return await newerSessionWorked(db, companyId, run, own.save) ? null : last ? "its session can't go on from its save elsewhere" : "its last save is another one";
 }
 
 /** Candidates deliberately passed over for a clone. They remain available for session restore until a final workspace

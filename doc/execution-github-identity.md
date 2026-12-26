@@ -122,7 +122,9 @@ a turn. Tasks that share a folder share its sandbox, so each session that worked
 there is judged by its own last save, never by another session's. A session
 without a save counts as unsaved once a turn was handed to it. The task's own
 session must also have a save that the server can read, and it must be the last
-save of that sandbox, because only that one can be restored elsewhere. The same questions go to
+save of that sandbox, because only that one can be restored elsewhere. That does
+not hold for an older session once the agent has worked on the task in a newer
+one, nor for a sandbox that the provider has confirmed destroyed. The same questions go to
 every other sandbox that the agent has for the folder, such as its older one
 after the task was with another agent. And a sandbox stays while a session of
 another open task goes on in it. Another agent's sandbox plays no part: this
@@ -139,7 +141,9 @@ turn in the new sandbox and that work is saved; this can be a later run's save. 
 save during the move does not authorize removal. Before each removal the
 controller asks again, in the database alone, whether a turn is unsaved. Cleanup
 respects file holds and waits if the old run or another lease uses the sandbox
-again. A sandbox that cannot go this way goes with its task.
+again. A sandbox that cannot go this way goes with its task. So does one whose
+session never does a turn in the new sandbox because a new session began at the
+move.
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
 
