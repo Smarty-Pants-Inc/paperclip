@@ -119,9 +119,9 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
     const filesHold = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`))))[0];
     if (continued) {
-      // The continuation gives up the old workspace first.
+      // The rescue of the files is never written down in time. The continuation waits for it as long as it may, then it gives up the old workspace.
       await settleUnrecoverableExecutions(db);
-      await continueHeldExecutions(db, new Date(Date.now() + 6_000));
+      for (const wait of [6_000, 16 * 60_000, 32 * 60_000]) await continueHeldExecutions(db, new Date(Date.now() + wait));
       const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
       expect(workspace.metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null }, remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1 }] });
     } else {

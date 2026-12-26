@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PROMPT_INJECTION_DEFAULT_MODEL, updatePromptInjectionPreventionSchema,
+import { PROMPT_INJECTION_DEFAULT_MODEL, aiConnectionCatalogSlug, promptInjectionPreventionSchema, updatePromptInjectionPreventionSchema,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention,
   type PromptInjectionTestResult, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { promptInjectionPreventionApi } from "@/api/prompt-injection-prevention";
@@ -18,6 +18,13 @@ import { Link } from "@/lib/router";
 const editable = (s: PromptInjectionPreventionSettings): UpdatePromptInjectionPrevention => ({
   enabled: s.enabled, connectionId: s.connectionId, grantId: s.grantId, model: s.model,
 });
+/** A gateway serves only its own models; any OpenRouter model ID carries over between OpenRouter connections. */
+function modelFor(next: AiManagedConnectionSummary, previous: AiManagedConnectionSummary | undefined, model: string) {
+  const gatewayModels = (c?: AiManagedConnectionSummary) => c?.routing?.kind === "gateway" ? c.routing.models.map(m => m.id) : null;
+  const offered = gatewayModels(next);
+  if (offered) return offered.includes(model) ? model : offered[0] ?? "";
+  return previous && !gatewayModels(previous) && model ? model : PROMPT_INJECTION_DEFAULT_MODEL;
+}
 export function PromptInjectionPreventionSettingsView({ settings, choices, models = [], newlyConnectedId, saving, testing, error, result,
   onSave, onTest, onAdd, onConnectionChange, onDraftChange, onRequestModels,
 }: {
@@ -39,25 +46,29 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
     const c = choices.find(c => c.id === newlyConnectedId);
     if (!c) return;
     appliedConnection.current = newlyConnectedId;
-    setDraft(d => ({ ...d, connectionId: c.id, grantId: c.grantId, model: d.model || PROMPT_INJECTION_DEFAULT_MODEL, enabled: true }));
+    setDraft(d => ({ ...d, connectionId: c.id, grantId: c.grantId, enabled: true,
+      model: modelFor(c, choices.find(p => p.grantId === d.grantId), d.model) }));
     onConnectionChange?.(c.id);
     onRequestModels?.();
   }, [newlyConnectedId, choices, onConnectionChange, onRequestModels]);
   const selected = choices.find(c => c.grantId === draft.grantId);
   const dirty = revision !== draftRevision;
+  // The server decides for a connection that is gone: turning checks off must stay possible.
+  const schema = selected && selected.routing?.kind !== "gateway" ? updatePromptInjectionPreventionSchema : promptInjectionPreventionSchema;
   return <section aria-label="Prompt Injection Prevention" className="max-w-2xl space-y-4">
     <h2 className="text-lg font-semibold">Prompt Injection Prevention</h2>
     <p className="text-sm text-muted-foreground">Check tool results for instructions that could redirect your agents. The selected provider receives tool content and charges API usage. Built-in detection is used when the model is unavailable.</p>
     <ConnectionChoiceList selectedId={draft.grantId ?? undefined} disabled={saving || testing}
       choices={choices.map(c => ({ id: c.grantId, name: c.name, description: c.status === "connected" ? "Connected" : "Needs attention",
-        icon: <AppLogo name="OpenRouter" brandKey="openrouter" size={24} /> }))}
+        icon: <AppLogo name={c.name} brandKey={aiConnectionCatalogSlug(c.provider, c.routing)} size={24} /> }))}
       onSelect={grantId => {
         const c = choices.find(c => c.grantId === grantId)!;
-        setDraft(d => ({ ...d, connectionId: c.id, grantId, model: d.model || PROMPT_INJECTION_DEFAULT_MODEL, enabled: true }));
+        setDraft(d => ({ ...d, connectionId: c.id, grantId, enabled: true,
+          model: modelFor(c, choices.find(p => p.grantId === d.grantId), d.model) }));
         onConnectionChange?.(c.id);
         onRequestModels?.();
       }} />
-    {!choices.length && <p className="text-sm text-muted-foreground">Add a shared OpenRouter API connection to use model checks.</p>}
+    {!choices.length && <p className="text-sm text-muted-foreground">Add a shared OpenRouter API connection or a model gateway connection to use model checks.</p>}
     <div className="flex items-center gap-3">
       {onAdd && <Button variant="outline" size="sm" disabled={saving || testing} onClick={onAdd}>Add OpenRouter connection</Button>}
       <Link to="/apps" className="text-sm underline underline-offset-4">Manage connections</Link>
@@ -74,7 +85,8 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
       </div>
       <ToggleField label="Use model for prompt injection checks" checked={draft.enabled} onChange={enabled => setDraft(d => ({ ...d, enabled }))} />
       <Button variant="ghost" size="sm" onClick={() => {
-        setDraft(d => ({ ...d, connectionId: null, grantId: null, enabled: false })); onConnectionChange?.(null);
+        setDraft({ enabled: false, connectionId: null, grantId: null, model: PROMPT_INJECTION_DEFAULT_MODEL });
+        onConnectionChange?.(null);
       }}>Clear selection</Button>
     </fieldset>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -87,7 +99,7 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
         <Button variant="outline" size="sm" onClick={onTest} disabled={dirty || !settings.enabled || saving || testing}>{testing ? "Testing…" : "Test model checks"}</Button>
         <p className="text-xs text-muted-foreground">{dirty ? "Save changes before testing." : "Tests two fixed samples with an API charge."}</p>
       </div>
-      {dirty && <Button disabled={saving || testing || !updatePromptInjectionPreventionSchema.safeParse(draft).success || (draft.enabled && selected?.status !== "connected")}
+      {dirty && <Button disabled={saving || testing || !schema.safeParse(draft).success || (draft.enabled && selected?.status !== "connected")}
         onClick={() => onSave(draft)}>{saving ? "Saving…" : "Save prompt injection settings"}</Button>}
     </div>
   </section>;

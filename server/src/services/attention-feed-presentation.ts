@@ -788,6 +788,8 @@ export async function blockingIssueMap(
       eq(issueRelations.type, "blocks"),
       inUuidArray(issueRelations.relatedIssueId, ids),
       isNull(issues.hiddenAt),
+      // A finished blocker holds nothing back. A cancelled one still does.
+      ne(issues.status, "done"),
       readCondition,
     ))
     .orderBy(asc(issueRelations.relatedIssueId), asc(issueRelations.createdAt), asc(issueRelations.id));
