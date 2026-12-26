@@ -398,15 +398,20 @@ export async function readNativeBoardResponseWaitSource(
       eq(heartbeatRunEvents.runId, binding.runId),
       eq(heartbeatRunEvents.eventType, "plan.proposed"),
     )).limit(200));
+  // External finish emits exactly one final message: answer, or the summary if omitted.
+  // The runner sends overflow on "detail", so a marker ending such a final is literal.
+  const externalFinish = run.driverKind === "muse_external" ||
+    run.driverKind === "openai_dot_mcp" || run.driverKind === "grok_bot_mcp";
   const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
     candidates: rows.flatMap(row => {
       const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-      return candidate && !candidate.bounded ? [candidate] : [];
+      return candidate && (externalFinish || !candidate.bounded) ? [candidate] : [];
     }),
   });
-  // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
-  // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
-  const sourceReplyText = boardReplyText(finalAgentMessage?.text, result.summary);
+  // Other drivers can ask a question only in the summary. Keep the summary fallback for older runs with no final.
+  const sourceReplyText = externalFinish && finalAgentMessage
+    ? finalAgentMessage.text
+    : boardReplyText(finalAgentMessage?.text, result.summary);
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",

@@ -17,6 +17,7 @@ use crate::durable::{
 use crate::provider_bridge::{
     semantic_value_digest, AuthorizedToolSet, ProviderToolBridge, ToolResult,
 };
+use crate::question_response::is_ecmascript_whitespace;
 
 pub const DOT_PROVIDER_STATE_FILE: &str = "dot-provider-state.json";
 const SCHEMA: &str = "paperclip.runner.dot-provider-state.v1";
@@ -330,14 +331,16 @@ impl State {
         }) {
             return Err(invalid("Dot action input must match its closed contract"));
         }
-        // Refused here, before a receipt is saved: the turn stays open.
+        // The server ignores blank messages. Refuse one before saving a receipt
+        // so the helper can retry instead of showing the report in its place.
         if answer.is_some_and(|answer| {
-            answer
-                .as_str()
-                .is_none_or(|text| text.is_empty() || text.len() > MAX_ANSWER_BYTES)
+            answer.as_str().is_none_or(|text| {
+                text.len() > MAX_ANSWER_BYTES
+                    || text.trim_matches(is_ecmascript_whitespace).is_empty()
+            })
         }) {
             return Err(invalid(format!(
-                "finish answer must be text of 1 to {MAX_ANSWER_BYTES} bytes of UTF-8"
+                "finish answer must be nonblank text of at most {MAX_ANSWER_BYTES} bytes of UTF-8"
             )));
         }
         if !bounded_id(&op.request_id)
