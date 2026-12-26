@@ -6914,11 +6914,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const ownMessageActions = useMemo(() => {
     if (!offersOwnMessageActions || !queuedMessageQueue?.queueId || !queuedRowActions) return null;
     const { entries, targetRunId } = queuedMessageQueue;
+    const firstTurnIds = new Set(queuedMessageQueue.firstTurnCommentIds);
     const { busy, run } = queuedRowActions;
     return (item: TaskChatMessageItem) => {
       const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
       if (!entry || entry.comment.authorUserId !== currentUserId) return null;
-      // Only the next message in line can be delivered by hand. One with a file always needs a reply of its own.
+      // Only the next message in line can be delivered by hand.
       const isNext = item.id === nextQueuedId;
       const offered = isNext ? queuedRowActions.delivery(item.id) : null;
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
@@ -6927,9 +6928,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
           onSend={() => run(item.id, "interrupt")} />
-          // Each waiting message gets its own reply. Only the first is next, and only while the holding reply is still running.
-          : isNext && entry.automaticHold === "next_run" && targetRunId && targetRunId === replyingRunId
-            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Goes into the next reply</span> : undefined,
+          // The server marks this message as held.
+          : entry.automaticHold === "next_run" && !entry.steeringPending && !firstTurnIds.has(item.id) &&
+            targetRunId && targetRunId === replyingRunId
+            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
