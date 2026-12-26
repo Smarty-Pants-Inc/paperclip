@@ -42,6 +42,9 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId },
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" } });
     await drain();
+    // This harness has no controller to consume the committed native status intent.
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await drain();
     await rename(calls + ".fail", calls + ".ended");
     const initial = await runs(issueId);
     expect(initial).toHaveLength(2);

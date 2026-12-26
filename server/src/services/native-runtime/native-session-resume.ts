@@ -84,7 +84,7 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean; liveApps?: boolean },
+  options?: { codeModeEnabled?: boolean; interactiveDecisionViewsEnabled?: boolean; liveApps?: boolean },
 ): string {
   // Ours: the deployment switch is the outer gate. While it is off (the default)
   // the served contract is exactly the earlier v20 one, whatever the instance's
@@ -114,6 +114,7 @@ export function nativeToolContractFingerprintForTarget(
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
           ...(scriptTool ? { runPaperclipScript: "experimental_enable_code_mode_gated.v1", codeModeEnabled } : {}),
+          ...(options?.interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -244,9 +245,11 @@ export function resolveValidLockedToolContractFingerprint(input: {
   const allowed = new Set<string>();
   for (const liveApps of [false, true]) {
     for (const codeModeEnabled of [false, true]) {
-      allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-        codeModeEnabled, liveApps,
-      }));
+      for (const interactiveDecisionViewsEnabled of [false, true]) {
+        allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+          codeModeEnabled, interactiveDecisionViewsEnabled, liveApps,
+        }));
+      }
     }
   }
   if (input.providerKind === "codex") {
@@ -1026,6 +1029,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   vetoPiPromptComposition?: boolean;
   piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -1063,6 +1067,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         requireSameSession: input.requireSameSession,
         keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -1084,6 +1089,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         requireSameSession: input.requireSameSession,
         keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       })
     : null;
   if (checkpoint)
@@ -1393,6 +1399,7 @@ export function rebindNativeSessionCheckpoint(input: {
   vetoPiPromptComposition?: boolean;
   piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
@@ -1464,7 +1471,11 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
+      {
+        codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
+        liveApps: usesLiveApps(input.currentExecution),
+      },
     );
   // Fork: code mode switched on or off is a change of settings. Pi takes its tools from each launch, not from the thread, so under
   // the keep rule the same contract with that one switch the other way continues. Any other contract is refused as before.

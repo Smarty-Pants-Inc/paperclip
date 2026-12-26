@@ -4,6 +4,11 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { AcpxPrivateSnapshot } from "./private-snapshot.js";
+import {
+  admitDirectoryOnTrustedLaunchRoot,
+  admitOpenFileOnTrustedLaunchRoot,
+  type VerifiedTrustedLaunchRoot,
+} from "./trusted-launch-root.js";
 
 export interface NativeAcpxDistributionEntry { path: string; sha256: string; size: number; executable: boolean }
 export interface NativeAcpxDistributionInput {
@@ -145,6 +150,13 @@ export async function createNativeAcpxDistributionSnapshot(input: NativeAcpxDist
   entries = parseNativeAcpxDistributionEntries({ entries }, input.expectedClosureSha256);
   if (process.platform !== "linux" && process.platform !== "darwin") throw new Error("Native ACPX snapshots require Linux or macOS");
   const source = await realpath(input.distributionRoot);
+  if (input.entrypoint === undefined) {
+    const trustedRoot = await admitDirectoryOnTrustedLaunchRoot(source);
+    if (trustedRoot !== null) {
+      const trustedLaunch = await admitFromTrustedLaunchRoot(input, entries, source, trustedRoot, signal);
+      if (trustedLaunch !== null) return trustedLaunch;
+    }
+  }
   const resolved = await resolveNativeStoreRoot();
   try {
     const launch = await admitFromVerifiedStore(input, entries, source, resolved.root, signal);
@@ -167,6 +179,70 @@ export async function createNativeAcpxDistributionSnapshot(input: NativeAcpxDist
   } catch (error) {
     if (resolved.privateStore !== undefined) await releasePrivateStore(resolved.privateStore);
     throw error;
+  }
+}
+
+interface TrustedRomExecutablePin {
+  readonly expectedSize: number;
+  readonly expectedDev: bigint;
+  readonly expectedIno: bigint;
+  readonly trustedRootPath: string;
+}
+
+async function admitFromTrustedLaunchRoot(
+  input: NativeAcpxDistributionInput,
+  entries: NativeAcpxDistributionEntry[],
+  source: string,
+  trustedRoot: VerifiedTrustedLaunchRoot,
+  signal?: AbortSignal,
+): Promise<NativeAcpxDistributionSnapshot | null> {
+  try {
+    let allAdmitted = true;
+    let executablePin: TrustedRomExecutablePin | null = null;
+    await withHeldSourceRoot(source, async () => {
+      await boundedEach(entries, NATIVE_STAT_CONCURRENCY, async (entry) => {
+        signal?.throwIfAborted();
+        if (!allAdmitted) return;
+        const path = entryPath(source, entry);
+        if (await realpath(path) !== path) {
+          allAdmitted = false;
+          return;
+        }
+        const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const before = await file.stat({ bigint: true });
+          if (
+            !before.isFile() ||
+            before.nlink !== 1n ||
+            before.size !== BigInt(entry.size) ||
+            Boolean(before.mode & 0o111n) !== entry.executable
+          ) {
+            allAdmitted = false;
+            return;
+          }
+          if (!(await admitOpenFileOnTrustedLaunchRoot(file, before, path, trustedRoot))) {
+            allAdmitted = false;
+            return;
+          }
+          if (entry.path === input.executable && entry.executable) {
+            executablePin = {
+              expectedSize: entry.size,
+              expectedDev: before.dev,
+              expectedIno: before.ino,
+              trustedRootPath: trustedRoot.path,
+            };
+          }
+        } finally {
+          await file.close();
+        }
+      });
+    });
+    if (!allAdmitted || executablePin === null) return null;
+    signal?.throwIfAborted();
+    return await createNativeLaunch(input, entries, source, { trustedRomExecutablePin: executablePin });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
   }
 }
 
@@ -763,7 +839,9 @@ async function sourceUnchanged(storeRoot: string, closure: string, source: strin
 /** Small private per-launch directory: bootstrap, module guard, Copilot shim, cache and handoff manifest. */
 export async function createNativeLaunch(
   input: Pick<NativeAcpxDistributionInput, "executable" | "fixedArguments" | "entrypoint" | "copilotDistributionDirectory" | "isolatedCacheEnvironmentName">,
-  entries: NativeAcpxDistributionEntry[], distributionRoot: string,
+  entries: NativeAcpxDistributionEntry[],
+  distributionRoot: string,
+  options?: { trustedRomExecutablePin?: TrustedRomExecutablePin },
 ): Promise<NativeAcpxDistributionSnapshot> {
   const privateRoot = await realpath(await mkdtemp(join(tmpdir(), "paperclip-acpx-native-")));
   const launchRoot = join(privateRoot, "launch");
@@ -804,7 +882,14 @@ export async function createNativeLaunch(
       pendingWrites.push({ path: join(launchRoot, GUARD), data: guard });
       digests[join(launchRoot, GUARD)] = sha256(guard);
     }
-    const bootstrap = Buffer.from(nativeBootstrap(executable, entries[executableIndex]!.sha256, args, input.isolatedCacheEnvironmentName ? { name: input.isolatedCacheEnvironmentName, value: cacheRoot } : undefined, copilotEntryDirectory));
+    const bootstrap = Buffer.from(nativeBootstrap(
+      executable,
+      entries[executableIndex]!.sha256,
+      args,
+      input.isolatedCacheEnvironmentName ? { name: input.isolatedCacheEnvironmentName, value: cacheRoot } : undefined,
+      copilotEntryDirectory,
+      options?.trustedRomExecutablePin,
+    ));
     pendingWrites.push({ path: join(launchRoot, BOOTSTRAP), data: bootstrap });
     digests[join(launchRoot, BOOTSTRAP)] = sha256(bootstrap);
     // executable is null: commandLease's separately-qualified provider runtime
@@ -821,14 +906,21 @@ export async function createNativeLaunch(
   }
 }
 
-function nativeBootstrap(executable: string, executableDigest: string, args: string[], cache?: { name: string; value: string }, copilotEntryDirectory?: string): string {
+function nativeBootstrap(
+  executable: string,
+  executableDigest: string,
+  args: string[],
+  cache?: { name: string; value: string },
+  copilotEntryDirectory?: string,
+  trustedRomExecutablePin?: TrustedRomExecutablePin,
+): string {
   return [
     'const {spawn}=require("node:child_process");',
     'const fs=require("node:fs");',
     // The commandLease's guarded bootstrap owns FDs 5 (guardian), 6 (exit),
     // 7/8 (credential fences). Keep them open in the native process too.
     'const guarded=process.env.PAPERCLIP_ACPX_NATIVE_GUARDED==="1";',
-    'const env={...process.env}; delete env.PAPERCLIP_ACPX_NATIVE_GUARDED; delete env.PAPERCLIP_ACPX_PRIVATE_SNAPSHOT; delete env.PAPERCLIP_VERIFIED_RUNTIME_EXECUTABLE;',
+    'const env={...process.env}; delete env.PAPERCLIP_ACPX_NATIVE_GUARDED; delete env.PAPERCLIP_ACPX_PRIVATE_SNAPSHOT; delete env.PAPERCLIP_VERIFIED_RUNTIME_EXECUTABLE; delete env.PAPERCLIP_TRUSTED_LAUNCH_ROOT;',
     'env.NODE_DISABLE_COMPILE_CACHE="1"; delete env.NODE_COMPILE_CACHE;',
     ...(cache ? [`env[${JSON.stringify(cache.name)}]=${JSON.stringify(cache.value)};`] : []),
     ...(copilotEntryDirectory ? [
@@ -842,11 +934,21 @@ function nativeBootstrap(executable: string, executableDigest: string, args: str
     // Hash the exact descriptor that is spawned against the pinned digest. The
     // store's recorded identity is not trusted for this: a same-user process
     // can rewrite it. Fixed 4 MiB chunks keep a large executable out of memory.
+    // On a verified immutable ROM mount, re-verify the reopened descriptor's
+    // exact (dev, ino, size, mode) and kernel-resolved ROM mount (erofs or
+    // squashfs via /proc/self/fd and statfsSync) before skipping SHA-256.
     'const refuse=()=>{const error=new Error("Native ACPX executable changed before spawn");error.code="ERR_ACPX_UNVERIFIED_EXECUTABLE";throw error;};',
     'const opened=fs.fstatSync(fd,{bigint:true});if(!opened.isFile()||opened.nlink!==1n)refuse();',
-    'const executableHash=require("node:crypto").createHash("sha256");const chunk=Buffer.allocUnsafe(4194304);let offset=0;for(let read;(read=fs.readSync(fd,chunk,0,chunk.length,offset))>0;offset+=read)executableHash.update(chunk.subarray(0,read));',
-    'const hashed=fs.fstatSync(fd,{bigint:true});',
-    `if(BigInt(offset)!==opened.size||["dev","ino","size","mtimeNs","ctimeNs","nlink"].some(key=>hashed[key]!==opened[key])||executableHash.digest("hex")!==${JSON.stringify(executableDigest)})refuse();`,
+    ...(trustedRomExecutablePin !== undefined
+      ? [
+          `if(opened.size!==${BigInt(trustedRomExecutablePin.expectedSize)}n||opened.dev!==${trustedRomExecutablePin.expectedDev}n||opened.ino!==${trustedRomExecutablePin.expectedIno}n||(opened.mode&0o022n)!==0n)refuse();`,
+          `if(process.platform==="linux"){const held=fs.readlinkSync("/proc/self/fd/"+fd);const root=${JSON.stringify(trustedRomExecutablePin.trustedRootPath)};const inside=root==="/"?(held.startsWith("/")&&held.length>1):held.startsWith(root+"/");const fsType=fs.statfsSync(held,{bigint:true}).type&0xffffffffn;if(held!==executable||!inside||held.split("/").includes("..")||(fsType!==0xe0f5e1e2n&&fsType!==0x73717368n))refuse();}`,
+        ]
+      : [
+          'const executableHash=require("node:crypto").createHash("sha256");const chunk=Buffer.allocUnsafe(4194304);let offset=0;for(let read;(read=fs.readSync(fd,chunk,0,chunk.length,offset))>0;offset+=read)executableHash.update(chunk.subarray(0,read));',
+          'const hashed=fs.fstatSync(fd,{bigint:true});',
+          `if(BigInt(offset)!==opened.size||["dev","ino","size","mtimeNs","ctimeNs","nlink"].some(key=>hashed[key]!==opened[key])||executableHash.digest("hex")!==${JSON.stringify(executableDigest)})refuse();`,
+        ]),
     'const stdio=guarded?[0,1,2,5,6,7,8]:[0,1,2]; const childExecutable=process.platform==="linux"?"/proc/self/fd/"+stdio.length:executable;stdio.push(fd);',
     `const child=spawn(childExecutable,${JSON.stringify(args)},{env,cwd:process.cwd(),shell:false,detached:false,stdio});fs.closeSync(fd);`,
     // A guarded Node launcher has a pending filesystem read on its guardian

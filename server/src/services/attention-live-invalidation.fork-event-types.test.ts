@@ -26,6 +26,7 @@ const UPSTREAM_STATE_CHANGING_EVENTS: LiveEventType[] = [
   "plugin.worker.crashed",
   "plugin.worker.restarted",
   "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
 ];
 

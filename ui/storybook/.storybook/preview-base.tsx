@@ -1,3 +1,4 @@
+import { bindDesignProposal } from "@/lib/design-proposal";
 import { activatePreparedFixtures } from "../support/capability-gaps/api";
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import type { Preview } from "@storybook/react-vite";
@@ -10,7 +11,6 @@ import {
   type WorkTimelineResult,
 } from "@paperclipai/shared";
 import { uiRefresh } from "@/lib/ui-refresh";
-import { bindDesignProposalTheme } from "@/lib/design-proposal-theme";
 import { MemoryRouter } from "@/lib/router";
 import { ONBOARDING_STORAGE_KEY } from "@/components/OnboardingWizard";
 import { STORYBOOK_COMPANY_ID } from "../fixtures/onboardingDraft";
@@ -869,7 +869,7 @@ const preview: Preview = {
       );
       // Bind before themeReady lets the story read tokens in its own layout effects.
       return proposal ? (
-        <div key={`${context.id}:${theme}`} ref={bindDesignProposalTheme} className="design-proposal-theme">{content}</div>
+        <div key={`${context.id}:${theme}`} ref={bindDesignProposal} className="design-proposal-theme">{content}</div>
       ) : content;
     },
   ],

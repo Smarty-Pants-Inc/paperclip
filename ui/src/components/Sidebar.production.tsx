@@ -26,7 +26,6 @@ import {
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { SidebarSection } from "./SidebarSection";
-import { warmNewIssueDialog } from "./BoardDialogs";
 import { SidebarNavItem } from "./SidebarNavItem.production";
 import { SidebarAgents } from "./SidebarAgents.production";
 import { SidebarProjects } from "./SidebarProjects";
@@ -129,8 +128,6 @@ export function Sidebar() {
         <div className="flex flex-col gap-0.5">
           {/* New Task button aligned with nav items */}
           <button
-            onMouseEnter={warmNewIssueDialog}
-            onFocus={warmNewIssueDialog}
             onClick={() => openNewIssue()}
             data-slot="icon-button"
             className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 hover:bg-accent/50 hover:text-foreground transition-colors"

@@ -11,12 +11,10 @@ import { FRESH_CONTINUATION_SCHEMA } from "../recovery/continuation-ledger.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { nativeSha256 } from "./canonical.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
-
-// The exact stored error, not a substring in provider output.
-const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/;
+import { isRunnerStageUploadFailure } from "../../vendor/paperclip-runner/index.js";
 
 export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
-  return run.errorCode === "native_session_interrupted" && RUNNER_STAGE_UPLOAD_REFUSED.test(run.error ?? "");
+  return run.errorCode === "native_session_interrupted" && isRunnerStageUploadFailure(run.error ?? "");
 }
 
 const record = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};

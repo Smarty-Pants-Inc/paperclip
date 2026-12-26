@@ -10,7 +10,16 @@ import * as connectorRuntime from "../services/connector-runtime.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { ConfigurationSupersededFailure } from "../services/heartbeat/execution-configuration-fence.js";
 import { ConfigurationIncompleteFailure } from "../services/heartbeat/run-preparation.js";
-import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { agentIdentityService } from "../services/agent-identity.js";
+import { environmentService } from "../services/environments.js";
+import { runAgentPrewarmWork } from "../services/heartbeat/agent-prewarm.js";
+import {
+  computeWarmTurnPrepareInputDigest,
+  computeWarmTurnWorkspacePolicyScope,
+  WarmTurnPrepareCache,
+} from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
+import { seedCompanyWithBoardAccess } from "./helpers/route-test-harness.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -65,6 +74,46 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME;
     else process.env.PAPERCLIP_HOME = oldHome;
     if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  it("refuses a projectless digest but reuses the project's prewarm for its first task", async () => {
+    const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Project prewarm");
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const issueId = randomUUID();
+    const [agent] = await db.insert(agents).values({
+      id: agentId, companyId, name: "Project assistant", status: "idle", adapterType: "process", adapterConfig: {},
+    }).returning();
+    await agentIdentityService(db).ensureAgentIdentity(companyId, agentId);
+    const [project] = await db.insert(projects).values({ id: projectId, companyId, name: "Project A" }).returning();
+    const cache = new WarmTurnPrepareCache();
+    await runAgentPrewarmWork(db, { warmPrepareCache: cache }, {
+      companyId, userId, agentId, projectId, source: "composer", mode: "memory_only",
+      mentionedSkillKeys: [], signal: new AbortController().signal,
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, projectId, title: "First message", status: "todo", assigneeAgentId: agentId,
+    });
+
+    const selectedEnvironmentId = (await instanceSettingsService(db).get()).defaultEnvironmentId ?? null;
+    const selectedEnvironmentForConfig = selectedEnvironmentId ? await environmentService(db).getById(selectedEnvironmentId) : null;
+    const policy = {
+      trustPreset: resolveCoreTrustPreset({ companyId, agent: agent!, project: project! }),
+      useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace",
+    };
+    const agentKey = {
+      companyId, agentId, actingUserId: userId, adapterType: agent!.adapterType,
+      workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({ projectId, selectedEnvironmentId, ...policy }),
+    };
+    // Keep the key fixed: even with the right workspace scope the digest must identify the project.
+    const lookup = (projectId?: string) => cache.getValidatedDetailed(db, { companyId, agentId, issueId },
+      computeWarmTurnPrepareInputDigest({
+        responsibleUserId: userId, selectedEnvironmentId, selectedEnvironmentForConfig,
+        aiBinding: undefined, sourceWorkspaceConfig: {}, ...policy,
+        ...(projectId ? { projectId } : {}), projectEnv: project!.env,
+      }), { selectedEnvironmentId, agentKey });
+    expect(await lookup()).toMatchObject({ hit: false, reason: "input_digest_changed" });
+    expect(await lookup(projectId)).toMatchObject({ hit: true, scope: "agent" });
   });
 
   async function seedFixture(secretValue: string, options: { projectSecretValue?: string } = {}) {

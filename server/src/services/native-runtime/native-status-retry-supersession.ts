@@ -40,11 +40,11 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
     finishedAt: new Date(), updatedAt: new Date() }).where(pending);
 }
 
-export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, input: {
+export function nativeStatusRetryIntents(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
 }) {
-  if (!input.sourceRunIds.length) return null;
-  const intents = await db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey })
+  return db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey,
+    status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
     .from(statusDecisions)
     .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, statusDecisions.companyId),
       eq(statusDecisionEffects.issueId, statusDecisions.issueId), eq(statusDecisionEffects.decisionId, statusDecisions.id)))
@@ -58,6 +58,13 @@ export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, in
       eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`));
+}
+
+export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
+}) {
+  if (!input.sourceRunIds.length) return null;
+  const intents = await nativeStatusRetryIntents(db, input);
   if (!intents.length) return null;
   return and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, isNull(agentWakeupRequests.runId),

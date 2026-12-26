@@ -21,6 +21,14 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from 
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownership.js";
+import {
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+} from "./workspace-recovery-codes.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-runtime/native-staged-attachment-diagnostics.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -46,6 +54,7 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "native_turn_prompt_exceeds_command_bound",
   // Fork: a mode, or another setting of the turn, this agent's provider cannot do; it never gets better by itself.
   "native_turn_start_refused",
+  "dot_remote_workspace_access_unavailable",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -78,6 +87,9 @@ export const PERMANENT_FAILURE_CODES = [
   NATIVE_CHECKPOINT_RESUME_REFUSED,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
@@ -108,6 +120,7 @@ export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
 ] as const;
 
 export function isWaitRetryFailureCode(code: string | null | undefined): boolean {

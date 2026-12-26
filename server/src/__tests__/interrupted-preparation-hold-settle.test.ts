@@ -9,7 +9,6 @@ import {
   authUsers,
   companyMemberships,
   companies,
-  completionContracts,
   createDb,
   environmentLeases,
   environments,
@@ -18,11 +17,12 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
-  nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { truncateTablesWithDeadlockRetry } from "./helpers/truncate-with-deadlock-retry.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "../services/remote-workspace-snapshot-archive.js";
 import { settleHeldInterruptedPreparation } from "../services/interrupted-preparation-hold-settlement.js";
 import { isAbandonedPreparedRemoteWorkspace } from "../services/remote-workspace-abandoned-preparation.js";
@@ -73,18 +73,9 @@ suite("held interrupted preparations on the shared ownership path", () => {
   }, 30_000);
 
   afterEach(async () => {
-    // Retry returns after admission, before its run finishes writing child rows.
-    await heartbeatService(db).drainActiveRunExecutions();
-    await db.delete(activityLog);
-    await db.delete(issueRecoveryActions);
-    await db.delete(environmentLeases);
-    await db.delete(executionWorkspaces);
-    await db.delete(heartbeatRunEvents);
-    await db.delete(nativeRunFinalizations);
-    await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
-    await db.delete(completionContracts);
-    await db.delete(issues);
+    await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
+    await truncateTablesWithDeadlockRetry(db, `TRUNCATE TABLE "activity_log", "issue_recovery_actions", "environment_leases",
+      "execution_workspaces", "heartbeat_run_events", "heartbeat_runs", "agent_wakeup_requests", "issues" CASCADE`);
   });
 
   afterAll(async () => { await temporary?.cleanup(); });

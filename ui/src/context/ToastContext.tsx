@@ -30,6 +30,8 @@ export type ToastActor = {
 
 export type ToastActorPosition = "left" | "top-right";
 
+export type ToastBodyFormat = "plain" | "markdown";
+
 export interface ToastInput {
   id?: string;
   dedupe?: boolean;
@@ -37,6 +39,7 @@ export interface ToastInput {
   title: string;
   body?: string;
   preserveWhitespace?: boolean;
+  bodyFormat?: ToastBodyFormat;
   tone?: ToastTone;
   ttlMs?: number;
   action?: ToastAction;
@@ -49,6 +52,7 @@ export interface ToastItem {
   title: string;
   body?: string;
   preserveWhitespace?: boolean;
+  bodyFormat?: ToastBodyFormat;
   tone: ToastTone;
   ttlMs: number;
   action?: ToastAction;
@@ -157,6 +161,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           title: input.title,
           body: input.body,
           preserveWhitespace: input.preserveWhitespace,
+          bodyFormat: input.bodyFormat,
           tone,
           ttlMs,
           action: input.action,

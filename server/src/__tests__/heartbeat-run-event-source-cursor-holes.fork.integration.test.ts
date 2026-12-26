@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, runEventsDb } from "@paperclipai/db";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -191,7 +191,7 @@ describeEmbeddedPostgres("native source cursors through holes", () => {
     const measured = createDb(temporary!.connectionString, { maxConnections: 1 });
     const entries: Array<Record<string, unknown>> = [], now = Date.now();
     const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, entry => entries.push(entry));
-    installDatabaseResponseCapture(measured, { heartbeatRunEvents, heartbeatRuns }, capture);
+    installDatabaseResponseCapture(runEventsDb(measured), { heartbeatRunEvents, heartbeatRuns }, capture);
     try {
       expect((await appendHeartbeatRunEvent(measured, nativeEvent(runId, 5002))).highestContiguousSourceSeq).toBe(5000);
     } finally {

@@ -5,6 +5,7 @@ import { queryKeys } from "../lib/queryKeys";
 
 export interface Breadcrumb {
   label: string;
+  documentTitle?: string;
   href?: string;
   /** Optional handler for preserving local work before navigating. */
   onClick?: MouseEventHandler<HTMLAnchorElement>;
@@ -73,12 +74,15 @@ function useCachedSessionUserId(client: QueryClient | null | undefined): string 
   );
 }
 
+export const DOCUMENT_TITLE_SEPARATOR = " • ";
+
 function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
   if (left === right) return true;
   if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index += 1) {
     if (
       left[index]?.label !== right[index]?.label
+      || left[index]?.documentTitle !== right[index]?.documentTitle
       || left[index]?.onClick !== right[index]?.onClick
       || left[index]?.href !== right[index]?.href
       || left[index]?.identifier !== right[index]?.identifier
@@ -96,14 +100,15 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
   const pageParts = breadcrumbs.length === 0
     ? []
     : [...breadcrumbs].reverse().map((breadcrumb) => {
+      const title = breadcrumb.documentTitle?.trim() || breadcrumb.label;
       const identifier = breadcrumb.identifier?.trim();
-      return identifier && identifier !== breadcrumb.label.trim()
-        ? `${identifier} — ${breadcrumb.label}`
-        : breadcrumb.label;
+      return identifier && identifier !== title.trim()
+        ? `${identifier} — ${title}`
+        : title;
     });
   const companyPart = companyName?.trim() ? [companyName.trim()] : [];
   const parts = [...pageParts, ...companyPart, "Paperclip"];
-  return parts.join(" • ");
+  return parts.join(DOCUMENT_TITLE_SEPARATOR);
 }
 
 export function BreadcrumbProvider({ children, companyName, viewPath }: BreadcrumbProviderProps) {
@@ -176,6 +181,10 @@ export function BreadcrumbProvider({ children, companyName, viewPath }: Breadcru
       {children}
     </BreadcrumbContext.Provider>
   );
+}
+
+export function useOptionalBreadcrumbs() {
+  return useContext(BreadcrumbContext);
 }
 
 export function useBreadcrumbs() {

@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
  * is not refused here.
  */
 export const MIRRORED_PRODUCT_SOURCES: ReadonlyArray<readonly [string, string]> = Object.freeze([
-  ["server/src/redaction.ts", "27056e77bc39bcff5365ba23b83f6295d5526704334c3c3ebc806c2d9d485b90"],
+  ["server/src/redaction.ts", "364612959ead009797350e3b12807d2afce006e2b93e1f6bcca52c0a3015738a"],
   ["packages/adapter-utils/src/command-redaction.ts", "7952a65d3d971d2e0c2ca161fcfcc966ef403250a5120f3bc1f6fa6c2e4c5272"],
   ["server/src/middleware/invitation-token-redaction.ts", "df3c95d253f4e2c1f437cdf151e609e7ff8b350528cecfdd7db64b6c01602aec"],
 ] as const);
@@ -91,6 +91,7 @@ const PRODUCT_ALTERNATIVES: Array<[string, string, string]> = [
   ["product_authorization_continuation", String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?\*\*\*REDACTED\*\*\*)(\r?\n[ \t]*)([^\s"'` + "`" + String.raw`,;]{8,})(?=["']?[ \t]*(?:\r?\n|$))`, "i"],
   ["product_json_argv_secret_flag", String.raw`("--?(?!-|no[-_])${SECRET_FIELD_NAME_PATTERN}"\s*,\s*")((?!-)(?:[^"\\\r\n]|\\.)+)(")`, "i"],
   ["product_nested_secret_value", String.raw`((?:"|')${SECRET_FIELD_NAME_PATTERN}(?:"|')\s*:\s*\{\s*(?:"|')(?:value|secret|token|key|password|plain)(?:"|')\s*:\s*(?:"|'))([^"'\r\n]+)((?:"|'))`, "i"],
+  ["product_foundry_run_path", String.raw`(\/api\/mcp\/foundry-runs\/)[A-Za-z0-9_-]{16,}`, ""],
 ];
 const PRODUCT_LINE = PRODUCT_ALTERNATIVES.map(([name, source, flags]) => ({ name, pattern: new RegExp(source, flags) }));
 // command-redaction.ts: COMMAND_JWT_RE, redacted only where looksLikeCredentialJwt holds.
@@ -113,7 +114,7 @@ function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
-export const PRODUCT_PATTERNS_SHA256 = "bdd727a6e02236c7c3ee91df66cc3b725bebd7cdf1c865f670f94160e5cdec66";
+export const PRODUCT_PATTERNS_SHA256 = "67b283ef7c3f4e5119c9ca17a1d962106416fec5f4d12641562ccc2b1a5328c8";
 const productSources = [...PRODUCT_ALTERNATIVES.map(([, source, flags]) => `${flags}:${source}`), JWT_CANDIDATE.source].join("\n");
 if (createHash("sha256").update(productSources).digest("hex") !== PRODUCT_PATTERNS_SHA256) {
   throw new Error("trace_search_product_patterns_changed: update PRODUCT_PATTERNS_SHA256 with the list");

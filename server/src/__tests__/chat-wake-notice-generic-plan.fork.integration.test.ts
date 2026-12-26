@@ -9,6 +9,7 @@ import {
   chatDeliveries,
   chatEndpoints,
   chatExternalPrincipals,
+  chatPublications,
   companies,
   createDb,
   issueComments,
@@ -50,7 +51,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     await cleanup?.();
   });
 
-  async function seed() {
+  async function seed(withHistory = true) {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const appId = randomUUID();
@@ -150,6 +151,8 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       payload: { issueId },
     });
 
+    const fixture = { companyId, agentId, endpointId, conversationId, issueId, commentId, actionId };
+    if (!withHistory) return fixture;
     // History the sweep must not read: other kinds of chat action, and settled wakeups.
     await db.$client.unsafe(
       `insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload, result)
@@ -170,7 +173,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     await db.$client.unsafe(
       "analyze chat_actions, agent_wakeup_requests, issues, chat_conversations, chat_deliveries, chat_endpoints, chat_publications, issue_comments",
     );
-    return { companyId, endpointId, conversationId, issueId, commentId, actionId };
+    return fixture;
   }
 
   async function captureChatActionSelects(fn: () => Promise<unknown>) {
@@ -393,6 +396,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
         for (const [name, statement] of Object.entries(statements)) {
           const result = await genericPlanChatActions(statement, mode);
           const label = `${name}, ${mode}, index by conversation ${index}: ${result.scans.join(", ")}`;
+          if (name === "a page" && index) console.info("Busy wake page", mode, result.rows, result.totalBlocks);
           expect.soft(result.rows, `rows: ${label}`).toBeLessThan(BUSY_ROW_BOUND);
           expect.soft(result.totalBlocks, `blocks: ${label}`).toBeLessThan(BUSY_BLOCK_BOUND);
         }
@@ -414,4 +418,24 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       expect(found, name).toEqual(await rows(direct));
     }
   }, 120_000);
+
+  it("does not offer a message coalesced into another task's deferred wake", async () => {
+    const { companyId, agentId, issueId, actionId } = await seed(false);
+    const other = randomUUID(), owner = randomUUID();
+    await db.insert(issues).values({ id: other, companyId, title: "Other task", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(agentWakeupRequests).values({ id: owner, companyId, agentId, source: "on_demand",
+      status: "deferred_issue_execution", payload: { issueId: other } });
+    await db.update(agentWakeupRequests).set({ status: "coalesced", payload: { issueId, coalescedIntoWakeupRequestId: owner } })
+      .where(eq(agentWakeupRequests.id, actionId));
+    const notices = candidateNotices();
+    const page = () => notices.reconcileInboundWakeNotices({ scope: { companyId, issueId }, limit: 1 });
+    // A single candidate advances the cursor even when its publication is refused.
+    expect(await notices.loadInboundWakeNoticeScopes({ companyId })).toEqual([]);
+    expect(await page()).toMatchObject({ inserted: 0, nextCursor: null });
+    expect(await db.select().from(chatPublications).where(eq(chatPublications.companyId, companyId))).toHaveLength(0);
+
+    await db.update(agentWakeupRequests).set({ payload: { issueId } }).where(eq(agentWakeupRequests.id, owner));
+    expect(await notices.loadInboundWakeNoticeScopes({ companyId })).toEqual([{ companyId, issueId }]);
+    expect((await page()).nextCursor?.id).toBe(actionId);
+  });
 });

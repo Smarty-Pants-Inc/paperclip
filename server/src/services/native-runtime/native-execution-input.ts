@@ -116,7 +116,7 @@ export interface BuildNativeExecutionInput {
     branchName: string | null;
   };
   normalizedSessionId: string | null;
-  provider?: "cursor_cloud" | "codex" | "opencode" | "pi_rpc" | "claude_managed" | "aws_agentcore" | "acpx" | "openai_dot" | "grok_bot" | "muse";
+  provider?: "cursor_cloud" | "codex" | "opencode" | "pi_rpc" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "muse";
   museBinding?: MuseBindingSnapshot;
   dotBinding?: DotBindingSnapshot;
   acpxAgent?: NativeAcpxAgent;
@@ -150,6 +150,10 @@ export interface BuildNativeExecutionInput {
     NativeExecutionInputV5["provider"],
     { kind: "aws_agentcore" }
   >["agentCoreProfile"];
+  azureFoundryProfile?: Extract<
+    NativeExecutionInputV5["provider"],
+    { kind: "azure_foundry" }
+  >["azureFoundryProfile"];
   maxEstimatedSessionCostUsd?: number;
   invocationLimits?: Extract<
     NativeExecutionInputV5["provider"],
@@ -385,6 +389,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           ? "claude_managed_agents_api"
           : input.provider === "aws_agentcore"
             ? "aws_agentcore_harness_api"
+          : input.provider === "azure_foundry"
+            ? "azure_foundry_agent_api"
         : input.provider === "acpx"
             ? "acpx_runtime"
             : "codex_app_server",
@@ -405,6 +411,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
             agentCoreProfile: input.agentCoreProfile,
             maxEstimatedSessionCostUsd: input.maxEstimatedSessionCostUsd,
             invocationLimits: input.invocationLimits,
+          }
+      : input.provider === "azure_foundry"
+        ? {
+            kind: "azure_foundry",
+            model: input.model ?? null,
+            azureFoundryProfile: input.azureFoundryProfile,
+            maxEstimatedSessionCostUsd: input.maxEstimatedSessionCostUsd,
           }
       : input.provider === "acpx"
       ? {

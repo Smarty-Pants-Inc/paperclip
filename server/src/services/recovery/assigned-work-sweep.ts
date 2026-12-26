@@ -866,18 +866,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // Fork: probe the run key with canonical evidence. Keep the exceptions
       // for saved work still owed and recent board escalations; the full
       // predicate checks the recovery deadline and the failed run's cause.
+      // Spell the person-owned cases once so the point query still fits the long prepared slot.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
-        and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
-          and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
+        and (ra.cause in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
+          or (${issues.status} = 'blocked'
+            and coalesce(ra.evidence#>>'{systemRecovery,state}', '') not in ('scheduled', 'running', 'awaiting_evidence')
+            and not ${latestRunRefusedAtDispatch(at)}))
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
           where sr.company_id = ra.company_id and sr.id = ${textAsUuid(sql`ra.evidence->>'latestRunId'`)}
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
-                and ${setupFailureBeforeProviderWorkSql("sr")}))))
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
-          and ${latestRunRefusedAtDispatch(at)}))`,
+                and ${setupFailureBeforeProviderWorkSql("sr")})))))`,
       // An assignee that cannot take work (paused, being set up, held) is
       // its own wait; the predicate names it when anything else asks.
       sql`exists (select 1 from agents a where a.id = ${issues.assigneeAgentId} and a.company_id = ${issues.companyId}

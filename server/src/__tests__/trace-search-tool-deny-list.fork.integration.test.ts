@@ -692,6 +692,8 @@ describe("search_traces honors the company deny list and fails closed", () => {
 
   it("disables search for a company whose deny list location is unset or malformed", async () => {
     await seed([listedPassage(), unlistedPassage()]);
+    // Populate this authority's offer before withdrawing its deny-list location.
+    expect(offered()).toBe(true);
     const unsetOrMalformed = [
       "",
       `${companyId}=trace-search/deny.json`,
@@ -705,6 +707,8 @@ describe("search_traces honors the company deny list and fails closed", () => {
       vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", value);
       await expectHidden(value || "unset");
     }
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=${DENY_URI(companyId)}`);
+    expect(offered()).toBe(true);
   });
 
   it("refuses without a query role instead of reading the deny list with the host's own credentials", async () => {

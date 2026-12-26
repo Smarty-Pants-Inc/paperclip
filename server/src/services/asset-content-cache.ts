@@ -368,9 +368,6 @@ function readBoundedStreamOrOverflow(
       if (settled) return;
       settled = true;
       cleanup();
-      // A stream opened with the same signal destroys itself with an AbortError
-      // after this reader has let go; with no listener left that error would
-      // end the process.
       stream.on("error", ignoreLateStreamError);
       if (!stream.destroyed) {
         stream.destroy();
@@ -425,9 +422,18 @@ function readBoundedStreamOrOverflow(
       }
     };
 
-    // Checked only after every handler exists: cleanup names them all.
     if (signal?.aborted) {
       onAbort();
+      return;
+    }
+
+    if (stream.errored) {
+      fail(stream.errored);
+      return;
+    }
+
+    if (stream.destroyed) {
+      fail(new Error("Asset stream closed before completion"));
       return;
     }
 

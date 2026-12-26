@@ -363,6 +363,21 @@ export function markPrivateThreadAnswer(req: Request, res: Response, task: { ori
   if (req.actor.type === "agent" && !ownerRuleCoversTask(task) && !res.headersSent) res.setHeader(PRIVATE_THREAD_RESPONSE_HEADER, "true");
 }
 
+export function resolveBoardFormalApprovalAuthority(
+  req: Request,
+  companyId: string,
+): boolean | undefined {
+  if (req.actor.type !== "board") return false;
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+  if (!(req.actor.companyIds ?? []).includes(companyId)) return false;
+  if (Array.isArray(req.actor.memberships)) {
+    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+    if (!membership || membership.status !== "active") return false;
+    return Boolean(membership.membershipRole && membership.membershipRole !== "viewer");
+  }
+  return undefined;
+}
+
 /**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
