@@ -157,6 +157,15 @@ test("the pages say why a person's agent answered for her, and only who may open
       const read = await call(b.page, "GET", url);
       expect([url, read.status, read.text.includes(sent.id)]).toEqual([url, 200, false]);
     }
+
+    // Ann deletes her message. Her page still says that there was one, and offers no way to it.
+    await ok(a.page, "DELETE", `/api/issues/${chat.id}/comments/${sent.id}`);
+    for (const url of [`/${company.issuePrefix}/issues/${task.identifier}`, `/${company.issuePrefix}/approvals/${approval!.id}`]) {
+      await a.page.goto(url);
+      await expect(hers).toContainText(`Answered by Ann's Smarty, for you. ${REASON}`, { timeout: 45_000 });
+      await expect.soft(hers).toContainText("You had written to your main agent since this came up.");
+      await expect.soft(hers.getByRole("link")).toHaveCount(0);
+    }
   } finally {
     await a.context.close();
     await b.context.close();
