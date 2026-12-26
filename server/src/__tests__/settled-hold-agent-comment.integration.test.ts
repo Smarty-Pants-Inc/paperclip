@@ -324,6 +324,7 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
       cause: hold.cause, fingerprint: randomUUID(), nextAction: "Recovery settled", status: "resolved", outcome: "restored",
       resolvedAt: new Date(), createdAt: new Date(base - 4800), evidence: { runId: otherRunId } });
     await db.update(agentWakeupRequests).set({ requestedAt: personAt }).where(eq(agentWakeupRequests.id, person.id));
+    await db.update(issueComments).set({ createdAt: personAt }).where(eq(issueComments.id, messageId));
     await db.update(agentWakeupRequests).set({ requestedAt: new Date(base - 3000) }).where(eq(agentWakeupRequests.id, wakeId));
     await db.update(agentWakeupRequests).set({ requestedAt: new Date(base - 1000), payload: { ...later!.payload,
       executionWait: { reason: "execution_recovery", recoveryActionId: otherHoldId } } }).where(eq(agentWakeupRequests.id, later!.id));
