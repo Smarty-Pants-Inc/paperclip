@@ -9,16 +9,22 @@ it isn't. The rules of the script stand at its top; this page is about the readi
 
 ## What the count can clear
 
-- **Same failure.** Compare the resolved test file, title, source expression and diagnostic, including both sides of an
-  assertion, counts, status codes, long numbers and browser details. An insertion above a Vitest assertion need not change
-  the count. The same preceding source lines and expression must identify one block in the same source file in the line
+- **Same failure.** Compare the resolved test file, title, source expression and the whole message: every line down to the
+  first frame of the stack, including both sides of an assertion, counts, status codes, long numbers and browser details.
+  An insertion above a Vitest assertion need not change the count. The same preceding source lines and expression must identify one block in the same source file in the line
   checkout. For a repeated block or missing context, compare the printed frame numbers when available. The count ignores
-  recognizable clocks, durations, local ports and UUIDs, not numbers in general. For history, compare the text on each
-  recognized `Caused by:` line too. A second message line or a reason on a line by itself can escape that comparison.
+  recognizable clocks, durations, local ports, UUIDs, the random end of a folder in `/tmp`, `radix-` ids and how often
+  Playwright looked, not numbers in general. For history, compare the text on each recognized `Caused by:` line too. The
+  lines below a `Caused by:` line can escape that comparison.
+  **The same helper called from another place looks the same.** The count compares the line that failed, not who called it.
+  If that line stands in a helper, compare the lower frames of the stack in both logs.
+  A title under "To read" can show the same first line as on the line. Then the rest of the message differs, or the history
+  is too short: compare both logs.
 - **Node.** A failed `node --test` case goes to a reader. Different checks and different groups can print the same test name
   and message. The count does not compare the assertion coordinates or values printed below the stack.
 - **Mixed output.** An application message between a Vitest title and its diagnostic needs a reader, even when the same
-  label appears on the line. Check the original log for the full error, stack and cause.
+  label appears on the line. So does a message with a second line that could be the error, such as another `Error:`. Check
+  the original log for the full error, stack and cause.
 - **Same attempt.** A saved result belongs to one repository, run, attempt, update time and reader format. A rerun can replace a
   failure with a pass without changing the run number. Never carry a red over from the superseded attempt.
 - **Whole result.** A missing log or command exit, or fewer failures than the reporter counted, gives **no verdict** for the
@@ -26,7 +32,10 @@ it isn't. The rules of the script stand at its top; this page is about the readi
   killed process, failed suite or step without a test needs a reader. A suite that didn't load doesn't prove that a test ran.
 - **History.** The report names the newest three finished suites and the runs left out. An unfinished job disqualifies its
   suite. A watchdog stop or unreadable log supplies no evidence. The count never takes a sixteenth result to replace a gap.
-  The three newest finished suites must all be readable for a history match. An older run cannot stand in for a missing one.
+  The three newest finished suites must all be readable for a history match. An older run cannot stand in for one of them.
+  **A cancelled or unfinished newest run is not one of them, and it doesn't hold back an older one.** If a fix landed with
+  that run, the three runs before it can still show the old red as standing. The report doesn't always name such a run, so
+  look at the line's newest runs on GitHub.
   A workflow edit also needs the newest inventory. Fewer than three readable suites means **no verdict**.
 - **A repeat.** Only a later attempt can clear a red. Playwright must name the case. For Vitest, the same job must show the
   same file passing in full with the same number of tests, none skipped. If the failed log omits the file total, the file must

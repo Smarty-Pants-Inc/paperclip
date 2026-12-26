@@ -5,8 +5,8 @@
  * The line itself has red tests. This job reads every failed job of the run, takes each failing title with its file and
  * every error, and compares them with the last fifteen finished runs of the line. An unreadable result
  * can't move an older run into the window or into the newest three. Nobody keeps a list of them.
- * A history match needs the same title with the same error at the same assertion site. A number that the test
- * expected is part of the error. Some need more:
+ * A history match needs the same title with the same whole message at the same assertion site: every line down to the first
+ * frame of the stack, with what was expected and received. Some need more:
  *   an error without a failing line, such as a time-out: in each of the line's newest three runs
  *   an error that says no more than "something was not as expected": in each of the newest three
  *   a red in an edited test file: a person reads it; next to edited source: in each of the newest three
@@ -65,6 +65,10 @@ export const errorShape = (error) => error.replace(/\s+/g, ' ').trim()
   .replace(/\b\d{4}-\d\d-\d\dT[\d:.]+Z\b/g, '#')
   .replace(/\b\d{1,2}:\d\d(?::\d\d)? [AP]M\b/g, '#')
   .replace(/\b(localhost|127\.0\.0\.1):\d+\b/g, '$1:#')
+  // The random end of a temporary folder, a running id of the page, and how often Playwright looked before it gave up.
+  .replace(/(\/tmp\/[\w./-]*-)(?=[a-z]*[A-Z\d])[A-Za-z\d]{6}(?![\w-])/g, '$1#')
+  .replace(/\bradix-_r_[\da-z]+_/g, 'radix-#')
+  .replace(/\b\d+ × (?=locator resolved to |unexpected value )/g, '# × ')
   .replace(/(\b(?:elapsed|after|took) )\d+(?:\.\d+)?(?= ?(?:ms|seconds?)\b)/g, '$1#');
 
 /** Titles in a workspace can be relative to different RUN roots. Keep the displayed title separate from the key. */
@@ -73,6 +77,15 @@ const keyOf = ({ file, title }) => JSON.stringify([file, title]);
 const ERROR_LINE = /^(?:\w*Error\b|Test timeout|expected |Hook timed out|Unhandled)/;
 /** A class such as AgentLifecycleConflict need not end in Error. A label alone is not proof of a class. */
 const CLASS_LINE = /^(?:[A-Za-z_$][\w$]*(?: \[\w+\])?|Unknown Error):(?:\s|$)/;
+/** What stands below an assertion's first line to explain it, not a second error. */
+const LABEL = /^(?:Number of calls|Call [Ll]og|Caused by|Serialized Error)\b/;
+/** Vitest writes its progress and totals on another stream, so they can land inside a message. */
+const PROGRESS = new RegExp([/^\s*[✓↓×✘❯] .*\(\d+ tests?\b[^)]*\)(?: \d+m?s)?$/, /^\s+[✓↓×✘] .* \d+m?s$/, /^PAPERCLIP_TEST_TIMING /, /^##\[warning\]/,
+  /^\s*(?:Test Files|Tests|Errors)\s+\d+ (?:failed|passed|skipped|errors?)\b/, /^\s*Start at\s+\d\d:\d\d:\d\d\s*$/, /^\s*Duration\s+[\d.]+m?s \(/,
+  /^\s*Import\s.* modules were evaluated /, /^\s*~[\d.]+m?s faster with /, /^\s*ERROR  run failed: command /].map(({ source }) => source).join('|'));
+/** The first frame of the stack ends a message: Vitest's "❯ name file:1:2", Playwright's code frame or "at name (file:1:2)". An "at" line
+ * above Vitest's own frame belongs to an error that the application printed. */
+const STACK = { vitest: /^\s*❯ .*:\d+:\d+$/, browser: /^\s*(?:>\s*\d+ \||at .*:\d+:\d+\)?$)/ };
 /** What Playwright prints under an error to explain it. Any other paragraph there is an error of its own ("Tearing down ... exceeded"). */
 const DETAIL = /^(?:Error Context|attachment #|Call [Ll]og|(?:Locator|Expected|Received|Timeout)\b[^:]{0,40}:(?!\S)|Usage|Retry #|expect\((?:received|locator)\)|at |- |tests\/|─|>|\||\d+ \|)/;
 /** A changed file that holds tests. For Python and Go no log here shows that they ran. */
@@ -115,6 +128,9 @@ export function readFailures(log, dirs = {}, gaps = []) {
     let source;
     let site;
     let interleaved = false;
+    /** Until the first frame of the stack, every line is part of the message. */
+    let message = true;
+    let values = false;
     const neighbours = [];
     // Vitest can interleave a whole file of progress on stdout between a FAIL and its diagnostic on stderr.
     for (let next = index + 1; next < lines.length; next += 1) {
@@ -143,8 +159,14 @@ export function readFailures(log, dirs = {}, gaps = []) {
         // and an error without a code frame, such as a timeout before the known one, stays without a line and is never known.
         if (open && /^Error: element\(s\) not found/.test(text)) open.error = `${open.error} | ${text}`;
         else errors.push(open = { error: text, at: '' });
+        message = true;
         continue;
       }
+      if (STACK[browser ? 'browser' : 'vitest'].test(line)) message = false;
+      // An application can print an error of its own right above the diagnostic. Which of the two failed the test, the log doesn't say.
+      // Below "- Expected" stand only the values that were compared.
+      if (/^\s*(?:[-+] )?(?:Expected|Received)\b/.test(line)) values = true;
+      if (open && message && !values && !browser && !node && (ERROR_LINE.test(line) || (/^[A-Z]/.test(line) && CLASS_LINE.test(line) && !LABEL.test(line)))) interleaved = true;
       // A label can look like a class. Prefer the actual diagnostic, but don't replace an
       // established error with an ordinary continuation such as "params: 7".
       if (open && !browser && !node && !site && !ERROR_LINE.test(open.error) &&
@@ -158,7 +180,8 @@ export function readFailures(log, dirs = {}, gaps = []) {
       if (cause) { errors[0].cause = `${errors[0].cause ?? ''}\n${cause[1].trim()}`; continue; }
       // The code frame: the failing source line, with a caret below it. The hosted log mixes in lines of the other stream.
       // The heading may be identical for different expected and received values.
-      if (open && /^\s*(?:(?:Expected|Received)\b[^:]{0,40}:|[+-] (?!\d+ \|))/.test(line)) {
+      if (open && !node && message ? line.trim() && !PROGRESS.test(line) && !(browser && /^\s*(?:\d+ *\||\|)/.test(line))
+        : open && /^\s*(?:(?:Expected|Received)\b[^:]{0,40}:|[+-] (?!\d+ \|))/.test(line)) {
         open.detail = (open.detail ?? '') + '\n' + line.trim();
       }
       const frame = /^\s*>?\s*(\d+)\s*\|\s*(.*)$/.exec(line);
@@ -778,7 +801,7 @@ async function addPacked(repo, id, jobs, green = false) {
 async function lineRun(repo, { id, run_attempt, updated_at }, store, options, inventory) {
   const gap = (why) => ({ id, reds: new Map(), cut: new Map(), missing: [why] });
   // A retry keeps its run ID. Use the attempt returned by the same listing that chose this run.
-  const version = 5;
+  const version = 6;
   const path = store && run_attempt && join(store, `${id}.json`);
   const keep = (shown) => {
     if (!path) return;
