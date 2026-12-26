@@ -6,7 +6,6 @@ import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort.js";
-import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
@@ -74,10 +73,8 @@ export async function attemptNativeWorkspaceFinalization(input: {
     runtimeMode: heartbeatRuns.runtimeMode,
     driverKind: heartbeatRuns.driverKind,
     nativeIssueId: heartbeatRuns.nativeIssueId,
-    contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["nativeReviewInteractionId", "nativeReviewDecisionId"]),
-    // Every part of the profile read below and by nativeRunHasNoWorkspaceAccess.
-    runnerProfileJson: heartbeatRunJsonKeys(heartbeatRuns.runnerProfileJson, ["nativeExecutionInput", "nativeWorkspaceSync"],
-      { nativeExecutionInput: ["schema", "binding", "workspace", "provider"] }),
+    contextSnapshot: heartbeatRuns.contextSnapshot,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson,
     issueId: nativeRunFinalizations.issueId,
     resultId: nativeRunFinalizations.resultId,
     issueWorkspaceId: issues.executionWorkspaceId,

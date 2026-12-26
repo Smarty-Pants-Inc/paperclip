@@ -360,7 +360,6 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     reopenRecordedFolder?: boolean;
     /** Any call, before it is answered. */
     before?: (method: string, providerLeaseId: string | undefined) => Promise<void>;
-    /** Between a release and the word that the box has stopped: a real one takes up to a minute, or throws when it can't confirm it. */
     beforeStopped?: (providerLeaseId: string) => void | Promise<void>;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {

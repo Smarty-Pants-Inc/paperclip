@@ -122,7 +122,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed' or exists (
               select 1 from chat_completion_deliveries answered
               where answered.company_id = person.company_id and answered.target_run_id = answer_run.id
-                and answered.status in ('delivered', 'superseded') and answered.response_comment_id = reply.id
+                and answered.status = 'delivered' and answered.response_comment_id = reply.id
                 and ${authoredReportReplySql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`,
                   agentId: sql`answer_run.agent_id`, status: sql`answer_run.status`, resultJson: sql`answer_run.result_json` },
                   { id: sql`reply.id`, body: sql`reply.body` })}))

@@ -1,5 +1,5 @@
 import { agents, heartbeatRuns, costEvents, issues, type Db } from "@paperclipai/db";
-import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, AGENT_MAX_RESERVED_RUNS, compareCents } from "@paperclipai/shared";
+import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, compareCents } from "@paperclipai/shared";
 import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "drizzle-orm";
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
@@ -31,20 +31,6 @@ export function maxConcurrentRunsSql(): SQL<number> {
     when jsonb_typeof(${configured}) = 'number' then greatest(${HEARTBEAT_MAX_CONCURRENT_RUNS_MIN},
       least(${HEARTBEAT_MAX_CONCURRENT_RUNS_MAX}, floor((${configured})::text::numeric)))
     else ${HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT} end)`;
-}
-
-/** Fork: this many runs of the agent start even when the server's run limit is full (reservedPlaceFreeSql). */
-export function readReservedRuns(agent: typeof agents.$inferSelect): number {
-  const configured = parseObject(parseObject(agent.runtimeConfig).heartbeat).reservedRuns;
-  return typeof configured !== "number" ? 0
-    : Math.max(0, Math.min(AGENT_MAX_RESERVED_RUNS, Math.floor(configured), parseHeartbeatPolicy(agent).maxConcurrentRuns));
-}
-
-/** Fork: the same number as `readReservedRuns(agent)`, read in SQL. */
-export function reservedRunsSql(): SQL<number> {
-  const configured = sql`${agents.runtimeConfig}->'heartbeat'->'reservedRuns'`;
-  return sql<number>`(case when jsonb_typeof(${configured}) = 'number' then greatest(0,
-    least(${AGENT_MAX_RESERVED_RUNS}, floor((${configured})::text::numeric), ${maxConcurrentRunsSql()})) else 0 end)`;
 }
 
 export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSelect): boolean {

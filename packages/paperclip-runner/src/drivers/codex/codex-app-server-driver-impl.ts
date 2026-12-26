@@ -28,7 +28,6 @@ import {
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
   providerStartFailure,
-  savedSessionReopenNoAnswer,
   runnerRecoveryFailureClass,
   withRecoveryCause,
 } from "../../contracts/harness-driver.js";
@@ -941,9 +940,7 @@ export class CodexAppServerDriver implements HarnessDriver {
       // None of them is proof that the saved session is bad, so all take the
       // road that keeps it. Without this class a timeout was unclassified and
       // the runtime replaced the conversation at once.
-      const startFailure = classified || resumeStateUnavailable ? null
-        // Fork: silence while the thread is read, or past the controller's own wait, is a start with no answer too.
-        : providerStartFailure(providerFailure, error) ?? savedSessionReopenNoAnswer(error);
+      const startFailure = classified || resumeStateUnavailable ? null : providerStartFailure(providerFailure, error);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;

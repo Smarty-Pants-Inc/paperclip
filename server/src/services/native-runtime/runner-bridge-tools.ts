@@ -122,17 +122,12 @@ export async function openWorkspaceUploadFile(root: string, name: string, maxByt
 }
 // Upstream's page size, kept as the tools' own default: workspace_read uses it, and the Runner's authority passes a larger one for skills.
 const WORKSPACE_PAGE_CHARS = 6000;
-async function readFilePage(file: string, offset: number, page: number | { page: SkillPage; reserved: number } = WORKSPACE_PAGE_CHARS,
-  expected?: { sha256: string; size: number }) {
+async function readFilePage(file: string, offset: number, page: number | { page: SkillPage; reserved: number } = WORKSPACE_PAGE_CHARS) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error("runner_bridge_file_size_limit");
     const bytes = await handle.readFile();
-    const sha256 = digest(bytes);
-    if (expected && (sha256 !== expected.sha256 || bytes.length !== expected.size)) {
-      throw new Error("runner_skill_file_digest_mismatch");
-    }
     // Offsets remain UTF-16 units, but page boundaries preserve complete code points.
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const splitsCharacter = (at: number) => {
@@ -142,30 +137,15 @@ async function readFilePage(file: string, offset: number, page: number | { page:
     if (splitsCharacter(offset)) throw new Error("runner_bridge_offset_splits_character");
     let end = typeof page === "number" ? Math.min(offset + page, text.length) : skillPageEnd(text, offset, page.page, page.reserved);
     if (splitsCharacter(end)) end--;
-    return { text: text.slice(offset, end), sha256, byteSize: bytes.length, nextOffset: end < text.length ? end : null };
+    const pageText = text.slice(offset, end);
+    return { text: pageText, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
-type AssignedSkill = NativeRuntimeContextSnapshot["skills"][number];
-type RestoreSkill = (skill: AssignedSkill, relative: string) => Promise<AssignedSkill>;
-export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown,
-  pageOrRestore: number | SkillPage | RestoreSkill = WORKSPACE_PAGE_CHARS, restoreFile?: RestoreSkill) {
-  const page = typeof pageOrRestore === "function" ? WORKSPACE_PAGE_CHARS : pageOrRestore;
-  const restore = typeof pageOrRestore === "function" ? pageOrRestore : restoreFile;
+export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown, page: number | SkillPage = WORKSPACE_PAGE_CHARS) {
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
   const key = resolvePaperclipSkillReference(args.skill, context.skills);
   const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
   if (!skill) throw new Error("runner_skill_not_assigned");
-  try {
-    return await readPinnedFile(skill, args, page);
-  } catch (error) {
-    // Retry only an admitted file, once, after rechecking its version and access.
-    if (!restore || !skill.versionId || ((error as NodeJS.ErrnoException).code !== "ENOENT"
-      && !(error instanceof Error && ["runner_skill_file_digest_mismatch", "runner_skill_manifest_digest_mismatch"].includes(error.message)))) throw error;
-    return readPinnedFile(await restore(skill, args.path), args, page);
-  }
-}
-
-async function readPinnedFile(skill: AssignedSkill, args: { path: string; offset: number }, page: number | SkillPage) {
   const manifestText = await fs.readFile(path.join(path.dirname(path.dirname(skill.bundle.rootPath)), "manifests", `${skill.bundle.digest}.json`), "utf8");
   if (digest(manifestText) !== skill.bundle.manifestDigest) throw new Error("runner_skill_manifest_digest_mismatch");
   const manifest = JSON.parse(manifestText);
@@ -177,8 +157,8 @@ async function readPinnedFile(skill: AssignedSkill, args: { path: string; offset
   const reserved = typeof page === "number" ? 0 : itemReserve({ skill: skill.key, versionId: skill.versionId, path: args.path,
     nextOffset: 16 * 1024 * 1024, instruction: fileContinuesInstruction(16 * 1024 * 1024, { versionId: false }),
     sha256: "0".repeat(64), byteSize: 16 * 1024 * 1024 });
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset,
-    typeof page === "number" ? page : { page, reserved }, expected);
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, typeof page === "number" ? page : { page, reserved });
+  if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
   // nextOffset and the continue line come before the text: a harness that cuts a long result loses the fields after it.
   const { text, nextOffset, ...rest } = result;
   return { skill: skill.key, versionId: skill.versionId, path: args.path, nextOffset,

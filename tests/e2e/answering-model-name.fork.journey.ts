@@ -1,12 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { removeTestHome } from "../helpers/remove-test-home.js";
 
 // The operator's setting is read by the server, and only a signed-in person's pages get it. So each case needs its own
 // authenticated server: the shared local board has no setting and no signed-out viewer.
@@ -41,7 +40,7 @@ async function authenticatedServer(setting: string) {
     async stop() {
       server.kill("SIGTERM");
       await exited;
-      removeTestHome(home);
+      await rm(home, { recursive: true, force: true });
     },
   };
 }
