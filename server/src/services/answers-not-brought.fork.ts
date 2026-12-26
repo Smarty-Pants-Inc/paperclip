@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
@@ -32,8 +32,11 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
   const cards = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId)).where(and(
     eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.createdByAgentId, input.agentId),
     inArray(sql`${issueThreadInteractions.id}::text`, [...failed]), isNotNull(issueThreadInteractions.resolvedByUserId),
-    inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"]),
-    inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]), sql`${issueThreadInteractions.payload}->'toolAction' is null`,
+    // A rejected question is a skip, not an answer the next turn can bring.
+    or(and(eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")),
+      and(inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation"]),
+        inArray(issueThreadInteractions.status, ["accepted", "rejected"]))),
+    sql`${issueThreadInteractions.payload}->'toolAction' is null`,
     sql`not exists (select 1 from issue_comments boundary where boundary.company_id = ${issues.companyId} and boundary.id = ${issues.conversationBoundaryCommentId}
       and boundary.created_at >= ${issueThreadInteractions.createdAt})`)).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id);
   return { cardIds: cards.map(card => card.id), messageIds: messages.size ? await unansweredHandedInputs(db, input.companyId, input.issueId, [...messages]) : [] };
