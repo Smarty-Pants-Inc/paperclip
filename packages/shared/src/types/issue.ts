@@ -115,7 +115,7 @@ export interface IssueAncestorGoal {
   status: string;
 }
 
-export interface IssueAncestor extends IssueSignFields {
+export interface IssueAncestor {
   id: string;
   identifier: string | null;
   title: string;

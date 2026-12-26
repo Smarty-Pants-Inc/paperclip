@@ -2092,7 +2092,6 @@ export function IssueProperties({
     <IssueReferencePill
       variant="property"
       issue={isLockedIssueStub(parentAncestor) ? parentAncestor : {
-        ...(parentAncestor ?? currentParentIssue),
         id: issue.parentId,
         identifier: parentIdentifier ?? issue.parentId,
         title: parentTitle ?? "Parent task",

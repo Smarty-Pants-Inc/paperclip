@@ -70,11 +70,16 @@ import {
 } from "../lib/live-runs-cache";
 import type {
   Agent,
+  CompanyRecordDetail, CompanySearchResponse, InboxMineSnapshot,
   HeartbeatRun,
   Issue,
   IssueComment,
   LiveEvent,
+  RecordRequirementDto, ResponsibilityCoordinationOverview,
+  ResponsibilityDetail, ResponsibilityOverview, UserProfileResponse,
 } from "@paperclipai/shared";
+import type { StatusCardDryRun } from "../api/statusCards";
+import { cachedIssueCollections } from "../lib/cached-issues";
 import type { RunForIssue } from "../api/activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import type { CompanyUserDirectoryResponse } from "../api/access";
@@ -2346,8 +2351,25 @@ function invalidateHeartbeatProgressQueries(
   }
 }
 
-// Actions that can change the status, retry or recovery fields that related
-// tasks embed in their `blockedBy`/`blocks` summaries.
+const BOARD_TASK_CHANGES = [
+  "board.task.ready",
+  "board.task.dependencies_changed",
+  "board.task.completed",
+  "board.task.failed",
+  "board.task.blocked",
+  "board.task.unblocked",
+  "board.task.cancelled",
+  "board.task.reopened",
+  "board.task.claimed",
+  "board.task.lease_released",
+  "board.task.lease_expired_requeued",
+  "board.task.lease_poison_blocked",
+  "board.task.assigned",
+  "board.task.handed_off",
+];
+const BOARD_DECISION_PROJECTION_ACTIONS = new Set(["board.task.created", ...BOARD_TASK_CHANGES]);
+
+// Changes to a task's sign or to fields that related tasks embed in their summaries.
 const ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS = new Set([
   "issue.updated",
   "issue.deleted",
@@ -2358,38 +2380,9 @@ const ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS = new Set([
   "issue.recovery_generation_replaced",
   "issue.retry_requested",
   "issue.scheduled_retry_retry_now",
-  "board.task.ready",
-  "board.task.dependencies_changed",
-  "board.task.completed",
-  "board.task.failed",
-  "board.task.blocked",
-  "board.task.unblocked",
-  "board.task.cancelled",
-  "board.task.reopened",
-  "board.task.claimed",
-  "board.task.lease_released",
-  "board.task.lease_expired_requeued",
-  "board.task.lease_poison_blocked",
-  "board.task.assigned",
-  "board.task.handed_off",
-]);
-
-const BOARD_DECISION_PROJECTION_ACTIONS = new Set([
-  "board.task.created",
-  "board.task.ready",
-  "board.task.claimed",
-  "board.task.lease_released",
-  "board.task.lease_expired_requeued",
-  "board.task.lease_poison_blocked",
-  "board.task.completed",
-  "board.task.failed",
-  "board.task.blocked",
-  "board.task.unblocked",
-  "board.task.assigned",
-  "board.task.handed_off",
-  "board.task.cancelled",
-  "board.task.reopened",
-  "board.task.dependencies_changed",
+  "issue.approval_linked",
+  "issue.approval_unlinked",
+  ...BOARD_TASK_CHANGES,
 ]);
 
 // Headless board actions that can persist a comment on the issue without
@@ -2408,38 +2401,60 @@ const BOARD_COMMENT_PRODUCING_ACTIONS = new Set([
   "issue.thread_interaction_resolved",
 ]);
 
-/**
- * A task detail embeds summaries of its blockers and the tasks it blocks. When
- * one of those changes, refresh every cached detail that embeds it so the
- * dependent page does not keep showing the old blocker status.
- */
-function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs: Iterable<string>) {
-  const changed = new Set(refs);
-  if (changed.size === 0) return;
-  const embeds = (summaries: unknown) =>
-    Array.isArray(summaries) &&
-    summaries.some((summary) => {
-      const record = readRecord(summary);
-      return !!record && (changed.has(readString(record.id) ?? "") || changed.has(readString(record.identifier) ?? ""));
-    });
+/** A signed-in approval event omits the linked IDs. Only a task showing a sign the approval can change needs a read. */
+function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, refs: string[] | undefined, source: "issue" | "approval") {
+  const changed = refs && new Set(refs);
+  const matches = (task: { id?: string; issueId?: string; identifier?: string | null; status: string; displayStatus?: string }) =>
+    changed ? changed.has(task.id ?? task.issueId ?? "") || changed.has(task.identifier ?? "")
+      : ["blocked", "in_review", "paused"].includes(task.displayStatus ?? task.status);
+  const embeds = (task: Issue) => task.blockedBy?.some(matches) || task.blocks?.some(matches)
+    || task.relatedWork?.outbound?.some(item => matches(item.issue)) || task.relatedWork?.inbound?.some(item => matches(item.issue));
   queryClient.invalidateQueries({
     queryKey: ["issues", "detail"],
-    predicate: (query) => {
-      const cached = readRecord(query.state.data);
-      // Its ancestors (the parent pill) and its related work draw signs too.
-      const related = readRecord(cached?.relatedWork);
-      const relatedTasks = [related?.outbound, related?.inbound].flatMap(items => Array.isArray(items) ? items.map(item => item.issue) : []);
-      return !!cached && !changed.has(readString(cached.id) ?? "")
-        && (embeds(cached.blockedBy) || embeds(cached.blocks) || embeds(cached.ancestors) || embeds(relatedTasks));
+    predicate: ({ state }) => {
+      const task = state.data as Issue | undefined;
+      // Issue events already refresh their own detail, including any deferral for the visible task.
+      return !!task && (!task.companyId || task.companyId === companyId) && (matches(task) ? source === "approval" : !!embeds(task));
     },
   });
-}
 
-/** Views that draw tasks' signs from requests of their own. Only the mounted ones refetch. */
-function invalidateTaskSignViews(queryClient: QueryClient, companyId: string) {
-  for (const queryKey of [queryKeys.responsibilities.all, queryKeys.coordination.all, queryKeys.records.all(companyId),
-    ["user-profile", companyId], ["status-cards"]]) {
-    queryClient.invalidateQueries({ queryKey });
+  const search = (data: CompanySearchResponse) => data.results?.some(item => item.issue && matches(item.issue));
+  const drawsSign = (queryKey: readonly unknown[], data: unknown) => {
+    if (!data) return false;
+    const [root, scope, kind, tab] = queryKey;
+    if (root === "run-issues") return Array.isArray(data) && data.some(matches);
+    if (root === "status-cards" && scope === "detail" && tab === "dry-run") {
+      const watched = data as StatusCardDryRun;
+      return watched.mentionedIssues?.some(matches) || watched.queries?.some(({ result }) => search(result));
+    }
+    if (root === "responsibilities") {
+      const detail = data as ResponsibilityDetail;
+      if (scope === "detail") return detail.companyId === companyId && detail.tasks?.some(matches);
+      return scope === "overview" && kind === companyId && (data as ResponsibilityOverview).loose?.tasks?.some(matches);
+    }
+    if (root === "coordination") {
+      if (scope === "record-requirements" && kind === companyId) {
+        return (data as { requirements: RecordRequirementDto[] }).requirements?.some(item => item.linkedTasks?.some(matches));
+      }
+      const overview = data as ResponsibilityCoordinationOverview;
+      return scope === "responsibility-overview" && overview.responsibility?.companyId === companyId
+        && (overview.tasks?.some(matches) || overview.routines?.some(routine => routine.recentTasks?.some(matches)));
+    }
+    if (scope !== companyId) return false;
+    if (root === "records" && kind === "detail") return (data as CompanyRecordDetail).linkedIssues?.some(matches);
+    if (root === "user-profile") return (data as UserProfileResponse).recentIssues?.some(matches);
+    if (root === "company-search" && queryKey[6] !== "preview") return search(data as CompanySearchResponse);
+    if (source !== "approval" || root !== "issues" || kind === "visible-row-details") return false;
+    // The Mine index read also supplies its context rows under a separate, disabled key.
+    if (kind === "mine-by-me" && tab === "index" && typeof queryKey.at(-1) === "string") {
+      const mine = queryClient.getQueryData<InboxMineSnapshot>(["issues", companyId, "mine-context", queryKey.at(-1)]);
+      if (mine?.contextIssues?.some(matches)) return true;
+    }
+    return cachedIssueCollections(data).some(rows => (rows as Issue[]).some(task => task?.status && (matches(task) || embeds(task))));
+  };
+  // Exact keys let repeated events coalesce without refreshing sibling pages, history or revisions.
+  for (const { queryKey, state } of queryClient.getQueryCache().findAll()) {
+    if (drawsSign(queryKey, state.data)) queryClient.invalidateQueries({ queryKey, exact: true });
   }
 }
 
@@ -2788,12 +2803,8 @@ function invalidateActivityQueries(
         details,
         options,
       );
-      // A card can change who must act without changing the task. A search result draws the sign under its own key.
-      const cardChanged = !!action?.startsWith("issue.thread_interaction_");
-      if (cardChanged) queryClient.invalidateQueries({ queryKey: ["company-search", companyId] });
-      if (action && (cardChanged || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action))) {
-        invalidateIssueDetailsEmbeddingRelation(queryClient, [entityId, ...issueRefs]);
-        invalidateTaskSignViews(queryClient, companyId);
+      if (action && (action.startsWith("issue.thread_interaction_") || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action))) {
+        invalidateTaskSignViews(queryClient, companyId, issueRefs, "issue");
       }
       const nativeStatusDecision =
         (action === "issue.updated" || action === "issue.status_decision_recorded") &&
@@ -3027,12 +3038,13 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "approval") {
-    // A decided approval stops waiting on its linked tasks, and a signed-in page's event does not name them.
-    if (action && /^approval\.(approved|rejected|cancelled)$/.test(action)) {
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
-      queryClient.invalidateQueries({ queryKey: ["issues", "detail"] });
-      invalidateVisibleRowDetails(queryClient, companyId);
-      invalidateTaskSignViews(queryClient, companyId);
+    if (action && /^approval\.(created|approved|rejected|cancelled)$/.test(action)) {
+      const linked = details?.issueIds ?? details?.linkedIssueIds;
+      const ids = Array.isArray(linked) ? linked.filter((id): id is string => typeof id === "string") : undefined;
+      if (!ids || ids.length) {
+        for (const id of ids ?? [undefined]) invalidateVisibleRowDetails(queryClient, companyId, id);
+        invalidateTaskSignViews(queryClient, companyId, ids, "approval");
+      }
     }
     queryClient.invalidateQueries({
       queryKey: queryKeys.approvals.list(companyId),

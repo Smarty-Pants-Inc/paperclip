@@ -110,8 +110,6 @@ export function buildIssuePropertiesPanelKey(
           identifier: issue.ancestors[0].identifier ?? null,
           title: issue.ancestors[0].title,
           status: issue.ancestors[0].status,
-          displayStatus: issue.ancestors[0].displayStatus,
-          actionRequired: issue.ancestors[0].actionRequired,
         }
       : null,
     relatedSigns: (issue.relatedWork?.outbound ?? []).map(({ issue: related }) =>
