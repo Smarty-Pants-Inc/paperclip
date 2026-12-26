@@ -84,6 +84,8 @@ export const AGENT_ROLE_LABELS: Record<AgentRole, string> = {
 };
 
 export const AGENT_DEFAULT_MAX_CONCURRENT_RUNS = 20;
+/** Fork: the most places one agent can have beyond the server's run limit (runtimeConfig.heartbeat.reservedRuns). */
+export const AGENT_MAX_RESERVED_RUNS = 10;
 export const WORKSPACE_BRANCH_ROUTINE_VARIABLE = "workspaceBranch";
 
 // Config keys owned by Paperclip/company state rather than one concrete adapter.
@@ -1175,6 +1177,8 @@ export const RUN_STARTUP_STAGES = [
   "preparing_workspace",
   // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
   "saving_last_turn",
+  // Fork: the same, while the run waits for a computer that holds the only copy of the last answer and doesn't respond.
+  "computer_not_responding",
   "restoring_session",
   "connecting_tools",
   "starting_agent",
@@ -1653,6 +1657,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1672,6 +1677,7 @@ export const PLUGIN_CAPABILITIES = [
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
@@ -1753,6 +1759,8 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "companyMembersHeaderAction",
   "sidebarFooterAction",
   "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

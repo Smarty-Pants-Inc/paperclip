@@ -15,6 +15,15 @@ export function providerFailureTitle(failure: ProviderFailure) {
   return `${provider}: ${labels[failure.category]}`;
 }
 
+/** Fork: a refusal of the text in the provider's own plain sentence, without a program's name or the provider's code before it.
+ * Null for every other failure. */
+export function providerRefusalSentence(failure: ProviderFailure) {
+  if (failure.providerCode !== "provider_policy_refusal") return null;
+  const sentence = failure.message.replace(/^\s*(?:Error:\s*)?(?:[a-z]+(?:_[a-z]+)+:\s*)?/, "").trim();
+  return !sentence ? "The provider refused this text." : /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+export const WRITE_AGAIN = "Write again to go on.";
+
 export function ProviderFailureNotice({
   failure,
   tone = "danger",
@@ -30,6 +39,8 @@ export function ProviderFailureNotice({
   children?: ReactNode;
   className?: string;
 }) {
+  const refusal = providerRefusalSentence(failure);
+  if (refusal) return <InlineBanner tone={tone} title={refusal} actions={actions} className={className}>{children}</InlineBanner>;
   return (
     <InlineBanner tone={tone} title={providerFailureTitle(failure)} actions={actions} className={className}>
       <div className="flex flex-col gap-2">

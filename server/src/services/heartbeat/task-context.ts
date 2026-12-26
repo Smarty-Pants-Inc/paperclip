@@ -96,6 +96,7 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
 export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskContextInput) {
   const { run, agent } = input;
   const { issueRef, issueContext, context, taskSession } = input.task;
+  let excludedHistoryIds: ReadonlySet<string> | undefined;
   const { trustPreset, experimentalInstanceSettings } = input.policy;
   const { issuesSvc, getPinnedSkillTestContext } = input.services;
   const admittedScope = parseObject(context.paperclipAgentJwtScope);
@@ -211,6 +212,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             agentId: agent.id,
             runId: run.id,
             context: continuationContext,
+            onHistoryExclusions: ids => { excludedHistoryIds = ids; },
             previousContextRunId: taskSession?.lastRunId,
             nativeSessionId: agent.adapterType === "paperclip_runner" ? readNonEmptyString(parseObject(taskSession?.sessionParamsJson).sessionId) : null,
             nativeProviderSessionId: agent.adapterType === "paperclip_runner" ? taskSession?.sessionDisplayId : null,
@@ -637,6 +639,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           title: issueRef.title,
           titleNeedsGeneration: issueContext?.titleNeedsGeneration,
           workMode: issueRef.workMode,
+          visibility: issueContext?.visibility,
+          originKind: issueContext?.originKind,
           conversationAgentId: issueContext?.conversationAgentId,
           executionPolicy: issueContext?.executionPolicy,
           description: issueRef.description,
@@ -822,6 +826,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     wake.fallbackFetchNeeded = wake.truncated;
   };
   const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown, refreshCompleteness };
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
+  return { continuationSummary, executionContinuation, excludedHistoryIds, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
     safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }

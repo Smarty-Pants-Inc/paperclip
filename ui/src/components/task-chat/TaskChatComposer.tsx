@@ -49,6 +49,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
+import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
@@ -124,6 +125,8 @@ export interface TaskChatComposerTakeover {
   openRequests?: number;
   onSkip: () => Promise<void> | void;
   onShowNext?: () => void;
+  /** A chat question that stays open through another send on a phone. */
+  fitQuestion?: boolean;
   /** Places Skip inside a structured question form's action row. */
   inlineSkip?: boolean;
   hideLabel?: boolean;
@@ -221,7 +224,7 @@ interface TaskChatComposerProps {
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
-  queuedEdit?: { commentId: string; body: string; stale?: boolean } | null;
+  queuedEdit?: { commentId: string; body: string; original?: string; stale?: boolean } | null;
   onSaveQueuedEdit?: (commentId: string, body: string) => Promise<void>;
   onCancelQueuedEdit?: () => void;
   pause?: TaskComposerPause | null;
@@ -466,6 +469,7 @@ export function TaskChatComposer({
     useState<HTMLElement | null>(null);
   const [takeoverControlsSlot, setTakeoverControlsSlot] =
     useState<HTMLElement | null>(null);
+  const [questionFooterSlot, setQuestionFooterSlot] = useState<HTMLDivElement | null>(null);
   const [pendingModeOverride, setPendingMode] = useState<IssueWorkMode | null>(null);
   const modeChoiceGeneration = useRef(0);
   const sentModeChoice = useRef<{ attemptId: string; generation: number } | null>(null);
@@ -643,6 +647,7 @@ export function TaskChatComposer({
   queuedEditRef.current = queuedEdit;
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
+  useKeptQueuedEdit(draftKey, queuedEdit, body, submitting);
 
   useLayoutEffect(() => {
     setTakeoverBusy(false);
@@ -1093,8 +1098,9 @@ export function TaskChatComposer({
   const reducedMotion = usePrefersReducedMotion();
   const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
   const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
-  const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
+  const { scrubbedCompact, shortQuestion, expandFromScrub } = useTakeoverScrollScrub({
     active: takeoverVisible,
+    fitQuestion: takeover?.fitQuestion,
     mobile,
     reducedMotion,
     manualCollapsed: takeoverCollapsed,
@@ -1732,10 +1738,10 @@ export function TaskChatComposer({
     </div>
   );
 
-  const takeoverCompact = takeoverCollapsed || scrubbedCompact;
+  const takeoverCompact = takeoverCollapsed || scrubbedCompact || shortQuestion;
   const mobileSummary = mobile && takeoverCompact;
   const toggleTakeoverExpanded = () => {
-    if (scrubbedCompact && !takeoverCollapsed) {
+    if ((scrubbedCompact || shortQuestion) && !takeoverCollapsed) {
       expandFromScrub();
       return;
     }
@@ -1847,8 +1853,10 @@ export function TaskChatComposer({
           </div>
           <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
             !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
-            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
-            takeoverCollapsed && "hidden",
+            mobile && "min-h-0 overflow-y-auto overscroll-y-contain",
+            // A pinned footer already gives the last option clearance. Padding here would count as one more choice.
+            mobile && !takeover.fitQuestion && "pb-1",
+            (takeoverCollapsed || shortQuestion) && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">
             <TaskChatComposerTakeoverActionsContext.Provider
@@ -1858,12 +1866,14 @@ export function TaskChatComposer({
                 dismiss: takeover.onDismiss,
                 headerSlot: takeoverHeaderSlot,
                 controlsSlot: takeoverControlsSlot,
+                questionFooterSlot: takeover.fitQuestion ? questionFooterSlot : null,
                 setHeaderClaimed: setTakeoverHeaderClaimed,
               }}
             >
               {takeover.content}
             </TaskChatComposerTakeoverActionsContext.Provider>
           </div>
+          {takeover.fitQuestion && <div ref={setQuestionFooterSlot} hidden={takeoverCompact} className="shrink-0" />}
           {takeoverError && !takeoverCompact ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
           {!takeover.inlineSkip && !takeover.hideSkip && !takeoverCompact ? (
             <div className="mt-3 flex items-center justify-end gap-2">{takeoverSkipButton}</div>

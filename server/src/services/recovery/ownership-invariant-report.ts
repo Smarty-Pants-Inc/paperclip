@@ -18,7 +18,7 @@ import { persistActivity } from "../activity-log.js";
 import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
-import { readReservedRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
+import { readRunIdsPassingServerLimit, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -671,9 +671,11 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   // for the whole re-drive interval: it was never full in it, whatever the turnover.
   // A finish is stamped shortly before it commits; the margin keeps such a run in the window.
   const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
-  const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
+  const settledSince = new Date(now.getTime() - settleMs);
+  const slots = aged.length > 0 ? await readServerRunSlots(db, settledSince) : null;
   const waiting = slots !== null && (slots.atCapacity || slots.contended);
-  const reservedRunIds = waiting ? await readReservedRunIds(db, aged.map(run => run.runId)) : null;
+  // Fork: a reserved place that a finished run gave back within the interval is not a lost signal yet either.
+  const reservedRunIds = waiting ? await readRunIdsPassingServerLimit(db, aged.map(run => run.runId), settledSince) : null;
   // With room now, read again once dispatch has had the interval to use it.
   let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId))
     ? new Date(now.getTime() + settleMs) : null;

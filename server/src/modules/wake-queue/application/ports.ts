@@ -31,11 +31,6 @@ export type ReleaseTransactionResult = {
   postCommitEffects: PostCommitEffect[];
 };
 
-/**
- * The three host callbacks the release use case needs. These members do
- * not run on the module's own transaction, which is why two of them take
- * the transaction-scoped issue snapshot instead of an issue id.
- */
 export interface WakeQueueHost {
   /**
    * Takes the transaction-scoped issue snapshot, not an issue id, so this
@@ -170,6 +165,8 @@ export interface WakeQueueTransaction {
   recheckSavedStoppedInput?(input: {
     companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
   }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
+  /** Fork: a model refused the text of this run, and that holds a review for a person. */
+  isHeldAfterRefusedReview?(input: { companyId: string; issueId: string; runId: string }): Promise<boolean>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;

@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { WebSocket } from "ws";
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import type { LiveEvent } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -74,12 +74,16 @@ const support = await getEmbeddedPostgresTestSupport();
     } });
     overflow();
     await drain();
+    // The pages are told once the queue has kept up for a moment.
+    await vi.waitFor(() => expect(gaps.length).toBeGreaterThan(0), { timeout: 5_000 });
     expect.soft(gaps.splice(0)).toEqual([b]);
 
     publishLiveEvent({ companyId: b, type: "activity.logged", payload: { action: "issue.comment_added" } });
     overflow();
     overflow();
     await drain();
+    // The pages are told once the queue has kept up for a moment.
+    await vi.waitFor(() => expect(gaps.length).toBeGreaterThan(0), { timeout: 5_000 });
     expect.soft(gaps.splice(0)).toEqual([b]);
 
     // An older publisher cannot say which companies lost events.

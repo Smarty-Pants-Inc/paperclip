@@ -10,7 +10,8 @@ import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.
 import { chatMessageSteers } from "../../agent-chat-delivery.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
-import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
+import { giveUpPlace, rejectOwnPlace } from "../../open-steering-acceptance.fork.js";
+import { acceptSteeredIdentity, keptPlace, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../queued-comment-steering.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
 import { isLowTrustQuarantined } from "../../source-trust.js";
@@ -21,7 +22,7 @@ import { notifyGitHubReviewChecks } from "./review-check-work.js";
 
 type Authorize = ReturnType<typeof createInboundWakeAuthority>["authorizeInboundWorkStart"];
 type Action = typeof chatActions.$inferSelect;
-type SteeringReceipt = { runId: string; identityId: string; commentUpdatedAt: string; commentDigest: string };
+type SteeringReceipt = { runId: string; identityId: string; commentUpdatedAt: string; commentDigest: string; place?: string };
 const commentDigest = (body: string) => createHash("sha256").update(body).digest("hex");
 
 async function hasSteeringReceipt(db: Pick<Db, "select">, issue: { companyId: string; id: string }) {
@@ -218,22 +219,23 @@ export async function steerGitHubInboundWake(
       const [comment] = await tx.select({ updatedAt: issueComments.updatedAt }).from(issueComments).where(eq(issueComments.id, request.commentId));
       const [run] = await tx.select({ status: heartbeatRuns.status, responsibleUserId: heartbeatRuns.responsibleUserId })
         .from(heartbeatRuns).where(eq(heartbeatRuns.id, candidate.run.id));
+      const place = await keptPlace(tx, identity);
       if (comment?.updatedAt.getTime() !== candidate.comment.updatedAt.getTime() ||
-          run?.status !== "running" || run.responsibleUserId !== candidate.comment.authorUserId) return null;
-      const marker: SteeringReceipt = { runId: candidate.run.id, identityId: identity.id,
+          run?.status !== "running" || run.responsibleUserId !== candidate.comment.authorUserId || !place) return null;
+      const marker: SteeringReceipt = { runId: candidate.run.id, identityId: identity.id, place,
         commentUpdatedAt: candidate.comment.updatedAt.toISOString(), commentDigest: commentDigest(candidate.comment.body) };
       await tx.update(agentWakeupRequests).set({ payload: { ...wake.payload, githubSteering: marker }, updatedAt: new Date() })
         .where(eq(agentWakeupRequests.id, wake.id));
       return marker;
     });
-    if (!marker) { await rejectSteeredIdentity(db, identity); return; }
+    if (!marker) { await giveUpPlace(db, identity); return; }
     deliveryAttempted = true;
     const acknowledgement = await deliverSteeredMessage(db, { companyId: request.companyId, runId: candidate.run.id,
       messageId: request.commentId, message: candidate.message, identity,
       onAcknowledged: async () => { await recoverGitHubSteeredWake(db, action, request); } });
     await consumeSteeredWake(db, action, request, marker, acknowledgement.turnId);
   } catch (error) {
-    if (!steeringDeliveryIsUncertain(error, deliveryAttempted)) await rejectSteeredIdentity(db, identity);
+    if (!steeringDeliveryIsUncertain(error, deliveryAttempted)) await rejectOwnPlace(db, identity, deliveryAttempted);
     if (error instanceof NativeSessionSteeringError) return;
     throw error;
   }

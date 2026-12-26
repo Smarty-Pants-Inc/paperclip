@@ -59,6 +59,7 @@ export const SERIAL_SPECS = [
   "classic-workspace.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
+  "decisions-tab-strip-overflow.fork.spec.ts",
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
@@ -131,7 +132,7 @@ export default defineConfig({
   testMatch: "**/*.spec.ts",
   // These suites target dedicated multi-user configurations/ports and are
   // intentionally not part of the default local_trusted e2e run.
-  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "sidebar-chat-filter.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts"],
+  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "sidebar-chat-filter.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts", "invite-binds-primary.fork.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   retries: 0,

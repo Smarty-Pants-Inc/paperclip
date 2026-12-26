@@ -1,3 +1,4 @@
+import { ENDED_ANSWER_STATES, SENDABLE_ANSWER_STATES } from "./answer-delivery-states.fork.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -27,6 +28,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -551,7 +553,7 @@ export function questionResponseDeliveryService(
         .then((rows) => rows[0] ?? null);
       if (
         !current ||
-        ["delivered", "fallback_queued", "failed"].includes(current.status)
+        !SENDABLE_ANSWER_STATES.includes(current.status)
       )
         return null;
       if (
@@ -588,7 +590,7 @@ export function questionResponseDeliveryService(
       .then((rows) => rows[0] ?? null);
     if (
       !row ||
-      !["delivered", "fallback_queued", "failed"].includes(row.status)
+      !ENDED_ANSWER_STATES.includes(row.status)
     )
       return null;
     return {
@@ -1031,6 +1033,9 @@ export function questionResponseDeliveryService(
       && ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"].includes(interaction.kind)
       && await ownCardTookUpSteer(db, { companyId: interaction.companyId, runId: interaction.sourceRunId, cardId: interaction.id,
         commentId: continuationSourceCommentId })
+      // Ours: nor is a chat message that the reply beside the card has answered.
+      || (continuationSourceCommentId && issue.conversationAgentId
+        && (await unansweredHandedInputs(db, interaction.companyId, interaction.issueId, [continuationSourceCommentId])).length === 0)
       ? null : continuationSourceCommentId;
 
     const liveRuns = await db

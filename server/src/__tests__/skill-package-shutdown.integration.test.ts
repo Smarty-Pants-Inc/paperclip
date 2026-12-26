@@ -66,7 +66,7 @@ describeMaintenanceDatabase("skill package archive abort at maintenance shutdown
         topic: "skill-packages",
       })})`;
 
-      const uploadRoot = path.join(server.directory, "instances", "maintenance-test", "skills", company.id, "__packages__");
+      const uploadRoot = path.join(server.directory, "instances", "maintenance-test", "skills", company.id, "__packages__", "v2");
       let stagedArchive: string | undefined;
       for (const deadline = Date.now() + 30_000; Date.now() < deadline && !stagedArchive;) {
         const entries = await fs.readdir(uploadRoot, { withFileTypes: true }).catch(() => []);

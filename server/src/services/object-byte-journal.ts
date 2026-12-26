@@ -548,9 +548,11 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
       fetchToken.release();
     }
   }
-  async function head(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
+  async function head(signal?: AbortSignal, recordedEnd = 0): Promise<ObjectJournalWriter | null> {
     signal?.throwIfAborted();
-    return closedHeadCache.get(headKey) ?? fetchHead(signal);
+    const cached = closedHeadCache.get(headKey);
+    // Fork: another process can have opened the closed log again to add missing events, and closed it.
+    return cached && cached.head.end >= recordedEnd ? cached : fetchHead(signal);
   }
   function sourcePrefixProof(snapshot: ObjectJournalHead) {
     // Leave strict head v1 unchanged for older readers/rollback. Ownership and
