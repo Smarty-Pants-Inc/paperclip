@@ -26,6 +26,7 @@ import { harnessCheckoutStatuses } from "../services/native-runtime/native-tool-
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { NativePredecessorRetirementUnprovenError } from "../services/native-runtime/predecessor-retirement.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { WorkspaceProviderFailureError } from "../services/workspace-provider-failure.js";
 import type { NativeExecutionInputV1, NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -772,7 +773,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
 
   /** The continuation's start fails only because the previous run's Runner on the reused box cannot be retired. The server
    * then plans a second try on a fresh box. Returns the failed first attempt and that second try. */
-  async function failFirstStart(w: World, t: Task, run: Run, duringStart?: () => Promise<void>) {
+  async function failFirstStart(w: World, t: Task, run: Run, options: { duringStart?: () => Promise<void>; cause?: Error } = {}) {
     const [first] = (await w.outcome(t, run.runId)).retries, { db, companyId } = w;
     expect(first).toMatchObject({ status: "scheduled_retry" });
     await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, w.worker.id));
@@ -785,10 +786,10 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const starting = heartbeatService(db, {
       beforeRunAttempt: async id => {
         await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
-        await duringStart?.();
+        await options.duringStart?.();
       },
       nativeSessionBackendFactory: () => {
-        throw new NativePredecessorRetirementUnprovenError(run.runId, box.providerLeaseId, new Error("the transfer was refused"));
+        throw new NativePredecessorRetirementUnprovenError(run.runId, box.providerLeaseId, options.cause ?? new Error("the transfer was refused"));
       } });
     await starting.resumeQueuedRunsForAgent(companyId, w.worker.id);
     await starting.drainActiveRunExecutions();
@@ -799,14 +800,18 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, first!.id)));
     return first!;
   }
-  async function secondTry(w: World, t: Task, run: Run) {
-    const first = await failFirstStart(w, t, run), [second] = (await w.outcome(t, first.id)).retries;
+  async function secondTry(w: World, t: Task, run: Run, cause?: Error) {
+    const first = await failFirstStart(w, t, run, { cause }), [second] = (await w.outcome(t, first.id)).retries;
     expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation", retryOfRunId: first.id });
     return { first, second: second! };
   }
 
+  const providerRefusal = () => new WorkspaceProviderFailureError({ kind: "provider", retryable: false, message: "The provider refused the save." });
+  const doubleFailure = "the source, as soon as both retirement and the workspace provider have failed";
+
   // The first start fails, and its second try is not saved yet. A Stop that is answered 200 in that time must last.
-  it.each(eachServer.flatMap(([limit, count]) => ["the source, while the first start is opening", "the source, as soon as the first start has failed", "the source, before the second try is saved",
+  it.each(eachServer.flatMap(([limit, count]) => ["the source, while the first start is opening", "the source, as soon as the first start has failed",
+    doubleFailure, "the source, before the second try is saved",
     "the failed first attempt, before the second try is saved"].map(moment => [moment, limit, count] as const)))(
     "a Stop on %s ends the second try at the limit on %s (%s)", async (moment, limit, count) => {
       processes(count);
@@ -814,8 +819,10 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       await run.turn("turn.completed");
       const [planned] = (await w.end(t, run)).retries;
       let answer: Awaited<ReturnType<typeof pressStop>> | undefined, pressed = false;
+      let atPress: Awaited<ReturnType<typeof readRun>> | undefined;
       const press = async () => {
         pressed = true; // The press has transactions of its own.
+        if (moment === doubleFailure) atPress = await readRun(w, planned!.id);
         const setting = process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "";
         processes(count);
         answer = await pressStop(moment.startsWith("the source") ? run.runId : planned!.id);
@@ -825,12 +832,19 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       // The scheduler asks whether the failed start may have a second try, and saves that try in its next transaction.
       if (!moment.endsWith("is opening")) w.db.transaction = (async (...args: Parameters<typeof transact>) => {
         const value: unknown = await transact.apply(w.db, args);
-        if (!pressed && (value === false || moment.endsWith("has failed")) && (await readRun(w, planned!.id)).status === "failed") await press();
+        if (!pressed && (value === false || moment.endsWith("failed")) && (await readRun(w, planned!.id)).status === "failed") await press();
         return value;
       }) as typeof transact;
-      try { await failFirstStart(w, t, run, moment.endsWith("is opening") ? press : undefined); } finally { w.db.transaction = transact; }
+      try {
+        await failFirstStart(w, t, run, { duringStart: moment.endsWith("is opening") ? press : undefined,
+          cause: moment === doubleFailure ? providerRefusal() : undefined });
+      } finally { w.db.transaction = transact; }
       expect(answer).toMatchObject({ status: 200 });
-      expect((await readRun(w, planned!.id)).resultJson).toMatchObject({ sourceRunStop: { userId } });
+      if (moment === doubleFailure) {
+        expect(atPress).toMatchObject({ status: "failed", errorCode: "workspace_provider_failed" });
+        expect(atPress!.resultJson?.predecessorRetirementFallback).toBeUndefined();
+      }
+      expect.soft((await readRun(w, planned!.id)).resultJson).toMatchObject({ sourceRunStop: { userId } });
       // The second try may be saved. Its own start check ends it, and the task waits for the person.
       const tries = (await w.outcome(t, planned!.id)).retries;
       for (const next of tries) if (next.status === "scheduled_retry") await w.promote(next);
@@ -843,6 +857,18 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       await expect.poll(async () => (await w.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId),
         eq(heartbeatRuns.issueId, t.issueId), sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${message.body.id}`))).length, { timeout: 15_000 }).toBe(1);
     }, 120_000);
+
+  it.each(limits)("without Stop, the second try starts after both retirement and the workspace provider fail at the limit on %s", async limit => {
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    await run.turn("turn.completed");
+    await w.end(t, run);
+    const { first, second } = await secondTry(w, t, run, providerRefusal());
+    expect(await readRun(w, first.id)).toMatchObject({ status: "failed", errorCode: "workspace_provider_failed" });
+    expect(await w.promote(second)).toMatchObject({ outcome: "promoted" });
+    const next = await w.start(t, second.id);
+    await next.turn("turn.started");
+    expect((await w.comment(next, w.targets[0]!.id)).status).toBe(201);
+  }, 120_000);
 
   it.each(limits)("a missed Stop that an earlier version answered, with a receipt and no press, plans nothing at the limit on %s", async limit => {
     processes("one process");

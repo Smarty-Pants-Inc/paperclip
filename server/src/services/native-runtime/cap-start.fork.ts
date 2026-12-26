@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, gt, inArray, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
+import { agentWakeupRequests, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../activity-log.js";
@@ -11,7 +11,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
-import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./predecessor-retirement.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { personStopOnLimitedRun } from "./native-person-stop-delivery.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
@@ -310,15 +310,22 @@ export async function stopContinuationOf(db: Db, stopped: Pick<Run, "id" | "comp
     if (!next) {
       // Failure precedes the fallback receipt. Until the scheduler transfers the task claim, a Stop on
       // the first attempt or its source belongs on that attempt. Never follow a copied context here.
-      next = (await tx.select().from(heartbeatRuns).where(and(onTask, eq(heartbeatRuns.status, "failed"),
+      const first = (await tx.select().from(heartbeatRuns).where(and(onTask, eq(heartbeatRuns.status, "failed"),
         task.executionRunId ? eq(heartbeatRuns.id, task.executionRunId) : undefined,
         or(eq(heartbeatRuns.id, stopped.id), eq(heartbeatRuns.retryOfRunId, stopped.id)))).for("no key update"))
-        .find(first => isRunLimitContinuationCode(first.scheduledRetryReason) && beforeCapTurn(first) &&
-          (first.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE || readFailedBeforeProviderTurnRecord(first.runnerProfileJson) ||
-            readPredecessorRetirementFallback(first.resultJson)));
+        .find(run => isRunLimitContinuationCode(run.scheduledRetryReason) && beforeCapTurn(run));
       // The terminal claim can be cleared before scheduling. Then use the scheduler's own supersession check.
-      if (!next || (!task.executionRunId && await hasNewerIssueRun(tx as unknown as Db,
-        { companyId: stopped.companyId, issueId, runId: next.id }))) return null;
+      if (!first || (!task.executionRunId && await hasNewerIssueRun(tx as unknown as Db,
+        { companyId: stopped.companyId, issueId, runId: first.id }))) return null;
+      if (first.errorCode !== NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE && !readFailedBeforeProviderTurnRecord(first.runnerProfileJson) &&
+          !readPredecessorRetirementFallback(first.resultJson)) {
+        // A workspace refusal can mask the retirement error. Before writing the failure, the heartbeat
+        // already marked this attempt's lease for replacement. A provider failure alone is not enough.
+        const leases = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, stopped.companyId), eq(environmentLeases.heartbeatRunId, first.id)));
+        if (!leases.some(lease => readReplaceBeforeReuseMarker(lease.metadata)?.runId === first.id)) return null;
+      }
+      next = first;
     }
     if (next.resultJson?.[STOPPED_BEFORE_START_KEY]) return "standing";
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
