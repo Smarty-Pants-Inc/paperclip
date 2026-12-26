@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -37,17 +38,36 @@ const root = async (script: string, ...args: string[]) => {
   return result.stdout.trim();
 };
 
-// The stand-in for the Runner starts Pi, and Pi starts one tool, which raises itself as a tool shell of a current pack does.
-// Each reports its pid to a FIFO once it stands. On SIGUSR2 Pi starts helpers of its own that aren't tool shells.
+// What a stand-in pack does about its tools' score. Only on the first two is the tool really raised.
+type Pack = "raises" | "reworded" | "old" | "comment" | "unused" | "kept";
+
+// The stand-in for the Runner starts the pack's Pi, and Pi starts one tool. Each reports its pid to a FIFO once it stands.
 const RUNNER = `#!/bin/sh
-here=$(dirname "$0"); "$here/node" "$here/pi.cjs" & echo "runner $$" > "$here/events"; wait; exec sleep 600
+here=$(dirname "$0"); "$here/pack/start-pi" "$here" & echo "runner $$" > "$here/events"; wait; exec sleep 600
 `;
-const PI = `
-const { spawn } = require("node:child_process"), { appendFileSync } = require("node:fs"), { join } = require("node:path");
-const held = Buffer.alloc(60 << 20, 1), tell = line => appendFileSync(join(__dirname, "events"), line + "\\n");
-const tool = spawn("bash", ["-c", "echo 1000 > /proc/self/oom_score_adj; echo up; exec sleep 600"], { stdio: ["ignore", "pipe", "ignore"] });
+const START_PI = `#!/bin/sh
+cd "$(dirname "$0")" && exec ../node pi.cjs "$1"
+`;
+const FIRST_VICTIM = 'const firstVictim = "echo 1000 > /proc/self/oom_score_adj";';
+// The text that a tool's shell reads before its command. The reworded pack makes it from other arguments, with another
+// comment and with other lines around the raise.
+const beforeEachTool = (pack: Pack) => pack === "reworded" ? `const beforeEachTool = (paths, { also, mask = "022" }) => \`umask \${mask}
+export PATH="\${paths.join(":")}:$PATH"
+# A later version says this differently
+\${firstVictim}
+\${also ? "source " + also : ""}
+\`;` : `const beforeEachTool = also => ["# Read by each tool of this stand-in", ${pack === "raises" || pack === "kept" ? "firstVictim, " : ""}also ? "source " + also : ""].join("\\n");`;
+// Pi hands that text to its tool in a file. On SIGUSR2 it starts helpers of its own that aren't tool shells.
+const piOf = (pack: Pack = "raises") => `
+const fs = require("node:fs"), { spawn } = require("node:child_process"), box = process.argv[2] + "/";
+${pack === "old" ? "" : pack === "comment" ? "// " + FIRST_VICTIM : FIRST_VICTIM}
+${beforeEachTool(pack)}
+const already = process.env.BASH_ENV, readFirst = box + "read-first.sh";
+fs.writeFileSync(readFirst, beforeEachTool(${pack === "reworded" ? '["/opt/tools"], { also: already }' : "already"}));
+const held = Buffer.alloc(60 << 20, 1), tell = line => fs.appendFileSync(box + "events", line + "\\n");
+const tool = spawn("bash", ["-c", "echo up; exec sleep 600"], { stdio: ["ignore", "pipe", "ignore"], env: ${pack === "kept" ? "process.env" : "{ ...process.env, BASH_ENV: readFirst }"} });
 tool.stdout.once("data", () => { tell("pi " + process.pid); tell("tool " + tool.pid); });
-process.on("SIGUSR2", () => spawn("bash", [join(__dirname, "load.sh")], { stdio: "ignore" }).once("exit", () => tell("loaded " + held.length)));
+process.on("SIGUSR2", () => spawn("bash", [box + "load.sh"], { stdio: "ignore" }).once("exit", () => tell("loaded " + held.length)));
 setInterval(() => {}, 60_000);
 `;
 // Twenty processes of 25 MB, each held in dd's buffer. The next one starts when this one holds its memory, or was ended.
@@ -73,17 +93,21 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   }, 60_000);
   afterAll(async () => {
     if (!uid) return;
-    await root('systemctl stop "user@$2.service" "user-$2.slice" || :; rm -f "$3"; userdel --remove "$1"', USER, uid, SUDOERS);
+    // The memory limit belongs to the user's number, not to the user: the next user with that number would get it.
+    await root('systemctl stop "user@$2.service" "user-$2.slice" || :; rm -f "$3"; userdel --remove "$1"; systemctl revert "user-$2.slice"', USER, uid, SUDOERS);
   }, 60_000);
 
-  type Options = { sudo?: boolean; pack?: "raises its tools" | "does not"; outsideManager?: boolean; managerAt?: number; runnerAt?: number };
+  type Options = { sudo?: boolean; pack?: Pack; ssh?: boolean; outsideManager?: boolean; managerAt?: number; runnerAt?: number };
   /** A fresh service manager for the user, and the launcher as the server uses it. */
   async function sandbox(options: Options, runnerInstanceId: string, files: Record<string, string>, copies: Record<string, string>,
     records?: string) {
     const folder = await mkdtemp(join(base, "box-")), pack = join(folder, "pack"), binary = join(folder, "paperclip-runnerd");
-    await mkdir(join(pack, "cli"), { recursive: true });
+    await mkdir(pack, { recursive: true });
     await mkdir(join(folder, "filesystem/codex-home"), { recursive: true });
-    await writeFile(join(pack, "cli/proxy.cjs"), options.pack === "does not" ? "" : "echo 1000 > /proc/self/oom_score_adj");
+    const program = piOf(options.pack);
+    const driver = { path: join(pack, "pi.cjs"), sha256: `sha256:${createHash("sha256").update(program).digest("hex")}`, packDigest: `pack ${options.pack}` };
+    await writeFile(driver.path, program);
+    await writeFile(join(pack, "start-pi"), START_PI, { mode: 0o755 });
     for (const [name, source] of Object.entries({ node: process.execPath, ...copies })) await copyFile(source, join(folder, name));
     for (const [name, text] of Object.entries({ "load.sh": LOAD, ...files })) await writeFile(join(folder, name), text, { mode: 0o755 });
     await root(`systemctl stop "user@$2.service"; rm -f "$3"; if test "$4" = true; then echo "$1 ALL=(root) NOPASSWD: ALL" > "$3"; chmod 440 "$3"; fi
@@ -105,9 +129,9 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       return { ...result, timedOut: false, pid: null, startedAt: null };
     };
     const launcher = createRemoteRunnerProcessLauncher({
-      target: { kind: "remote", transport: "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: folder } as never,
+      target: { kind: "remote", transport: options.ssh ? "ssh" : "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: folder } as never,
       runner: { execute }, remoteBinary: binary, processIdentityPath: join(records ?? folder, "identity"), stateDirectory: join(records ?? folder, "state"),
-      diagnosticsDirectory: join(records ?? folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => pack,
+      diagnosticsDirectory: join(records ?? folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => driver,
     });
     return { folder, binary, manager, launcher,
       stop: () => root('systemctl stop "user@$1.service"; systemctl stop "$2.scope" 2>/dev/null || :', uid, USER) };
@@ -115,7 +139,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
 
   /** The launcher starts the stand-ins. */
   async function launch(options: Options = {}) {
-    const { folder, binary, manager, launcher, stop } = await sandbox(options, "runner-oom", { "paperclip-runnerd": RUNNER, "pi.cjs": PI }, {});
+    const { folder, binary, manager, launcher, stop } = await sandbox(options, "runner-oom", { "paperclip-runnerd": RUNNER }, {});
     const standing = events(folder, 3);
     const handle = launcher({ command: binary, args: ["--runner-id", "runner-oom"], cwd: folder, environment: {} });
     // Its verdict on a stand-in that is being killed isn't what these rows ask; they look at the processes themselves.
@@ -135,9 +159,14 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
 
   it.each([
     ["the service manager and the Runner go down together", {}, { manager: -400, runner: -400, pi: -400, tool: 1000 }],
+    ["the same, on a pack with other arguments, another comment and other lines", { pack: "reworded" }, { manager: -400, runner: -400, pi: -400, tool: 1000 }],
+    ["over SSH: as before", { ssh: true }, { manager: 100, ...TODAY }],
     ["sudo is refused: as before", { sudo: false }, { manager: 100, ...TODAY }],
     ["the Runner isn't under the user's service manager: as before, never the Runner alone", { outsideManager: true }, { manager: 100, ...TODAY }],
-    ["the pack's tools don't raise themselves: as before", { pack: "does not" }, { manager: 100, ...TODAY }],
+    ["an old pack: as before", { pack: "old" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
+    ["the pack only mentions the raise in a comment", { pack: "comment" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
+    ["the pack defines the raise but never uses it", { pack: "unused" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
+    ["the pack writes the raise into a file, but doesn't hand it to Pi", { pack: "kept" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
     ["lower scores that are there already stay", { managerAt: -600, runnerAt: -500 }, { manager: -600, runner: -500, pi: -500, tool: 1000 }],
   ] as const)("%s", async (_name, options, expected) => {
     const box = await launch(options);
@@ -187,26 +216,41 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     const box = await sandbox({}, runnerInstanceId, {}, { "paperclip-runnerd": defaultCapabilityRunnerdBinary(), codex: fakeCodexAppServer }, records);
     let core!: DurablePrpControlPlane, handle: ReturnType<typeof box.launcher> | undefined, tools = 0, runner = "";
     const server = createServer();
-    server.on("upgrade", (request, socket, head) => core.handleUpgrade(request, socket, "/runner", head));
-    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address() as { port: number };
-    const bundle = createRunnerdCodexTransport({ runnerBinary: box.binary, runnerStateDirectory: join(records, "state"), stateDirectory: controller,
-      runnerFilesystemRoot: join(box.folder, "filesystem"), sourceCodexHome: join(controller, "no-sign-in"),
-      codexCommand: join(box.folder, "codex"), codexArgs: ["--state-file", join(records, "provider.json"), "--emit-tool-call"],
-      runnerProcessLauncher: spec => {
-        if (handle) throw new Error("The Runner was lost in the middle of the turn");
-        return handle = box.launcher(spec);
-      },
-      prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId: randomUUID(), normalizedSessionId: "session", turnId: "turn", itemId: "item" },
-      controlPlaneRegistration: async authority => { core = authority; return { connectUrl: `ws://127.0.0.1:${port}/runner`, release: () => undefined }; },
-    });
-    bundle.transport.setServerRequestHandler(async () => {
-      tools += 1;
-      runner = await root('sed -n 2p "$1/identity"', records);
-      await container(box);
-      return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
-    });
+    const errors: unknown[] = [];
+    const cleanup: Array<() => unknown> = [async () => {
+      try {
+        await box.stop();
+      } catch (error) {
+        errors.push(error);
+        // The Runner may still be alive. Stop the disposable user's slice or move on to detach without waiting.
+        await root('systemctl stop "user-$1.slice"', uid);
+      }
+      // The launcher still reads diagnostics and state as the test user. Let it finish before afterAll removes that user.
+      await handle?.completion;
+    }];
     try {
+      server.on("upgrade", (request, socket, head) => core.handleUpgrade(request, socket, "/runner", head));
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address() as { port: number };
+      const bundle = createRunnerdCodexTransport({ runnerBinary: box.binary, runnerStateDirectory: join(records, "state"), stateDirectory: controller,
+        runnerFilesystemRoot: join(box.folder, "filesystem"), sourceCodexHome: join(controller, "no-sign-in"),
+        codexCommand: join(box.folder, "codex"), codexArgs: ["--state-file", join(records, "provider.json"), "--emit-tool-call"],
+        runnerProcessLauncher: spec => {
+          if (handle) throw new Error("The Runner was lost in the middle of the turn");
+          return handle = box.launcher(spec);
+        },
+        prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId: randomUUID(), normalizedSessionId: "session", turnId: "turn", itemId: "item" },
+        controlPlaneRegistration: async authority => { core = authority; return { connectUrl: `ws://127.0.0.1:${port}/runner`, release: () => undefined }; },
+      });
+      // The fixture, not the transport, stops the process. Detach its controller first so close doesn't try
+      // to suspend a Runner whose service manager we have just stopped.
+      cleanup.push(() => bundle.detachControllerForRestart(), () => bundle.transport.close());
+      bundle.transport.setServerRequestHandler(async () => {
+        tools += 1;
+        runner = await root('sed -n 2p "$1/identity"', records);
+        await container(box);
+        return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
+      });
       await bundle.transport.request("thread/start", { cwd: box.folder, dynamicTools: [{ name: "get_task_context", description: "Read the task.",
         inputSchema: { type: "object", properties: {}, additionalProperties: false } }] });
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Read this task once." }] });
@@ -222,11 +266,18 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       expect(types.at(-1)).toBe("turn.completed");
       expect([tools, await alive(runner), await alive(box.manager)]).toEqual([1, true, true]);
       expect(await scoreOf(runner)).toBe(-400);
+    } catch (error) {
+      errors.push(error);
     } finally {
-      await box.stop();
-      await bundle.transport.close().catch(() => undefined);
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
+      // Close the transport and listener even if stopping fails. Report the first failure, including the turn itself.
+      cleanup.push(
+        () => server.closeAllConnections(),
+        () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())),
+      );
+      for (const step of cleanup) {
+        try { await step(); } catch (error) { errors.push(error); }
+      }
     }
+    if (errors.length) throw errors[0];
   }, 180_000);
 });
