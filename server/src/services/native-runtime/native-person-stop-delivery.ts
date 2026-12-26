@@ -121,6 +121,10 @@ export function unsettledPersonStopSince(run: Pick<Run, "id" | "resultJson">): n
   return since.length ? Math.min(...since) : null;
 }
 
+/** The owner could not confirm a Stop's interrupt and cancels the run itself. */
+export const personStopUnconfirmed = (run: Pick<Run, "id" | "resultJson">) =>
+  readRecords(run.resultJson, run.id).attempts.some(attempt => attempt.state === "unconfirmed");
+
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
 function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {
