@@ -2,12 +2,15 @@ import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils
 import { and, asc, eq, sql } from "drizzle-orm";
 import { controllerInstances, environmentLeases, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
-import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { EMERGENCY_STOP_CLOSE_MS, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { warmOwnerHandoverHint } from "./native-runtime/native-controller-recovery.js";
 
 /**
  * Warm sandbox expiry.
@@ -47,6 +50,10 @@ export const WARM_WINDOW_EXPIRED_KEY = "warmWindowExpired";
 
 export const WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS = 2 * 60_000;
 
+/** Lease metadata: the window was ended early and ends at this time (epoch ms). A time before the lease's last use is an
+ * earlier run's and counts no more. */
+export const WARM_WINDOW_ENDS_AT_KEY = "warmWindowEndsAt";
+
 /**
  * Lease metadata: when the expiry next looks at a sandbox whose warm session this
  * server still holds (epoch ms). That session saves only when it closes, and its own
@@ -74,7 +81,10 @@ export function warmWindowEndsAtSql() {
   const window = sql`least(coalesce(
     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
-  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
+  const lastUsedAt = sql`extract(epoch from ${environmentLeases.lastUsedAt}) * 1000`;
+  const endedEarly = positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_WINDOW_ENDS_AT_KEY}`);
+  return sql`(case when ${endedEarly} > ${lastUsedAt} then ${endedEarly}
+    else ${lastUsedAt} + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS} end)`;
 }
 
 /** Epoch ms when the expiry next looks at the lease: its window end, or later while it waits for a held warm session's close. */
@@ -122,6 +132,25 @@ export function warmSandboxExpiryCandidateCondition() {
   );
 }
 
+/**
+ * A company Emergency STOP does not wait for an idle sandbox's warm window. The server that holds the session is asked to
+ * close it now, as for a hand-over, which saves it. Then the expiry below stops the sandbox and keeps its disk. A stop
+ * before that close would make its server start the Runner again. False: this lease is no warm sandbox that waits idle.
+ */
+export async function endWarmWindowForEmergencyStop(db: Db, scope: { companyId: string; leaseId: string }, now = new Date()): Promise<boolean> {
+  const [ended] = await writeEnvironmentCleanup(db, async tx => {
+    const [lease] = await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+      || ${JSON.stringify({ [WARM_WINDOW_ENDS_AT_KEY]: now.getTime() + EMERGENCY_STOP_CLOSE_MS })}::jsonb` })
+      .where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId),
+        warmSandboxExpiryCandidateCondition())).returning();
+    const holder = lease && readEnvironmentLeaseController(lease.metadata);
+    if (holder && lease.heartbeatRunId) await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+      warmOwnerHandoverHint({ companyId: lease.companyId, runId: lease.heartbeatRunId, controllerBootId: holder.bootId }));
+    return lease ? [lease] : [];
+  }, scope);
+  return Boolean(ended);
+}
+
 /** When the next retained warm sandbox's window ends, or null when none waits. */
 export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
   const [row] = await db.select({ next: sql<string | null>`min(${warmExpiryDueAtSql()})` })
@@ -145,7 +174,9 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
     // change hands. Act only on the exact retained generation that was listed.
     let lease = await currentGeneration(db, listed);
     if (!lease) continue;
-    const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS;
+    // A window ended early has given the close its time. A failed or missing save waits no longer: the session stays on the disk.
+    const endedEarly = lease.metadata?.[WARM_WINDOW_ENDS_AT_KEY] === Number(endsAt);
+    const holdEnds = Number(endsAt) + (endedEarly ? 0 : WARM_CLOSE_HOLD_MS);
     if (lease.environmentId && lease.providerLeaseId) {
       const executor = await import("./native-runtime/native-session-executor.js");
       // A warm session this server still holds for this lease's run saves only when it

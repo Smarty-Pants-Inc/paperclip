@@ -200,8 +200,21 @@ export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof 
   return prepareStopAndRetain(db, lease, lease.status);
 }
 
+/** How long the server that holds a session has to close it after a company Emergency STOP, before the sandbox is stopped. */
+export const EMERGENCY_STOP_CLOSE_MS = 30_000;
+
+/** A company Emergency STOP has cancelled the run that holds this reusable sandbox, and its disk can hold the only copy of the
+ * conversation. Record a stop that keeps it. The run's own release sends that stop, after it has closed the session: a stop
+ * before that would make its server start the Runner again. If that server is gone or hangs, the cleanup sends the stop in its place. */
+export async function prepareEmergencySandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect) {
+  if (lease.status !== "active" || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.provider
+    || lease.provider === "local" || !lease.providerLeaseId || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)) return null;
+  return prepareStopAndRetain(db, lease, "active", {}, { leasePolicy: lease.leasePolicy,
+    metadata: { pendingCleanupRetryAfterMs: Date.now() + EMERGENCY_STOP_CLOSE_MS } }, undefined, "company_emergency_stop");
+}
+
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},
-  retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL) {
+  retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL, failureReason = "sandbox_stop_pending") {
   const requestId = randomUUID(), now = new Date();
   const intent = { schema: "paperclip.sandbox-stop-and-retain.v1", requestId,
     companyId: lease.companyId, runId: lease.heartbeatRunId, leaseId: lease.id,
@@ -209,7 +222,7 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     ...(lease.provider && isBuiltinSandboxProvider(lease.provider) && !lease.metadata?.sandboxProviderPlugin && lease.metadata?.pluginId == null
       ? { builtinProvider: lease.provider } : { pluginId: lease.metadata?.pluginId }), ...recovery };
   const [updated] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-    status: "pending_cleanup", cleanupStatus: "failed", failureReason: "sandbox_stop_pending", releasedAt: now, updatedAt: now,
+    status: "pending_cleanup", cleanupStatus: "failed", failureReason, releasedAt: now, updatedAt: now,
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
     // A destroy claim turned into this stop drops its recorded destroy method.
     metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
