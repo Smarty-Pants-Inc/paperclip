@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -45,12 +46,15 @@ async function startServer() {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const serverLog = path.join(work, "server.log");
+  // Written by a test: the next starts of a task get no place to work (environment-lease-fault-injection.ts).
+  const refuseStarts = path.join(work, "refuse-starts.json");
   const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"], {
     cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")],
     env: { ...process.env, NODE_ENV: "test", TMPDIR: tmp, PORT: String(port), PAPERCLIP_E2E_PORT: String(port), PAPERCLIP_HOME: home,
       PAPERCLIP_INSTANCE_ID: instanceId, PAPERCLIP_CONFIG: config, PAPERCLIP_E2E_BUILD_UI: "0", SERVE_UI: "false",
       PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false", PAPERCLIP_API_URL: base,
-      PAPERCLIP_BIND: "loopback", PAPERCLIP_TELEMETRY_DISABLED: "1" },
+      PAPERCLIP_BIND: "loopback", PAPERCLIP_TELEMETRY_DISABLED: "1",
+      PAPERCLIP_CHAOS_LEASE_FAULT_CONTROL: refuseStarts, PAPERCLIP_DEBUG_WORK_SIGNALS: "stale-issue-locks" },
   });
   const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
   let db: ReturnType<typeof createDb> | undefined;
@@ -81,7 +85,8 @@ async function startServer() {
     if (!res.ok) throw new Error(`${method} ${url} -> ${res.status} ${text.slice(0, 300)}`);
     return (text ? JSON.parse(text) : null) as T;
   };
-  return { db, req, log, stop, finishWork: path.join(work, "finish-work") };
+  return { db, req, log, stop, refuseStarts, finishWork: path.join(work, "finish-work"),
+    taskFolders: path.join(home, "instances", instanceId, "isolated-workspaces") };
 }
 
 describe("a run the server is still closing, on a real server process", () => {
@@ -132,5 +137,69 @@ describe("a run the server is still closing, on a real server process", () => {
     expect(closed.issueCommentStatus).toBe("retry_queued");
     const followUp = await until("the follow-up run", async () => (await runs()).find(row => row.retryOfRunId === run.id));
     expect(followUp.contextSnapshot).toMatchObject({ issueId: issue.id, wakeReason: "missing_issue_comment" });
+  }, 420_000);
+
+  // A person presses Retry on a task whose start broke. That start finds no place to work, so the server owes the task
+  // the next one. Closing the failed start reads `issue_work_products` before it plans that next start. The test holds it
+  // there until the stale-lock sweep, which the run's own end wakes, has judged the task.
+  it("keeps a person's Retry going when the lock sweep comes before the next start is planned", async () => {
+    const { db, req, log, refuseStarts, taskFolders } = server;
+    const company = await req("POST", "/api/companies", { name: "Made-up company, Retry" });
+    const agent = await req("POST", `/api/companies/${company.id}/agents`, { name: "Runner worker", role: "engineer",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", agent: "pi" } });
+    await until("the agent to be ready", async () => (await req("GET", `/api/agents/${agent.id}`)).status === "idle");
+    // Its first start breaks before any work: the folder that holds the tasks' files is not a folder.
+    mkdirSync(taskFolders, { recursive: true });
+    renameSync(taskFolders, `${taskFolders}.aside`);
+    writeFileSync(taskFolders, "");
+    const issue = await req("POST", `/api/companies/${company.id}/issues`, { title: "A task whose start breaks", status: "todo",
+      assigneeAgentId: agent.id });
+    const runs = () => req<any[]>("GET", `/api/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`);
+    // The held table also holds the task's own page, so its state is read from the task's activity.
+    const gaveUp = async () => (await req<any[]>("GET", `/api/issues/${issue.id}/activity`)).some(row =>
+      row.details?.status === "blocked" && row.details.latestRunErrorCode === "environment_provider_unavailable");
+    const offered = await until("the blocked task to offer Retry", async () => {
+      const row = await req("GET", `/api/issues/${issue.id}`);
+      return row.status === "blocked" && row.interruption?.canRetry && row.interruption;
+    });
+    rmSync(taskFolders);
+    renameSync(`${taskFolders}.aside`, taskFolders);
+    writeFileSync(refuseStarts, JSON.stringify({ token: "one-start", kind: "timeout", failures: 1 }));
+
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let held!: () => void;
+    const holding = new Promise<void>(resolve => { held = resolve; });
+    const hold = db.transaction(async tx => {
+      await tx.execute(sql`lock table issue_work_products in access exclusive mode`);
+      held();
+      await released;
+    });
+    let failed: any;
+    try {
+      await Promise.race([holding, hold]);
+      await req("POST", `/api/issues/${issue.id}/retry`, { observedRunId: offered.observedRunId, idempotencyKey: randomUUID() });
+      failed = await until("the start after Retry to fail", async () =>
+        (await runs()).find(row => row.id !== offered.observedRunId && row.status === "failed"));
+      const judgedFrom = log().length;
+      expect(failed.errorCode).toBe("environment_provider_unavailable");
+      // Only a Retry that keeps the task's folder is started again. A task in a sandbox keeps it; a local task whose first
+      // start broke has none, so this one row is written as the server writes it for the sandbox.
+      const kept = await db.execute(sql`update agent_wakeup_requests set payload = jsonb_set(payload, '{taskRetry,strategy}', '"continue"')
+        where run_id = ${failed.id} and payload->'taskRetry'->>'strategy' = 'fresh_isolated_workspace' returning id`);
+      expect(kept).toHaveLength(1);
+      // The sweep gives the task up, or books its next look and comes back at that time.
+      await until("the lock sweep to judge the task", async () => await gaveUp() || log().slice(judgedFrom).split("\n").some(line =>
+        line.includes('"stale-issue-locks"') && line.includes(issue.id) && line.includes('"deadline"')));
+    } finally {
+      release();
+      await hold;
+    }
+
+    const planning = await until("the server to decide the next start", async () => (await req<any[]>("GET",
+      `/api/heartbeat-runs/${failed.id}/events`)).find(row => /bounded retry|could not revalidate/i.test(row.message ?? "")));
+    expect.soft(planning.message).toContain("Scheduled bounded retry");
+    expect.soft((await req("GET", `/api/issues/${issue.id}`)).status).toBe("in_progress");
+    expect((await runs()).find(row => row.retryOfRunId === failed.id)).toMatchObject({ status: "scheduled_retry" });
   }, 420_000);
 });
