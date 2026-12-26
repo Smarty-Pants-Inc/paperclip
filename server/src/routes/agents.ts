@@ -203,7 +203,7 @@ import type {
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@paperclipai/shared";
 import { adapterSettingsService } from "../services/adapter-settings.js";
-import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
+import { keepsSkillLinks, skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
 import { agentPeerAccess, authorizationDeniedDetails, authorizationService, canManagePrimaryPeer, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
@@ -3437,6 +3437,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // assignments that resolve to the company library; stale keys remain
     // persisted and explicitly removable without reaching adapter runtimes.
     const runtimeSkillEntries = await companySkills.listRuntimeSkillEntries(companyId, {
+      // Fork: see keepsSkillLinks. Absent for all other adapters.
+      ...(keepsSkillLinks(adapterType) ? { listInstalledSources: true } : {}),
       materializeMissing: shouldMaterializeRuntimeSkillsForAdapter(adapterType),
       versionSelections: skillVersionSelectionMap(
         desiredSkillEntries.filter((entry) => resolvedKeys.has(entry.key)),

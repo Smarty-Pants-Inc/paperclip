@@ -4,7 +4,7 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { Db } from "@paperclipai/db";
-import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
+import { keepsSkillLinks, skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import {
   annotateConnectorSkills,
   applyConnectorSkills,
@@ -79,7 +79,8 @@ export async function buildAgentSkillSnapshotPayload(input: {
   getExperimentalSettings: () => Promise<{ enableBetaSkills?: boolean }>;
   listReadOnlyRuntimeSkillEntries: (
     companyId: string,
-    opts?: { versionSelections?: Map<string, string | null> },
+    // Fork: see keepsSkillLinks.
+    opts?: { versionSelections?: Map<string, string | null>; listInstalledSources?: boolean },
   ) => Promise<PaperclipSkillEntry[]>;
   withAssignedSkillVersions: (
     snapshot: AdapterSkillSnapshot,
@@ -107,7 +108,9 @@ export async function buildAgentSkillSnapshotPayload(input: {
       const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
         versionPinsEnabled: betaSkillsEnabled,
       });
-      return input.listReadOnlyRuntimeSkillEntries(input.agent.companyId, { versionSelections });
+      // Fork: the page needs the same proof of our own links as a sync or a run.
+      return input.listReadOnlyRuntimeSkillEntries(input.agent.companyId, { versionSelections,
+        ...(keepsSkillLinks(input.agent.adapterType) ? { listInstalledSources: true } : {}) });
     })(),
     resolveConnectorAssignments(input.db, {
       companyId: input.agent.companyId,

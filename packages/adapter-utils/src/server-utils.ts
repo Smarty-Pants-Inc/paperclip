@@ -275,6 +275,8 @@ export interface PaperclipSkillEntry {
   key: string;
   runtimeName: string;
   source: string;
+  /** Fork: every folder that this server installs or installed for a version of this skill. */
+  installedSources?: string[];
   versionId?: string | null;
   currentVersionId?: string | null;
   sourceStatus?: "available" | "missing";
@@ -4350,6 +4352,19 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+/**
+ * Fork: whether a link under this skill's name is Paperclip's own: it points at the skill's
+ * current folder, or at a folder that the server lists for a version of the same skill.
+ * Any other target is a person's choice, also when it is another skill's published folder.
+ */
+export function isManagedSkillTarget(
+  target: string | null | undefined,
+  entry: Pick<PaperclipSkillEntry, "source" | "installedSources">,
+): boolean {
+  if (!target) return false;
+  return target === entry.source || entry.installedSources?.includes(target) === true;
+}
+
 export async function syncPersistentSkillLinks(
   skillsHome: string,
   availableEntries: PaperclipSkillEntry[],
@@ -4359,11 +4374,13 @@ export async function syncPersistentSkillLinks(
   await fs.mkdir(skillsHome, { recursive: true });
   const installed = await readInstalledSkillTargets(skillsHome);
   for (const entry of availableEntries) {
-    if (isPaperclipSkillSourceMissing(entry)) continue;
     const target = path.join(skillsHome, entry.runtimeName);
     if (desired.has(entry.key)) {
-      await ensurePaperclipSkillSymlink(entry.source, target);
-    } else if (installed.get(entry.runtimeName)?.targetPath === entry.source) {
+      if (isPaperclipSkillSourceMissing(entry)) continue;
+      // Fork: also move a link that an earlier server or version left.
+      await ensurePaperclipSkillSymlink(entry.source, target, undefined, entry.installedSources);
+    // Fork: also remove such a link.
+    } else if (isManagedSkillTarget(installed.get(entry.runtimeName)?.targetPath, entry)) {
       await fs.unlink(target).catch(() => {});
     }
   }
@@ -4415,10 +4432,12 @@ export function buildPersistentSkillSnapshot(
     let managed = false;
     let detail: string | null = null;
 
-    if (installedEntry?.targetPath === available.source) {
+    // Fork: our own older link is managed, but it is not installed until it serves the listed version.
+    if (isManagedSkillTarget(installedEntry?.targetPath, available)) {
+      const current = installedEntry?.targetPath === available.source;
       managed = true;
-      state = desired ? "installed" : "stale";
-      detail = installedDetail ?? null;
+      state = desired && current ? "installed" : "stale";
+      detail = current ? installedDetail ?? null : "This link still serves another version. The next run updates it.";
     } else if (installedEntry) {
       state = "external";
       detail = desired ? externalConflictDetail : externalDetail;
@@ -4516,6 +4535,9 @@ function normalizeConfiguredPaperclipRuntimeSkills(
       key,
       runtimeName,
       source,
+      // Fork: keep the server's list of this skill's folders.
+      ...(Array.isArray(entry.installedSources)
+        ? { installedSources: entry.installedSources.filter((folder): folder is string => typeof folder === "string") } : {}),
       versionId:
         typeof entry.versionId === "string" && entry.versionId.trim().length > 0
           ? entry.versionId.trim()
@@ -4797,6 +4819,8 @@ export async function ensurePaperclipSkillSymlink(
     linkSource,
     linkTarget,
   ) => fs.symlink(linkSource, linkTarget),
+  // Fork: folders of the same skill's versions.
+  installedSources?: string[],
 ): Promise<"created" | "repaired" | "skipped"> {
   const existing = await fs.lstat(target).catch(() => null);
   if (!existing) {
@@ -4820,7 +4844,8 @@ export async function ensurePaperclipSkillSymlink(
     .stat(resolvedLinkedPath)
     .then(() => true)
     .catch(() => false);
-  if (linkedPathExists) {
+  // Fork: our own older link moves to the current folder even while the old folder still exists.
+  if (linkedPathExists && !isManagedSkillTarget(resolvedLinkedPath, { source, installedSources })) {
     return "skipped";
   }
 

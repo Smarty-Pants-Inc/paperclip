@@ -177,7 +177,8 @@ export async function ensureRemoteOpenCodeModelConfiguredAndAvailable(input: {
 
 async function ensureOpenCodeSkillsInjected(
   onLog: AdapterExecutionContext["onLog"],
-  skillsEntries: Array<{ key: string; runtimeName: string; source: string }>,
+  // Fork: `installedSources` as in PaperclipSkillEntry.
+  skillsEntries: Array<{ key: string; runtimeName: string; source: string; installedSources?: string[] }>,
   desiredSkillNames?: string[],
   skillsHome = resolveOpenCodeSkillsHome({}),
 ) {
@@ -198,7 +199,8 @@ async function ensureOpenCodeSkillsInjected(
     const target = path.join(skillsHome, entry.runtimeName);
 
     try {
-      const result = await ensurePaperclipSkillSymlink(entry.source, target);
+      // Fork: also move a link that an earlier server or version left.
+      const result = await ensurePaperclipSkillSymlink(entry.source, target, undefined, entry.installedSources);
       if (result === "skipped") continue;
       await onLog(
         "stderr",

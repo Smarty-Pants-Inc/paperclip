@@ -12,8 +12,11 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 // JSON adapter configuration and persisted run snapshots keep their existing shape.
 const prepared = Symbol("preparedSkill");
 const remoteBundles = new WeakSet<NativeRuntimeAssetReference>();
-export function preparedSkillSource(bundle: NativeRuntimeAssetReference, destination: "local" | "runner" = "local") {
+// Fork: folders that a directory adapter's agent reads directly.
+const folderBundles = new WeakSet<NativeRuntimeAssetReference>();
+export function preparedSkillSource(bundle: NativeRuntimeAssetReference, destination: "local" | "runner" | "folder" = "local") {
   if (destination === "runner") remoteBundles.add(bundle);
+  if (destination === "folder") folderBundles.add(bundle);
   return { source: bundle.rootPath, [prepared]: bundle };
 }
 
@@ -29,7 +32,8 @@ export async function preparedSkillAvailable(entry: { source: string; versionId?
   if (!bundle || remoteBundles.has(bundle)) return true;
   // Generated connector and MCP skills have no version to reinstall at launch.
   // Invalidate the warm preparation if any file changed or its snapshot was evicted.
-  return withRuntimeAssetUse(bundle.digest, async () => entry.versionId
+  // Fork: the same for a directory adapter, whose agent reads its folder without another check at launch.
+  return withRuntimeAssetUse(bundle.digest, async () => entry.versionId && !folderBundles.has(bundle)
     ? installedSkillAvailable(bundle)
     : Boolean(await verifyCachedPublishedAsset(bundle.digest, bundle.manifestDigest)));
 }
