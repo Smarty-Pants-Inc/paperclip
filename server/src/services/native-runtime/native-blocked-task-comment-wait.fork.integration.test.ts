@@ -12,7 +12,7 @@ import { chmod, cp, stat } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, assets, chatCompletionDeliveries, chatTaskHandoffs, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { currentProcessStartedAtMs } from "../controller-process-identity.js";
@@ -172,6 +172,17 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect((await claim()).failureCode).toBe(how === "busy files" ? "agent_directory_operation_busy" : "resume_preparation_failed");
   }
 
+  /** Re-check the waiting run as it comes due, until the turn ends. */
+  const turnEnds = (runId: string) => expect.poll(async () => {
+    const { status } = await row(runId);
+    if (status !== "running") return status;
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.runId} = ${runId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+    return (await row(runId)).status;
+  }, { timeout: 45_000, interval: 250 }).not.toBe("running");
+
   type Case = [string, { status?: "blocked" | "todo"; dependency?: true; wake?: Wake; back?: Parameters<typeof comesBack>[1]; then?: () => Promise<unknown> }];
   boxIt.each<Case>([
     ["the task is in progress", {}],
@@ -190,16 +201,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const waiting = await runWaits(status, dependency, wake), { second } = waiting;
     if (back) await comesBack(waiting, back);
     await then?.();
-    // Re-check the waiting run as it comes due, until the turn ends.
-    await expect.poll(async () => {
-      const status = (await t.runs())[1]!.status;
-      if (status !== "running") return status;
-      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-        .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
-      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-      await t.heartbeat.drainActiveRunExecutions();
-      return (await t.runs())[1]!.status;
-    }, { timeout: 45_000, interval: 250 }).not.toBe("running");
+    await turnEnds(second.id);
     const opens = await t.opens();
     expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
     expect(opens.slice(1)).toEqual([{ event: "resume", thread: opens[0]!.thread }]);
@@ -207,6 +209,99 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     // An answer on a blocked task checks nothing out: the task still waits for the other one.
     if (status === "todo" || dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
+  }, 200_000);
+
+  // In these cases the queue writes every request itself. No test gives a request its run.
+  const finalization = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
+  const wakeFor = (reason: string, source: string, actor: "user" | "agent" | "system", id: string, payload: Record<string, unknown>) =>
+    t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason, requestedByActorType: actor, requestedByActorId: id,
+      payload: { issueId: t.issueId, ...payload }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, source, wakeReason: reason, ...payload,
+        ...(payload.commentId ? { wakeCommentId: payload.commentId } : {}) } });
+  /** A colleague's run takes a place of the servers, until it is told to leave. */
+  const takePlace = async () => {
+    const [run] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: await colleague(), status: "running",
+      invocationSource: "automation", startedAt: new Date(), processStartedAt: new Date(), contextSnapshot: {} }).returning();
+    return () => t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+  };
+  /** So many more runs may start on this server, or on one that starts now. Every run of the database counts. */
+  const withFreePlaces = async <T>(free: number, go: () => Promise<T>) => {
+    const taken = await t.db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"));
+    process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS = String(taken + free);
+    try { return await go(); } finally { delete process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS; }
+  };
+
+  boxIt.each([
+    ["nothing else", true], ["a finished task that an agent reported", true], ["a finished task that the server reported", true],
+    ["another person's message, deleted in the wait", true], ["a finished task, while somebody else asked with her message", false],
+  ])("starts a person's message that was saved with %s only if she asked for it: %s", async (first, asked) => {
+    await setup(false);
+    const { db, companyId, issueId, owner } = t, anna = randomUUID();
+    await db.insert(authUsers).values({ id: anna, name: "Anna", email: `${anna}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: anna, principalType: "user", status: "active", membershipRole: "owner" });
+    // The other server is full once its turn ends, so this one starts what was saved behind that turn.
+    const other = await withFreePlaces(1, () => t.otherServer());
+    await t.hold("answer");
+    await t.refuseSteer();
+    const turn = t.say("Check March.", {}, other.wakeup);
+    await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(1);
+    const leave = await takePlace();
+    const says = async (body: string, author: string, requester = author) => {
+      const comment = await issueService(db).addComment(issueId, body, { userId: author });
+      await wakeFor("issue_commented", "issue.comment", "user", requester, { commentId: comment.id, mutation: "comment" });
+      return comment;
+    };
+    if (first.startsWith("a finished task")) {
+      const done = await openDependency();
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, done));
+      const agent = first.endsWith("an agent reported");
+      await wakeFor("issue_blockers_resolved", "issue.blockers_resolved", agent ? "agent" : "system", agent ? await colleague() : "dependency-backstop",
+        { resolvedBlockerIssueId: done, blockerIssueIds: [done], mutation: "blocker_done" });
+    }
+    const early = first.startsWith("another person") ? await says("Never mind this one.", anna) : undefined;
+    const words = `${WORDS} Use invoice ${randomUUID()}.`;
+    await says(words, owner, asked ? owner : anna);
+    await openDependency();
+    await t.release("answer");
+    await turn;
+    await db.update(issues).set({ status: "blocked", completedAt: null }).where(eq(issues.id, issueId));
+    await t.drain();
+    await leave();
+    const [before, waiting] = await t.runs();
+    expect(before!.status, before!.error ?? "").toBe("succeeded");
+    expect((await finalization(waiting!.id)).failureDetail, "it waits for the other server").toMatchObject({ waitingForOwner: { runId: before!.id } });
+    if (early) await issueService(db).tombstoneComment(early.id, { actorType: "user", userId: anna });
+    await expect.poll(async () => (await finalization(before!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    if (asked) await turnEnds(waiting!.id);
+    else for (const seconds of [60, 660]) expect(await take(db, waiting!.id, seconds), `nobody asked for her message, ${seconds}`).toEqual([]);
+    expect((await row(waiting!.id)).status, waiting!.id).toBe(asked ? "succeeded" : "failed");
+    expect(await t.heard(words)).toBe(asked ? 1 : 0);
+  }, 200_000);
+
+  boxIt.each(["a finished tool job", "a refresh of its connected tools"])("answers a person's queued message that %s has joined", async what => {
+    await setup(false);
+    const { db, agentId, issueId, owner } = t, job = what === "a finished tool job";
+    const other = await t.otherServer();
+    await t.say("Check March.", {}, other.wakeup);
+    const [before] = await t.drain();
+    expect(before!.status, before!.error ?? "").toBe("succeeded");
+    await openDependency();
+    await db.update(issues).set({ status: job ? "blocked" : "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+    const leave = await takePlace();
+    await withFreePlaces(0, async () => {
+      const comment = await issueService(db).addComment(issueId, WORDS, { userId: owner });
+      await wakeFor("issue_commented", "issue.comment", "user", owner, { commentId: comment.id, mutation: "comment" });
+      if (job) await wakeFor("issue_commented", "mcp_task.settled", "system", "tool_gateway", { mutation: "tool_task" });
+      else await wakeFor("issue_commented", "connection_tools.refreshed", "agent", agentId, { mutation: "connection_tools_refreshed" });
+    });
+    await leave();
+    await t.drain();
+    const [, waiting] = await t.runs();
+    expect(waiting!.contextSnapshot).toMatchObject({ source: job ? "mcp_task.settled" : "connection_tools.refreshed" });
+    expect((await finalization(waiting!.id)).failureDetail, "it waits for the other server").toMatchObject({ waitingForOwner: { runId: before!.id } });
+    await expect.poll(async () => (await finalization(before!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    await turnEnds(waiting!.id);
+    expect((await row(waiting!.id)).status, waiting!.id).toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
   }, 200_000);
 
   // Setup reached the configuration comparison (heartbeat/workspaces.ts), not a project command.

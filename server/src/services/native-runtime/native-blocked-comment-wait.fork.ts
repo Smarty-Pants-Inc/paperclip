@@ -60,12 +60,15 @@ async function requestedLiveComment(tx: Db, task: Task, run: Run): Promise<boole
 
   const usual = hasVerifiedInteractionSource(wakeReason, context);
   if (!usual && wakeReason !== "issue_commented") return false;
-  const requests = await tx.select({
-    source: agentWakeupRequests.source, trigger: agentWakeupRequests.triggerDetail, payload: agentWakeupRequests.payload,
-    actor: agentWakeupRequests.requestedByActorType, requester: agentWakeupRequests.requestedByActorId,
-  }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.runId, run.id),
-    eq(agentWakeupRequests.agentId, run.agentId), inArray(agentWakeupRequests.status, ["claimed", "coalesced"]),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`));
+  const ofTask = and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`);
+  const own = await tx.select().from(agentWakeupRequests).where(and(ofTask, eq(agentWakeupRequests.runId, run.id),
+    inArray(agentWakeupRequests.status, ["claimed", "coalesced"])));
+  // A message that joined a saved wake keeps a request of its own. That one names the wake, and only the wake gets the run.
+  const joined = await tx.select().from(agentWakeupRequests).where(and(ofTask, isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.status, "coalesced"),
+    inArray(sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`, own.map(({ id }) => id))));
+  const requests = [...own, ...joined];
   const live = await tx.select({ id: issueComments.id, user: issueComments.authorUserId, agent: issueComments.authorAgentId,
     type: issueComments.authorType, key: issueComments.clientRequestId }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, task.id), inArray(issueComments.id, ids), isNull(issueComments.deletedAt)));
@@ -74,7 +77,7 @@ async function requestedLiveComment(tx: Db, task: Task, run: Run): Promise<boole
   const plugin = typeof source === "string" && /^plugin:\S+$/.test(source)
     && typeof context.sourceCommentId === "string" && ids.includes(context.sourceCommentId)
     && requests.some(({ payload }) => payload?.mutation === "comment" && payload.commentId === context.sourceCommentId);
-  return requests.some(({ source: channel, trigger, payload, actor, requester }) => {
+  return requests.some(({ source: channel, triggerDetail: trigger, payload, requestedByActorType: actor, requestedByActorId: requester }) => {
     if (!requester || !payload) return false;
     const requested = [payload.commentId, payload.wakeCommentId, ...queuedCommentIdsFromWakePayload(payload)];
     return requested.some(id => {
@@ -91,7 +94,9 @@ async function requestedLiveComment(tx: Db, task: Task, run: Run): Promise<boole
       // The board can interrupt with a queued comment. Stop and Pause also return comments without a source tag.
       if (source == null) return (channel === "issue" && trigger === "comment")
         || (context.triggeredBy === "board" && context.actorId === requester);
-      return source === "interaction.permission_recheck" || source === "issue.document_annotation_reaction"
+      // A finished tool job or a refresh of connected tools can join a queued message. It has none itself and leaves its tag on the run.
+      return source === "mcp_task.settled" || source === "connection_tools.refreshed"
+        || source === "interaction.permission_recheck" || source === "issue.document_annotation_reaction"
         || source === "issue.interaction.respond" || source === "external_chat.interaction.resolve"
         || (payload.mutation === "interaction" && CHAT_PROVIDERS.some(provider => source === `chat:${provider}`));
     });
