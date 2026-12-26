@@ -6,16 +6,21 @@ it isn't. The rules of the script stand at its top; this page is about the readi
 
 ## What the count can clear
 
-- **Same failure.** The package path, title, source expression and printed frame line must agree. The error includes both sides
-  of an assertion, including counts, status codes, long numbers and browser diagnostics. Two identical expressions on different
-  lines are different evidence. The count ignores recognizable clocks, durations, local ports and UUIDs, not numbers in general.
+- **Same failure.** Compare the resolved test file, title, source expression and diagnostic, including both sides of an
+  assertion, counts, status codes, long numbers and browser details. An insertion above a Vitest assertion need not change
+  the count. The same preceding source lines and expression must identify one block in the same source file in the line
+  checkout. If the block repeats, the source is unavailable or the log prints no context, require the same line number.
+  The count ignores recognizable clocks, durations, local ports and UUIDs, not numbers in general.
 - **Same attempt.** A saved result belongs to one repository, run, attempt, update time and reader format. A rerun can replace a
   failure with a pass without changing the run number. Never carry a red over from the superseded attempt.
 - **Whole result.** A watchdog stop rules out the entire line run, not just that job. Fewer than three whole runs, a missing log,
   a missing command exit or fewer failures than the reporter counted means **no verdict**. An unexplained annotation, killed
   process, failed suite or step without a test is for a reader. A suite that didn't load doesn't prove that a changed test ran.
-- **A repeat.** A later pass has to name the same case. A green job or a Vitest file total alone doesn't tell us that. A red
-  under `byDesign` still needs its twin, even alongside a different error. For Vitest the unchanged twin file must still contain
+- **A repeat.** Only a later attempt can clear a red. Playwright must name the case. For Vitest, the same job must show the
+  same file passing in full with the same number of tests, none skipped. If the failed log omits the file total, the file must
+  be unchanged and the newest three whole line runs must independently show the same full passing count as the repeat.
+  A green job alone, a different file or a partial collection is not enough.
+- **Red by design.** A red under `byDesign` still needs its twin, even alongside a different error. For Vitest the unchanged twin file must still contain
   the listed words and pass in full with exactly `twinTests` cases. Review that count against a full run if the file changes.
   A short collection, skip or red in that file isn't proof. The report names both sides.
 
@@ -25,7 +30,7 @@ Look at the error and the failing line, never at the title alone. Then, in this 
 
 1. **It is, without a repeat,** if the change touches the failing test, the code it names or the types it uses; if a build, a type check
    or a policy step is red with an error about a changed file; or if a test of the change never ran.
-2. **It isn't,** if a run of the bare line shows the same error on the same line of the test, and the change touches nothing near it.
+2. **It isn't,** if a run of the bare line shows the same error at the same assertion, and the change touches nothing near it.
    The report says in how many of the fifteen.
 3. **It isn't,** if the same commit passes when the whole file is played again, often enough: eight green rounds say little about a case
    that fails once in 28.
@@ -58,8 +63,9 @@ it: say what the error means for the person, and why the change can't have cause
 - The paths under `elsewhere` in `known-reds.json`, each with where it runs.
 - What landed after the commit that the status names. No conflict is no proof: two changes in different files can break together.
 - A check that was only made weaker. That's for the review of the change. File totals don't prove which cases were collected.
-- A green Rust library sibling doesn't prove that a new module was linked. For Node, only direct, unfiltered file arguments
-  count as file evidence. If a command builds its list dynamically, check the job yourself.
+- A passing library test in the file's own Rust crate counts for a modified source module, not for a new one. A new module
+  needs a reader. A standalone Rust test or binary still needs its own target. For Node, only direct, unfiltered file
+  arguments count as file evidence. If a command builds its list dynamically, check the job yourself.
 
 ## Faults that new changes often bring
 
