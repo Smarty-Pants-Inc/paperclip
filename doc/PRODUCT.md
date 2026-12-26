@@ -594,7 +594,12 @@ recipient, with the affected tasks, agents and run logs inside. When the account
 reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
-retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
+retry state and distinguishes a scheduled recheck from a reported reset.
+For ordinary usage waits, the first three retries follow the provider clock,
+then retries wait at least 15 minutes and, after six missed resets, an hour.
+Daily checks before a reported reset and work held before dispatch do not
+count. A successful turn, an account change, a person's reply or Retry resets
+the task's pace. These waits do not exhaust a retry budget. Exhausted retries
 return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
