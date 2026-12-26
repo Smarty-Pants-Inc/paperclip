@@ -15,6 +15,9 @@ const TASK = "Order the banner for the launch";
 const WORDS = "Yes, please pay for the banner and approve what waits for me.";
 const REASON = "The banner is in the launch budget.";
 const SWITCH = "My main agent may answer my cards and approvals for me";
+/** What the switch says about these four kinds, and about cards that anyone may answer. */
+const FOUR_KINDS = "If a card or an approval is about money, words that leave the org, access or deleting, your main agent answers it only after you have written to it since it came up. Any message from you in its chat counts, even one about something else; your main agent judges whether you meant this. It has to name the message, and the page links to it. The agent that asks has to say on the card that it's about one of these. If it marks one wrongly and your main agent misses it too, it can still be answered.";
+const ANYONE_MAY = "So are cards that anyone may answer: any agent can answer those, whether this is on or off, unless the agent that asked marked the card as being about money, words that leave the org, access or deleting. The review of a task's plan stays open to other agents even then.";
 
 /** The call with this run's own token, and the run itself. */
 const CALL = `const api = process.env.PAPERCLIP_API_URL.replace(/\\/$/, "") + "/api";
@@ -107,6 +110,7 @@ test("the pages say why a person's agent answered for her, and only who may open
     await a.page.goto(`/${company.issuePrefix}/agents/${smarty.id}/instructions`);
     const answers = a.page.getByRole("switch", { name: SWITCH });
     await expect(answers).toBeVisible({ timeout: 45_000 });
+    for (const text of [FOUR_KINDS, ANYONE_MAY]) await expect.soft(a.page.getByRole("region", { name: SWITCH })).toContainText(text);
     await answers.click();
     await expect(answers).toHaveAttribute("aria-checked", "true", { timeout: 20_000 });
 
@@ -144,7 +148,7 @@ test("the pages say why a person's agent answered for her, and only who may open
       await b.page.goto(url);
       const seen = b.page.getByTestId("answers-for-person");
       await expect(seen).toContainText(REASON, { timeout: 45_000 });
-      await expect(seen).toContainText("They had written about it in their own chat.");
+      await expect.soft(seen).toContainText("They had written to their main agent since this came up.");
       await expect(seen.getByRole("link")).toHaveCount(0);
     }
     expect((await call(b.page, "GET", `/api/issues/${chat.id}`)).status).toBe(404);

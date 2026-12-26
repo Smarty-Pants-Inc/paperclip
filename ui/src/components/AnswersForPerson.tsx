@@ -17,7 +17,7 @@ function Words({ answer, isViewer }: { answer: AnswerForPerson; isViewer: boolea
   return <>{" "}{message
     ? <Link to={`/issues/${message.issueId}#comment-${message.commentId}`} className="underline underline-offset-2 hover:text-foreground">
       {isViewer ? "What you wrote" : "What they wrote"}</Link>
-    : "They had written about it in their own chat."}</>;
+    : isViewer ? "You had written to your main agent since this came up." : "They had written to their main agent since this came up."}</>;
 }
 
 function Answers({ item, viewerId, personLabel, namesWho = false }: { item: Item; viewerId?: string | null; personLabel?: (userId: string) => string | null | undefined;
