@@ -215,8 +215,6 @@ const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
 const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-executable";
 const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
-const MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS: usize = 16;
-const MAX_PROVIDER_RPC_FRAME_ID_BYTES: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
@@ -958,7 +956,6 @@ pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
     stderr_tail: BoundedLogBuffer,
-    rpc_frame_tail: VecDeque<Value>,
     config: CodexProviderConfig,
     authorized_tools: Vec<AuthorizedTool>,
     next_request_id: u64,
@@ -966,7 +963,6 @@ pub struct CodexProvider {
     provider_session_id: Option<String>,
     observed_model: Option<String>,
     active_provider_turn_id: Option<String>,
-    restored_restart_lost_turn_id: Option<String>,
     pending_messages: VecDeque<BufferedProviderMessage>,
     deferred_ambiguous_messages: VecDeque<BufferedProviderMessage>,
     pending_message_bytes: usize,
@@ -1425,7 +1421,6 @@ impl CodexProvider {
                 MAX_PROVIDER_STDERR_LINES,
                 MAX_PROVIDER_STDERR_BYTES,
             ),
-            rpc_frame_tail: VecDeque::new(),
             config: config.clone(),
             authorized_tools,
             next_request_id: 1,
@@ -1433,7 +1428,6 @@ impl CodexProvider {
             provider_session_id: None,
             observed_model: None,
             active_provider_turn_id: None,
-            restored_restart_lost_turn_id: None,
             pending_messages: VecDeque::new(),
             deferred_ambiguous_messages: VecDeque::new(),
             pending_message_bytes: 0,
@@ -1604,11 +1598,6 @@ impl CodexProvider {
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
-                provider.restored_restart_lost_turn_id = if config.provider == "pi_rpc" {
-                    latest_recoverable_restored_lost_turn_id(&snapshot)
-                } else {
-                    None
-                };
             }
             Ok(())
         })();
@@ -1688,10 +1677,6 @@ impl CodexProvider {
 
     pub fn active_provider_turn_id(&self) -> Option<&str> {
         self.active_provider_turn_id.as_deref()
-    }
-
-    pub(crate) fn restored_restart_lost_turn_id(&self) -> Option<&str> {
-        self.restored_restart_lost_turn_id.as_deref()
     }
 
     pub(crate) fn ambiguous_turn_start_pending(&self) -> bool {
@@ -2608,7 +2593,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self.parse_inbound_provider_message(&line)?;
+            let message = parse_provider_message(&line)?;
             if self
                 .pending_messages
                 .len()
@@ -3230,21 +3215,19 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self
-                .parse_inbound_provider_message(&line)
-                .map_err(|error| {
-                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                        trace.interpretation(
-                            frame_id,
-                            "rust_jsonrpc_parse",
-                            "codex.jsonrpc.invalid",
-                            "rejected",
-                            Vec::new(),
-                            "Provider frame was not valid JSON-RPC",
-                        );
-                    }
-                    error
-                })?;
+            let message = parse_provider_message(&line).map_err(|error| {
+                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                    trace.interpretation(
+                        frame_id,
+                        "rust_jsonrpc_parse",
+                        "codex.jsonrpc.invalid",
+                        "rejected",
+                        Vec::new(),
+                        "Provider frame was not valid JSON-RPC",
+                    );
+                }
+                error
+            })?;
             (message, trace_frame_id)
         };
         if !allow_control && !self.disconnected_message_is_passive(&message) {
@@ -4034,7 +4017,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self.parse_inbound_provider_message(&line)?;
+            let message = parse_provider_message(&line)?;
             let bytes = json_size(&message, "buffered Codex provider message")?;
             self.pending_message_bytes =
                 retain_buffered_message_bytes(self.pending_message_bytes, bytes).ok_or_else(
@@ -4235,62 +4218,7 @@ impl CodexProvider {
                 );
             }
         }
-        self.process.send(value)?;
-        self.record_rpc_frame("outbound", value);
-        Ok(())
-    }
-
-    fn record_rpc_frame(&mut self, direction: &str, value: &Value) {
-        self.rpc_frame_tail
-            .push_back(rpc_frame_summary(direction, value));
-        while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
-            self.rpc_frame_tail.pop_front();
-        }
-    }
-
-    fn parse_inbound_provider_message(&mut self, line: &str) -> Result<Value, LocalRunnerError> {
-        match parse_provider_message(line) {
-            Ok(value) => {
-                self.record_rpc_frame("inbound", &value);
-                Ok(value)
-            }
-            Err(error) => {
-                self.rpc_frame_tail.push_back(json!({
-                    "direction": "inbound",
-                    "type": "unparseable",
-                    "id": Value::Null,
-                }));
-                while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
-                    self.rpc_frame_tail.pop_front();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Diagnostic only: a bounded tail of the provider's last RPC frame types
-    /// and ids. Never frame params, results or message text.
-    pub(crate) fn recent_rpc_frames(&self) -> Vec<Value> {
-        self.rpc_frame_tail.iter().cloned().collect()
-    }
-
-    /// Diagnostic only: how the process exit reached the runner. Names the
-    /// exit code, signal and which stdout/stderr reader saw EOF.
-    pub(crate) fn exit_path_diagnostic(
-        &self,
-        exit_code: Option<i32>,
-        signal: Option<i32>,
-    ) -> Value {
-        json!({
-            "exitCode": exit_code,
-            "signal": signal,
-            "stdoutReaderEof": self.process.stdout_reader_saw_eof(),
-            "stderrReaderEof": self.process.stderr_reader_saw_eof(),
-            "stdoutReaderFailed": self.process.stdout_failed(),
-            "stdoutDrained": self.process.stdout_drained(),
-            "outputChannelDisconnected": self.process.output_channel_disconnected(),
-            "closeOrder": self.process.close_order(),
-        })
+        self.process.send(value)
     }
 
     fn trace_inbound(&mut self, line: &str) -> Option<u64> {
@@ -4366,21 +4294,19 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self
-                .parse_inbound_provider_message(&line)
-                .map_err(|error| {
-                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                        trace.interpretation(
-                            frame_id,
-                            "rust_jsonrpc_parse",
-                            "codex.jsonrpc.invalid",
-                            "rejected",
-                            Vec::new(),
-                            "Provider frame was not valid JSON-RPC",
-                        );
-                    }
-                    ProviderRequestError::Ambiguous(error)
-                })?;
+            let message = parse_provider_message(&line).map_err(|error| {
+                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                    trace.interpretation(
+                        frame_id,
+                        "rust_jsonrpc_parse",
+                        "codex.jsonrpc.invalid",
+                        "rejected",
+                        Vec::new(),
+                        "Provider frame was not valid JSON-RPC",
+                    );
+                }
+                ProviderRequestError::Ambiguous(error)
+            })?;
             if message.get("id").and_then(Value::as_u64) == Some(request_id)
                 && message.get("method").is_none()
             {
@@ -4518,32 +4444,12 @@ impl CodexProvider {
 fn verified_opencode_launch(
     profile: &OpenCodeLaunchProfile,
 ) -> Result<VerifiedProcessLaunch, LocalRunnerError> {
-    let (command, proxy, executable) = std::thread::scope(|scope| {
-        let proxy_handle = scope.spawn(|| {
-            verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
-                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
-        });
-        let executable_handle = scope.spawn(|| {
-            verify_launch_artifact(&profile.executable, "OpenCode provider executable")
-                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
-        });
-        let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
-            .map_err(|error| LocalRunnerError::invalid(error.to_string()));
-        let proxy = proxy_handle.join().unwrap_or_else(|_| {
-            Err(LocalRunnerError::invalid(
-                "OpenCode proxy script verification panicked",
-            ))
-        });
-        let executable = executable_handle.join().unwrap_or_else(|_| {
-            Err(LocalRunnerError::invalid(
-                "OpenCode provider executable verification panicked",
-            ))
-        });
-        (command, proxy, executable)
-    });
-    let command = command?;
-    let proxy = proxy?;
-    let executable = executable?;
+    let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
+        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let proxy = verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
+        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let executable = verify_launch_artifact(&profile.executable, "OpenCode provider executable")
+        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
     let proxy = if is_node_interpreter(&profile.command.path) {
         VerifiedProcessArgument::CommonJsArtifact(proxy)
     } else {
@@ -4749,40 +4655,6 @@ fn stopped_tool_reply(provider: &str) -> Value {
         reply["outcome"] = json!("cancelled");
     }
     reply
-}
-
-fn bounded_rpc_frame_id(value: &str) -> String {
-    let mut end = value.len().min(MAX_PROVIDER_RPC_FRAME_ID_BYTES);
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end]
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect()
-}
-
-fn rpc_frame_summary(direction: &str, value: &Value) -> Value {
-    let id = value
-        .get("id")
-        .filter(|id| !id.is_null())
-        .and_then(|id| match id {
-            Value::String(text) => Some(Value::String(bounded_rpc_frame_id(text))),
-            Value::Number(number) => Some(Value::Number(number.clone())),
-            _ => None,
-        })
-        .unwrap_or(Value::Null);
-    let frame_type = match value.get("method").and_then(Value::as_str) {
-        Some(method) => bounded_method(method),
-        None if value.get("error").is_some() => "error".to_owned(),
-        None if value.get("result").is_some() => "response".to_owned(),
-        None => "unknown".to_owned(),
-    };
-    json!({
-        "direction": direction,
-        "type": frame_type,
-        "id": id,
-    })
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {
@@ -5053,28 +4925,6 @@ fn latest_active_turn_id(snapshot: &Value) -> Option<String> {
         })
         .and_then(|turn| turn.get("id").and_then(Value::as_str))
         .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-/// Pi's own contract reports the in-progress turn a restored process no longer
-/// owns as failed with this typed, recoverable cause. Only that exact evidence
-/// can prove the turn was lost to a restart rather than rejected by the provider.
-fn latest_recoverable_restored_lost_turn_id(snapshot: &Value) -> Option<String> {
-    snapshot
-        .pointer("/thread/turns")
-        .and_then(Value::as_array)
-        // Never look past a newer provider verdict for a prior loss.
-        .and_then(|turns| turns.last())
-        .filter(|turn| {
-            turn.get("status").and_then(Value::as_str) == Some("failed")
-                && turn.pointer("/error/code").and_then(Value::as_str)
-                    == Some("provider_turn_lost_on_restore")
-                && turn.pointer("/error/recoverable").and_then(Value::as_bool) == Some(true)
-        })
-        .and_then(|turn| turn.get("id").and_then(Value::as_str))
-        .filter(|value| {
-            !value.is_empty() && value.len() <= 240 && !value.chars().any(char::is_control)
-        })
         .map(str::to_owned)
 }
 

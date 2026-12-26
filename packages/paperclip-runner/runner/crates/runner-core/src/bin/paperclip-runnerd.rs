@@ -129,8 +129,6 @@ fn build_metadata() -> serde_json::Value {
         "opencodeRecoveryIntegrityVersion": 1,
         "durableSessionCapabilities": ["unlimited_runtime", "connection_lease_renewal"],
         "externalProviderCapabilities": ["openai_dot_mcp", "grok_bot_mcp", "muse_external_v1"],
-        // Fork: a fresh run.attach may name a new driver command for a stopped Pi session.
-        "piRunAttachCapabilities": ["driver_command"],
         "nativeExecutionVersion": 1,
         "harnessDriverVersion": 1,
         "prp": {
