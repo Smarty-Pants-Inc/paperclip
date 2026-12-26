@@ -42,7 +42,7 @@ import { failedRunnerSignIn, type RunnerIngressSignInProgress } from "../../real
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
-import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
+import { notifyNativeCommandOwnerAttached, readNativeTurnEnd } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
@@ -632,6 +632,8 @@ type ActiveNativeSession = {
   /** Fork: the turn that a confirmed Stop interrupted last, and when. */
   stoppedTurn?: { turnId: string; at: Date };
   cancelStoppedTurn?: (stoppedAt: Date) => Promise<unknown>;
+  /** Fork: how this turn ended, by the Runner's own event, once that is saved. */
+  savedTurnEnd?: (turnId: string) => Promise<string | undefined>;
   restartDetach?: Promise<void>;
 };
 
@@ -15196,6 +15198,7 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
     if (active.holdInterruptSent) return "no_turn";
     active.holdInterruptSent = true;
   }
+  const until = Date.now() + (input.timeoutMs ?? 10_000);
   let timeout: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
@@ -15210,11 +15213,29 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
         timeout = setTimeout(() => reject(new Error("native_turn_interrupt_timeout")), input.timeoutMs ?? 10_000);
       }),
     ]);
+  } catch (error) {
+    const end = input.reason === "person_stop" && !input.onlyIfHeldIdle ? await endOfUnstoppedTurn(active, turnId, error, until) : undefined;
+    // An earlier press has ended this turn: this one gets the same answer.
+    if (end && active.stoppedTurn?.turnId === turnId) return { turnId };
+    if (end === "turn.completed") return "no_turn";
+    throw error;
   } finally {
     if (timeout) clearTimeout(timeout);
   }
   if (input.reason === "person_stop" && !input.onlyIfHeldIdle) awaitStoppedTurn(input.runId, active, turnId);
   return { turnId };
+}
+
+/** Fork: Pi refuses a Stop on a turn that it has ended, and already while it saves that turn's history, which takes it up to 8 s. The Stop is too late then,
+ * but the refusal alone doesn't say so: Pi refuses for other reasons too. What tells is the Runner's own event of the turn's end. It is waited for as long as
+ * this Stop may take. A Stop that got no answer isn't waited for any longer. Without that event the caller cancels the run. */
+async function endOfUnstoppedTurn(active: ActiveNativeSession, turnId: string, error: unknown, until: number) {
+  const refused = error instanceof Error && ("runnerCommandResult" in error || "code" in error && error.code === "already_terminal");
+  for (;;) {
+    const end = await active.savedTurnEnd?.(turnId);
+    if (end || !refused || active.cancelRequested || Date.now() >= until) return end;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
 }
 
 /** Fork: the provider confirmed a Stop, but only the end of its turn ends the run. Some turns take minutes for that and are left alone. One that is
@@ -20611,7 +20632,8 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
-                  claim: { leaseOwner, generation: controllerGeneration }, cancelStoppedTurn: input.cancelStoppedTurn };
+                  claim: { leaseOwner, generation: controllerGeneration }, cancelStoppedTurn: input.cancelStoppedTurn,
+                  savedTurnEnd: turnId => readNativeTurnEnd(input.db, input.execution.binding.companyId, input.execution.binding.runId, turnId) };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.
