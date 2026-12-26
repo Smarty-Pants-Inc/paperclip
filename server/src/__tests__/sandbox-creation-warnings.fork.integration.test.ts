@@ -1,6 +1,6 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -174,16 +174,24 @@ describe("warnings for unanswered sandbox creations", () => {
       const sweeps: Promise<void>[] = [];
       await db.transaction(async tx => {
         await tx.select().from(operations).where(row.where).for("update");
-        // Hold both retry writes until the provider has received both inspections.
-        const both = new Promise<void>(resolve => {
-          const watcher = watch(join(boxes, "asked.jsonl"), () => {
-            if (row.questions() < 2) return;
-            watcher.close();
-            resolve();
-          });
-        });
         sweeps.push(server.sweep(), peer.sweep());
-        await both;
+        // Wait for both sessions at this row, not just both provider calls. The second
+        // waiter can queue behind the first rather than directly behind our transaction.
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const deadline = Date.now() + 60_000;
+        for (;;) {
+          const [result] = await db.execute<{ queued: number }>(sql`
+            with waiting as (
+              select pid, pg_blocking_pids(pid) as blockers from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'
+                and query like '%sandbox_creation_operations%'
+            )
+            select count(*)::int as queued from waiting
+            where ${holder!.pid} = any(blockers) or blockers &&
+              array(select pid from waiting where ${holder!.pid} = any(blockers))`);
+          if (result!.queued === 2) break;
+          if (Date.now() >= deadline) throw new Error("Both cleanup processes did not queue at the locked operation");
+        }
       });
       await Promise.all(sweeps);
       expect(row.questions()).toBe(2);
@@ -212,6 +220,56 @@ describe("warnings for unanswered sandbox creations", () => {
     expect(lease!.metadata).not.toHaveProperty("creationRecoveryWarnedAtMs");
     expect(JSON.parse(readFileSync(file, "utf8")).state).toBe("destroyed");
     expect(state).toBe("resolved");
+  }, 120_000);
+
+  it("warns on every failed cleanup handoff for a newly found or already recorded sandbox", async () => {
+    const found = await loseAnswer(), recorded = await loseAnswer();
+    for (const row of [found, recorded]) await row.due();
+    await server.sweep();
+    expect([found.count(), recorded.count()]).toEqual([1, 1]);
+
+    const { id, companyId, environmentId, runId } = found;
+    writeFileSync(join(boxes, `${id}.json`), JSON.stringify({ companyId, environmentId, runId, state: "running" }));
+    await db.update(operations).set({ metadata: {
+      ...(await recorded.read()).metadata, runnerTaskLease: true, runnerTaskCreationContextId: randomUUID(),
+      creationProviderLeaseId: recorded.id,
+    } }).where(recorded.where);
+
+    // Reject only these companies' cleanup inserts in the disposable database.
+    await db.execute(sql.raw(`alter table environment_leases add constraint reject_test_handoff
+      check (company_id not in ('${companyId}', '${recorded.companyId}'))`));
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        for (const row of [found, recorded]) await row.due();
+        await server.sweep();
+        for (const row of [found, recorded]) {
+          const saved = await row.read();
+          expect(saved).toMatchObject({ state: "pending", leaseId: null });
+          expect(saved.nextAttemptAt.getTime() - saved.updatedAt.getTime()).toBeCloseTo(5 * msPerMinute, -3);
+        }
+      }
+      expect([found.questions(), recorded.questions()]).toEqual([3, 1]);
+      expect([found.count(), recorded.count()]).toEqual([3, 3]);
+    } finally {
+      await db.execute(sql`alter table environment_leases drop constraint reject_test_handoff`);
+    }
+  }, 120_000);
+
+  it("warns and resets a future warning time after the database clock moves back", async () => {
+    const row = await loseAnswer();
+    await row.due();
+    await server.sweep();
+    await db.update(operations).set({
+      metadata: sql`metadata || jsonb_build_object('creationRecoveryWarnedAtMs',
+        floor(extract(epoch from clock_timestamp() + interval '1 day') * 1000))`,
+    }).where(row.where);
+    await row.due();
+    await server.sweep();
+    expect(row.count()).toBe(2);
+    await row.due();
+    await server.sweep();
+    expect(row.questions()).toBe(3);
+    expect(row.count()).toBe(2);
   }, 120_000);
 
   it("does not throttle a recoverable request already in reconciliation", async () => {

@@ -277,9 +277,12 @@ export async function recoverSandboxCreations(db: Db,
     recoverableSandboxCreationCondition(), lte(sandboxCreationOperations.nextAttemptAt, new Date()),
   )).limit(100);
   for (const candidate of due) {
+    // A known sandbox may still be running. Never mute a failed handoff to cleanup.
+    let found = false;
     try {
       if (candidate.metadata.runnerTaskLease === true && typeof candidate.metadata.runnerTaskCreationContextId === "string" &&
           typeof candidate.metadata.creationProviderLeaseId === "string") {
+        found = true;
         await queueSandboxCreationCleanup(db, { id: candidate.id, companyId: candidate.companyId,
           environmentId: candidate.originalEnvironmentId, providerLeaseId: candidate.metadata.creationProviderLeaseId });
         if (recoverableTaskCreation(candidate)) await onTaskRecovered?.(candidate);
@@ -287,6 +290,8 @@ export async function recoverSandboxCreations(db: Db,
       }
       const [existingCompany] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, candidate.companyId)).limit(1);
       const observation = existingCompany ? await inspect({ ...candidate, metadata: leaseMetadata(candidate.metadata) }) : null;
+      found = !!(observation?.creationLease || observation?.creationCleanup) ||
+        observation?.state === "active" || observation?.state === "stopped";
       if (existingCompany && recoverablePluginCreation(candidate) && observation?.creationLease) {
         const lease = observation.creationLease;
         // The inspect call is scoped to this creation operation. Providers may
@@ -366,14 +371,17 @@ export async function recoverSandboxCreations(db: Db,
         const nowMs = sql`floor(extract(epoch from clock_timestamp()) * 1000)`;
         const [current] = await tx.select({
           state: sandboxCreationOperations.state,
+          recordedId: sql<unknown>`${sandboxCreationOperations.metadata}->'creationProviderLeaseId'`,
           warnedAt: sql<unknown>`${sandboxCreationOperations.metadata}->'creationRecoveryWarnedAtMs'`,
           now: nowMs.mapWith(Number),
         }).from(sandboxCreationOperations).where(target).for("update");
-        const pending = current?.state === "pending";
-        const quiet = pending && typeof current.warnedAt === "number" && current.now - current.warnedAt < 24 * 60 * 60_000;
+        // A late provider receipt can also have arrived while this inspection was in flight.
+        const unanswered = !found && current?.state === "pending" && !current.recordedId;
+        const quiet = unanswered && typeof current.warnedAt === "number" &&
+          current.warnedAt <= current.now && current.now - current.warnedAt < 24 * 60 * 60_000;
         await tx.update(sandboxCreationOperations).set({
           nextAttemptAt, updatedAt,
-          metadata: pending && !quiet
+          metadata: unanswered && !quiet
             ? sql`${sandboxCreationOperations.metadata} || jsonb_build_object('creationRecoveryWarnedAtMs', ${nowMs})`
             : undefined,
         }).where(target);
