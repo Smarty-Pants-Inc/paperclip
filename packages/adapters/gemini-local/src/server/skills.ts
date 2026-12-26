@@ -87,7 +87,8 @@ export async function syncGeminiSkills(
   for (const available of availableEntries) {
     if (!desiredSet.has(available.key)) continue;
     const target = path.join(skillsHome, available.runtimeName);
-    await ensurePaperclipSkillSymlink(available.source, target);
+    // Fork: also move a link that an earlier server or version left.
+    await ensurePaperclipSkillSymlink(available.source, target, undefined, available.installedSources);
   }
 
   for (const [name, installedEntry] of installed.entries()) {
@@ -95,7 +96,7 @@ export async function syncGeminiSkills(
     if (!available) continue;
     if (desiredSet.has(available.key)) continue;
     // Fork: also a link that an earlier server or version left.
-    if (!isManagedSkillTarget(installedEntry.targetPath, available.source)) continue;
+    if (!isManagedSkillTarget(installedEntry.targetPath, available)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 

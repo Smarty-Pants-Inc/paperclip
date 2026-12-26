@@ -45,7 +45,7 @@ import { hasAssignedMcpGateway, resolveAssignedConnectionInstructionsForRun, res
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
-import { skillVersionSelectionMap } from "../runtime-skill-selections.js";
+import { keepsSkillLinks, skillVersionSelectionMap } from "../runtime-skill-selections.js";
 import { environmentSkillConfig } from "../environment-skills.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
 import type { createHeartbeatRetries } from "./retries.js";
@@ -738,6 +738,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         environmentRows,
+        // Fork: see keepsSkillLinks. Absent for the Runner.
+        ...(keepsSkillLinks(agent.adapterType) ? { listInstalledSources: true } : {}),
         // Fork: a directory adapter gets a folder whose every file was checked.
         publishVersion: agent.adapterType !== "paperclip_runner"
           ? (database, version) => publishSkillVersion(database, version, "folder")
