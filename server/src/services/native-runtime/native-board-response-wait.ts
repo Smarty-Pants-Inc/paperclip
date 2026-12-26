@@ -574,8 +574,16 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
 
 type Message = NonNullable<Awaited<ReturnType<typeof receivedMessage>>>;
 
-/** A run of this agent on this task, outside a chat. With `failedFor`: only if it failed for this person and nobody
- * stopped it. A run that failed before its provider started names the task only in its context. */
+/** Paperclip itself held this run back before any provider work, until the account's usage limit resets
+ * (heartbeat/provider-limit-wait.ts). The saved cause decides, not the words of the error. */
+const heldAtUsageLimitSql = sql`(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'provider_limit_wait'
+  and coalesce(${heartbeatRuns.resultJson} @> ${JSON.stringify({
+    executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
+    cancellation: { source: "control_plane", expected: true, initiator: { type: "system" } },
+  })}::jsonb, false))`;
+
+/** A run of this agent on this task, outside a chat. With `failedFor`: only if it failed for this person, or was held at
+ * a usage limit, and nobody stopped it. A run that ended before its provider started names the task only in its context. */
 async function readAttempt(db: Db, binding: Binding, runId: string, failedFor?: string) {
   const context = heartbeatRuns.contextSnapshot;
   const [run] = await db.select({
@@ -593,8 +601,10 @@ async function readAttempt(db: Db, binding: Binding, runId: string, failedFor?: 
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${context}->>'issueId') = ${binding.issueId}`,
       failedFor === undefined ? undefined : and(
-        eq(heartbeatRuns.responsibleUserId, failedFor), eq(heartbeatRuns.status, "failed"), isNotNull(heartbeatRuns.finishedAt),
-        sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop','personStopHeld','startupCancellation','cancelledByUserId','cancellation'], false)`)));
+        eq(heartbeatRuns.responsibleUserId, failedFor), isNotNull(heartbeatRuns.finishedAt),
+        sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop','personStopHeld','startupCancellation','cancelledByUserId'], false)`,
+        or(and(eq(heartbeatRuns.status, "failed"), sql`not coalesce(${heartbeatRuns.resultJson} ? 'cancellation', false)`),
+          heldAtUsageLimitSql))));
   return run;
 }
 type Attempt = NonNullable<Awaited<ReturnType<typeof readAttempt>>>;

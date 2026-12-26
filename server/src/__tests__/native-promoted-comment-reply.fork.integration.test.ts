@@ -13,6 +13,7 @@ import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtim
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { issueService } from "../services/issues.js";
+import { confirmNeverStartedStop } from "../services/person-stop-before-turn.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 
 const support = await getRecoveryPostgresSupport({});
@@ -23,10 +24,17 @@ function gate() {
   return { open, opened };
 }
 
-/** How a scripted turn fails: with a provider error, or because the model is at capacity (Paperclip tries again later). */
+/** How a scripted turn fails: with a provider error, because the model is at capacity (Paperclip tries again later), or
+ * at the account's usage limit, which resets in five minutes. */
 const turnErrors = {
   error: { code: "provider_error", message: "Provider stopped" },
   capacity: { codexErrorInfo: "serverOverloaded", message: "Selected model is at capacity." },
+  get limit() {
+    const message = "Usage limit reached";
+    return { codexErrorInfo: "usageLimitExceeded", message, providerFailure: { schema: "paperclip.provider-failure.v1",
+      provider: "openai", phase: "turn", category: "quota_exhausted", message, retryability: "requires_action",
+      retryAt: new Date(Date.now() + 5 * 60_000).toISOString() } };
+  },
 };
 type TurnError = keyof typeof turnErrors;
 
@@ -733,6 +741,104 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect((await outcome(again!.id)).replies).toEqual([]);
     expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
   }, 60_000);
+
+  /** The turn that got the message fails at the usage limit. Paperclip holds its automatic attempt back before any work,
+   * which saves it as cancelled, and plans the next one for the reset. An agent of its own: a limit counts for all its tasks. */
+  async function heldAtLimit(on: keyof typeof providers = "codex") {
+    const [agent] = await db.insert(agents).values({ companyId, name: `Limited ${randomUUID()}`, role: "engineer",
+      status: "idle", adapterType: "paperclip_runner", adapterConfig: providers[on], runtimeConfig: {}, permissions: {} }).returning();
+    agentId = agent!.id;
+    const issueId = await task();
+    const commentId = await write(issueId);
+    failures = ["limit"];
+    await wake(issueId, commentId);
+    await quiet();
+    await expectHeld(issueId);
+    return { issueId, commentId };
+  }
+
+  /** The planned attempt waits behind a run that Paperclip held back at the limit. */
+  async function expectHeld(issueId: string) {
+    const planned = await latestRun(issueId);
+    expect(planned.status).toBe("scheduled_retry");
+    const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, planned.retryOfRunId!));
+    expect(held).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+    return planned;
+  }
+
+  /** The provider takes work again: a run that the person starts by hand on another task succeeds, which ends the limit. */
+  async function limitEnds() {
+    const other = await task();
+    const run = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: other },
+      contextSnapshot: { issueId: other, taskKey: other } });
+    await quiet();
+    expect((await outcome(run!.id)).status).toBe("succeeded");
+  }
+
+  async function retryNow(issueId: string, actorId: string) {
+    expect(await heartbeat.retryScheduledRetryNow({ issueId, actor: { actorType: "user", actorId } }))
+      .toMatchObject({ outcome: "promoted" });
+    await heartbeat.resumeQueuedRuns();
+    await quiet();
+  }
+
+  // "too early": the limit still holds, so Paperclip holds that attempt back too and plans another one.
+  it.each([
+    { waits: "nobody clicks", on: "codex", expected: answered },
+    { waits: "nobody clicks", on: "pi", expected: answered },
+    { waits: "the author presses Retry now", on: "codex", expected: answered },
+    { waits: "the author presses Retry now too early", on: "codex", expected: answered },
+    { waits: "a colleague presses Retry now", on: "codex", expected: quietly },
+    { waits: "a colleague presses Retry now too early", on: "codex", expected: quietly },
+  ] as const)("shows the answer after a usage limit unless a colleague started the attempt ($waits, $on)", async ({ waits, on, expected }) => {
+    const { issueId, commentId } = await heldAtLimit(on);
+    const actorId = waits.startsWith("a colleague") ? await addColleague() : userId;
+    if (waits.endsWith("too early")) {
+      await retryNow(issueId, actorId);
+      await expectHeld(issueId);
+    }
+    await limitEnds();
+    if (waits.endsWith("Retry now")) await retryNow(issueId, actorId);
+    else await plannedAttempt();
+    const { id } = await latestRun(issueId);
+    expect(await openingOf(id)).toEqual([]);
+    expect(await outcome(id)).toEqual(expected);
+    if (expected === quietly) return;
+    const again = await wake(issueId, commentId);
+    await quiet();
+    expect((await outcome(again!.id)).replies).toEqual([]);
+    expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+  }, 60_000);
+
+  it.each(["changed", "deleted"])("stays quiet when the message is %s while the usage limit holds the attempt back", async change => {
+    const { issueId, commentId } = await heldAtLimit();
+    if (change === "deleted") await issueService(db).tombstoneComment(commentId, { actorType: "user", userId });
+    else await db.update(issueComments).set({ body: "Different request", updatedAt: new Date() }).where(eq(issueComments.id, commentId));
+    await limitEnds();
+    await plannedAttempt();
+    expect(await outcome((await latestRun(issueId)).id)).toEqual(quietly);
+  }, 60_000);
+
+  it.each(["the person stops the waiting attempt", "the agent is paused when the attempt comes due"])(
+    "stays quiet after a usage limit when %s and the person then presses Retry", async ends => {
+      const { issueId } = await heldAtLimit();
+      const { id } = await latestRun(issueId);
+      await limitEnds();
+      if (ends.startsWith("the person")) {
+        // As the board's Stop does (routes/agents.ts).
+        const stopped = await heartbeat.cancelRun(id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+        await confirmNeverStartedStop(db, stopped!);
+      } else {
+        await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, agentId));
+        await plannedAttempt();
+        await db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, agentId));
+      }
+      expect((await outcome(id)).status).toBe("cancelled");
+      const runId = await retry(issueId, id);
+      expect(await openingOf(runId)).toEqual([]);
+      expect(await outcome(runId)).toEqual(quietly);
+    }, 60_000);
 
   it.each(["the failed turn", "the automatic attempt"].flatMap(poster => ["Part one.", "Part one.\nDone."].map(posted => ({ poster, posted }))))(
     "adds to what $poster posted only a text that is not there yet ('$posted')", async ({ poster, posted }) => {
