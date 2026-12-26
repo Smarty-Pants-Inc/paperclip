@@ -13326,8 +13326,8 @@ export function createToolGatewayService(
     const [earlier] = await db.select({ startedAt: toolInvocations.startedAt }).from(toolInvocations).where(eq(toolInvocations.id, input.unresolved));
     const message = `This call was not sent. An earlier run on this task called this tool${earlier?.startedAt ? ` at ${earlier.startedAt.toISOString()}` : ""}, `
       + "and it is not known whether that call was carried out. Read the current state first. If the change is there, go on without this call. "
-      + "If it is not, say on this task what you want to repeat: once a person comments on this task or changes it, after that run ended, "
-      + "the call goes through. Reads, other tools and independent work remain available.";
+      + "If it is not, tell the person on this task exactly what is still to be done. This tool stays closed for changes on this task. "
+      + "Reads, other tools and independent work remain available.";
     const completedAt = new Date();
     const [refused] = await db.insert(toolInvocations).values({
       companyId: session.companyId,

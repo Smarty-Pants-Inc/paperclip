@@ -202,7 +202,7 @@ function certainlyNotDone(sent: unknown, value: unknown): boolean {
  * Preserve their uncertain mutation fence across recovery. Exact publication
  * protocols can reconcile through their existing owner instead. No transcript
  * assertion or new call/idempotency key clears an old uncertain operation.
- * What clears it: a log line that proves the call was not carried out, or a person who acted on the task after that run.
+ * A log line can prove the call was not carried out. A person's comment or edit on the task cannot.
  * A tool's own hints (idempotent, additive) clear nothing, they are the other server's word. Whoever sets up a connection
  * can vouch for it (`config.repeatableWrites`): its writes are then never held back, and a deletion only when it is the same. */
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
@@ -221,8 +221,7 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
     eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId)));
   const repeatable = connection?.config?.repeatableWrites === true;
   if (repeatable && input.risk !== "destructive") return null;
-  const priors = await db.select({ id: toolInvocations.id, argumentsHash: toolInvocations.argumentsHash,
-    finishedAt: heartbeatRuns.finishedAt }).from(toolInvocations)
+  const priors = await db.select({ id: toolInvocations.id, argumentsHash: toolInvocations.argumentsHash }).from(toolInvocations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId),
       eq(heartbeatRuns.companyId, input.companyId)))
     .where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.issueId, input.issueId),
@@ -240,15 +239,11 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
     execution: sql<unknown>`${toolCallEvents.metadata}->'execution'` }).from(toolCallEvents).where(and(
     eq(toolCallEvents.companyId, input.companyId), eq(toolCallEvents.eventType, "call_failed"),
     inArray(toolCallEvents.invocationId, open.map(prior => prior.id))));
-  const uncertain = open.filter(prior => {
+  return open.find(prior => {
     // A row can hold several attempts: each of them must prove it.
     const attempts = failures.filter(failure => failure.invocationId === prior.id);
     return !attempts.length || !attempts.every(attempt => certainlyNotDone(attempt.sent, attempt.execution));
-  });
-  if (!uncertain.length) return null;
-  // Asked once for all of them, however many there are.
-  const act = await newestPersonActOnTask(db, input);
-  return uncertain.find(prior => !prior.finishedAt || !act || act <= prior.finishedAt)?.id ?? null;
+  })?.id ?? null;
 }
 
 /** Keep the mutation fence across provider/session replacement. Read operations
