@@ -270,6 +270,7 @@ describe("paperclip MCP tools", () => {
       issueId: "PAP-1135",
       idempotencyKey: "confirmation:PAP-1135:plan:33333333-3333-4333-8333-333333333333",
       title: "Plan approval",
+      touches: ["none_of_these"],
       payload: {
         version: 1,
         prompt: "Accept this plan?",
@@ -295,6 +296,7 @@ describe("paperclip MCP tools", () => {
       continuationPolicy: "none",
       idempotencyKey: "confirmation:PAP-1135:plan:33333333-3333-4333-8333-333333333333",
       title: "Plan approval",
+      touches: ["none_of_these"],
       payload: {
         version: 1,
         prompt: "Accept this plan?",
@@ -324,6 +326,7 @@ describe("paperclip MCP tools", () => {
       issueId: "PAP-1135",
       idempotencyKey: "confirmation:PAP-1135:files",
       title: "Choose files",
+      touches: ["none_of_these"],
       payload: {
         version: 1,
         prompt: "Which files should be included?",
@@ -350,6 +353,7 @@ describe("paperclip MCP tools", () => {
       continuationPolicy: "wake_assignee",
       idempotencyKey: "confirmation:PAP-1135:files",
       title: "Choose files",
+      touches: ["none_of_these"],
       payload: {
         version: 1,
         prompt: "Which files should be included?",
@@ -378,6 +382,7 @@ describe("paperclip MCP tools", () => {
     const tool = getTool("paperclipCreateApproval");
     await tool.execute({
       type: "hire_agent",
+      touches: ["none_of_these"],
       payload: { branch: "pap-1167" },
       issueIds: ["44444444-4444-4444-4444-444444444444"],
     });
@@ -390,6 +395,7 @@ describe("paperclip MCP tools", () => {
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({
       type: "hire_agent",
+      touches: ["none_of_these"],
       payload: { branch: "pap-1167" },
       issueIds: ["44444444-4444-4444-4444-444444444444"],
     });
@@ -480,6 +486,7 @@ describe("paperclip MCP tools", () => {
     await decisionTool!.execute({
       issueId: "PAP-123",
       title: "Review copy",
+      touches: ["none_of_these"],
       resolverPolicy: "human_only",
       payload: {
         version: 1,

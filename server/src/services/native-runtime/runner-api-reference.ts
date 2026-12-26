@@ -419,6 +419,10 @@ export const runnerApiReference: Record<string, { section: string; description?:
       }
     ]
   },
+  "GET /api/issues/{}/interactions/{}/answers-for-person": {
+    "section": "Issues (Tasks)",
+    "description": "What a person's primary agent said when it answered this card for them"
+  },
   "POST /api/issues/{}/interactions/{}/withdraw": {
     "section": "Issues (Tasks)",
     "description": "Withdraw any pending interaction; optional `{ \"reason\": string }`; creator agent, current assignee agent, or user"
@@ -761,7 +765,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/companies/{}/approvals": {
     "section": "Approvals, Costs, Activity, Dashboard",
-    "description": "Create approval request",
+    "description": "Create approval request; `touches` names what approving it touches",
     "examples": [
       {
         "body": {
@@ -848,7 +852,11 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/approvals/{}/resubmit": {
     "section": "Approvals, Costs, Activity, Dashboard",
-    "description": "Resubmit revised approval"
+    "description": "Resubmit revised approval; a changed payload needs `touches` again"
+  },
+  "GET /api/approvals/{}/answers-for-person": {
+    "section": "Approvals, Costs, Activity, Dashboard",
+    "description": "What a person's primary agent said with each decision for them"
   },
   "POST /api/companies/{}/cost-events": {
     "section": "Approvals, Costs, Activity, Dashboard",

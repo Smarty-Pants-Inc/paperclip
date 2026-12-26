@@ -9,6 +9,8 @@ import {
   connectionsSearchInputSchema,
   createApprovalSchema,
   createIssueInputSchema,
+  itemTouchesSchema,
+  answerForPersonFields,
   issueThreadInteractionContinuationPolicySchema,
   ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES,
   requestCheckboxConfirmationPayloadSchema,
@@ -159,6 +161,12 @@ const createSuggestTasksToolSchema = z.object({
   payload: suggestTasksPayloadSchema,
 });
 
+const TOUCHES_VALUES = "money: a payment, a purchase or anything that costs something, also inside a confirmation. words_leaving_the_org: text or "
+  + "files that go to somebody outside. access: a right, a key, a password, a sign-in or a connection. deleting: data or work that is gone "
+  + "afterwards. none_of_these: none of the four; it stands alone.";
+/** Required here, where whoever asks reads the tool anew each time. The API takes an item without it, which is then reserved. */
+const touchesField = itemTouchesSchema.describe(`What saying yes touches, by its true value. ${TOUCHES_VALUES}`);
+
 const createAskUserQuestionsToolSchema = z.object({
   issueId: issueIdSchema,
   idempotencyKey: z.string().trim().max(255).nullable().optional(),
@@ -167,6 +175,7 @@ const createAskUserQuestionsToolSchema = z.object({
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
+  touches: touchesField,
   payload: askUserQuestionsPayloadSchema,
 });
 
@@ -178,6 +187,7 @@ const createRequestConfirmationToolSchema = z.object({
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("none"),
+  touches: touchesField,
   payload: requestConfirmationPayloadSchema,
 });
 
@@ -189,6 +199,7 @@ const createRequestCheckboxConfirmationToolSchema = z.object({
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
+  touches: touchesField,
   payload: requestCheckboxConfirmationPayloadSchema,
 });
 
@@ -201,6 +212,7 @@ const createRequestDecisionViewToolSchema = z.object({
   summary: z.string().trim().max(1000).nullable().optional(),
   resolverPolicy: z.enum(ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES).optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
+  touches: touchesField,
   payload: requestDecisionViewPayloadSchema,
 });
 
@@ -209,11 +221,16 @@ const approvalDecisionSchema = z.object({
   action: z.enum(["approve", "reject", "requestRevision", "resubmit"]),
   decisionNote: z.string().optional(),
   payloadJson: z.string().optional(),
+  touches: answerForPersonFields.touches.describe("When you decide for the person whose primary agent you are: what this decision touches, also when you say no. "
+    + `When you send an approval in again with a new payload: what approving it touches. ${TOUCHES_VALUES}`),
+  touchesReason: answerForPersonFields.touchesReason.describe("When you decide for the person: one sentence that says why. Whoever can open the approval reads it."),
+  citedMessageId: answerForPersonFields.citedMessageId.describe("When you decide for the person and the approval needs their own words: the id of a message that started this turn, "
+    + "in which they wrote after the approval came up."),
 });
 
 const createApprovalToolSchema = z.object({
   companyId: companyIdOptional,
-}).merge(createApprovalSchema);
+}).merge(createApprovalSchema).extend({ touches: touchesField });
 
 const apiRequestSchema = z.object({
   method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
@@ -685,7 +702,7 @@ export function createToolDefinitions(
       "paperclipApprovalDecision",
       "Approve, reject, request revision, or resubmit an approval",
       approvalDecisionSchema,
-      async ({ approvalId, action, decisionNote, payloadJson }) => {
+      async ({ approvalId, action, decisionNote, payloadJson, touches, touchesReason, citedMessageId }) => {
         const path =
           action === "approve"
             ? `/approvals/${encodeURIComponent(approvalId)}/approve`
@@ -697,8 +714,8 @@ export function createToolDefinitions(
 
         const body =
           action === "resubmit"
-            ? { payload: parseOptionalJson(payloadJson) ?? {} }
-            : { decisionNote };
+            ? { payload: parseOptionalJson(payloadJson) ?? {}, touches }
+            : { decisionNote, touches, touchesReason, citedMessageId };
 
         return client.requestJson("POST", path, { body });
       },

@@ -1075,6 +1075,7 @@ Resolver governance:
 - Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Every interaction kind defaults to `anyone` when omitted. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases for new writes and normalize to `anyone` and `human_only`. The response snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, `resolverPolicyProvenance` (`explicit | inherited | legacy_inherited_restriction`), `effectiveResolverPolicySource` (`requested | company_cap | governed_action`), and `legacyResolverPolicyAliases`; later governance edits never widen an existing pending card. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance` keyed by kind, with optional `defaultPolicy` and `cap`; a cap can narrow but never widen the requested audience.
 - Create also accepts optional `addresseeAgentId` (an invokable same-company agent other than the creator) for structured agent-to-agent asks: Paperclip wakes the addressee with reason `interaction_pending`, only the addressee or a user may resolve, and the pending card is omitted from the company attention feed. Not allowed with `request_confirmation.payload.toolAction` (`400`).
 - Under `anyone`, an eligible in-company agent resolves through the same `accept`/`reject`/`respond`/`verdicts` routes with run-authenticated identity, including the creator agent or creating run. `not_creator` explicitly excludes those creators; `human_only` excludes agents. Low-trust/task-bridge containment, issue access, named addressees, staleness, and exact-once checks still apply. A task-watchdog run receives no special resolver audience or kind/purpose exception: it is evaluated as an ordinary agent. `payload.toolAction` confirmations remain `human_only` regardless of the requested policy.
+- Create accepts optional `touches`, a list of what saying yes to the card touches: `money` (a payment, a purchase or anything that costs something, also inside a confirmation), `words_leaving_the_org` (text or files that go to somebody outside), `access` (a right, a key, a password, a sign-in or a connection), `deleting` (data or work that is gone afterwards), or `none_of_these` alone. Always send its true value. A person's own primary agent answers a card with one of the first four, or with no mark, only with a message of that person's (see below). An unknown value, or `none_of_these` beside another, is refused with `400`. The same `idempotencyKey` with another mark is another request (`409`). `POST /api/companies/{companyId}/approvals` accepts the same field; an approval sent in again with a changed payload needs it again, and keeps its mark when the payload is unchanged.
 - Historical rows with unprovable explicit-vs-default provenance are migrated fail-closed: old `board_or_agents` semantics become `not_creator`, old `board_only` becomes `human_only`, and the row is marked `legacy_inherited_restriction`. Resolved outcomes and attribution are not rewritten.
 - Resolution records a response only. Suggested-task creation, plan continuation, tool/provider calls, deployments, spend, hiring, secrets, and every other downstream effect re-run their own authorization and approval checks.
 
@@ -1086,6 +1087,14 @@ Rules:
 - Set `supersedeOnUserComment: true` when a later user comment should expire the pending request. On that wake, revise the artifact/proposal and create a fresh confirmation if approval is still needed.
 - A pending interaction is an explicit waiting path. Before ending the heartbeat, update the source issue into a visible waiting posture, normally `in_review`, and leave a comment that names the response needed and the effective audience.
 - For plan approval, update the `plan` issue document first, create the confirmation against the latest plan revision, set the source issue to `in_review`, and wait for acceptance before implementation.
+
+**Answering for your person.** A person can let their own primary agent answer their cards and approvals. Such an answer (`accept`, `reject`, `respond`, `verdicts`, `decision`, and `approve`, `reject`, `request-revision` on an approval) also carries:
+
+- `touches`: what the answer touches, from the same list as above, also when it is a no. The stricter of this and the asker's mark counts.
+- `touchesReason`: one sentence that says why. Whoever can open the item reads it, so do not quote the person's message in it.
+- `citedMessageId`: only when the item needs the person's own words, because either side named one of the first four values or the item has no mark. The id of a message that started this turn, in which the person wrote after the item came up or last changed.
+
+Without them the answer is refused with `403` and nothing is written: `touches_required`, `own_words_required` or `cited_message_refused`. A card about a sign-in or a connection stays the person's (`connection_his_own`). When there is no such message, leave the item to the person. `GET /api/issues/{issueId}/interactions/{interactionId}/answers-for-person` and `GET /api/approvals/{approvalId}/answers-for-person` list what was said with each answer.
 
 ### Conversational confirmation answers
 
@@ -1438,6 +1447,7 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/issues/:issueId/interactions/:interactionId/reject` | Reject suggested tasks or confirmation                                       |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/respond` | Respond to structured questions                                             |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/verdicts` | Submit partial item verdicts for `request_item_verdicts`                 |
+| GET    | `/api/issues/:issueId/interactions/:interactionId/answers-for-person` | What a person's primary agent said when it answered this card for them |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/decision` | Submit structured decision `{ value, summary }` for `request_decision_view` |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/withdraw` | Withdraw any pending interaction; optional `{ "reason": string }`; creator agent, current assignee agent, or user |
 | GET    | `/api/issues/:issueId/documents`   | List issue documents                                                                     |
@@ -1597,7 +1607,7 @@ POST /api/responsibilities/{responsibilityId}/status-report
 | Method | Path                                         | Description                        |
 | ------ | -------------------------------------------- | ---------------------------------- |
 | GET    | `/api/companies/:companyId/approvals`        | List approvals (`?status=pending`) |
-| POST   | `/api/companies/:companyId/approvals`        | Create approval request            |
+| POST   | `/api/companies/:companyId/approvals`        | Create approval request; `touches` names what approving it touches |
 | POST   | `/api/companies/:companyId/agent-hires`      | Create hire request/agent draft    |
 | GET    | `/api/approvals/:approvalId`                 | Approval details                   |
 | GET    | `/api/approvals/:approvalId/issues`          | Issues linked to approval          |
@@ -1606,7 +1616,8 @@ POST /api/responsibilities/{responsibilityId}/status-report
 | POST   | `/api/approvals/:approvalId/approve`         | Approve approval request           |
 | POST   | `/api/approvals/:approvalId/reject`          | Reject approval request            |
 | POST   | `/api/approvals/:approvalId/request-revision`| A user requests a revision            |
-| POST   | `/api/approvals/:approvalId/resubmit`        | Resubmit revised approval          |
+| POST   | `/api/approvals/:approvalId/resubmit`        | Resubmit revised approval; a changed payload needs `touches` again |
+| GET    | `/api/approvals/:approvalId/answers-for-person` | What a person's primary agent said with each decision for them |
 | POST   | `/api/companies/:companyId/cost-events`      | Report cost event                  |
 | GET    | `/api/companies/:companyId/costs/summary`    | Company cost summary               |
 | GET    | `/api/companies/:companyId/costs/by-agent`   | Costs by agent                     |

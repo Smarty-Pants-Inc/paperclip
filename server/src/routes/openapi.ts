@@ -6903,6 +6903,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/approvals",
   tags: ["approvals"],
   summary: "Create an approval",
+  description: "`touches` names what approving it touches: `money`, `words_leaving_the_org`, `access`, `deleting`, or `none_of_these` alone. Send its true value; without it a person's primary agent needs that person's own words to decide the approval.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(createApprovalSchema),
@@ -6919,7 +6920,6 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
-registry.registerPath({
 const answerForPersonNote = "`touches`, `touchesReason` and `citedMessageId` are for a person's own primary agent answering for that person: what the answer touches, one sentence that says why, and, where the item needs the person's own words, the id of a message that started this turn. From anybody else they are ignored.";
 const answersForPersonDescription = "What a person's primary agent said with each answer it gave for that person: what the answer touches, its one sentence of reason, and whether words of the person's stood behind it. Which message that was is named only to a reader who may open that chat.";
 
@@ -6943,6 +6943,7 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
+registry.registerPath({
   method: "get",
   path: "/api/approvals/{id}/issues",
   tags: ["approvals"],
@@ -6956,8 +6957,8 @@ registry.registerPath({
   path: "/api/approvals/{id}/approve",
   tags: ["approvals"],
   summary: "Approve an approval",
-  request: {
   description: answerForPersonNote,
+  request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(resolveApprovalSchema),
   },
@@ -6969,8 +6970,8 @@ registry.registerPath({
   path: "/api/approvals/{id}/reject",
   tags: ["approvals"],
   summary: "Reject an approval",
-  request: {
   description: answerForPersonNote,
+  request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(resolveApprovalSchema),
   },
@@ -6982,8 +6983,8 @@ registry.registerPath({
   path: "/api/approvals/{id}/request-revision",
   tags: ["approvals"],
   summary: "Request revision on an approval",
-  request: {
   description: answerForPersonNote,
+  request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(requestApprovalRevisionSchema),
   },
@@ -7013,7 +7014,8 @@ registry.registerPath({
     "Replace the payload of an approval whose status is revision_requested, or resubmit its existing payload. " +
     "Use this operation to revise a changes-requested hire proposal, such as changing its agent configuration to a cheaper model, and send it back for review. " +
     "An agent must be the original requesting agent; board callers still need access to the company and approval. " +
-    "The approval returns to pending. This operation does not approve the request or create or execute the hire.",
+    "The approval returns to pending. This operation does not approve the request or create or execute the hire. " +
+    "Send touches again with a changed payload; an unchanged one keeps what it was asked with.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(resubmitApprovalSchema),
@@ -9921,7 +9923,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Create an issue thread interaction",
   description:
-    "Resolver policy defaults to canonical `anyone` for every interaction kind, except that an agent's `ask_user_questions` on a task created by or assigned to a person inherits `human_only` unless the caller explicitly supplies a resolver policy or addresses the question to another agent. `not_creator` and `human_only` are opt-in restrictions; deprecated `board_or_agents` and `board_only` inputs are accepted as compatibility aliases.",
+    "Resolver policy defaults to canonical `anyone` for every interaction kind, except that an agent's `ask_user_questions` on a task created by or assigned to a person inherits `human_only` unless the caller explicitly supplies a resolver policy or addresses the question to another agent. `not_creator` and `human_only` are opt-in restrictions; deprecated `board_or_agents` and `board_only` inputs are accepted as compatibility aliases. `touches` names what saying yes to the card touches: `money` (also a payment inside a confirmation), `words_leaving_the_org` (text or files for somebody outside), `access` (a right, a key or a sign-in), `deleting` (data or work that is gone afterwards), or `none_of_these` alone. Send its true value; without it a person's primary agent needs that person's own words to answer the card.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(createIssueThreadInteractionSchema),
@@ -9962,9 +9964,9 @@ registry.registerPath({
   path: "/api/issues/{id}/interactions/{interactionId}/accept",
   tags: ["issues"],
   summary: "Accept an issue thread interaction",
+  description: answerForPersonNote,
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
-  description: answerForPersonNote,
     body: jsonBody(acceptIssueThreadInteractionSchema),
   },
   responses: {
@@ -9980,9 +9982,9 @@ registry.registerPath({
   path: "/api/issues/{id}/interactions/{interactionId}/reject",
   tags: ["issues"],
   summary: "Reject an issue thread interaction",
+  description: answerForPersonNote,
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
-  description: answerForPersonNote,
     body: jsonBody(rejectIssueThreadInteractionSchema),
   },
   responses: {
@@ -9998,9 +10000,9 @@ registry.registerPath({
   path: "/api/issues/{id}/interactions/{interactionId}/respond",
   tags: ["issues"],
   summary: "Answer questions on an issue thread interaction",
+  description: answerForPersonNote,
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
-  description: answerForPersonNote,
     body: jsonBody(respondIssueThreadInteractionSchema),
   },
   responses: {
@@ -10016,9 +10018,9 @@ registry.registerPath({
   path: "/api/issues/{id}/interactions/{interactionId}/verdicts",
   tags: ["issues"],
   summary: "Submit item verdicts on an issue thread interaction",
+  description: answerForPersonNote,
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
-  description: answerForPersonNote,
     body: jsonBody(submitIssueThreadInteractionVerdictsSchema),
   },
   responses: {
@@ -10034,9 +10036,9 @@ registry.registerPath({
   path: "/api/issues/{id}/interactions/{interactionId}/decision",
   tags: ["issues"],
   summary: "Submit a structured decision from an interactive decision view interaction",
+  description: answerForPersonNote,
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
-  description: answerForPersonNote,
     body: jsonBody(submitIssueThreadInteractionDecisionSchema),
   },
   responses: {
