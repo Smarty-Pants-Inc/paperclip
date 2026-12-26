@@ -472,10 +472,12 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     const original = wakeIds(wake.payload);
     if (!original.some(id => mine.includes(id))) continue;
     const left = original.filter(id => !mine.includes(id)), now = new Date();
-    // A waiting wake that gave the person's held messages back: its card's close gets its own wake, as in returnQueuedStopInput.
+    // As in returnQueuedStopInput, a waiting answer still needs its turn after its last message goes back.
+    // A cancelled card's close gets its own wake. Never keep the stopped run's own wake for an answer.
+    const waitingAnswer = !wake.runId && wake.id !== run.wakeupRequestId && waitingInput(wake.payload).answer;
     if (!left.length && !wake.runId) await saveReturnedCardClose(target, wake, "issue.person_stop");
     await target.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, left),
-      ...(left.length ? {} : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
+      ...(left.length || waitingAnswer ? {} : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
   }
   if (mine.length || run.status === "running" || (settleWakeInput && run.resultJson?.personStop)) await target.update(heartbeatRuns).set({ resultJson:
     sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
