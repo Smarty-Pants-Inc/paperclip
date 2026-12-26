@@ -739,18 +739,22 @@ impl ExternalCommandExecutor {
                 state.push("run.result.proposed", result.clone())?;
                 // Only the final reply is a full transcript item. The result
                 // summary above remains a bounded preview for long answers.
-                state.push(
-                    "item.completed",
-                    json!({
-                        "provider": state.descriptor.kind,
-                        "itemId": id,
-                        "kind": "agentMessage",
-                        "status": "completed",
-                        "channel": "final",
-                        "providerPhase": "final_answer",
-                        "text": op.input.get("answer").unwrap_or(&result["summary"])
-                    }),
-                )?;
+                let answer = op.input.get("answer");
+                let mut message = json!({
+                    "provider": state.descriptor.kind,
+                    "itemId": id,
+                    "kind": "agentMessage",
+                    "status": "completed",
+                    "channel": "final",
+                    "providerPhase": "final_answer",
+                    "text": answer.unwrap_or(&result["summary"])
+                });
+                if answer.is_some() {
+                    // An explicit answer is whole even if it quotes the preview marker.
+                    // Frame overflow overrides this flag and moves the item to detail.
+                    message["truncated"] = Value::Bool(false);
+                }
+                state.push("item.completed", message)?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})
