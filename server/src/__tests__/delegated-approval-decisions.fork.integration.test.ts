@@ -13,6 +13,7 @@ import { attentionRoutes } from "../routes/attention.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 
 describeEmbeddedPostgres("delegated approval decisions", () => {
   const ctx = useEmbeddedPostgres("delegated-approvals-");
@@ -34,7 +35,7 @@ describeEmbeddedPostgres("delegated approval decisions", () => {
         status: "active", membershipRole: "member" });
     }
     await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
-    const app = (who: typeof actor | Express.Request["actor"]) => routeApp(db, who as typeof actor, primaryConversationWriteGate,
+    const app = (who: typeof actor | Express.Request["actor"]) => routeApp(db, who as typeof actor, statedAnswers, primaryConversationWriteGate,
       primaryAgentListingRoutes, approvalRoutes, attentionRoutes, activityRoutes);
     const person = app(actor);
     const enabled = await request(person).put(`${company}/primary-agent/me/answers`).send({ enabled: true }).expect(200);

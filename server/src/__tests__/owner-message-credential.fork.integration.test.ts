@@ -43,6 +43,7 @@ import { createPublicMcpOAuth } from "../services/public-mcp/oauth.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 import { testSignIn } from "./helpers/test-sign-in.fork.js";
 
 describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", () => {
@@ -66,6 +67,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     const db = ctx.db;
     const oauth = createPublicMcpOAuth(db, { origin: ORIGIN, resource: RESOURCE });
     const api = express.Router();
+    api.use(statedAnswers(db));
     api.use(primaryConversationWriteGate(db));
     api.use(headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
     api.use(accessRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }));
