@@ -160,6 +160,37 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
+  it.each((["member", "owner"] as const).flatMap(role => ["wakeup", "heartbeat/invoke"].map(path => [role, path] as const)))(
+    "%s's primary agent cannot pass a wake off as an assignment via %s, with or without a task", async (role, path) => {
+      const { companyId, responseFor, peer, chat } = await conversation(role, "open");
+      await server.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+      for (const payload of [undefined, { issueId: chat }]) {
+        const response = await responseFor(`/agents/${peer}/${path}`, { source: "on_demand", reason: "issue_assigned", payload });
+        expect.soft(response.status, JSON.stringify(payload)).toBe(403);
+        await response.body?.cancel();
+      }
+      expect(await server.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)))).toHaveLength(0);
+    });
+
+  it("a task a primary agent really assigns to a peer reaches the peer's saved session", async () => {
+    const { companyId, peer, agentId, assigned, responseFor } = await conversation("member", "open");
+    const { db } = server;
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+    const saved = randomUUID(), prior = randomUUID();
+    await db.insert(heartbeatRuns).values({ companyId, agentId: peer, id: prior, status: "succeeded", issueId: assigned,
+      invocationSource: "assignment", sessionIdAfter: saved, finishedAt: new Date(), contextSnapshot: { issueId: assigned } });
+    await db.insert(agentTaskSessions).values({ companyId, agentId: peer, adapterType: "paperclip_runner", taskKey: assigned,
+      lastRunId: prior, sessionDisplayId: saved, sessionParamsJson: { sessionId: saved } });
+    const response = await responseFor(`/issues/${assigned}`, { assigneeAgentId: peer, status: "todo" }, "PATCH");
+    expect(response.status, await response.clone().text()).toBe(200);
+    const wakes = () => db.select({ reason: heartbeatRuns.contextSnapshot, before: heartbeatRuns.sessionIdBefore, by: agentWakeupRequests.requestedByActorId })
+      .from(heartbeatRuns).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId)))
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, peer), eq(heartbeatRuns.issueId, assigned), eq(heartbeatRuns.status, "queued")));
+    await expect.poll(wakes, { timeout: 10_000 }).toMatchObject([{ reason: { wakeReason: "issue_assigned" }, before: saved, by: agentId }]);
+  });
+
   it("a member's primary agent can message and assign work to a peer, but not pause it", async () => {
     const { call, companyId, peer, chat } = await conversation("member", "open");
     expect(await call(`/issues/${chat}`)).toBe(200);
