@@ -9,22 +9,26 @@ it isn't. The rules of the script stand at its top; this page is about the readi
 
 ## What the count can clear
 
-- **Same failure.** Compare the resolved test file, title, source expression and the whole message: every line down to the
-  first frame of the stack, including both sides of an assertion, counts, status codes, long numbers and browser details.
+- **Same failure.** Compare the resolved test file, title, source expression and the message up to the first stack or code
+  frame. That includes both sides of an assertion and browser table rows starting with `|`. Blank lines and reporter
+  progress are left out. A reason that looks just like Vitest progress, such as `  × database 5000ms`, can disappear too.
   An insertion above a Vitest assertion need not change the count. The same preceding source lines and expression must identify one block in the same source file in the line
-  checkout. For a repeated block or missing context, compare the printed frame numbers when available. The count ignores
-  recognizable clocks, durations, local ports, UUIDs, the random end of a folder in `/tmp`, `radix-` ids and how often
-  Playwright looked, not numbers in general. For history, compare the text on each recognized `Caused by:` line too. The
-  lines below a `Caused by:` line can escape that comparison.
+  checkout. For a repeated block or missing context, compare the printed frame numbers when available.
+  Under `Expected` and `Received`, only clocks are masked. Playwright's `Call log:` starts a separate section. There the
+  poll count and `radix-` ids inside the opening tag in `locator resolved to <…>` can vary. An id on the first line or
+  outside that tag still counts. Outside assertion values the count can also ignore durations, local ports, UUIDs and a
+  six-character alphanumeric suffix after `-` under `/tmp/`. The suffix needs both lower and upper case and must end at
+  a slash, quote, space or line end, not a file extension.
+  History compares the text on each recognized `Caused by:` line. It can miss the reason on the lines below it.
   **The same helper called from another place looks the same.** The count compares the line that failed, not who called it.
   If that line stands in a helper, compare the lower frames of the stack in both logs.
-  A title under "To read" can show the same first line as on the line. Then the rest of the message differs, or the history
-  is too short: compare both logs.
+  **The report shows only the first line.** Under "To read", check both logs for a difference farther down. Even identical
+  messages can need a reader: the test file changed, a second line looks like another error, or the history is too short.
 - **Node.** A failed `node --test` case goes to a reader. Different checks and different groups can print the same test name
   and message. The count does not compare the assertion coordinates or values printed below the stack.
-- **Mixed output.** An application message between a Vitest title and its diagnostic needs a reader, even when the same
-  label appears on the line. So does a message with a second line that could be the error, such as another `Error:`. Check
-  the original log for the full error, stack and cause.
+- **Mixed output.** When the count spots application output before the Vitest diagnostic or a second possible error such
+  as another `Error:`, it asks for a reader. An indented error or one after `Expected` or `Received` can look like a value
+  instead. Check the original log for the full error, stack and cause.
 - **Same attempt.** A saved result belongs to one repository, run, attempt, update time and reader format. A rerun can replace a
   failure with a pass without changing the run number. Never carry a red over from the superseded attempt.
 - **Whole result.** A missing log or command exit, or fewer failures than the reporter counted, gives **no verdict** for the
