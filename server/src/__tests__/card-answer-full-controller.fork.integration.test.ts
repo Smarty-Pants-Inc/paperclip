@@ -5,8 +5,11 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, issueThreadInteractions,
-  startEmbeddedPostgresTestDatabase, userCompanyPreferences, type Db } from "@paperclipai/db";
+import {
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  environmentLeases, environments, heartbeatRuns, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults,
+  startEmbeddedPostgresTestDatabase, userCompanyPreferences, type Db,
+} from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
@@ -35,7 +38,7 @@ describe("a person's card answer and a controller that is full", () => {
   afterAll(async () => { await db?.$client.end(); await pg?.cleanup(); });
 
   /** A server process that gives the waiting runs of an agent their chance when asked, and answers when that is committed. */
-  function launch(path: string, env: Record<string, string>) {
+  function launch(path: string, env: NodeJS.ProcessEnv) {
     const child = fork(fileURLToPath(new URL(path, import.meta.url)), [], {
       execArgv: ["--import", fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
       env: { ...process.env, PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "controller", HEARTBEAT_SCHEDULER_ENABLED: "true",
@@ -51,12 +54,16 @@ describe("a person's card answer and a controller that is full", () => {
     return send;
   }
 
-  async function controller(env: Record<string, string>) {
+  async function controller(env: NodeJS.ProcessEnv) {
     const send = launch("./fixtures/running-slot-controller.ts", env);
-    await send(pg.connectionString);
+    const { bootId } = await send(pg.connectionString);
     const drain = async (...batch: { companyId: string; id: string }[]) =>
       expect(await send(batch.map(agent => ({ companyId: agent.companyId, agentId: agent.id })))).toEqual({ done: true });
-    return Object.assign(drain, { extraRuns: async (value: string) => expect(await send({ env: { PAPERCLIP_SERVER_CARD_ANSWER_EXTRA_RUNS: value } })).toEqual({ done: true }) });
+    return Object.assign(drain, {
+      bootId,
+      recover: async () => expect(await send({ recover: true })).toEqual({ done: true }),
+      extraRuns: async (value: string) => expect(await send({ env: { PAPERCLIP_SERVER_CARD_ANSWER_EXTRA_RUNS: value } })).toEqual({ done: true }),
+    });
   }
 
   /** A company with the person, who has an agent of their own, an account that only sets things up, and a worker with tasks. */
@@ -236,11 +243,13 @@ describe("a person's card answer and a controller that is full", () => {
     }
   }, 180_000);
 
-  it("holds answers at boot; the next step of the start ramp starts as many as there are extra places, and the rest follow the ramp and the process's limit", async () => {
+  it.each(["50", undefined])("holds answers at boot and limits the next ramp step to the extra places (server limit %s)", async limit => {
     const f = await company(), worker = await f.agent("Worker");
     const runs = await times(7, async () => f.answered(await f.waiting(worker.id)));
     // This controller registers the real dispatch worker. No manual drain after boot.
-    const send = launch("./helpers/controller-start-ramp-worker.ts", { PAPERCLIP_SERVER_START_RAMP: "0/1/6", PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "2" });
+    const send = launch("./helpers/controller-start-ramp-worker.ts", {
+      PAPERCLIP_SERVER_START_RAMP: "0/1/6", PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "2", PAPERCLIP_SERVER_MAX_RUNNING_RUNS: limit,
+    });
     const boot = await send({ type: "start", databaseUrl: pg.connectionString, holdExecutions: true });
     expect(boot.ok).toBe(true);
     const started = async () => (await db.select({ at: heartbeatRuns.startedAt }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
@@ -353,6 +362,112 @@ describe("a person's card answer and a controller that is full", () => {
     expect(await statuses(busy, asked, guaranteed, plain)).toEqual(["running", "running", "running", "queued"]);
   }, 180_000);
 
+  it.each(["4", "0"])("leaves its own agent's guarantee free even with the setting now at %s", async places => {
+    const drain = await controller({ PAPERCLIP_SERVER_MAX_RUNNING_RUNS: "1" });
+    const f = await company(), worker = await f.agent("Worker"), sure = await f.agent("Sure", { reservedRuns: 1, maxConcurrentRuns: 2 });
+    const busy = await f.waiting(worker.id), first = await f.waiting(sure.id);
+    await drain(worker);
+    await drain(sure);
+    const next = await f.waiting(sure.id), asked = await f.answered(await f.waiting(sure.id));
+    await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, next.runId));
+    await drain(sure);
+    expect(await statuses(busy, first, next, asked)).toEqual(["running", "running", "queued", "running"]);
+    await drain.extraRuns(places);
+    await end(first);
+    await drain(sure);
+    expect(await statuses(busy, next, asked)).toEqual(["running", "running", "running"]);
+  }, 180_000);
+
+  it("leaves the process's first place free when no server limit is set", async () => {
+    const drain = await controller({ PAPERCLIP_SERVER_MAX_RUNNING_RUNS: undefined, PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "1" });
+    const f = await company(), worker = await f.agent("Worker");
+    const asked = await f.answered(await f.waiting(worker.id));
+    await drain(worker);
+    const plain = await f.waiting(worker.id);
+    await drain(worker);
+    expect(await statuses(asked, plain)).toEqual(["running", "running"]);
+  }, 180_000);
+
+  it("leaves a place for ordinary work after a card answer in a non-primary chat", async () => {
+    const drain = await controller({ PAPERCLIP_SERVER_MAX_RUNNING_RUNS: "1", PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "1" });
+    const f = await company(), worker = await f.agent("Worker");
+    const chat = await f.answered(await f.waiting(worker.id));
+    await db.update(issues).set({ conversationUserId: "person", conversationAgentId: worker.id, conversationState: "active" })
+      .where(eq(issues.id, chat.taskId));
+    await drain(worker);
+    const plain = await f.waiting(worker.id);
+    await drain(worker);
+    expect(await statuses(chat, plain)).toEqual(["running", "running"]);
+  }, 180_000);
+
+  it("does not take a saved answer from a different task than the one being dispatched", async () => {
+    const drain = await controller({ PAPERCLIP_SERVER_MAX_RUNNING_RUNS: "1" });
+    const f = await company(), worker = await f.agent("Worker");
+    const busy = await f.waiting(worker.id);
+    await drain(worker);
+    const asked = await f.answered(await f.waiting(worker.id));
+    const other = await f.waiting(worker.id);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: other.taskId, taskId: other.taskId, wakeReason: "issue_assigned" } })
+      .where(eq(heartbeatRuns.id, asked.runId));
+    await drain(worker);
+    expect(await statuses(busy, asked, other)).toEqual(["running", "queued", "queued"]);
+  }, 180_000);
+
+  it("does not give a second answer the oldest run's turn when both saw one extra place", async () => {
+    const drain = await controller({ PAPERCLIP_SERVER_MAX_RUNNING_RUNS: "1", PAPERCLIP_SERVER_CARD_ANSWER_EXTRA_RUNS: "1" });
+    const f = await company(), worker = await f.agent("Worker");
+    const oldest = await f.waiting(worker.id);
+    await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, oldest.runId));
+    const answers = await burst(f, [worker.id, worker.id]);
+    await drain(worker);
+    expect(await status(oldest)).toBe("running");
+    expect((await statuses(...answers)).sort()).toEqual(["queued", "running"]);
+  }, 180_000);
+
+  it("keeps the extra place when another controller takes over a portable preparation", async () => {
+    const f = await company(), worker = await f.agent("Worker");
+    const run = await f.answered(await f.waiting(worker.id));
+    const first = await controller({});
+    await first(worker);
+    const environmentId = randomUUID();
+    await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, worker.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: run.runId }).where(eq(issues.id, run.taskId));
+    await db.update(heartbeatRuns).set({ scopeKind: "issue", controllerLeaseExpiresAt: new Date(0) }).where(eq(heartbeatRuns.id, run.runId));
+    await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "plugin", config: {} });
+    await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId, heartbeatRunId: run.runId, issueId: run.taskId,
+      provider: "plugin:fixture:tasks", providerLeaseId: "portable-task", status: "active",
+      metadata: { agentId: worker.id, driver: "plugin", runnerTaskLease: true, portableTaskPreviousLeaseId: randomUUID() } });
+    const second = await controller({});
+    await second.recover();
+    const [live] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.runId));
+    expect(live).toMatchObject({ status: "running", controllerBootId: second.bootId, controllerProcess: { bootId: second.bootId, extraPlace: true } });
+  }, 180_000);
+
+  it("does not reclaim an old extra place when a finished native run reopens to save its result", async () => {
+    const drain = await controller({ PAPERCLIP_SERVER_CARD_ANSWER_EXTRA_RUNS: "1" });
+    const f = await company(), worker = await f.agent("Worker");
+    const { runId, taskId: issueId } = await f.answered(await f.waiting(worker.id));
+    await drain(worker);
+    const companyId = f.companyId, completionContractId = randomUUID(), resultId = randomUUID();
+    await db.insert(completionContracts).values({ id: completionContractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "v1", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {}, canonicalSha256: "a".repeat(64), createdByActorType: "user", createdByActorId: "person" });
+    await db.update(issues).set({ status: "blocked", executionRunId: null }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, completionContractId, status: "failed",
+      finishedAt: new Date(), nativePhase: "terminal_failure" }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId, schemaStatus: "accepted",
+      serverFingerprint: runId, canonicalSha256: "b".repeat(64), resultJson: {} });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, resultId, phase: "terminal_failure",
+      failureCode: "native_workspace_sync_out_unsafe_archive" });
+    const next = await f.answered(await f.waiting(worker.id));
+    await drain(worker);
+    await drain.recover();
+    expect(await statuses({ runId }, next)).toEqual(["running", "running"]);
+    const marked = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(sql`company_id = ${companyId} and status = 'running' and controller_process ->> 'extraPlace' = 'true'`);
+    expect(marked).toEqual([{ id: next.runId }]);
+  }, 180_000);
+
   it("ten answers leave four guaranteed places free, on two servers", async () => {
     const env = { PAPERCLIP_SERVER_MAX_RUNNING_RUNS: "1" }, left = await controller(env), right = await controller(env);
     const f = await company(), worker = await f.agent("Worker"), sure = await times(4, () => f.agent("Sure", { reservedRuns: 1 }));
@@ -443,7 +558,8 @@ describe("a person's card answer and a controller that is full", () => {
   }, 180_000);
 
   it("shares the four among all servers also where only each process has a limit", async () => {
-    const env = { PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "1" }, left = await controller(env), right = await controller(env);
+    const env = { PAPERCLIP_SERVER_MAX_RUNNING_RUNS: undefined, PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "1" };
+    const left = await controller(env), right = await controller(env);
     const f = await company(), a = await f.agent("Left"), b = await f.agent("Right");
     await f.waiting(a.id); await f.waiting(b.id);
     await left(a); await right(b);

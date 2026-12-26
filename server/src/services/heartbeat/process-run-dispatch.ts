@@ -215,7 +215,8 @@ function createProcessRunDispatch(db: Db) {
         // Fork: the ramp bounds starts since boot against start + step*k, not
         // running rows, so a run that finishes early cannot free another start
         // in the same step.
-        let rampFull = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        const rampAtLimit = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        let rampFull = rampAtLimit;
         // Fork: a run that an extra place is free for rides the ramp as a member-own run does: refused once, it is due at the next step.
         if (rampFull && !memberOwn && await extraPlaceFree(db, scope.id)) {
           const due = memberOwnDeadlines.get(memberOwnKey);
@@ -228,9 +229,9 @@ function createProcessRunDispatch(db: Db) {
         if (full === null) return "reserved" as const;
         // Fork: on a full process such a run may start, but on an extra place only. The claim takes it under the server's lock.
         const extraPlace = full && !rampFull && !memberOwn && await extraPlaceFree(db, scope.id);
-        if (full && !extraPlace) {
+        const rememberRefusal = () => {
           if (settlements !== generation) wakeScope(hint);
-          else if (rampFull) {
+          else if (rampAtLimit) {
             // Fork: a step that passes while this check is in flight must wake
             // now, not wait for the next step.
             if (rampStep() > step!) wakeScope(hint);
@@ -245,12 +246,17 @@ function createProcessRunDispatch(db: Db) {
             }
           } else if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
           else if (!capacityRefusals.has(hint)) capacityOverflow = true;
+        };
+        if (full && !extraPlace) {
+          rememberRefusal();
           return { full: true as const, result: null };
         }
         capacityRefusals.delete(hint);
-        const result = canClaim() ? await attempt(extraPlace) : null;
-        // Another claim took the extra place meanwhile: look again when a run of this process ends, as after a refusal here.
-        if (extraPlace && !result && capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
+        // An exception to a full ramp needs the extra place even on a process with room.
+        // If another controller took it, keep the same wake (including overflow and in-flight settlement).
+        const extraPlaceOnly = extraPlace || rampAtLimit;
+        const result = canClaim() ? await attempt(extraPlaceOnly) : null;
+        if (extraPlaceOnly && result == null) rememberRefusal();
         if (result !== null && result !== undefined) {
           startsSinceBoot++;
           memberOwnDeadlines.delete(memberOwnKey);

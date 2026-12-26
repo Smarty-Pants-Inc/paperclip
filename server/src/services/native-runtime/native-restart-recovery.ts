@@ -1,3 +1,4 @@
+import { resumingRun } from "../heartbeat/run-place.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
@@ -2972,7 +2973,7 @@ export async function claimNativeRestartRecoveries(input: {
       await tx
         .update(heartbeatRuns)
         .set({
-          status: "running",
+          ...resumingRun(),
           finishedAt: null,
           error: null,
           errorCode: null,

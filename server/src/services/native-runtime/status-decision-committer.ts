@@ -1,3 +1,4 @@
+import { resumingRun } from "../heartbeat/run-place.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -1243,7 +1244,7 @@ async function materializeDecisionEffect(input: {
     const [run] = await input.tx
       .update(heartbeatRuns)
       .set({
-        status: "running",
+        ...resumingRun(),
         continuationAttempt: sql`${heartbeatRuns.continuationAttempt} + 1`,
         nextAction: "Accept a replacement native turn on the existing run.",
         updatedAt: new Date(),

@@ -107,6 +107,7 @@ import { onboardingGreetingNeeded } from "../onboarding-chat.js";
 import { primaryAgentLinkStopHoldsRun } from "../recovery/onboarding-first-task-wait.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
+import { claimedPlace, onExtraPlaceSql, withoutExtraPlaceSql } from "./run-place.js";
 import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
@@ -270,7 +271,10 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, cardAnswerExtraRuns, claimedPlace, priorityRunSql, reservedPlaceFreeSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import {
+  AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, cardAnswerExtraRuns, extraPlaceFreeSql,
+  priorityRunSql, readReservedRunIds, reservedPlaceFreeSql, reservedRunSql, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit,
+} from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   evaluateAgentInvokabilityFromDb,
@@ -1275,8 +1279,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function countRunningRunsForAgent(agentId: string) {
-    const [{ count }] = await db
-      .select({ count: sql<number>`count(*)` })
+    const [counts] = await db
+      .select({
+        total: sql<number>`count(*)::int`,
+        ordinary: sql<number>`count(*) filter (where not ${onExtraPlaceSql()})::int`,
+      })
       .from(heartbeatRuns)
       .where(
         and(
@@ -1284,7 +1291,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           eq(heartbeatRuns.status, "running"),
         ),
       );
-    return Number(count ?? 0);
+    return counts;
   }
 
   type ChatControlRecoveryGateContext = {
@@ -3339,7 +3346,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           status: "queued",
           startedAt: null,
           responsibleUserId: null,
-          ...(owned ? { controllerBootId: null, controllerProcess: null, controllerLeaseExpiresAt: null, executionStage: null } : {}),
+          ...(owned ? { controllerBootId: null, controllerProcess: null, controllerLeaseExpiresAt: null, executionStage: null }
+            : { controllerProcess: withoutExtraPlaceSql() }),
           updatedAt: now,
         })
         .where(
@@ -4072,8 +4080,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: reserved places (reservedPlaceFreeSql) pass only the server's limit, so without one nobody reads them.
     const placeFree = () => limit === null ? sql<boolean>`false` : reservedPlaceFreeSql();
     const query = db
-      .select({ agentId: heartbeatRuns.agentId, reserved: limited ? priorityRunSql() : sql<boolean>`false`,
-        placeFree: placeFree() })
+      .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false`,
+        // A place may be gone by the claim. Keep the run in line for the ordinary pass too.
+        placeFree: limited ? sql<boolean>`(${placeFree()} or ${extraPlaceFreeSql()})` : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4342,7 +4351,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const hintedAgent = directHint && directHint.agent.id === agentId ? directHint.agent : null;
       let cutoff: Date | null;
       let agent: typeof agents.$inferSelect | null;
-      let runningCountResult: PromiseSettledResult<number>;
+      let runningCountResult: PromiseSettledResult<Awaited<ReturnType<typeof countRunningRunsForAgent>>>;
       let companyAgentsResult: PromiseSettledResult<AgentOrgRow[]>;
       let queuedRunsResult: PromiseSettledResult<QueuedRunCandidate[]>;
       if (hintedAgent) {
@@ -4403,7 +4412,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       if (runningCountResult.status === "rejected") throw runningCountResult.reason;
       const policy = parseHeartbeatPolicy(agent);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCountResult.value);
+      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCountResult.value.total);
       if (availableSlots <= 0) return [];
 
       if (queuedRunsResult.status === "rejected") throw queuedRunsResult.reason;
@@ -4413,10 +4422,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
+      const answersEnabled = cardAnswerExtraRuns() > 0;
       const readPassReservedRunIds = () => readReservedRunIds(db, queuedRuns.map(run => run.id), priorityRunSql());
       let reservedRunIds: Set<string> | null = null;
       // Fork: the agent's free reserved places. The claim counts again under the server's admission lock.
-      let reservedPlaces = serverRunLimit() === null ? 0 : readReservedRuns(agent) - runningCountResult.value;
+      let reservedPlaces = serverRunLimit() === null ? 0 : readReservedRuns(agent) - runningCountResult.value.ordinary;
       if (reservedOnly || await serverRunAtCapacity(db)) {
         const reservedIds = reservedRunIds = await readPassReservedRunIds();
         if (reservedPlaces <= 0) queuedRuns = queuedRuns.filter(run => reservedIds.has(run.id));
@@ -4531,17 +4541,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         let claimed: typeof heartbeatRuns.$inferSelect | null;
+        // An answer selected ahead of the line must not fall back to an ordinary
+        // place if another claim took the last extra one. Reserved runs still pass.
+        const attempt = (extraPlaceOnly = false) => {
+          slots.extraPlaceOnly = extraPlaceOnly || (answersEnabled && reservedRunIds !== null && reservedPlaces <= 0);
+          return claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
+        };
         try {
           if (!localDispatch) {
-            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
+            claimed = await attempt();
           } else {
             if (await localDispatch.deferToWarmOwner(queuedRun, agent.adapterType)) {
               await start.release();
               continue;
             }
-            const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed(agentId) && !signal.aborted,
-              extraPlaceOnly => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations,
-                Object.assign(slots, { extraPlaceOnly }), { agent }));
+            const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed(agentId) && !signal.aborted, attempt);
             if (admission.full) {
               await start.release();
               // This process is full; a reserved run still passes, so keep looking for one (as for the server limit).
@@ -4583,7 +4597,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         claimedRuns.push(claimed);
-        reservedPlaces--; // Fork
+        if (claimed.controllerProcess?.extraPlace !== true) reservedPlaces--;
         dispatcher.claimed(candidate);
         declinedAgedClaimAt.delete(candidate.id);
         claimBackoffs.delete(candidate.id);
