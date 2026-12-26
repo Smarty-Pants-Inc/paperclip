@@ -11,10 +11,12 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { approvalTasksBefore, makeRecordedApproval } from "../services/owner-answer-record.js";
+import { answersForPerson } from "../services/owner-answer-read.js";
+import { ownerAnswerStatement, saveOwnerAnswerStatement } from "../services/owner-answer-statement.js";
 import { approvalFromPlainSite, evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
+import { touchesToSave } from "../services/item-mark.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
-import { touchesToSave } from "../services/item-mark.js";
 import { attentionHandledDetails, attentionHandledFor, ownerPrimaryAgentHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
 import { logActivityAfterCommit } from "../services/activity-log.js";
 import { validate } from "../middleware/validate.js";
@@ -541,6 +543,14 @@ export function approvalRoutes(
     res.json(issues);
   });
 
+  // Ours: what a person's primary agent said with each decision it made on this approval for them.
+  router.get("/approvals/:id/answers-for-person", async (req, res) => {
+    const approval = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Approval not found");
+    if (!approval) return;
+    if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
+    res.json({ answers: await answersForPerson(db, req.actor, { companyId: approval.companyId, approvalId: approval.id }) });
+  });
+
   /**
    * Who may decide an approval. A person with board access, as today. An agent only when it is a person's own primary
    * agent deciding a `request_board_approval` (not a record review) or an `approve_ceo_strategy` that is that
@@ -572,7 +582,8 @@ export function approvalRoutes(
     }
     if (!(await assertApprovalMutationAllowedByRunContext(req, res, found.companyId))) return null;
     const card = { sourceKind: "approval" as const, approval: found };
-    const outcome = await evaluateOwnerPrimaryAgentAnswer(db, { actor: req.actor, companyId: found.companyId, card });
+    const statement = ownerAnswerStatement(req.body);
+    const outcome = await evaluateOwnerPrimaryAgentAnswer(db, { actor: req.actor, companyId: found.companyId, card, statement });
     if (outcome.kind === "not_applicable") {
       assertBoard(req);
       return null;
@@ -582,23 +593,28 @@ export function approvalRoutes(
       return null;
     }
     const owner = outcome;
+    // As it was under the lock: the record holds the mark that this answer was checked against.
+    let checked = owner.statement;
     const beforeDecision = async (locked: typeof found, database: Db) => {
       const again = await evaluateOwnerPrimaryAgentAnswer(database, {
         actor: req.actor,
         companyId: found.companyId,
         card: { sourceKind: "approval", approval: locked },
+        statement,
         lock: true,
       });
       if (again.kind === "refused") throw forbidden(again.message, { code: again.code, ...again.details });
       if (again.kind !== "eligible" || again.forUserId !== owner.forUserId) {
         throw forbidden("This approval is no longer one this agent may decide for the person", { code: "board_access_required" });
       }
+      checked = again.statement;
     };
     const decider: ApprovalDecisionActor = { actorType: "agent", actorId: owner.agentId, agentId: owner.agentId, runId: owner.runId,
       forUserId: owner.forUserId };
     return {
       found,
-      owner: { ...owner, beforeDecision },
+      owner: { ...owner, beforeDecision, saveStatement: (tx: Db) => saveOwnerAnswerStatement(tx, { companyId: found.companyId, approvalId: found.id },
+        { agentId: owner.agentId, runId: owner.runId, forUserId: owner.forUserId, statement: checked }) },
       decider,
       decidedBy: { agentId: owner.agentId, runId: owner.runId, forUserId: owner.forUserId },
     } as const;
@@ -617,6 +633,7 @@ export function approvalRoutes(
     const handledFor = await ownerPrimaryAgentHandledFor(db, found.companyId, { sourceKind: "approval", sourceId: found.id },
       { agentId: owner.agentId, forUserId: owner.forUserId });
     const afterWrite = async (tx: Db, decided: typeof approvals.$inferSelect) => {
+      await owner.saveStatement(tx);
       const linkedIssues = outcome === "approved"
         ? await issueApprovalService(tx).listIssuesForApproval(decided.id, { companyId: decided.companyId })
         : [];

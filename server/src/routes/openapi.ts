@@ -6920,6 +6920,29 @@ registry.registerPath({
 });
 
 registry.registerPath({
+const answerForPersonNote = "`touches`, `touchesReason` and `citedMessageId` are for a person's own primary agent answering for that person: what the answer touches, one sentence that says why, and, where the item needs the person's own words, the id of a message that started this turn. From anybody else they are ignored.";
+const answersForPersonDescription = "What a person's primary agent said with each answer it gave for that person: what the answer touches, its one sentence of reason, and whether words of the person's stood behind it. Which message that was is named only to a reader who may open that chat.";
+
+registry.registerPath({
+  method: "get",
+  path: "/api/approvals/{id}/answers-for-person",
+  tags: ["approvals"],
+  summary: "List what a person's primary agent said when it decided an approval for them",
+  description: answersForPersonDescription,
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/interactions/{interactionId}/answers-for-person",
+  tags: ["issues"],
+  summary: "List what a person's primary agent said when it answered a card for them",
+  description: answersForPersonDescription,
+  request: { params: z.object({ id: z.string(), interactionId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
   method: "get",
   path: "/api/approvals/{id}/issues",
   tags: ["approvals"],
@@ -6934,6 +6957,7 @@ registry.registerPath({
   tags: ["approvals"],
   summary: "Approve an approval",
   request: {
+  description: answerForPersonNote,
     params: z.object({ id: z.string() }),
     body: jsonBody(resolveApprovalSchema),
   },
@@ -6946,6 +6970,7 @@ registry.registerPath({
   tags: ["approvals"],
   summary: "Reject an approval",
   request: {
+  description: answerForPersonNote,
     params: z.object({ id: z.string() }),
     body: jsonBody(resolveApprovalSchema),
   },
@@ -6958,6 +6983,7 @@ registry.registerPath({
   tags: ["approvals"],
   summary: "Request revision on an approval",
   request: {
+  description: answerForPersonNote,
     params: z.object({ id: z.string() }),
     body: jsonBody(requestApprovalRevisionSchema),
   },
@@ -9938,6 +9964,7 @@ registry.registerPath({
   summary: "Accept an issue thread interaction",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
+  description: answerForPersonNote,
     body: jsonBody(acceptIssueThreadInteractionSchema),
   },
   responses: {
@@ -9955,6 +9982,7 @@ registry.registerPath({
   summary: "Reject an issue thread interaction",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
+  description: answerForPersonNote,
     body: jsonBody(rejectIssueThreadInteractionSchema),
   },
   responses: {
@@ -9972,6 +10000,7 @@ registry.registerPath({
   summary: "Answer questions on an issue thread interaction",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
+  description: answerForPersonNote,
     body: jsonBody(respondIssueThreadInteractionSchema),
   },
   responses: {
@@ -9989,6 +10018,7 @@ registry.registerPath({
   summary: "Submit item verdicts on an issue thread interaction",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
+  description: answerForPersonNote,
     body: jsonBody(submitIssueThreadInteractionVerdictsSchema),
   },
   responses: {
@@ -10006,6 +10036,7 @@ registry.registerPath({
   summary: "Submit a structured decision from an interactive decision view interaction",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
+  description: answerForPersonNote,
     body: jsonBody(submitIssueThreadInteractionDecisionSchema),
   },
   responses: {

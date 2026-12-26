@@ -294,6 +294,8 @@ import {
   evaluateOwnerPrimaryAgentAnswer,
   type OwnerPrimaryAgentInteractionCard,
 } from "../services/owner-primary-agent-answers.js";
+import { answersForPerson } from "../services/owner-answer-read.js";
+import { ownerAnswerStatement, saveOwnerAnswerStatement, type CheckedOwnerStatement } from "../services/owner-answer-statement.js";
 import { logActivityAfterCommit } from "../services/activity-log.js";
 
 /** A person's own primary agent answering for that person, after the owner-primary-agent check passed. */
@@ -303,6 +305,7 @@ type OwnerPrimaryAgentAnswer = {
   runId: string;
   originCommentId: string;
   audienceReason: string;
+  statement: CheckedOwnerStatement;
 };
 import {
   accessService,
@@ -7065,6 +7068,7 @@ export function issueRoutes(
           governedAction,
           additionalRestriction: resolverPolicyRestriction,
         },
+        statement: ownerAnswerStatement(req.body),
       });
       if (outcome.kind === "refused") {
         return denyIssueThreadInteractionResolution(res, {
@@ -7083,6 +7087,7 @@ export function issueRoutes(
             runId: outcome.runId,
             originCommentId: outcome.originCommentId,
             audienceReason: outcome.audienceReason,
+            statement: outcome.statement,
           };
         }
       }
@@ -7178,7 +7183,7 @@ export function issueRoutes(
    * arguments they always had.
    */
   function answerActivity(
-    resolution: { mutationOptions: InteractionResolutionMutationOptions } | null,
+    resolution: { mutationOptions: InteractionResolutionMutationOptions; saveStatement: (tx: Db) => Promise<void> } | null,
     record: (interaction: IssueThreadInteraction) => Parameters<typeof logActivity>[1],
   ) {
     let saved = false;
@@ -7186,6 +7191,8 @@ export function issueRoutes(
       ...resolution.mutationOptions,
       afterResolveInTransaction: async (tx, interaction) => {
         await logActivityAfterCommit(tx as unknown as Db, record(interaction));
+        // A card that turned out to be out of date was not answered.
+        if (interaction.status !== "expired") await resolution.saveStatement(tx as unknown as Db);
         saved = true;
       },
     }] : [];
@@ -7209,6 +7216,8 @@ export function issueRoutes(
     ownerAnswer: OwnerPrimaryAgentAnswer | null,
   ) {
     if (!ownerAnswer) return null;
+    // As it was under the lock: the record holds the mark that this answer was checked against.
+    let checked = ownerAnswer.statement;
     const recheckUnderLock = async (tx: unknown) => {
       const txDb = tx as Db;
       const [lockedInteraction] = await txDb.select().from(issueThreadInteractions).where(and(
@@ -7235,6 +7244,7 @@ export function issueRoutes(
             lockedInteraction as Parameters<typeof resolvePendingReviewInteractionRestriction>[1],
           ))?.restriction ?? null,
         },
+        statement: ownerAnswerStatement(req.body),
         lock: true,
       });
       if (again.kind === "refused") {
@@ -7244,6 +7254,7 @@ export function issueRoutes(
         throw issueThreadInteractionResolutionError(403, "interaction_human_only",
           "This card is no longer one this agent may answer for the person");
       }
+      checked = again.statement;
     };
     const handledFor = await ownerPrimaryAgentHandledFor(db, issue.companyId,
       { sourceKind: "issue_thread_interaction", sourceId: interactionId },
@@ -7251,6 +7262,8 @@ export function issueRoutes(
     return {
       actorFields: { ownerPrimaryAgentForUserId: ownerAnswer.forUserId },
       mutationOptions: { beforeResolveInTransaction: recheckUnderLock },
+      saveStatement: (tx: Db) => saveOwnerAnswerStatement(tx, { companyId: issue.companyId, interactionId },
+        { agentId: ownerAnswer.agentId, runId: ownerAnswer.runId, forUserId: ownerAnswer.forUserId, statement: checked }),
       handledFor,
       activityDetails: {
         answeredForUserId: ownerAnswer.forUserId,
@@ -21673,6 +21686,17 @@ export function issueRoutes(
     }
     res.json(await projectReviewActions(
       req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion)));
+  });
+
+  // Ours: what a person's primary agent said when it answered this card for them. A card holds none of it itself.
+  router.get("/issues/:id/interactions/:interactionId/answers-for-person", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const interactionId = req.params.interactionId as string;
+    const stored = (await issueThreadInteractionsSvc.listForIssue(issue.id, issue)).filter(({ id }) => id === interactionId);
+    if ((await interactionsVisibleToActor(req, issue, stored)).length === 0) throw notFound("Interaction not found");
+    res.json({ answers: await answersForPerson(db, req.actor, { companyId: issue.companyId, interactionId }) });
   });
 
   router.post(
