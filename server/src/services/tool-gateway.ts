@@ -1,3 +1,4 @@
+import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { textAsUuid } from "../database-id-filter.js";
 import { failedToolCallDecision } from "./tool-call-refusals.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
@@ -7681,6 +7682,27 @@ export function createToolGatewayService(
         },
       });
     }
+    const trustedRuntimeHost =
+      options.trustedLocalStdioRuntimeHost ??
+      process.env.PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ??
+      process.env.PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST ??
+      null;
+    if (
+      (options.deploymentMode === "authenticated" &&
+        options.deploymentExposure === "public" &&
+        !trustedRuntimeHost) ||
+      (await hostProcessesRestricted())
+    ) {
+      throw new ToolGatewayHttpError(
+        403,
+        "Local stdio MCP connections are not allowed in this deployment",
+        "local_stdio_host_disallowed",
+        {
+          connectionId: input.connection.id,
+          templateId: input.template.templateId,
+        },
+      );
+    }
     if (!input.template.command) {
       throw new ToolGatewayHttpError(
         501,
@@ -9996,9 +10018,7 @@ export function createToolGatewayService(
     callerHeaders?: ExecuteGatewayToolInput["callerHeaders"],
     useDefaultTimeout = false,
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
-    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null;
-      /** Called right before the call itself leaves. An error before that is certainly no change at the provider. */
-      onSend?: () => void } = {},
+    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null } = {},
   ): Promise<RemoteHttpExecutionResult> {
     const { entry, connection, sourceTemplateKey } = await resolveConnectedRemoteTool(
       session,
@@ -10026,7 +10046,6 @@ export function createToolGatewayService(
       const client = restConnector.client(connection, await resolveCredentialHeaders(session, connection, grant),
         (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()), signal, deadlineAt);
-      taskSignals.onSend?.();
       const data = await client.invoke(entry.toolName, parameters);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
@@ -10055,10 +10074,8 @@ export function createToolGatewayService(
         }
       };
       await protect(parameters);
-      const nativeHeaders = await resolveCredentialHeaders(session, connection, grant);
-      taskSignals.onSend?.();
       const data = await nativeProvider.execute({ binding: session, connection,
-        headers: nativeHeaders,
+        headers: await resolveCredentialHeaders(session, connection, grant),
         request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
         toolName: entry.toolName, parameters, signal, deadlineAt }).catch(async (error: unknown) => {
@@ -10071,7 +10088,6 @@ export function createToolGatewayService(
       return { result: { content: nativeProvider.resultText?.(entry.toolName, data) ?? JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
-      taskSignals.onSend?.();
       const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
@@ -10208,7 +10224,6 @@ export function createToolGatewayService(
         execution.request.endpoint = googleWorkspaceRestAuditEndpoint(workspaceTarget.service);
         await assertWorkspaceGrantCurrent();
         const signal = taskSignals.run ? AbortSignal.any([controller.signal, taskSignals.run]) : controller.signal;
-        taskSignals.onSend?.();
         const outcome = await callGoogleWorkspaceRest({
           service: workspaceTarget.service,
           toolName: workspaceTarget.leaf,
@@ -10258,7 +10273,6 @@ export function createToolGatewayService(
               })
             : undefined,
         });
-        taskSignals.onSend?.();
         const data = await client.call(entry.toolName, parameters);
         const record = asRecord(data);
         const failedCommand = entry.toolName === `${RAILWAY_TOOL_PREFIX}run-command` && (record?.exitCode !== 0 || record?.timedOut === true || record?.truncated === true);
@@ -10471,8 +10485,6 @@ export function createToolGatewayService(
         const attachedTaskId = attachable ? openMcpTaskId(mcpTaskSecret(), mcpTaskScope(attachable), attachable.sealedProviderTaskId) : null;
         if (attachable && !attachedTaskId && attachable.grantId !== grant.id) throw mcpTaskExpiredError();
         if (attachable && attachedTaskId) {
-          // The work it attaches to was begun by an earlier call.
-          taskSignals.onSend?.();
           // Only one caller collects a task at a time; another one waiting on
           // it means this call is told to try again, never handed a copy.
           const claimed = await claimMcpTask(attachable, taskOwner, ms + 15_000, { lastInvocationId: invocationId, runId: session.runId ?? attachable.runId });
@@ -10491,7 +10503,6 @@ export function createToolGatewayService(
         // endpoint changed): report it rather than start the work again.
         throw mcpTaskExpiredError();
       }
-      taskSignals.onSend?.();
       let response = await dispatchRemote(endpoint, toolCallInit());
       // A stateless server rejects a request it cannot accept before running
       // anything (wrong version, or legacy request shape), so one retry with a
@@ -10540,8 +10551,6 @@ export function createToolGatewayService(
           response = await dispatchRemote(endpoint, toolCallInit());
         }
       }
-      // Kept from here on, so whatever is thrown below still carries the server's answer.
-      execution.response = { httpStatus: response.status, contentType: response.headers.get("content-type"), bodySizeBytes: 0, upstreamRequestId: null };
       if (isInsufficientConnectionScope(response)) {
         await response.body?.cancel().catch(() => undefined);
         await markCallHealth("degraded", INSUFFICIENT_CONNECTION_SCOPE_MESSAGE);
@@ -13140,14 +13149,10 @@ export function createToolGatewayService(
       status: "executing",
     });
 
-    // Whether the call itself has left this server (or, for a tool that is not remote, begun).
-    let sent = false;
-    const onSend = () => { sent = true; };
     try {
       await assertCurrentGatewayIssuer(session, tool, parameters, invocation.id, true);
       const executionTimeoutMs = timeoutMs(APPROVED_EXECUTION_TIMEOUT_MS);
       const handed = handedOverScope();
-      if (tool.providerType !== "mcp_remote_http" && tool.providerType !== "provider_rest") onSend();
       const connectedMcpExecution =
         (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
           ? await handed.run(() => executeRemoteHttpTool(
@@ -13156,7 +13161,6 @@ export function createToolGatewayService(
               parameters,
               executionTimeoutMs,
               invocation.id,
-              undefined, false, { onSend },
             ))
           : tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
@@ -13282,57 +13286,11 @@ export function createToolGatewayService(
         reasonCode,
         ...failedCallEventError(error, reasonCode),
         argumentsSummary,
-        metadata: { durationMs: Date.now() - startedAt, ...(error instanceof ToolContentValidationError ? { promptInjection: error.detectorMetadata, findings: error.findings } : {}),
-          ...(sent ? {} : { sent: false }),
-          ...(executionAuditFromError(error) ? { execution: executionAuditFromError(error) } : {}) },
+        metadata: { durationMs: Date.now() - startedAt, ...(error instanceof ToolContentValidationError ? { promptInjection: error.detectorMetadata, findings: error.findings } : {}) },
         tool,
       });
       throw error;
     }
-  }
-
-  /**
-   * Holds back a call of a continued run because an earlier one on the task may have been carried out. It leaves a row
-   * and a line like every other refused call; the row claims no idempotency key, so the same call can go through later.
-   */
-  async function refuseUnresolvedRepeat(input: {
-    session: ToolGatewaySession; tool: ToolGatewayDescriptor; virtualToolName: string | null; unresolved: string;
-    parameters: unknown; argumentsSummary: ReturnType<typeof summarizeToolValue>;
-  }): Promise<never> {
-    const { session, tool, argumentsSummary } = input;
-    const reasonCode = "recovery_effect_outcome_unresolved";
-    const [earlier] = await db.select({ startedAt: toolInvocations.startedAt }).from(toolInvocations).where(eq(toolInvocations.id, input.unresolved));
-    const message = `This call was not sent. An earlier run on this task called this tool${earlier?.startedAt ? ` at ${earlier.startedAt.toISOString()}` : ""}, `
-      + "and it is not known whether that call was carried out. Read the current state first. If the change is there, go on without this call. "
-      + "If it is not, say on this task what you want to repeat: once a person comments on this task or changes it, after that run ended, "
-      + "the call goes through. Reads, other tools and independent work remain available.";
-    const completedAt = new Date();
-    const [refused] = await db.insert(toolInvocations).values({
-      companyId: session.companyId,
-      actorType: session.actorType ?? (session.agentId ? "agent" : "system"),
-      actorId: session.actorId ?? session.agentId ?? session.gatewayTokenId ?? session.companyId,
-      agentId: session.agentId, issueId: session.issueId, runId: session.runId, gatewayId: session.gatewayId ?? null,
-      applicationId: tool.applicationId ?? null, connectionId: tool.connectionId ?? null, catalogEntryId: tool.catalogEntryId ?? null,
-      providerType: tool.providerType, applicationKey: tool.applicationKey ?? null, upstreamToolName: tool.upstreamToolName ?? null,
-      riskLevel: tool.risk, toolName: tool.name,
-      argumentsHash: toolRequestIdentityHash(input.parameters, options.toolActionSigningSecret), argumentsSummary,
-      policyDecision: "deny", approvalState: "not_required", status: "denied", errorCode: reasonCode, errorMessage: message, completedAt,
-    }).returning({ id: toolInvocations.id });
-    const invocationId = refused!.id;
-    void emitConnectionInvoked(db, invocationId);
-    await writeToolCallEvent({
-      invocationId, session, eventType: "call_denied", outcome: "denied", toolName: tool.name, policyDecision: "deny", reasonCode,
-      gatewayId: session.gatewayId ?? null, errorMessage: message, argumentsSummary, tool,
-      metadata: { unresolvedInvocationId: input.unresolved, ...(input.virtualToolName ? { virtualToolName: input.virtualToolName, targetToolName: tool.name } : {}) },
-    });
-    await writeAudit({
-      session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
-      action: "tool_gateway.call_denied",
-      details: { invocationId, unresolvedInvocationId: input.unresolved, decision: "deny", reasonCode, tool: tool.name,
-        virtualToolName: input.virtualToolName, targetToolName: input.virtualToolName ? tool.name : undefined,
-        ...toolAuditMetadata(tool), argumentsSummary },
-    });
-    throw new ToolGatewayHttpError(409, message, reasonCode, { invocationId, unresolvedInvocationId: input.unresolved, tool: tool.name });
   }
 
   async function matchingAgentActionRequest(input: {
@@ -16137,10 +16095,10 @@ export function createToolGatewayService(
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
           providerType: tool.providerType, upstreamToolName: tool.upstreamToolName,
-          argumentsHash: toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret),
         });
-        if (unresolved) await refuseUnresolvedRepeat({ session, tool, virtualToolName, unresolved, parameters: effectiveParameters,
-          argumentsSummary: argumentValidation.forOwnRecord() });
+        if (unresolved) throw new ToolGatewayHttpError(409,
+          "A previous operation has an unconfirmed outcome. Reconcile it before repeating this operation; reads and independent work remain available.",
+          "recovery_effect_outcome_unresolved", { invocationId: unresolved });
       }
 
       const decisionInput = policyInputForTool({
@@ -16837,9 +16795,6 @@ export function createToolGatewayService(
         },
       });
 
-      // Whether the call itself has left this server (or, for a tool that is not remote, begun).
-      let sent = false;
-      const onSend = () => { sent = true; };
       try {
         await assertCurrentGatewayIssuer(session, tool, effectiveParameters, invocationId, !!input.approvedActionRequestId);
         const executionTimeoutMs = timeoutMs(input.timeoutMs, tool);
@@ -16854,7 +16809,6 @@ export function createToolGatewayService(
           );
         }
         const handed = handedOverScope();
-        if (tool.providerType !== "mcp_remote_http" && tool.providerType !== "provider_rest") onSend();
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
             ? await handed.run(() => executeRemoteHttpTool(
@@ -16871,7 +16825,6 @@ export function createToolGatewayService(
                     ? adapterExecutionControls.get(session.runId)?.controller.signal : undefined,
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
-                  onSend,
                 },
               ))
             : tool.providerType === "mcp_local_stdio"
@@ -16913,7 +16866,6 @@ export function createToolGatewayService(
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
           keepNoText: keepsNoResultText(tool),
-          patches: tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "read_pull_request", // Fork
           value: result,
           direction: "result",
           sensitiveMode: "redact",
@@ -17134,7 +17086,6 @@ export function createToolGatewayService(
             ...(normalizedError instanceof ToolContentValidationError
               ? { findings: normalizedError.findings, promptInjection: normalizedError.detectorMetadata }
               : {}),
-            ...(sent ? {} : { sent: false }),
             ...(executionAuditFromError(normalizedError)
               ? { execution: executionAuditFromError(normalizedError) }
               : {}),

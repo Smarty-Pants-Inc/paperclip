@@ -21,18 +21,19 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
   answerId?: SQL;
 }): SQL {
   const { companyId, issueId, runId, agentId, commentId, ackAt } = input;
-  // Pi lists the steers in its single final, not the opening. Only the opening of
+  // Pi lists the steers in its single final, not the opening. Only the messages that opened
   // this very turn can share that reply. Continuous receipts are checked separately.
   const combined = input.answerId ? sql`or (
-    rr.status = 'succeeded' and rr.context_snapshot->>'wakeCommentId' = ${input.answerId}
-    and ${input.answerId} <> ${commentId}
-    and rr.result_json->'queuedSteeringAcknowledgements'->(${commentId})->>'combinedOpeningId' = ${input.answerId}
+    rr.status = 'succeeded' and ${input.answerId} <> ${commentId}
+    and rr.result_json->'queuedSteeringAcknowledgements'->(${commentId})->>'combinedOpeningId' = rr.context_snapshot->>'wakeCommentId'
+    and (rr.context_snapshot->>'wakeCommentId' = ${input.answerId}
+      or coalesce(rr.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${input.answerId}
+      or coalesce(rr.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb) ? ${input.answerId})
     and en.payload#>>'{prpEvent,turnId}' = (select first_turn.payload#>>'{prpEvent,turnId}' from heartbeat_run_events first_turn
       where first_turn.company_id = rr.company_id and first_turn.run_id = rr.id and first_turn.event_type = 'turn.started'
       order by first_turn.seq limit 1)
-    and coalesce(rr.context_snapshot->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
-    and coalesce(rr.context_snapshot->'carriedQuestionCommentIds', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
-    and coalesce(rr.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
+    and coalesce(rr.context_snapshot->'carriedQuestionCommentIds', '[]'::jsonb) <@ (jsonb_build_array(rr.context_snapshot->>'wakeCommentId')
+      || coalesce(rr.context_snapshot->'wakeCommentIds', '[]'::jsonb) || coalesce(rr.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb))
     and fe.payload->'prpEvent'->'payload'->'answers' ? ${commentId}
     and en.payload#>>'{prpEvent,turnId}' = rr.result_json->'queuedSteeringAcknowledgements'->(${commentId})->>'turnId'
     and en.payload#>>'{prpEvent,itemId}' = (en.payload#>>'{prpEvent,turnId}') || ':input:' || ${commentId}

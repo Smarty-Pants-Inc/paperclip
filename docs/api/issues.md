@@ -330,6 +330,8 @@ Saves a Retry request for the task's latest stopped run. The same `idempotencyKe
 - `200` with `accepted: false` and `refused: { reason, message }`: admission refused the request for a reason that another click cannot change. `message` is the text that the task view shows. The request stays saved. If its reason clears later, it starts by itself.
 - `200` with `accepted: false` and `stale: true`: `observedRunId` is no longer the task's latest run. Read the task again.
 
+When the file storage doesn't have the task's saved files and a person has to decide, `presentation.savedFilesMissing` says so in plain words. A Retry then looks for the files again and gives nothing up. Add `"withoutSavedFiles": true` to go on without them. Only a person's own signed-in session can choose that. With an API key, or from an agent, the server only looks again.
+
 Every answer includes `presentation`, the task's current interruption state.
 
 An agent can call this endpoint only when a board user granted it `tasks:retry` without a scope. A grant that an agent saved, or a grant with a scope, does not count. The agent's call must:
