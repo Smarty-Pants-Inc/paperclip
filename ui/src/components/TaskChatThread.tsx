@@ -7346,8 +7346,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           executionRecoveryPending={executionRecoveryPending}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
-                          chatAnswerReader={conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending
-                            ? (answerReaderName === "the agent" ? "The agent" : answerReaderName) : undefined}
+                          chatAnswerReader={conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending ? answerReaderName : undefined}
+                          chatReplyUnderway={runLineShown && statusLineRun?.status === "running" && !statusLineBeforeTurn}
                           hiddenCommentIds={hiddenQueuedCommentIds}
                           currentUserId={currentUserId}
                           agentMap={agentMap}

@@ -245,6 +245,7 @@ export interface TaskChatQueuedMessagesProps {
   conversationMode?: boolean;
   /** The saved answer owns this receipt until taken, even between turns with no live run or queue target. */
   chatAnswerReader?: string;
+  chatReplyUnderway?: boolean;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
   /** The thread binds the hold to its latest request, not an older queued input. */
@@ -602,7 +603,7 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
 
 function TaskChatQueuedMessageQueue({
   agentStarting, stopPending, joinsLiveReply,
-  conversationMode, chatAnswerReader,
+  conversationMode, chatAnswerReader, chatReplyUnderway,
   executionRecoveryPending = true,
   heldRequest = true,
   queue,
@@ -1066,7 +1067,9 @@ function TaskChatQueuedMessageQueue({
               const own = currentUserId != null && entry.comment.authorUserId === currentUserId;
               return <p key={entry.comment.id} role="status" data-testid={`task-chat-queued-message-${entry.comment.id}`}
                 className="px-3 py-2 text-xs text-muted-foreground wrap-anywhere">
-                {chatAnswerReader} has {own ? "your" : "the"} answer and goes on with it as soon as this reply is finished.
+                {chatReplyUnderway
+                  ? `${chatAnswerReader === "the agent" ? "The agent" : chatAnswerReader} has ${own ? "your" : "the"} answer and goes on with it as soon as this reply is finished.`
+                  : `${own ? "Your" : "The"} answer is saved for ${chatAnswerReader}’s next turn.`}
               </p>;
             }
             const action =
