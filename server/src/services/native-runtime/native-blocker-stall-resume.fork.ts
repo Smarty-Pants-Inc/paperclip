@@ -4,10 +4,12 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
+import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { notifyLiveResourceRecovery } from "../live-run-recovery-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { issueBlockerStalledWakeKey, verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
@@ -123,8 +125,9 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.obsoleteStallTraceSeal);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
   await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: null,
-    failureCode: code, failureDetail: { message: reason, providerEventsExist: false, providerSessionEstablished: false,
-      obsoleteStallWakeId: run.wakeupRequestId },
+    // The server it waited for can still be at work in the sandbox (waiter-sandbox.fork.ts).
+    failureCode: code, failureDetail: sql`jsonb_strip_nulls(jsonb_build_object('waitingForOwner', ${nativeRunFinalizations.failureDetail}->'waitingForOwner'))
+      || ${JSON.stringify({ message: reason, providerEventsExist: false, providerSessionEstablished: false, obsoleteStallWakeId: run.wakeupRequestId })}::jsonb`,
     leaseExpiresAt: null, controlDeadlineAt: null, updatedAt: now }).where(and(
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.runId, run.id)));
   const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now,
@@ -135,6 +138,9 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));
   await notifyDeferredWakesForIssue(tx, scope);
+  // It had prepared the task's folder, and its lease names the sandbox: the next run must find neither of them in use.
+  await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+  await notifyLiveResourceRecovery(tx, { companyId: run.companyId, runId: run.id });
   await appendHeartbeatRunEvent(tx, { ...scope, eventType: "lifecycle", level: "info", stream: "system", message: reason,
     payload: { code, reason: "obsolete_blocker_stall", wakeupRequestId: run.wakeupRequestId } });
 }

@@ -2474,6 +2474,9 @@ pub struct CodexCommandExecutor {
     delta_coalesce_hold_ms: u64,
     /// Fork: the saved states this executor read or wrote last. Another one can write the file too.
     owned_states: std::cell::RefCell<crate::atomic_replace::LastContents>,
+    /// Fork: a stop ended the start that was to restore the provider. What follows (a stop, a drain, a suspend) must not start it
+    /// again; a new opening does.
+    restore_stopped: bool,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2503,6 +2506,7 @@ impl CodexCommandExecutor {
             reasoning_owners: CodexReasoningOwners::default(),
             delta_coalesce_hold_ms: 0,
             owned_states: std::cell::RefCell::default(),
+            restore_stopped: false,
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2820,6 +2824,7 @@ impl CodexCommandExecutor {
                 &self.state_dir,
             );
         }
+        self.restore_stopped = false;
         self.begin_startup(trigger, generation)?;
         let start_deadline = self.provider_start_deadline;
         let launched = CodexProvider::start_with_tools_until(
@@ -2941,7 +2946,12 @@ impl CodexCommandExecutor {
                 Ok(())
             }
             Err(error) => {
-                self.restore_error = Some(error.clone());
+                // Fork: the state is loaded and as it was, so the commands behind the stop go on with it.
+                if self.restore_stopped {
+                    self.restore_checked = true;
+                } else {
+                    self.restore_error = Some(error.clone());
+                }
                 Err(error)
             }
         }
@@ -3198,7 +3208,18 @@ impl CodexCommandExecutor {
                         | ProviderStartupStage::ThreadRead
                 )
             );
-        if !settled_checkpoint || !launch_failed || !attempt.direct_child_exit_observed {
+        // Fork: a stop ended the start that was to restore the provider. Its last answer is missing and nothing else is, so it is over
+        // once the process is gone, whatever the conversation was doing before.
+        let restore_ended_by_stop = attempt.trigger == ProviderStartupTrigger::Restore
+            && attempt.no_reply
+            && self
+                .stop_signal
+                .as_ref()
+                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed));
+        if !(settled_checkpoint || restore_ended_by_stop)
+            || !launch_failed
+            || !attempt.direct_child_exit_observed
+        {
             return Ok(false);
         }
         let (Some(pid), Some(group)) = (attempt.process_id, attempt.process_group_id) else {
@@ -3296,7 +3317,7 @@ impl CodexCommandExecutor {
 
     fn restore_provider_if_needed(&mut self) -> Result<(), DurableRunnerError> {
         self.assert_startup_admitted()?;
-        if self.awaiting_new_run_attach {
+        if self.awaiting_new_run_attach || self.restore_stopped {
             return Ok(());
         }
         let Some(state) = self.state.clone() else {
@@ -3358,6 +3379,11 @@ impl CodexCommandExecutor {
         let mut provider = self
             .start_observed_provider(ProviderStartupTrigger::Restore, process_generation)
             .map_err(|error| {
+                self.restore_stopped = error.classification() == Some(PROVIDER_START_STOPPED)
+                    && self
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.startup_attempt.is_none());
                 keep_start_class(
                     DurableRunnerError::invalid(format!(
                         "failed to resume {provider_name} provider: {error}"
