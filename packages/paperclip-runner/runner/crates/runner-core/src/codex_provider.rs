@@ -144,10 +144,8 @@ pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const QUALIFIED_OPENCODE_VERSION: &str = "1.18.34";
 const CURSOR_CLOUD_PROXY_VERSION: &str = "cursor-cloud-v1";
 const DEFAULT_PROVIDER_TRACE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BUFFERED_MESSAGES: usize = 1_024;
 const MAX_BUFFERED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-// Fork: 1,024 upstream. While the controller takes no events a provider goes on writing until its own bound is reached, and the answer to a
-// person's Stop or message lies behind all of it. The Pi proxy's bound is 3 MiB: fewer than 21,000 lines, for none is under 150 bytes.
-const MAX_BUFFERED_MESSAGES: usize = 32 * 1024;
 const WARM_ATTACHMENT_TAIL_DRAIN_LIMIT: usize = 256;
 const WARM_ATTACHMENT_QUIET_WINDOW: Duration = Duration::from_millis(10);
 const WARM_ATTACHMENT_DRAIN_DEADLINE: Duration = Duration::from_millis(100);
@@ -201,22 +199,6 @@ const PI_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NORMALIZED_SESSION_ID",
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
-/// Fork: how long Pi's own driver may take for this one start, in whole milliseconds. The Runner sets it itself from the
-/// controller's wait. It is not in the list above on purpose: a value in the Runner's own environment must not reach Pi.
-const PI_START_LIMIT_ENVIRONMENT: &str = "PAPERCLIP_PI_START_LIMIT_MS";
-/// Fork: the driver ends first, so that its own report of a silent Pi still reaches the Runner inside the Runner's limit.
-const PI_START_LIMIT_MARGIN: Duration = Duration::from_secs(2);
-
-/// Fork: how often a waiting start looks for a stop, and how long an answer on its way still has once there is one.
-const START_STOP_GRACE: Duration = Duration::from_millis(50);
-
-fn pi_start_limit_ms(deadline: std::time::Instant) -> String {
-    let left = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .saturating_sub(PI_START_LIMIT_MARGIN);
-    left.as_millis().max(1).to_string()
-}
-
 const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "CURSOR_API_KEY",
     "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
@@ -233,8 +215,6 @@ const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
 const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-executable";
 const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
-const MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS: usize = 16;
-const MAX_PROVIDER_RPC_FRAME_ID_BYTES: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
@@ -976,7 +956,6 @@ pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
     stderr_tail: BoundedLogBuffer,
-    rpc_frame_tail: VecDeque<Value>,
     config: CodexProviderConfig,
     authorized_tools: Vec<AuthorizedTool>,
     next_request_id: u64,
@@ -984,7 +963,6 @@ pub struct CodexProvider {
     provider_session_id: Option<String>,
     observed_model: Option<String>,
     active_provider_turn_id: Option<String>,
-    restored_restart_lost_turn_id: Option<String>,
     pending_messages: VecDeque<BufferedProviderMessage>,
     deferred_ambiguous_messages: VecDeque<BufferedProviderMessage>,
     pending_message_bytes: usize,
@@ -1034,12 +1012,6 @@ pub struct CodexProvider {
     last_receive_timed_out: bool,
     /// Diagnostic only: when the provider last wrote a stdout line.
     last_stdout_at: Option<std::time::Instant>,
-    /// Fork: the last read of a completed turn's late reports ended because they kept coming, not because one was unsafe.
-    completed_tail_not_quiet: bool,
-    /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
-    start_deadline: Option<std::time::Instant>,
-    /// Fork: raised when the controller asks for a stop during that command; cleared with it.
-    start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -1255,35 +1227,6 @@ impl CodexProvider {
         completion_contract: Option<(&str, &[String])>,
         observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
     ) -> Result<Self, LocalRunnerError> {
-        Self::start_with_tools_until(
-            config,
-            authorized_tools,
-            resume_thread_id,
-            process_generation,
-            opencode_launch_profile,
-            cursor_cloud_launch_profile,
-            completion_contract,
-            None,
-            None,
-            observe,
-        )
-    }
-
-    /// Fork: with `start_deadline` the whole start (initialize, opening the thread and reading it) ends by then.
-    /// Without it each provider keeps its own limits.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_with_tools_until(
-        config: &CodexProviderConfig,
-        authorized_tools: impl IntoIterator<Item = AuthorizedTool>,
-        resume_thread_id: Option<&str>,
-        process_generation: u64,
-        opencode_launch_profile: Option<&OpenCodeLaunchProfile>,
-        cursor_cloud_launch_profile: Option<&CursorCloudLaunchProfile>,
-        completion_contract: Option<(&str, &[String])>,
-        start_deadline: Option<std::time::Instant>,
-        start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
-    ) -> Result<Self, LocalRunnerError> {
         config.validate()?;
         if config.provider == "codex"
             && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() != Ok("preconfigured")
@@ -1376,11 +1319,8 @@ impl CodexProvider {
         }
         // Pi's checked startup (including thinking policy) gets 25s, below
         // the outer 30s request bound, not OpenCode's 10s health deadline.
-        // Fork: the controller's own wait, when it said one, replaces that limit.
-        let startup_deadline = start_deadline.or_else(|| {
-            (config.provider == "pi_rpc")
-                .then(|| std::time::Instant::now() + Duration::from_secs(25))
-        });
+        let startup_deadline = (config.provider == "pi_rpc")
+            .then(|| std::time::Instant::now() + Duration::from_secs(25));
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
         }
@@ -1431,17 +1371,12 @@ impl CodexProvider {
                 )
             } else {
                 observe(ProviderStartupObservation::SpawnStarting)?;
-                // Fork: with the controller's wait known, Pi's own driver learns how long this start may take.
-                let start_limit = start_deadline
-                    .filter(|_| config.provider == "pi_rpc")
-                    .map(|deadline| (PI_START_LIMIT_ENVIRONMENT, pi_start_limit_ms(deadline)));
-                SupervisedProcess::spawn_in_directory_with_environment_values(
+                SupervisedProcess::spawn_in_directory_with_environment_keys(
                     &config.command,
                     &launch_args,
                     Duration::from_secs(2),
                     CODEX_APP_SERVER_MAX_FRAME_BYTES,
                     &environment_keys,
-                    start_limit.as_slice(),
                     Path::new(&config.cwd),
                 )
             }
@@ -1486,7 +1421,6 @@ impl CodexProvider {
                 MAX_PROVIDER_STDERR_LINES,
                 MAX_PROVIDER_STDERR_BYTES,
             ),
-            rpc_frame_tail: VecDeque::new(),
             config: config.clone(),
             authorized_tools,
             next_request_id: 1,
@@ -1494,7 +1428,6 @@ impl CodexProvider {
             provider_session_id: None,
             observed_model: None,
             active_provider_turn_id: None,
-            restored_restart_lost_turn_id: None,
             pending_messages: VecDeque::new(),
             deferred_ambiguous_messages: VecDeque::new(),
             pending_message_bytes: 0,
@@ -1544,9 +1477,6 @@ impl CodexProvider {
             last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
-            completed_tail_not_quiet: false,
-            start_deadline,
-            start_stop,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
@@ -1668,11 +1598,6 @@ impl CodexProvider {
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
-                provider.restored_restart_lost_turn_id = if config.provider == "pi_rpc" {
-                    latest_recoverable_restored_lost_turn_id(&snapshot)
-                } else {
-                    None
-                };
             }
             Ok(())
         })();
@@ -1687,19 +1612,6 @@ impl CodexProvider {
             return Err(error);
         }
         Ok(provider)
-    }
-
-    /// Fork: the command that started this provider has ended.
-    pub(crate) fn end_start(&mut self) {
-        self.start_deadline = None;
-        self.start_stop = None;
-    }
-
-    /// Fork: the controller asked for a stop while this provider starts.
-    fn start_stopped(&self) -> bool {
-        self.start_stop
-            .as_ref()
-            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn retire_failed_startup(&mut self) -> Option<ProcessExitFact> {
@@ -1767,10 +1679,6 @@ impl CodexProvider {
         self.active_provider_turn_id.as_deref()
     }
 
-    pub(crate) fn restored_restart_lost_turn_id(&self) -> Option<&str> {
-        self.restored_restart_lost_turn_id.as_deref()
-    }
-
     pub(crate) fn ambiguous_turn_start_pending(&self) -> bool {
         self.ambiguous_turn_start_pending
     }
@@ -1833,16 +1741,10 @@ impl CodexProvider {
         Ok(true)
     }
 
-    /// Fork: late reports of the completed turn kept coming during the last drain; nothing unsafe was among those read.
-    pub(crate) fn completed_tail_not_quiet(&self) -> bool {
-        self.completed_tail_not_quiet
-    }
-
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
         &mut self,
     ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
         let mut accounting = Vec::new();
-        self.completed_tail_not_quiet = false; // Fork: set where the read ends only because reports kept coming.
         let result = (|| {
             let Some(completed_turn_id) = self
                 .completed_turn_authority
@@ -1868,30 +1770,21 @@ impl CodexProvider {
             let mut drained = 0usize;
             loop {
                 if std::time::Instant::now() >= deadline {
-                    self.completed_tail_not_quiet = true; // Fork: every frame read so far was history.
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
-                    ));
-                }
-                // Fork: checked before the next read, not after it: the caller may go on, so no frame may be read and dropped.
-                if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
-                    self.completed_tail_not_quiet = true;
-                    return Err(LocalRunnerError::invalid(
-                        "Codex warm run attachment tail exceeded its bounded frame limit",
                     ));
                 }
                 match self.poll()? {
                     Some(CodexProviderEvent::Notification { method, params }) => {
                         quiet_since = None;
                         drained = drained.saturating_add(1);
-                        // Fork: usage of an older turn this Runner has settled itself is history too: it can still be on its
-                        // way when the next turn ends.
-                        let names_other_turn =
-                            notification_turn_id(&params).is_some_and(|turn_id| {
-                                turn_id != completed_turn_id
-                                    && !(method == "paperclip/resumeUsageSnapshot"
-                                        && self.settled_provider_turn_ids.contains(turn_id))
-                            });
+                        if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                            return Err(LocalRunnerError::invalid(
+                                "Codex warm run attachment tail exceeded its bounded frame limit",
+                            ));
+                        }
+                        let names_other_turn = notification_turn_id(&params)
+                            .is_some_and(|turn_id| turn_id != completed_turn_id);
                         // A notification about the settled turn is history. Only
                         // a new turn means something is live; a provider request
                         // or process exit has its own fail-closed arm below.
@@ -2700,7 +2593,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self.parse_inbound_provider_message(&line)?;
+            let message = parse_provider_message(&line)?;
             if self
                 .pending_messages
                 .len()
@@ -3322,21 +3215,19 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self
-                .parse_inbound_provider_message(&line)
-                .map_err(|error| {
-                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                        trace.interpretation(
-                            frame_id,
-                            "rust_jsonrpc_parse",
-                            "codex.jsonrpc.invalid",
-                            "rejected",
-                            Vec::new(),
-                            "Provider frame was not valid JSON-RPC",
-                        );
-                    }
-                    error
-                })?;
+            let message = parse_provider_message(&line).map_err(|error| {
+                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                    trace.interpretation(
+                        frame_id,
+                        "rust_jsonrpc_parse",
+                        "codex.jsonrpc.invalid",
+                        "rejected",
+                        Vec::new(),
+                        "Provider frame was not valid JSON-RPC",
+                    );
+                }
+                error
+            })?;
             (message, trace_frame_id)
         };
         if !allow_control && !self.disconnected_message_is_passive(&message) {
@@ -4126,7 +4017,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self.parse_inbound_provider_message(&line)?;
+            let message = parse_provider_message(&line)?;
             let bytes = json_size(&message, "buffered Codex provider message")?;
             self.pending_message_bytes =
                 retain_buffered_message_bytes(self.pending_message_bytes, bytes).ok_or_else(
@@ -4327,62 +4218,7 @@ impl CodexProvider {
                 );
             }
         }
-        self.process.send(value)?;
-        self.record_rpc_frame("outbound", value);
-        Ok(())
-    }
-
-    fn record_rpc_frame(&mut self, direction: &str, value: &Value) {
-        self.rpc_frame_tail
-            .push_back(rpc_frame_summary(direction, value));
-        while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
-            self.rpc_frame_tail.pop_front();
-        }
-    }
-
-    fn parse_inbound_provider_message(&mut self, line: &str) -> Result<Value, LocalRunnerError> {
-        match parse_provider_message(line) {
-            Ok(value) => {
-                self.record_rpc_frame("inbound", &value);
-                Ok(value)
-            }
-            Err(error) => {
-                self.rpc_frame_tail.push_back(json!({
-                    "direction": "inbound",
-                    "type": "unparseable",
-                    "id": Value::Null,
-                }));
-                while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
-                    self.rpc_frame_tail.pop_front();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Diagnostic only: a bounded tail of the provider's last RPC frame types
-    /// and ids. Never frame params, results or message text.
-    pub(crate) fn recent_rpc_frames(&self) -> Vec<Value> {
-        self.rpc_frame_tail.iter().cloned().collect()
-    }
-
-    /// Diagnostic only: how the process exit reached the runner. Names the
-    /// exit code, signal and which stdout/stderr reader saw EOF.
-    pub(crate) fn exit_path_diagnostic(
-        &self,
-        exit_code: Option<i32>,
-        signal: Option<i32>,
-    ) -> Value {
-        json!({
-            "exitCode": exit_code,
-            "signal": signal,
-            "stdoutReaderEof": self.process.stdout_reader_saw_eof(),
-            "stderrReaderEof": self.process.stderr_reader_saw_eof(),
-            "stdoutReaderFailed": self.process.stdout_failed(),
-            "stdoutDrained": self.process.stdout_drained(),
-            "outputChannelDisconnected": self.process.output_channel_disconnected(),
-            "closeOrder": self.process.close_order(),
-        })
+        self.process.send(value)
     }
 
     fn trace_inbound(&mut self, line: &str) -> Option<u64> {
@@ -4404,8 +4240,7 @@ impl CodexProvider {
         method: &str,
         params: Value,
     ) -> Result<Value, ProviderRequestError> {
-        // Fork: during a start with the controller's wait, that wait bounds this request too.
-        self.request_classified_until(method, params, self.start_deadline)
+        self.request_classified_until(method, params, None)
     }
 
     fn request_classified_until(
@@ -4421,46 +4256,19 @@ impl CodexProvider {
         self.last_request_got_no_reply = false;
         self.send_frame(&json!({"id": request_id, "method": method, "params": params}))
             .map_err(ProviderRequestError::Ambiguous)?;
-        let mut waiting_since = std::time::Instant::now();
-        let mut stop_until = None;
         loop {
-            // Fork: while a start watches for a stop, the wait below runs in short parts, so its length counts from the last line.
-            let remaining = deadline.map_or(
-                Duration::from_secs(30)
-                    .saturating_sub(waiting_since.elapsed())
-                    .max(Duration::from_millis(1)),
-                |deadline| deadline.saturating_duration_since(std::time::Instant::now()),
-            );
-            // Fork: the controller asked for a stop. An answer that is already on its way is still read; then the start ends.
-            if self.start_stopped()
-                && *stop_until.get_or_insert_with(|| std::time::Instant::now() + START_STOP_GRACE)
-                    <= std::time::Instant::now()
-            {
-                self.last_request_got_no_reply = true;
-                return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
-                    format!(
-                        "Provider {method} was given up because the controller asked for a stop"
-                    ),
-                )));
-            }
+            let remaining = deadline.map_or(Duration::from_secs(30), |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
             if remaining.is_zero() {
                 self.last_request_got_no_reply = true;
                 return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
                     format!("Provider {method} exceeded its bounded response deadline"),
                 )));
             }
-            let part = if self.start_stop.is_some() {
-                remaining.min(START_STOP_GRACE)
-            } else {
-                remaining
-            };
             let line = self
-                .receive_provider_stdout_line(part)
+                .receive_provider_stdout_line(remaining)
                 .map_err(ProviderRequestError::Ambiguous)?;
-            if line.is_none() && self.last_receive_timed_out && part < remaining {
-                continue; // Fork: only this part of the wait is over.
-            }
-            waiting_since = std::time::Instant::now();
             let Some(line) = line else {
                 let exit = self
                     .process
@@ -4486,21 +4294,19 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self
-                .parse_inbound_provider_message(&line)
-                .map_err(|error| {
-                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                        trace.interpretation(
-                            frame_id,
-                            "rust_jsonrpc_parse",
-                            "codex.jsonrpc.invalid",
-                            "rejected",
-                            Vec::new(),
-                            "Provider frame was not valid JSON-RPC",
-                        );
-                    }
-                    ProviderRequestError::Ambiguous(error)
-                })?;
+            let message = parse_provider_message(&line).map_err(|error| {
+                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                    trace.interpretation(
+                        frame_id,
+                        "rust_jsonrpc_parse",
+                        "codex.jsonrpc.invalid",
+                        "rejected",
+                        Vec::new(),
+                        "Provider frame was not valid JSON-RPC",
+                    );
+                }
+                ProviderRequestError::Ambiguous(error)
+            })?;
             if message.get("id").and_then(Value::as_u64) == Some(request_id)
                 && message.get("method").is_none()
             {
@@ -4638,32 +4444,12 @@ impl CodexProvider {
 fn verified_opencode_launch(
     profile: &OpenCodeLaunchProfile,
 ) -> Result<VerifiedProcessLaunch, LocalRunnerError> {
-    let (command, proxy, executable) = std::thread::scope(|scope| {
-        let proxy_handle = scope.spawn(|| {
-            verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
-                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
-        });
-        let executable_handle = scope.spawn(|| {
-            verify_launch_artifact(&profile.executable, "OpenCode provider executable")
-                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
-        });
-        let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
-            .map_err(|error| LocalRunnerError::invalid(error.to_string()));
-        let proxy = proxy_handle.join().unwrap_or_else(|_| {
-            Err(LocalRunnerError::invalid(
-                "OpenCode proxy script verification panicked",
-            ))
-        });
-        let executable = executable_handle.join().unwrap_or_else(|_| {
-            Err(LocalRunnerError::invalid(
-                "OpenCode provider executable verification panicked",
-            ))
-        });
-        (command, proxy, executable)
-    });
-    let command = command?;
-    let proxy = proxy?;
-    let executable = executable?;
+    let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
+        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let proxy = verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
+        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let executable = verify_launch_artifact(&profile.executable, "OpenCode provider executable")
+        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
     let proxy = if is_node_interpreter(&profile.command.path) {
         VerifiedProcessArgument::CommonJsArtifact(proxy)
     } else {
@@ -4869,40 +4655,6 @@ fn stopped_tool_reply(provider: &str) -> Value {
         reply["outcome"] = json!("cancelled");
     }
     reply
-}
-
-fn bounded_rpc_frame_id(value: &str) -> String {
-    let mut end = value.len().min(MAX_PROVIDER_RPC_FRAME_ID_BYTES);
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end]
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect()
-}
-
-fn rpc_frame_summary(direction: &str, value: &Value) -> Value {
-    let id = value
-        .get("id")
-        .filter(|id| !id.is_null())
-        .and_then(|id| match id {
-            Value::String(text) => Some(Value::String(bounded_rpc_frame_id(text))),
-            Value::Number(number) => Some(Value::Number(number.clone())),
-            _ => None,
-        })
-        .unwrap_or(Value::Null);
-    let frame_type = match value.get("method").and_then(Value::as_str) {
-        Some(method) => bounded_method(method),
-        None if value.get("error").is_some() => "error".to_owned(),
-        None if value.get("result").is_some() => "response".to_owned(),
-        None => "unknown".to_owned(),
-    };
-    json!({
-        "direction": direction,
-        "type": frame_type,
-        "id": id,
-    })
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {
@@ -5173,28 +4925,6 @@ fn latest_active_turn_id(snapshot: &Value) -> Option<String> {
         })
         .and_then(|turn| turn.get("id").and_then(Value::as_str))
         .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-/// Pi's own contract reports the in-progress turn a restored process no longer
-/// owns as failed with this typed, recoverable cause. Only that exact evidence
-/// can prove the turn was lost to a restart rather than rejected by the provider.
-fn latest_recoverable_restored_lost_turn_id(snapshot: &Value) -> Option<String> {
-    snapshot
-        .pointer("/thread/turns")
-        .and_then(Value::as_array)
-        // Never look past a newer provider verdict for a prior loss.
-        .and_then(|turns| turns.last())
-        .filter(|turn| {
-            turn.get("status").and_then(Value::as_str) == Some("failed")
-                && turn.pointer("/error/code").and_then(Value::as_str)
-                    == Some("provider_turn_lost_on_restore")
-                && turn.pointer("/error/recoverable").and_then(Value::as_bool) == Some(true)
-        })
-        .and_then(|turn| turn.get("id").and_then(Value::as_str))
-        .filter(|value| {
-            !value.is_empty() && value.len() <= 240 && !value.chars().any(char::is_control)
-        })
         .map(str::to_owned)
 }
 
