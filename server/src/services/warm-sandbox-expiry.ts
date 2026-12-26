@@ -36,7 +36,8 @@ import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
  *
  * The environment cleanup worker wakes at `nextWarmSandboxStopAt` (and on every
  * lease release, and at boot), so an idle instance schedules one deadline and
- * never scans.
+ * never scans. While a run is all that holds a due sandbox, it looks again every
+ * WARM_EXPIRY_RECHECK_MS: that run can end without a lease to release.
  */
 
 /** Lease metadata key holding the run's warm window (ms), saved at acquisition. */
@@ -103,6 +104,22 @@ function warmExpiryDueAtSql() {
  * it cannot promise to keep the task's files.
  */
 export function warmSandboxExpiryCandidateCondition() {
+  return and(warmSandboxHeldAtMostByRunCondition(), sql`not ${heldByRunSql()}`);
+}
+
+/** A run holds the sandbox without a lease that says so: its own run is live again, or another run on the task may be about to use it. */
+function heldByRunSql() {
+  return sql`(exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
+      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
+    or not ${keptSandboxToStopSql()} and exists (select 1 from heartbeat_runs other
+      where other.company_id = ${environmentLeases.companyId}
+        and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
+        and ${environmentLeases.issueId} is not null
+        and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId})))`;
+}
+
+/** The candidate test without its runs: at most a run still holds the sandbox. Only for the next look, never for a stop. */
+function warmSandboxHeldAtMostByRunCondition() {
   const kept = keptSandboxToStopSql();
   const termination = sql`${environmentLeases.metadata}->'remoteExecutionTermination'`;
   return and(
@@ -123,22 +140,22 @@ export function warmSandboxExpiryCandidateCondition() {
       = 'harness_backup_restored_elsewhere')`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
-    sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
-      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
     sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup'))`,
-    sql`(${kept} or not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
-      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
-      and ${environmentLeases.issueId} is not null
-      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId})))`,
   );
 }
 
-/** When the next retained warm sandbox's window ends, or null when none waits. */
-export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ next: sql<string | null>`min(${warmExpiryDueAtSql()})` })
-    .from(environmentLeases).where(warmSandboxExpiryCandidateCondition());
+/**
+ * When the expiry next looks at a retained warm sandbox, or null when none waits: the end of its
+ * window, but no sooner than WARM_EXPIRY_RECHECK_MS from now while only a run holds it. That run may
+ * end without ever getting a lease, and then no release wakes the worker. Another lease on the
+ * sandbox is no deadline: its release does.
+ */
+export async function nextWarmSandboxStopAt(db: Db, now = new Date()): Promise<number | null> {
+  const [row] = await db.select({ next: sql<string | null>`min(greatest(${warmExpiryDueAtSql()},
+    case when ${heldByRunSql()} then ${now.getTime() + WARM_EXPIRY_RECHECK_MS}::bigint else 0 end))` })
+    .from(environmentLeases).where(warmSandboxHeldAtMostByRunCondition());
   return row?.next == null ? null : Number(row.next);
 }
 
@@ -269,7 +286,7 @@ async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferS
 }
 
 export async function stopWarmSandboxesPastWindowWhenDue(db: Db, now = new Date()): Promise<{ stopping: number }> {
-  const next = await nextWarmSandboxStopAt(db);
+  const next = await nextWarmSandboxStopAt(db, now);
   if (next === null || next > now.getTime()) return { stopping: 0 };
   return await stopWarmSandboxesPastWindow(db, now);
 }
