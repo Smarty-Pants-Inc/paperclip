@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1689,11 +1689,13 @@ export function environmentService(db: Db) {
                     lastUsedAt: now,
                     updatedAt: now,
                     cleanupStatus: "success",
+                    // Fork: this run has it now, so nothing is owed any more.
+                    metadata: sql`${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text`,
                   })
                   .where(
                     and(
                       eq(environmentLeases.id, input.replacesReusableLeaseId),
-                      reusableSandboxNotKeptAfterReplacementSql(),
+                      reusableSandboxFreeForSql(input.heartbeatRunId),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
@@ -1755,7 +1757,7 @@ export function environmentService(db: Db) {
                   .where(
                     and(
                       eq(environmentLeases.id, input.reusesReusableLeaseId),
-                      reusableSandboxNotKeptAfterReplacementSql(),
+                      reusableSandboxFreeForSql(input.heartbeatRunId),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       input.executionWorkspaceId

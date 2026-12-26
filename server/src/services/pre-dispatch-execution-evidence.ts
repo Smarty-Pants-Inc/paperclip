@@ -100,6 +100,13 @@ export function isAgentDirectoryPreparationWait(run: Pick<typeof heartbeatRuns.$
     && cancellation?.source === "control_plane" && cancellation.expected === true;
 }
 
+/** Fork: the same for a run that found the task's folder still held. */
+export function isWorkspacePreparationWait(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  const cancellation = run.resultJson?.cancellation as Record<string, unknown> | undefined;
+  return run.errorCode === "workspace_busy" && isPreDispatchResourceWait(run) && cancellation?.source === "control_plane" && cancellation.expected === true;
+}
+
 export function agentDirectoryPreparationWaitPredicate() {
   return sql`(${heartbeatRuns.runtimeMode} = 'legacy' and ${heartbeatRuns.status} = 'cancelled'
     and ${heartbeatRuns.errorCode} = 'agent_directory_busy'
