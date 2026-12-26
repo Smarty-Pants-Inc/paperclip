@@ -85,6 +85,18 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a comment with an emoji acr
     ]);
   }, 60_000);
 
+  // Unlike a stored comment, the update fields go straight from the request into the activity details.
+  it("masks a token joined by removing half an emoji from the activity entry", async () => {
+    const target = await taskForAnotherAgent();
+    const description = `Example: gh\uD83Dp_${"a".repeat(36)}`;
+    const { status, answer } = await send(target, "PATCH", "", { description, comment: cutEmoji });
+    expect(status, answer).toBe(200);
+
+    const logged = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, target.issueId), eq(activityLog.action, "issue.updated")));
+    expect(logged.map(entry => entry.details?.description)).toEqual(["Example: ***REDACTED***"]);
+  }, 60_000);
+
   // A comment with labels goes into the board's event log too, with its first 4,000. Such a comment wakes nobody.
   it("answers and is there once when it has labels and an emoji across its 4,000th character", async () => {
     const target = await taskForAnotherAgent();

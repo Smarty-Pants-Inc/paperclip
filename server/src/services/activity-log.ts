@@ -96,7 +96,7 @@ export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDet
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
   return (details: Record<string, unknown> | null) => (
-    details ? storableJson(redactCurrentUserValue(sanitizeRecord(details), currentUserRedactionOptions)) : null
+    details ? redactCurrentUserValue(sanitizeRecord(storableJson(details)), currentUserRedactionOptions) : null
   );
 }
 
