@@ -1,5 +1,8 @@
 # Reading a count
 
+**A count can't prove everything.** It doesn't see a test that was deleted, a case that was skipped beside green ones, or a part of a job
+that is gone. "0 OWN" says only that no red it could read is new.
+
 A count is one whole run of `fix-line-ci.yml` on GitHub's merge of a pull request and its line. `ci-count.mjs` compares its reds with
 the line's last fifteen whole runs. What it can't clear stands under "To read": that is the change's own until somebody has shown that
 it isn't. The rules of the script stand at its top; this page is about the reading.
@@ -10,11 +13,13 @@ it isn't. The rules of the script stand at its top; this page is about the readi
   assertion, counts, status codes, long numbers and browser details. An insertion above a Vitest assertion need not change
   the count. The same preceding source lines and expression must identify one block in the same source file in the line
   checkout. If the block repeats, the source is unavailable or the log prints no context, require the same line number.
-  The count ignores recognizable clocks, durations, local ports and UUIDs, not numbers in general.
+  The count ignores recognizable clocks, durations, local ports and UUIDs, not numbers in general. What stands under "Caused by:" has
+  to agree too: "Failed query: ..." reads the same for every reason. Other further lines of a message aren't compared, so read them.
 - **Same attempt.** A saved result belongs to one repository, run, attempt, update time and reader format. A rerun can replace a
   failure with a pass without changing the run number. Never carry a red over from the superseded attempt.
 - **Whole result.** A watchdog stop rules out the entire line run, not just that job. Fewer than three whole runs, a missing log,
-  a missing command exit or fewer failures than the reporter counted means **no verdict**. An unexplained annotation, killed
+  a missing command exit or fewer failures than the reporter counted means **no verdict**. If that happens in a run of the line, only
+  that run is left out, and the report names it. An unexplained annotation, killed
   process, failed suite or step without a test is for a reader. A suite that didn't load doesn't prove that a changed test ran.
 - **A repeat.** Only a later attempt can clear a red. Playwright must name the case. For Vitest, the same job must show the
   same file passing in full with the same number of tests, none skipped. If the failed log omits the file total, the file must
