@@ -91,5 +91,6 @@
   "server/src/services/native-runtime/github-review-opening-restart.fork.integration.test.ts",
   "server/src/services/native-runtime/native-github-review-opening-turn.fork.integration.test.ts",
   "server/src/__tests__/review-text-secret-cut-opening.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
+  "server/src/__tests__/comment-wake-after-deadlock.fork.integration.test.ts"
 ]
