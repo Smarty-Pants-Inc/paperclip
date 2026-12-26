@@ -227,8 +227,10 @@ async function selectBinding(db: Db, company: string, row: NativeHarnessSessionE
 function bindingOf(selected: NonNullable<Awaited<ReturnType<typeof selectBinding>>>): Binding | null {
   const { backup, run } = selected;
   if (!run) return null;
+  // Fork: when the server last fetched the object, or tried to, says nothing about what the row binds.
+  const { fullRead: _fullRead, readTry: _readTry, ...reference } = backup.reference;
   return { status: backup.status, manifestSha256: backup.manifestSha256, issueId: backup.issueId, runId: backup.runId,
-    reference: JSON.stringify(backup.reference), agentId: run.agentId, nativeIssueId: run.nativeIssueId,
+    reference: JSON.stringify(reference), agentId: run.agentId, nativeIssueId: run.nativeIssueId,
     nativeSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId };
 }
 

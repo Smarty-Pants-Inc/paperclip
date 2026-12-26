@@ -1,11 +1,11 @@
 // Fork: a person's Stop while no file leaves the box costs no conversation: the next message waits for the server's own rescue of the answered turn, as it does
 // without a Stop. Real Stop route, queue, worker, PostgreSQL, executor and Runner. The provider is a stand-in at its plug-in's RPC edge.
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, vi } from "vitest";
-import { agents, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -188,6 +188,44 @@ describeEmbeddedPostgres("a person's Stop while no file leaves the box after the
       await expectKept(first, "Only April, please.", 3);
       expect((await runOf(run.id)).status, "the answered turn's own end").toBe("succeeded");
     } finally { if (shares) vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", undefined); }
+  }), 600_000);
+
+  // WHAT THE PRODUCT DOES TODAY, as build 17 does, and not what a person may expect of a Stop. The answer is there and accepted, and only its save
+  // still runs. A press in these last seconds finds no turn to end and gives nothing back to the input box. The message that waited behind the
+  // answer goes out by itself, once.
+  boxIt("as it is today: a Stop while the answer is being saved gives no waiting message back, and that message is answered once by itself", () => onTask(false, async () => {
+    await firstTurn();
+    let saving = false;
+    const mayEnd = new Promise<void>(resolve => { letGo = resolve; });
+    t.provider.refuse = async transfer => {
+      if (transfer.direction === "out" && (await t.turns()).length > 1) { saving = true; await mayEnd; }
+      return false;
+    };
+    await t.say("Check May.");
+    const draining = t.drain();
+    await expect.poll(() => saving, { timeout: 90_000 }).toBe(true);
+    const run = (await t.runs()).at(-1)!;
+    await expect.poll(async () => (await finalization(run.id))?.resultId, { timeout: 60_000 }).toBeTruthy();
+    await t.say("And June, please.");
+    const waiting = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(wake => wake.requestedByActorId);
+    expect(await waiting()).toEqual([t.owner]);
+    expect((await stop(run.id)).status).toBe(200);
+    const pressed = await runOf(run.id);
+    expect(pressed.status, "the save goes on").toBe("running");
+    expect(pressed.resultJson?.personStop).toMatchObject({ userId: t.owner, afterResult: true });
+    expect((pressed.resultJson?.personStopPresses as { target: string }[]).map(press => press.target)).toEqual(["finalization"]);
+    expect(await waiting(), "it still waits, and is not back in the input box").toEqual([t.owner]);
+    expect(await t.heard("And June, please.")).toBe(0);
+    letGo();
+    await answered("And June, please.");
+    await draining;
+    await expectAnsweredOnce("And June, please.");
+    expect(await t.heard("Check May.")).toBe(1);
+    const ended = await runOf(run.id);
+    expect(ended.status, "the answered turn's own end").toBe("succeeded");
+    expect((ended.resultJson?.personStop as { returned?: string[] }).returned ?? []).toEqual([]);
+    expect(await waiting()).toEqual([]);
   }), 600_000);
 
   // No turn was cut, so the conversation is as whole as after any answer.
