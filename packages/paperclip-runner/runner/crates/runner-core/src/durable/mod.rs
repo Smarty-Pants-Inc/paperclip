@@ -16,9 +16,9 @@ pub use runner::{
     PolledEvent, TerminalDeliveryReconciliation,
 };
 pub(crate) use state::{
-    create_private_temporary_file, open_private_regular_file, private_regular_file,
-    redact_sensitive_text_values, redact_text, sanitize_value,
-    validate_external_assignment_payload, validate_semantic_tool_input, verify_private_directory,
+    create_private_temporary_file, open_private_regular_file, redact_sensitive_text_values,
+    redact_text, sanitize_value, validate_external_assignment_payload,
+    validate_semantic_tool_input, verify_private_directory,
 };
 pub use state::{
     Command, CommandDisposition, DurableState, DurableStateStore, EventPriority,
@@ -52,13 +52,6 @@ pub const PROVIDER_ATTACH_REFUSED: &str = "provider_attach_refused";
 /// The saved provider session still owns a side-effecting tool call without a
 /// recorded result. Replacing the session could repeat or lose that action.
 pub const PROVIDER_SIDE_EFFECT_PENDING: &str = "provider_side_effect_pending";
-
-/// Fork: the provider gave no answer inside the time the controller said it waits for this start.
-/// Nothing was refused and no work began, so the saved session is as good as before.
-pub const PROVIDER_START_NO_ANSWER: &str = "provider_start_no_answer";
-
-/// Fork: the controller ended this provider start by a stop. No answer had come; the saved session is as it was.
-pub const PROVIDER_START_STOPPED: &str = "provider_start_stopped";
 
 pub const DISPLAY_ACTIVITY_REFUSED: &str = "display_activity_refused";
 
