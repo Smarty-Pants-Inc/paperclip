@@ -234,6 +234,18 @@ suite("masked copies of a native run's result", () => {
     expect(posted.map(one => one.body)).toEqual([comment]);
   }, 120_000);
 
+  // An outside agent's finish has one final message: its answer, or the report when it sent no answer.
+  it.each([
+    ["a report that says something else", long, "The whole answer is beside this report."],
+    ["a report that asks a question", "I checked it.", question],
+    ["an ending that looks like the cut marker", marked, "The whole answer is beside this report."],
+  ])("gives the Board an outside agent's answer alone, with %s", async (_case, message, summary) => {
+    const posted = await boardAnswer(message, async ({ runId }) => {
+      await db.update(heartbeatRuns).set({ driverKind: "muse_external" }).where(eq(heartbeatRuns.id, runId));
+    }, summary);
+    expect(posted.map(one => one.body)).toEqual([message]);
+  }, 120_000);
+
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
     const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";
     const posted = await boardAnswer(answer, ({ issueId, runId }) => db.insert(issueComments).values({ companyId, issueId,
