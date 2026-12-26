@@ -448,10 +448,23 @@ function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
 const TREE_TOOLS = ["get_knowledge_base_tree", "get_page_tree"] as const;
 const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
+/** The run was stopped while its page tools were being listed. The step ended without a look at the box, so no first input follows. */
+export class HindsightPagesStopped extends Error { constructor() { super("hindsight_pages_stopped"); } }
+
+/** The gateway's own short code of a refused or failed call; never a message, which may carry text from outside. A run's right to
+ * read ends with the run: a turn that was over before its pages were read is told apart, so that it can be counted. */
+const gatewayCode = (error: unknown, otherwise: string): string => {
+  const code = (error as { reasonCode?: unknown } | null)?.reasonCode;
+  if (code === "session_run_inactive" || code === "gateway_token_run_inactive") return "run_ended";
+  return typeof code === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(code) ? code : otherwise;
+};
+const pageCallFailed = (error: unknown): never => { throw new Error(gatewayCode(error, "page_call_failed")); };
+
 // Only the installed search candidates, resolved under the run's own discovery policy.
 // Use raw gateway results here: model-facing delivery may abbreviate a large page.
 function livePagesAccess(db: Db, gateway: ToolGatewayService, binding: RunToolBinding, live: LivePages) {
   const { companyId, agentId, issueId, runId } = binding;
+  const step = { companyId, agentId, issueId, runId, serverStep: true as const }; // the agent asked for nothing, so nobody is asked
   const catalog = runAppCatalog(db, gateway, binding);
   const abort = new AbortController();
   const close = () => {
@@ -466,26 +479,33 @@ function livePagesAccess(db: Db, gateway: ToolGatewayService, binding: RunToolBi
   const actions = new Map<string, Action>();
   const list = async () => {
     let after: Awaited<ReturnType<typeof orderedRunCandidates>>[number] | undefined;
+    const askFirst: string[] = [];
     for (;;) {
       signal.throwIfAborted();
       const rows = await orderedRunCandidates(db, binding, [], after, inArray(toolCatalogEntries.toolName, [...TREE_TOOLS, ...PAGE_TOOLS]));
       if (!rows.length) break;
-      const resolved = await gateway.resolveRunTools({ ...await catalog.authenticate(), catalogEntryIds: rows.map(row => row.id), signal });
+      const resolved = await gateway.resolveRunTools({ ...await catalog.authenticate(), ...step, catalogEntryIds: rows.map(row => row.id), signal });
       for (const tool of resolved) {
+        if (tool.asksFirst) { askFirst.push(tool.name); continue; } // a tool that needs a person's yes is no page tool of this step
         if (actions.has(tool.name)) throw new Error("ambiguous_page_tool");
         actions.set(tool.name, tool);
       }
       after = rows.at(-1);
     }
-    // The digest includes connection, entry and operation identity, never a run-bound ref.
-    const identity = [...actions.values()].map(tool => tool.operationDigest).sort();
-    return pageTools([...actions.values()], JSON.stringify(["live", identity]));
+    // The folder belongs to the operations (connection, entry, version), the address and the sign-in they are read with.
+    // Never to a run-bound ref, a token or the time of a refresh: those change while the right stays the same.
+    const identity = [...actions.values()].map(tool => [tool.operationDigest, tool.accessDigest]).sort();
+    const found = pageTools([...actions.values()], JSON.stringify(["live", identity]));
+    return { ...found, pageLike: [...found.pageLike, ...askFirst], ...(found.toolSets.length ? {} : { scope: "none" }) };
   };
   const call: PageCall = async (tool, parameters) => {
-    const { sessionToken } = await catalog.authenticate();
-    return gateway.executeTool({ sessionToken, tool, parameters, signal,
-      runTarget: { companyId, agentId, issueId, runId, ref: actions.get(tool)!.ref, deliveredInstructions: live.deliveredInstructions } })
-      .catch(() => { throw new Error("page_call_failed"); });
+    const listed = actions.get(tool)!;
+    return catalog.authenticate().then(({ sessionToken }) => gateway.executeTool({ sessionToken, tool, parameters, signal,
+      runTarget: { ...step, ref: listed.ref, deliveredInstructions: live.deliveredInstructions, onResolved(current) {
+        // A set holds only what was read at the listed address with the listed sign-in.
+        if (current.accessDigest !== listed.accessDigest) throw Object.assign(new Error("page_access_changed"), { reasonCode: "page_access_changed" });
+      } } }))
+      .catch(error => pageCallFailed(signal.aborted ? { reasonCode: "session_run_inactive" } : error)); // closed with its run
   };
   return { list, call, close };
 }
@@ -612,7 +632,8 @@ async function withDerivationSlot<T>(work: () => Promise<T>): Promise<T> {
 /** Native executor entry, started at run start. Resolves, before the first input, to HINDSIGHT_PAGES_LINE (or null when Pages do
  * not apply): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
  * the background, one per box (until its staging settles); its receipt (a log line and a run event, no page bytes) goes out
- * once `afterFirstInput` settles, so it is never written while the first input is being admitted. */
+ * once `afterFirstInput` settles, so it is never written while the first input is being admitted. A Stop during the live listing
+ * rejects with HindsightPagesStopped and leaves the box and its record alone: the caller must not begin a turn after it. */
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => ToolGatewayService; providerKind: string; live?: LivePages;
   target: { kind: string; transport?: string; providerKey?: string | null; environmentId?: string | null; leaseId?: string | null;
@@ -650,7 +671,8 @@ export async function prepareHindsightPagesTurnInput(input: {
     const gateway = input.gateway();
     tools = await withGatewayDeadline(gateway.listToolsForNamedGateway(binding), "tools_list")
       .then(list => pageTools(list, binding.gatewayPublicId)).catch(() => null);
-    call = (tool, parameters) => gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters });
+    call = (tool, parameters) => gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters })
+      .catch(pageCallFailed);
   } else if (input.live) {
     // One deadline for the whole list, including session issuance and all batches.
     const started = Date.now(), timeout = AbortSignal.timeout(2_900); // leave headroom within the three-second budget
@@ -662,10 +684,14 @@ export async function prepareHindsightPagesTurnInput(input: {
       tools = await Promise.race([live.list(), new Promise<never>((_, reject) => {
         stop.addEventListener("abort", () => reject(stop.reason), { once: true });
       })]);
-    } catch {
+    } catch (error) {
       tools = null;
-      input.log.warn({ runId: input.binding.runId, wait_ms: Date.now() - started, reason: timeout.aborted ? "timeout" : stop.aborted ? "stopped" : "unavailable" },
-        "hindsight_pages.live_list_failed");
+      input.log.warn({ runId: input.binding.runId, wait_ms: Date.now() - started,
+        reason: input.live.stop.aborted ? "stopped" : timeout.aborted ? "timeout" : gatewayCode(error, "unavailable") }, "hindsight_pages.live_list_failed");
+    }
+    if (input.live.stop.aborted) {
+      live?.close();
+      throw new HindsightPagesStopped();
     }
     if (!tools?.toolSets.length || input.providerKind !== "pi_rpc") live?.close();
     else void input.newTurn?.then(fresh => { if (!fresh) live?.close(); }, () => live?.close());

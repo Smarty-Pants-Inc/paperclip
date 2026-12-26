@@ -299,7 +299,7 @@ import {
   type DecidedToolAccessContext,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
-import { toolDiscoveryScheduler, ToolDiscoveryBusyError, type ToolDiscoveryAdmission } from "./tool-discovery-scheduler.js";
+import { serverStepDiscoveryScheduler, toolDiscoveryScheduler, ToolDiscoveryBusyError, type ToolDiscoveryAdmission } from "./tool-discovery-scheduler.js";
 import { commitToolActionReview } from "./tool-action-review.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { evaluateHumanToolReviewResolution } from "./issue-thread-interaction-resolution.js";
@@ -497,6 +497,8 @@ export interface ToolGatewayDescriptor extends AgentToolDescriptor {
   schemaHash?: string | null;
   operationDescription?: string;
   requiredInstructions?: string;
+  /** Where a run's candidate is reached and whose sign-in reaches it, as one hash. The same after a token refresh or a renewed listing. */
+  accessDigest?: string;
   providerType: ToolGatewayProviderType;
   risk: "read" | "write" | "destructive";
   applicationId?: string | null;
@@ -663,6 +665,9 @@ export interface RunToolBinding {
   agentId: string;
   runId: string;
   issueId: string | null;
+  /** The server reads for itself under this run's rights; the agent asked for nothing. Its searches stand in a line of their own,
+   * and a call that would have to ask a person (approval, sign-in, a question of the app) fails instead. */
+  serverStep?: true;
 }
 
 type RunCatalogCandidate = { id: string; connectionId: string; toolName: string };
@@ -2126,6 +2131,8 @@ export function createToolGatewayService(
     }
   >();
   const githubIssueReadBindings = githubIssueReadBindingsFromEnv(process.env.PAPERCLIP_GITHUB_ISSUE_READ_BINDINGS);
+  /** Sessions of one call each (getActiveSession reads a new one per call) that may not put anything before a person. */
+  const unattendedSessions = new WeakSet<ToolGatewaySession>();
   const githubIssueReadGrants = new WeakMap<ToolGatewaySession, {
     grant: typeof connectionGrants.$inferSelect;
     repository: string;
@@ -4891,20 +4898,28 @@ export function createToolGatewayService(
             const eligible = session.identityContextId ? connections : await filterResolvedGitHubConnectionsForRun({
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
             });
-            const authorized = new Map<string, string | null>();
+            const authorized = new Map<string, Pick<ToolGatewayDescriptor, "requiredInstructions" | "accessDigest">>();
             await Promise.all(eligible.map(async (connection) => {
               try {
                 const grant = await resolveConnectionGrant(session, connection, false, undefined, batchContext);
                 resolvedGrants.set(connection.id, grant);
-                authorized.set(connection.id, connectionInstructionBlock({ connection, grantId: grant.id }));
+                const { url, endpoint, remoteUrl } = connection.config ?? {};
+                const requiredInstructions = connectionInstructionBlock({ connection, grantId: grant.id });
+                authorized.set(connection.id, {
+                  ...(requiredInstructions && { requiredInstructions }),
+                  accessDigest: hashToolValue([
+                    url ?? endpoint ?? remoteUrl ?? null, readHeaderPolicy(connection).staticHeaders,
+                    grant.id, grant.subjectUserId, grant.subjectAgentId,
+                    grant.providerTenant?.externalId ?? null, grant.providerTenant?.oauth?.consentedAt ?? null,
+                  ]),
+                });
               } catch (error) {
                 if (!(error instanceof ToolGatewayHttpError) || error.status >= 500) throw error;
               }
             }));
             connectedTools = connectedTools.flatMap(tool => {
               if (!tool.connectionId || !authorized.has(tool.connectionId)) return [];
-              const requiredInstructions = authorized.get(tool.connectionId);
-              return [requiredInstructions ? { ...tool, requiredInstructions } : tool];
+              return [{ ...tool, ...authorized.get(tool.connectionId) }];
             });
           }
           if (googleWorkspaceConnections.length) {
@@ -5046,7 +5061,9 @@ export function createToolGatewayService(
     const policyCatalog: PreloadedPolicyCatalog = { connections: [], applications: [], catalogEntries: [] };
     const prewarmedDecisionCache = purpose === "discovery" ? createToolAccessDecisionCache() : undefined;
     const allRowConnectionIds = prewarmedDecisionCache ? [...new Set(rows.map(row => row.connectionId))] : [];
-    const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
+    const candidates = await measureToolDiscovery(work => binding.serverStep
+      ? serverStepDiscoveryScheduler.run(work, signal, { wait: true })
+      : toolDiscoveryScheduler.run(work, signal), async () => {
       const guestBotPromise = (ordinary.length || channelIds.size)
         ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
         : Promise.resolve(null);
@@ -6656,7 +6673,7 @@ export function createToolGatewayService(
     userId: string,
     grantKind: "organization" | "user" = "user",
   ) {
-    if (!session.issueId || !session.agentId || !session.runId) return;
+    if (!session.issueId || !session.agentId || !session.runId || unattendedSessions.has(session)) return;
     const [company] = await db
       .select({ issuePrefix: companies.issuePrefix })
       .from(companies)
@@ -8813,7 +8830,7 @@ export function createToolGatewayService(
     idempotencyKey?: string;
     connectionId?: string | null;
   }): Promise<never> {
-    if (!input.session.issueId) {
+    if (!input.session.issueId || unattendedSessions.has(input.session)) {
       throw new ToolGatewayHttpError(
         409,
         "MCP elicitation is not supported for non-interactive gateway clients",
@@ -10247,7 +10264,7 @@ export function createToolGatewayService(
       const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(JSON.stringify(parameters ?? {})).digest("hex")}`;
       const continuation = mcpContinuations.get(continuationKey);
       // A person can answer the app's questions only when the call belongs to a task.
-      const elicitationCall: McpElicitationCall | null = session.issueId ? {
+      const elicitationCall: McpElicitationCall | null = session.issueId && !unattendedSessions.has(session) ? {
         session: session as ToolGatewaySession & { issueId: string }, tool,
         connectionId: connection.id, grantId: grant.id,
         // Forwarded routing headers (such as a tenant) are part of the call:
@@ -10330,7 +10347,7 @@ export function createToolGatewayService(
       // onto a loopback or metadata address between validation and dispatch
       // (PAP-17098).
       // MCP Tasks are off unless the experimental setting is on; off, the call is exactly as before.
-      const tasksOn = await mcpTasksEnabled();
+      const tasksOn = !unattendedSessions.has(session) && await mcpTasksEnabled();
       const toolCallInit = (): RequestInit => ({
         ...mcpHttpRequestInit(requestHeaders, { id: callRequestId, method: "tools/call", params: callParams }, {
           toolInputSchema: entry.inputSchema ?? undefined,
@@ -14221,8 +14238,10 @@ export function createToolGatewayService(
       if (!tools.length) return [];
       const codec = referenceCodec(session);
       return tools.map(tool => {
-        const { versionHash: _version, schemaHash: _schema, operationDescription: _description, requiredInstructions: _guidance, ...descriptor } = tool;
-        const action = { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        const { versionHash: _version, schemaHash: _schema, operationDescription, requiredInstructions: _guidance, accessDigest, ...descriptor } = tool;
+        const action = { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool),
+          // The listing keeps the action's own description apart only when its policy asks a person first.
+          ...(input.serverStep && { accessDigest, asksFirst: operationDescription !== undefined }) };
         if (tool.catalogEntryId && tool.connectionId) directBindings.set(action, {
           companyId: input.companyId, agentId: input.agentId, issueId: input.issueId, runId: input.runId, projectId: session.projectId,
           originalRef: action.ref, ref: action.ref, catalogEntryId: tool.catalogEntryId, connectionId: tool.connectionId,
@@ -15465,6 +15484,7 @@ export function createToolGatewayService(
         callerHeaders: input.callerHeaders,
       });
       await assertGatewayTokenAction(session, "tools/call");
+      if (input.runTarget?.serverStep) unattendedSessions.add(session);
       let invocationId = String(randomUUID());
       const startedAt = Date.now();
 
@@ -16196,6 +16216,9 @@ export function createToolGatewayService(
             reasonCode: "github_repo_outside_app_installations",
             explanation: unreachableGitHubTarget.message,
           };
+        }
+        if (accessDecision.decision === "require_approval" && unattendedSessions.has(session)) {
+          accessDecision = { ...accessDecision, allowed: false, decision: "deny", explanation: "This action needs a person's approval, and nobody is asked for a step of the server." };
         }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
         const recorded = savedRead ? { invocation: savedRead, replayed: true, actionRequest: null } : await recordToolInvocation(

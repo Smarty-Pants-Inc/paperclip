@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
-import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -91,7 +91,7 @@ async function sealPack(root: string, input: { label: string; models: string[]; 
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
-const { appendFileSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const label = ${JSON.stringify(input.label)}, models = ${JSON.stringify(input.models)}, workspace = ${JSON.stringify(input.workspace)};
 const transcript = ${JSON.stringify(input.transcript)};
@@ -100,6 +100,8 @@ const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify(
 log({ event: "start", command: process.argv[2] });
 if (process.env.PAPERCLIP_PI_READ_ONLY) log({ event: "read only", readOnly: process.env.PAPERCLIP_PI_READ_ONLY,
   disabled: JSON.parse(process.env.PAPERCLIP_PI_DISABLED_TOOLS), subagents: process.env.PAPERCLIP_PI_SUBAGENTS });
+// What the agent itself finds in its pages folder as its turn begins.
+const pagesSeen = () => { try { return require("node:fs").readdirSync("/home/user/hindsight-pages/pages", { recursive: true }).map(String).sort(); } catch { return []; } };
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
   "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The protocol peer calls its one thread codex-thread-1. Pi transcripts
@@ -107,8 +109,10 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", work
 const piThread = "20000000-0000-4000-8000-000000000001";
 const threads = new Map();
 let model = null, text = null;
-createInterface({ input: child.stdout }).on("line", line => {
+const relay = line => {
   const frame = JSON.parse(line.replaceAll("codex-thread-1", piThread));
+  // The model is still at work while the test holds its turn open.
+  if (frame.method === "turn/completed" && existsSync(workspace + "/turn-held")) return void setTimeout(relay, 10, line);
   if (frame.result && threads.has(frame.id)) {
     const method = threads.get(frame.id);
     threads.delete(frame.id);
@@ -126,10 +130,11 @@ createInterface({ input: child.stdout }).on("line", line => {
     log({ event: "reply", text });
   }
   process.stdout.write(JSON.stringify(frame) + "\\n");
-});
+};
+createInterface({ input: child.stdout }).on("line", relay);
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
-  if (method === "turn/start") log({ event: method, thread: params.threadId, input: JSON.stringify(params.input) });
+  if (method === "turn/start") log({ event: method, thread: params.threadId, input: JSON.stringify(params.input), pages: pagesSeen() });
   if (method === "thread/start" || method === "thread/resume") {
     model = params.model;
     if (!models.includes(model)) {
@@ -226,7 +231,7 @@ async function ingress(root: string, box: { socket: string }) {
   } };
 }
 
-type DriverEntry = { input?: string; label: string; pid: number; event: string; command?: string; thread?: string; model?: string;
+type DriverEntry = { input?: string; pages?: string[]; label: string; pid: number; event: string; command?: string; thread?: string; model?: string;
   session?: string; replies?: string[]; text?: string };
 
 export function usePiBox() {
@@ -265,10 +270,12 @@ export function usePiBox() {
     runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const logs: string[] = [];
-    let turns = 0;
+    let turns = 0, currentRunId = first.runId;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
+    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string>; person?: string;
+      /** The model goes on until an event of this kind is out, instead of ending its turn at once. */
+      until?: string }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -281,6 +288,8 @@ export function usePiBox() {
         runnerInstanceId = prepared.runnerInstanceId;
         await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
       }
+      if (message.person) await db.update(heartbeatRuns).set({ responsibleUserId: message.person }).where(eq(heartbeatRuns.id, runId));
+      currentRunId = runId;
       const [bound] = await db.select({ id: heartbeatRuns.completionContractId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contracts = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
       const contract = contracts.find(row => row.id === bound?.id) ?? contracts[0]!;
@@ -367,9 +376,14 @@ export function usePiBox() {
         }
       };
       const events: { eventType: string; payload?: Record<string, unknown> }[] = [];
+      const turnHeld = join(workspace, "turn-held");
+      if (message.until) await writeFile(turnHeld, "");
       const outcome = await (turns === 1 && input.separateController ? firstController()
         : executePaperclipNativeSession({ ...options, db, onLog,
-          onEvent: input.apps ? async event => { events.push(event); } : undefined }))
+          onEvent: input.apps ? async event => {
+            events.push(event);
+            if (event.eventType === message.until) await rm(turnHeld, { force: true });
+          } : undefined }))
         .then(result => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
       if (!message.expectFailure) expect(outcome.result, `${String(outcome.error)}\n${logs.slice(-15).join("\n")}`).toMatchObject({ exitCode: 0, timedOut: false });
       await db.update(heartbeatRuns).set({ status: outcome.result?.exitCode === 0 ? "succeeded" : "failed", finishedAt: new Date() })
@@ -411,6 +425,7 @@ export function usePiBox() {
       }
     };
     return { db, issueId, companyId, agentId, firstRunId: first.runId, stop: () => cancelNativeSession(first.runId, "Stop"),
+      stopCurrent: () => cancelNativeSession(currentRunId, "Stop"), currentRun: () => currentRunId,
       credentialInCommand: () => credentialInCommand, packA, packB, uploadedPack, send, park, driverLog, starts, transcript, close,
       runner, runnerState, remoteCwd, transcriptPath, native, logs };
   }
