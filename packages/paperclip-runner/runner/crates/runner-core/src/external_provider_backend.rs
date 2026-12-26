@@ -369,6 +369,18 @@ impl State {
         Ok(())
     }
 
+    /// The final message of a turn. Progress keeps its nested shape on purpose:
+    /// the server can publish a note of this shape to a connected channel.
+    fn push_agent_message(&mut self, id: &str, text: &Value) -> Result<(), DurableRunnerError> {
+        // Core selects the final chat reply by kind and channel. Emit one
+        // canonical item for new messages, preserving prior event receipts.
+        self.push(
+            "item.completed",
+            json!({"provider":self.descriptor.kind,"itemId":id,"kind":"agentMessage","status":"completed",
+                "channel":"final","providerPhase":"final_answer","text":text}),
+        )
+    }
+
     fn binding(&self) -> Value {
         json!({"companyId":self.descriptor.company_id,"agentId":self.descriptor.agent_id,
             "bindingId":self.descriptor.binding_id,"bindingGeneration":self.descriptor.binding_generation,
@@ -713,7 +725,7 @@ impl ExternalCommandExecutor {
                     .settle_turn("completed")
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("run.result.proposed", result.clone())?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
+                state.push_agent_message(&id, &result["summary"])?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})

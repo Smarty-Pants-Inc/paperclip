@@ -18,9 +18,25 @@ import {
 } from "@paperclipai/db";
 import { nativeSha256 } from "./canonical.js";
 import { isConversation } from "../agent-conversations.js";
-import { completedPlanProposalIds, readCompletedAssistantMessageCandidate, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
+import {
+  completedPlanProposalIds,
+  readCompletedAssistantMessageCandidate,
+  RUN_EVENT_TEXT_BOUND_MARKER,
+  selectHeartbeatRunFinalAgentMessage,
+} from "../heartbeat-run-summary.js";
 
-const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+function boardReplyText(message: string | undefined, summary: string): string {
+  if (!message) return summary.trim();
+  const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+  if (flat(message).includes(flat(summary))) return message;
+
+  if (summary.endsWith(RUN_EVENT_TEXT_BOUND_MARKER)) {
+    // Match runner-core's redact_text exactly: only whole characters fit in the first 4,096 UTF-8 bytes.
+    const { read } = new TextEncoder().encodeInto(message, new Uint8Array(4_096));
+    if (read < message.length && summary === message.slice(0, read) + RUN_EVENT_TEXT_BOUND_MARKER) return message;
+  }
+  return `${message}\n\n${summary.trim()}`;
+}
 
 type Binding = {
   companyId: string;
@@ -390,8 +406,7 @@ export async function readNativeBoardResponseWaitSource(
   });
   // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
   // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
-  const sourceReplyText = !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
-    ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`;
+  const sourceReplyText = boardReplyText(finalAgentMessage?.text, result.summary);
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",
