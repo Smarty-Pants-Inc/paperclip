@@ -40,6 +40,8 @@ export type Turn = {
   read(): Promise<string>;
   card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => void): Promise<{ id: string; instruction?: string }>;
   tool(name: string): Promise<void>;
+  /** Lists the task's cards through the API, as an agent looks whether the person has answered. */
+  look(): Promise<void>;
 };
 class Stopped extends Error {}
 const KINDS: Record<string, string> = { questions: "ask_user_questions", confirmation: "request_confirmation", checkbox: "request_checkbox_confirmation", item_verdicts: "request_item_verdicts",
@@ -105,6 +107,16 @@ export function chatCardTurns() {
         const say = async (words: string, payload: Record<string, unknown>) => {
           emit("item.completed", { kind: "agentMessage", text: words, ...payload }, `${turnId}:m${++message}:b1`); await handled();
         };
+        // The agent's own calls of the API, with its run.
+        const api = () => {
+          const app = express();
+          app.use(express.json(), (req, _res, next) => {
+            (req as unknown as { actor: unknown }).actor = { type: "agent", agentId: identity.agentId, companyId: identity.companyId, runId: identity.runId, source: "agent_jwt" };
+            next();
+          });
+          app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), errorHandler);
+          return request(app);
+        };
         const turn: Turn = {
           number, runId: identity.runId, opening: text,
           comment: words => say(words, { channel: "progress", providerPhase: "commentary" }),
@@ -120,6 +132,10 @@ export function chatCardTurns() {
             return next.text;
           },
           tool: name => tool(`${turnId}:${name}`, async () => undefined),
+          look: () => tool(`${turnId}:look`, async () => {
+            const response = await api().get(`/api/issues/${identity.issueId}/interactions`);
+            if (response.status !== 200) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+          }),
           // A script of the agent raises the card through the API, or the agent calls the card tool.
           card: (kind, title, extra = {}, made) => tool(`${turnId}:card-${randomUUID().slice(0, 8)}`, async () => {
             const callId = `${turnId}:${record.steps.at(-1)!}`;
@@ -134,13 +150,7 @@ export function chatCardTurns() {
                 return { id: result.interaction.id, instruction: result.instruction };
               } finally { authority.close(); }
             }
-            const app = express();
-            app.use(express.json(), (req, _res, next) => {
-              (req as unknown as { actor: unknown }).actor = { type: "agent", agentId: identity.agentId, companyId: identity.companyId, runId: identity.runId, source: "agent_jwt" };
-              next();
-            });
-            app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), errorHandler);
-            const response = await request(app).post(`/api/issues/${identity.issueId}/interactions`).send({ kind: KINDS[kind], title, continuationPolicy: "wake_assignee",
+            const response = await api().post(`/api/issues/${identity.issueId}/interactions`).send({ kind: KINDS[kind], title, continuationPolicy: "wake_assignee",
               payload: { ...payload, ...extra } });
             if (response.status !== 201) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
             made?.(response.body);
