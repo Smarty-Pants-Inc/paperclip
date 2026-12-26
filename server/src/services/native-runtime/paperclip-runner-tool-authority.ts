@@ -136,6 +136,7 @@ import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RU
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
+import { deliverPage } from "./runner-page-refusal.js";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { whileRunContinues } from "./waiting-result-runs.fork.js";
@@ -923,7 +924,7 @@ export class PaperclipRunnerToolAuthority {
     if (call.tool === DOWNLOAD_ARTIFACT) {
       try { return { result: await this.#downloadArtifact(call.arguments, true) }; }
       catch (error) {
-        if (error instanceof Error && /^artifact_install_(missing|conflict)$/.test(error.message)) {
+        if (error instanceof Error && /^artifact_install_(missing|parent_missing|conflict)$/.test(error.message)) {
           return { result: { outcome: "failed", error: error.message }, isError: true };
         }
         throw error;
@@ -5870,11 +5871,8 @@ export class PaperclipRunnerToolAuthority {
               { code: "paperclip_runner_script_readonly_denied" },
             );
           }
-          return await this.execute({
-            tool: innerTool,
-            callId: `${baseCallId}:step:${stepSeq}`,
-            arguments: innerArgs,
-          }, signal);
+          const call = { tool: innerTool, callId: `${baseCallId}:step:${stepSeq}`, arguments: innerArgs };
+          return deliverPage(call, this.execute(call, signal));
         },
       });
     } catch (error) {

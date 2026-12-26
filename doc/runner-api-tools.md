@@ -209,6 +209,14 @@ once. A new write whose `responseText` sets a window (`limitBytes` or a later
 offset) is refused before it is sent: it never carries request fields, so resend
 the write once without it and with its fields in `body`. Older saved calls stay
 valid for recovery.
+A failed page is a tool error, not a last page. This applies to every
+`read_tool_result`, to asset content GETs with `responseText` (even at zero),
+and to other GETs with a positive `responseText.offsetBytes`. Check the error
+flag before parsing or appending data. Some transports wrap a `call_api` error
+in JSON. Do not use a missing cursor as proof that the read finished. Retry
+from the last good cursor after the indicated delay, or correct a bad offset.
+An offset exactly at the end still returns an empty page with a null cursor.
+
 Read the saved artifact for a stable snapshot instead of paging a changing live
 response. A text-window call against a live response above 24 KiB also returns
 that snapshot's artifact reference; continue on its content operation. A saved
@@ -264,7 +272,9 @@ files directly does not get pages from them either.
 Native standard-mode runs can use `download_artifact` to install an authorized
 saved API artifact into the admitted execution workspace. Pass `artifactId`, a
 workspace-relative `destination`, and the exact saved `byteSize` and `sha256`.
-The parent directory must already exist. The transfer is bounded to 10 MiB;
+The parent directory must already exist. The command installer reports
+`artifact_install_parent_missing` if a directory in the destination is missing.
+The transfer is bounded to 10 MiB;
 larger snapshots remain readable through the existing paged content API.
 
 The controller reuses asset content authorization (including company, capture

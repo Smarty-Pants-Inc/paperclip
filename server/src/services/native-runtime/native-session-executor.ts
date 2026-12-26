@@ -449,6 +449,7 @@ import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
+import { deliverPage, pageRefusal, unavailablePage } from "./runner-page-refusal.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
@@ -4705,8 +4706,11 @@ export class SessionAuthorityEpoch {
   async recover(call: Parameters<PaperclipRunnerToolAuthority["recover"]>[0], admission?: SemanticInputAdmission) {
     this.#assertCurrent();
     const result = await recoverToolCallback({ runId: this.runId, call, admission,
-      recover: () => this.#authority.recover(call) });
+      recover: () => this.#authority.recover(call) })
+      .catch(error => ({ result: unavailablePage(call, error) }));
     this.#assertCurrent();
+    const text = pageRefusal(call, result?.result);
+    if (text) return { isError: true, result: { success: false, contentItems: [{ type: "inputText", text }] } };
     return result;
   }
 
@@ -4720,9 +4724,9 @@ export class SessionAuthorityEpoch {
       }
       throw error;
     });
-    return dispatchToolCallback(this.runId, call.callId, async () => this.toolTrace
+    return deliverPage(call, dispatchToolCallback(this.runId, call.callId, async () => this.toolTrace
       ? await this.toolTrace.execute({ ...call, operation: this.#authority.telemetryOperation?.(call.tool) }, execute)
-      : await execute());
+      : await execute()));
   }
 }
 

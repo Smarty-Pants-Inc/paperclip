@@ -41,8 +41,13 @@ const same = (a,b) => ['dev','ino','size','mtimeNs','ctimeNs'].every(k=>a[k]===b
  let stage;
  try {
   let dir=await fs.open('/',C.O_RDONLY|C.O_DIRECTORY); dirs.push(dir);
-  for(const part of i.root.split('/').filter(Boolean).concat(i.destination.split('/').slice(0,-1))){
-   dir=await fs.open('/proc/self/fd/'+dir.fd+'/'+part,C.O_RDONLY|C.O_DIRECTORY|C.O_NOFOLLOW); dirs.push(dir);
+  const rootParts=i.root.split('/').filter(Boolean);
+  for(const [index,part] of rootParts.concat(i.destination.split('/').slice(0,-1)).entries()){
+   dir=await fs.open('/proc/self/fd/'+dir.fd+'/'+part,C.O_RDONLY|C.O_DIRECTORY|C.O_NOFOLLOW).catch(e=>{
+    if(index>=rootParts.length && e.code==='ENOENT') fail('parent_missing');
+    throw e;
+   });
+   dirs.push(dir);
   }
   const parent='/proc/self/fd/'+dir.fd+'/';
   const checkParent=async()=>{if(await fs.realpath('/proc/self/fd/'+dir.fd)!==path.join(i.root,path.dirname(i.destination))) fail('path_changed');};
@@ -86,7 +91,7 @@ const same = (a,b) => ['dev','ino','size','mtimeNs','ctimeNs'].every(k=>a[k]===b
   }else fail('invalid_phase');
   process.stdout.write('ok');
  }finally{if(stage)await stage.close();for(const d of dirs.reverse())await d.close();}
-})().catch(e=>{process.stderr.write(/^artifact_install_(missing|conflict|size_mismatch|hash_mismatch|unsupported_platform|path_changed)$/.test(e.message)?e.message:'artifact_install_failed');process.exitCode=1;});
+})().catch(e=>{process.stderr.write(/^artifact_install_(missing|parent_missing|conflict|size_mismatch|hash_mismatch|unsupported_platform|path_changed)$/.test(e.message)?e.message:'artifact_install_failed');process.exitCode=1;});
 `;
 
 /** Local execution uses the same installer, without shell expansion or API credentials. */
@@ -122,7 +127,7 @@ export function createArtifactInstaller(workspaceRoot: string, runner: Pick<Comm
       const result = await runner.execute({ command: "node", args: ["--input-type=commonjs", "-e", INSTALL, JSON.stringify({ root: workspaceRoot, destination: input.destination, byteSize: input.byteSize, sha256: input.sha256, scratch, phase })],
         cwd: workspaceRoot, env: { NODE_OPTIONS: "", NODE_PATH: "" }, stdin: phase === "prepare" ? input.bytes.toString("base64") : undefined, timeoutMs: 30_000, bypassSession: true }).catch(() => { throw new Error("artifact_install_failed"); });
       if (result.timedOut || result.exitCode !== 0 || result.stdout !== "ok") {
-        throw new Error(/^artifact_install_(missing|conflict|size_mismatch|hash_mismatch|unsupported_platform|path_changed)$/.test(result.stderr) ? result.stderr : "artifact_install_failed");
+        throw new Error(/^artifact_install_(missing|parent_missing|conflict|size_mismatch|hash_mismatch|unsupported_platform|path_changed)$/.test(result.stderr) ? result.stderr : "artifact_install_failed");
       }
     };
     let committing = false;
