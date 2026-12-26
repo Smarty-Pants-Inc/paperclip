@@ -3,8 +3,8 @@
  * ci-count.mjs: which red tests of a full run belong to the change under test?
  *
  * The line itself has red tests. This job reads every failed job of the run, takes each failing title with its file and
- * every error, and compares them with the last fifteen finished runs of the line in which no job was cut off,
- * read in the same way. Nobody keeps a list of them.
+ * every error, and compares them with the last fifteen finished runs of the line. An unreadable result
+ * can't move an older run into the window or into the newest three. Nobody keeps a list of them.
  * A history match needs the same title with the same error at the same assertion site. A number that the test
  * expected is part of the error. Some need more:
  *   an error without a failing line, such as a time-out: in each of the line's newest three runs
@@ -15,9 +15,9 @@
  *   a crashed test process, or an error outside any test that names no test file: never, a person reads it
  *   an AggregateError: never by the line's runs, because its text is the same whatever failed inside it
  *   a line under `guards` with `never`: not by the line's runs and not by a green second look, a person reads it each time
- * When red parts ran a second time, a title that is red twice with the same error is the change's own, unless each of the
+ * When red parts ran a second time, a title that is red twice, even with different causes, is the change's own unless each of the
  * line's newest three runs shows it. A later pass must name the case or show the same full Vitest file count with no skips.
- * A crash, a `never` line and a failure that requires a twin cannot be cleared by a repeat.
+ * A crash, a Node failure, a `never` line and a failure that requires a twin cannot be cleared by a repeat.
  * A run of the line whose log can't be read is left out and named. With fewer than three whole ones there is no verdict.
  * A run speaks only for a head that is part of the commit it tested.
  * scripts/ci/known-reds.json holds only what the line's runs can't tell:
@@ -71,7 +71,7 @@ export const errorShape = (error) => error.replace(/\s+/g, ' ').trim()
 const keyOf = ({ file, title }) => JSON.stringify([file, title]);
 
 const ERROR_LINE = /^(?:\w*Error\b|Test timeout|expected |Hook timed out|Unhandled)/;
-/** Any other class name, such as "AgentLifecycleConflict: ...". Taken only right below the title, where no other output fits. */
+/** A class such as AgentLifecycleConflict need not end in Error. A label alone is not proof of a class. */
 const CLASS_LINE = /^(?:[A-Za-z_$][\w$]*(?: \[\w+\])?|Unknown Error):(?:\s|$)/;
 /** What Playwright prints under an error to explain it. Any other paragraph there is an error of its own ("Tearing down ... exceeded"). */
 const DETAIL = /^(?:Error Context|attachment #|Call [Ll]og|(?:Locator|Expected|Received|Timeout)\b[^:]{0,40}:(?!\S)|Usage|Retry #|expect\((?:received|locator)\)|at |- |tests\/|─|>|\||\d+ \|)/;
@@ -114,7 +114,7 @@ export function readFailures(log, dirs = {}, gaps = []) {
     let open = null;
     let source;
     let site;
-    let titles = true;
+    let interleaved = false;
     const neighbours = [];
     // Vitest can interleave a whole file of progress on stdout between a FAIL and its diagnostic on stderr.
     for (let next = index + 1; next < lines.length; next += 1) {
@@ -122,14 +122,21 @@ export function readFailures(log, dirs = {}, gaps = []) {
       if (!browser && /^⎯{2,}/.test(line)) break;
       // A command annotation may precede the diagnostic. After it, stop before the annotations repeat other errors.
       if (!browser && errors.length && /^##\[error\]/.test(line)) break;
+      if (!browser && !errors.length && /^##\[error\]/.test(line)) continue;
       if (node && /^(?:test at |ℹ |##\[)/.test(line)) break;
       if (heading.test(line)) { if (errors.length || browser) break; continue; }
-      const below = titles && line.trim() !== '';
-      if (below) titles = false;
       if (browser && /^\s+\d+ (?:failed|flaky|passed|skipped|did not run|interrupted)\b|^##\[/.test(line)) break;
-      // Only Node indents the diagnostic. An indented Error in Vitest may be another test's application output.
+      // Vitest writes progress and diagnostics on separate streams. Ignore its progress, but never
+      // let application output (for example "Status: running") become a shared failure signature.
+      if (!browser && !node && !errors.length && line.trim()) {
+        if (/^(?:\s*[✓↓❯×✘]\s|PAPERCLIP_TEST_TIMING |##\[warning\])/.test(line)) continue;
+        if (!ERROR_LINE.test(line) && (!CLASS_LINE.test(line) || /^(?:warn|info|debug|status):/i.test(line))) {
+          interleaved = true;
+          if (!CLASS_LINE.test(line)) continue;
+        }
+      }
       const starts = browser ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line))
-        : !errors.length && (ERROR_LINE.test(node ? line.trimStart() : line) || (below && (node || CLASS_LINE.test(line))));
+        : !errors.length && (node ? line.trim() !== '' : ERROR_LINE.test(line) || CLASS_LINE.test(line));
       if (starts) {
         const text = line.trim();
         // "toBeVisible() failed", then "element(s) not found": one error in two lines. Every other line starts one of its own,
@@ -138,8 +145,15 @@ export function readFailures(log, dirs = {}, gaps = []) {
         else errors.push(open = { error: text, at: '' });
         continue;
       }
+      // A label can look like a class. Prefer the actual diagnostic, but don't replace an
+      // established error with an ordinary continuation such as "params: 7".
+      if (open && !browser && !node && !site && !ERROR_LINE.test(open.error) &&
+          (ERROR_LINE.test(line) || CLASS_LINE.test(line)) && !/^(?:Expected|Received):/.test(line)) {
+        interleaved = true;
+        open.error = line.trim();
+        continue;
+      }
       // "Failed query: ..." says the same for every reason; the reason stands below the frame.
-      if (open && !browser && !node && !ERROR_LINE.test(open.error) && ERROR_LINE.test(line)) open.error = `${open.error} | ${line.trim()}`;
       const cause = !browser && errors.length && /^(?:Caused by: |\s+\[?cause\]?: )(.*)$/.exec(line);
       if (cause) { errors[0].cause = `${errors[0].cause ?? ''}\n${cause[1].trim()}`; continue; }
       // The code frame: the failing source line, with a caret below it. The hosted log mixes in lines of the other stream.
@@ -166,7 +180,7 @@ export function readFailures(log, dirs = {}, gaps = []) {
         source = undefined;
       }
     }
-    return errors.length ? errors : [{ error: '', at: '' }];
+    return { errors: errors.length ? errors : [{ error: '', at: '' }], interleaved };
   };
   /** Follows Node's tree. True for a line inside a group, and for the end of a group. */
   const nodeTree = (line) => {
@@ -231,8 +245,7 @@ export function readFailures(log, dirs = {}, gaps = []) {
     if (suite) suitesSeen -= 1;
     else if (vitest) tests += 1;
     if (browser) browsers += 1;
-    const errors = errorsAfter(index, browser, node, vitest?.[2]);
-    let placedNode = false;
+    const { errors, interleaved } = errorsAfter(index, browser, node, vitest?.[2]);
     if (node) {
       nodeResults.set(title, (nodeResults.get(title) ?? 0) - 1);
       let stack = index + 1;
@@ -240,13 +253,15 @@ export function readFailures(log, dirs = {}, gaps = []) {
       if (stack < lines.length) {
         errors[0].detail = lines.slice(index + 1, stack).join('\n');
         const path = /\/home\/runner\/work\/[^/]+\/[^/]+\/(.+?):\d+:\d+/.exec(lines[stack])?.[1];
-        if (path?.endsWith(nodeFile)) { file = path; placedNode = true; }
+        if (path?.endsWith(nodeFile)) file = path;
       }
     }
     if (!errors[0].error) gaps.push('no diagnostic for ' + title);
     const key = keyOf({ title, file });
     const all = [...found.get(key)?.errors ?? [], ...errors];
-    found.set(key, { title, file, vitest: Boolean(vitest), error: all[0].error, errors: all, suite, person: suite || Boolean(node && !placedNode) });
+    // The Node reporter can give two assertion sites or two groups the same leaf and message.
+    found.set(key, { title, file, vitest: Boolean(vitest), error: all[0].error, errors: all, suite,
+      person: Boolean(node || suite || interleaved || found.get(key)?.person) });
   });
   for (const [title, count] of nodeResults) if (count > 0) gaps.push('missing Node failure: ' + title);
   checkTotal(Math.max(expected, totals), tests, 'Vitest');
@@ -557,7 +572,7 @@ export function joinLooks(looks) {
   for (const key of new Set(looks.flatMap((look) => [...look.reds.keys()]))) {
     const shown = looks.map((look) => look.reds.get(key)).filter(Boolean);
     const red = { ...shown.at(-1), errors: shown.flatMap((one) => one.errors), person: shown.some((one) => one.person), suite: shown.some((one) => one.suite) };
-    red.twice = shown.some((one, index) => shown.slice(index + 1).some((later) => one.errors.some((error) => later.errors.some((other) => same(error, other)))));
+    red.twice = shown.length > 1;
     const first = looks.findIndex((look) => look.reds.has(key));
     const repeat = shown.length === 1 && !red.person && looks.slice(first + 1).map((look) => repeatEvidence(look, red)).find(Boolean);
     if (repeat) joined.once.push({ ...repeat, error: red.errors[0].error });
@@ -580,18 +595,28 @@ export function judge({ run: { reds, once: both, cut, missing, ran, partly, gree
   const never = (red) => red.errors.some((error) => guard(red, error)?.never);
   const needsTwin = (red) => known.byDesign?.find((row) => plain(row.title) === red.title && row.file === red.file);
   const unique = uniqueFrame(root);
-  // A run of the line that can't be read says nothing. It's left out and named, and three whole ones are still needed.
-  const leftOut = line.filter((run) => run.missing.length).map((run) => `run ${run.id}: ${run.missing[0]}${run.missing.length > 1 ? `, and ${run.missing.length - 1} more` : ''}`);
-  line = line.filter((run) => !run.cut.size && !run.missing.length && (!run.whole || [...run.whole.values()].some((job) => !job.skipped)));
+  // Keep the fifteen-position ceiling even for unfinished jobs. As before, an attempt with an
+  // unfinished job is not a finished suite. Among finished suites, never move past an unreadable log.
+  const window = line.slice(0, LINE_RUNS);
+  const newest = window.filter((run) => !run.unfinished).slice(0, NEWEST);
+  const leftOut = [];
+  line = window.filter((run) => {
+    const reason = run.missing[0] ?? [...run.cut].map(([name, why]) => `${name}: ${why}`)[0]
+      ?? (run.whole && ![...run.whole.values()].some((job) => !job.skipped) ? 'no completed suite job' : '');
+    if (reason) leftOut.push(`run ${run.id}: ${reason}`);
+    return !reason;
+  });
+  const complete = newest.length === NEWEST && newest.every((run) => line.includes(run));
   // For an unchanged file with no total in the failed log, all three recent whole runs must
   // independently show the same full collection as the later pass. They cannot supply that pass.
   const mustRead = (red) => never(red) || needsTwin(red) || (red.repeatCount &&
-    (changed.includes(red.file) || line.length < NEWEST || !line.slice(0, NEWEST).every((run) =>
+    (changed.includes(red.file) || !complete || !newest.every((run) =>
       run.whole?.get(red.job)?.passed.get(red.file) === red.repeatCount)));
   const once = both.filter((red) => !mustRead(red));
   const read = known.read?.filter((row) => !row.pr || String(row.pr) === pr) ?? [];
   const list = (jobs) => [...jobs].map(([name, why]) => `${name}: ${why}`);
   const verdict = { own: [], unread: [...list(cut), ...missing], leftOut, standing: 0, chance: [], once, byDesign: [], read: [], notRun: [], elsewhere: [], gone: [], titles: reds.size + both.length - once.length,
+    newest: newest.map((run) => `${run.id}${line.includes(run) ? '' : ' (left out)'}`),
     compared: line.map((run) => `run ${run.id}: ${run.reds.size} reds`) };
   if (line.length < NEWEST) verdict.unread.push(`the line has ${line.length} whole runs, not ${NEWEST}`);
   if (!ended.size && !cut.size && !missing.length) verdict.unread.push('no completed suite job');
@@ -610,22 +635,22 @@ export function judge({ run: { reds, once: both, cut, missing, ran, partly, gree
     return ran.has(file) && (file.startsWith('tests/e2e/') ? [...greens].some((title) => title.includes(file) && its(title)) : passed.has(file) && passed.get(file) === twinTests && !partly.has(file));
   };
   for (const red of [...reds.values(), ...both.filter(mustRead)]) {
-    const byDesign = matching(known.byDesign ?? [], red);
+    const byDesign = red.person ? [] : matching(known.byDesign ?? [], red);
     const required = needsTwin(red);
     if (byDesign.length && byDesign.every((row) => row.twin && twinGreen(row)) && !ownTests.includes(red.file)) {
       verdict.byDesign.push({ ...red, twin: byDesign[0].twin });
       continue;
     }
-    if (matching(read, red).length && !ownTests.includes(red.file)) { verdict.read.push(red); continue; }
+    if (!red.person && matching(read, red).length && !ownTests.includes(red.file)) { verdict.read.push(red); continue; }
     const shown = red.errors.map((error) => {
       const unknown = red.person || /^AggregateError\b/.test(error.error);
-      return { ...error, times: unknown ? 0 : timesShown(line, red, error, unique), stands: !unknown && timesShown(line.slice(0, NEWEST), red, error, unique) === NEWEST };
+      return { ...error, times: unknown ? 0 : timesShown(line, red, error, unique), stands: !unknown && complete && timesShown(newest, red, error, unique) === NEWEST };
     });
     // On the line now, or by chance: then not twice here, no failed suite, not in a test file that the change edits, and with a
     // failing line and an error that tell it apart. A guard is never red by chance: all of the runs, or a person reads it.
     const related = changed.includes(red.file.replace(/\.(?:test|spec|journey)(?=\.[^.]+$)/, ''));
     const passes = (error) => !ownTests.includes(red.file) && !required && (guard(red, error) ? !guard(red, error).never && error.times >= LINE_RUNS
-      : error.stands || (error.times > 0 && error.at && !related && !red.twice && !red.suite && telling(error) && !timedOut(error)));
+      : error.stands || (complete && error.times > 0 && error.at && !related && !red.twice && !red.suite && telling(error) && !timedOut(error)));
     const open = shown.filter((error) => !passes(error));
     if (!open.length) {
       if (shown.every((error) => error.stands)) verdict.standing += 1; else verdict.chance.push(red);
@@ -638,7 +663,8 @@ export function judge({ run: { reds, once: both, cut, missing, ran, partly, gree
   }
   for (const file of ownTests) if (!didRun(file)) (elsewhere(file) ? verdict.elsewhere : verdict.notRun).push(file);
   // A red step or a cut-off job explains what didn't run after it: that comes first.
-  if (before && !verdict.own.length && !cut.size) {
+  if (before && !line.includes(newest[0])) verdict.unread.push("the newest line run has no usable inventory");
+  else if (before && !verdict.own.length && !cut.size) {
     // A suite in several parts may be cut differently: there the files count, and elsewhere the job's name.
     const suite = (name) => name.replace(/ \(\d+\/\d+\)/, '');
     const here = new Set([...ended, ...cut.keys()].map(suite));
@@ -668,7 +694,7 @@ export function describe(verdict, runId, tip) {
 export function report(verdict, line) {
   const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows.map((row) => (typeof row === 'string' ? `- ${row}`
     : `- ${displayTitle(row)}\n  - \`${row.error || 'no error line found'}\` (${row.job})${row.twin ? `\n  - twin: ${row.twin}` : ''}${row.line ? `\n  - on the line: \`${row.line}\`` : ''}`)), ''] : []);
-  return [`## ${line}`, '', `${verdict.titles} reds, ${verdict.standing} of them with the same error in each of the line's newest ${NEWEST} runs. ${verdict.compared.length} of its runs were read.`, '',
+  return [`## ${line}`, '', `${verdict.titles} reds, ${verdict.standing} standing. Newest ${NEWEST} runs of the line: ${verdict.newest.join(', ') || 'none'}. ${verdict.compared.length} of its runs were read.`, '',
     ...list('To read: the change\'s own until cleared', verdict.own), ...list('No result', verdict.unread),
     ...list('Own test files of which no log shows that they ran', verdict.notRun),
     ...list('Ran on the line and not here, and the change is to the suite itself', verdict.gone), ...list('Own test files that run elsewhere', verdict.elsewhere),
@@ -701,7 +727,7 @@ async function jobLog(path) {
 /** The jobs of a run (or of one attempt of it), without the count's own. */
 async function listJobs(repo, run, attempt) {
   return (await gh([`repos/${repo}/actions/runs/${run}/${attempt ? `attempts/${attempt}/` : ''}jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion,started_at,completed_at,run_attempt}|@json']))
-    .trim().split('\n').map((line) => JSON.parse(line))
+    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
     // count-start.yml calls the suite as its job `suite`, and GitHub puts that name in front. Its own job is no part of the suite.
     .filter((job) => job.name !== 'Is a run due').map((job) => ({ ...job,
       run_attempt: job.run_attempt ?? attempt, archiveName: job.name.replace(/[/:]/g, '_'), name: job.name.replace(/^suite \/ /, ''),
@@ -748,10 +774,11 @@ async function addPacked(repo, id, jobs, green = false) {
   return addLogs(repo, jobs, green);
 }
 
-/** What a run of the line shows: from the store, or from its logs. Nothing if a job was cut off: its reds would be missing, and look like chance. */
+/** Keep the position and reason for each excluded run, but never keep its reds. */
 async function lineRun(repo, { id, run_attempt, updated_at }, store, options, inventory) {
+  const gap = (why) => ({ id, reds: new Map(), cut: new Map(), missing: [why] });
   // A retry keeps its run ID. Use the attempt returned by the same listing that chose this run.
-  const version = 4;
+  const version = 5;
   const path = store && run_attempt && join(store, `${id}.json`);
   const keep = (shown) => {
     if (!path) return;
@@ -762,18 +789,23 @@ async function lineRun(repo, { id, run_attempt, updated_at }, store, options, in
   };
   if (!inventory && path && existsSync(path)) {
     const saved = JSON.parse(readFileSync(path, 'utf8'));
-    if (!saved.reds || saved.cut?.length) return undefined;
+    if (!saved.reds || saved.cut?.length) return gap('incomplete saved result');
     if (saved.version === version && saved.repo === repo && saved.id === id && saved.run_attempt === run_attempt && saved.updated_at === updated_at) {
-      return { id, run_attempt, reds: new Map(saved.reds), cut: new Map(), missing: saved.missing ?? [] };
+      return { id, run_attempt, reds: new Map(saved.reds), cut: new Map(), missing: [] };
     }
   }
   const jobs = await listJobs(repo, id);
-  if (!jobs.some((job) => job.conclusion !== 'skipped') || jobs.some((job) =>
-    !['success', 'skipped', 'failure'].includes(job.conclusion) || (job.run_attempt && job.run_attempt !== run_attempt))) return undefined;
+  if (!jobs.length) return gap('no jobs returned');
+  if (!jobs.some((job) => job.conclusion !== 'skipped')) return gap('no completed suite job');
+  for (const job of jobs) {
+    if (!['success', 'skipped', 'failure'].includes(job.conclusion)) {
+      return { ...gap(`${job.name}: ${job.conclusion ?? 'not finished'}`), unfinished: true };
+    }
+    if (job.run_attempt && job.run_attempt !== run_attempt) return gap('attempt changed');
+  }
   const read = readRun({ jobs: await addPacked(repo, id, jobs, inventory), ...options });
-  if (read.cut.size) return undefined;
-  // A log that GitHub didn't give may come the next time. A log that can't be read stays so.
-  if (!read.missing.some((entry) => /: no log/.test(entry))) keep({ version, repo, id, run_attempt, updated_at, reds: [...read.reds], missing: read.missing });
+  // A stricter inventory read must not change a later ordinary comparison in the same store.
+  if (!inventory && !read.cut.size && !read.missing.length) keep({ version, repo, id, run_attempt, updated_at, reds: [...read.reds] });
   return { id, run_attempt, reds: read.reds, cut: read.cut, missing: read.missing, whole: inventory ? read.whole : undefined };
 }
 
@@ -800,7 +832,7 @@ async function main() {
   const dirs = Object.fromEntries(packages.map((path) => [JSON.parse(readFileSync(join(values.root, path), 'utf8')).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
   const options = { summaryJobs: known.summaryJobs, dirs };
   const { repo, run } = values;
-  const about = JSON.parse(await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '{event,created_at,head_branch,head_sha,run_attempt,merge:([.referenced_workflows[]|select(.path|contains("/fix-line-ci.yml@"))|.sha][0])}']));
+  const about = JSON.parse(await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '{event,conclusion,created_at,head_branch,head_sha,run_attempt,merge:([.referenced_workflows[]|select(.path|contains("/fix-line-ci.yml@"))|.sha][0])}']));
   // The pull request's own line; without one, the line that this run was started for.
   const pull = values.pr ? JSON.parse(await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '{line:.base.ref,head:.head.sha,changed:.changed_files}'])) : undefined;
   const branch = values.line ?? pull?.line ?? (about.event === 'push' ? about.head_branch : 'fix-line');
@@ -816,28 +848,33 @@ async function main() {
   const jobs = new Map();
   for (let attempt = 1; attempt <= about.run_attempt; attempt += 1) {
     // A partial retry can copy an old job under a new ID and attempt number, with its original start.
-    const fresh = (await listJobs(repo, run, attempt)).filter((job) => {
+    const listedJobs = await listJobs(repo, run, attempt);
+    const fresh = listedJobs.filter((job) => {
       const previous = jobs.get(job.name);
       if (previous && (previous.id === job.id || (job.started_at && previous.started_at === job.started_at))) return false;
       return !job.run_attempt || job.run_attempt === attempt;
     });
     for (const job of fresh) jobs.set(job.name, job);
-    looks.push(readRun({ jobs: await addPacked(repo, run, fresh, green), ...options, every }));
+    const look = readRun({ jobs: await addPacked(repo, run, fresh, green), ...options, every });
+    if (!listedJobs.length) look.missing.push(`attempt ${attempt}: no jobs returned`);
+    looks.push(look);
   }
   const end = [...jobs.values()].map((job) => job.completed_at ?? '').sort().at(-1);
   const joined = joinLooks(looks);
+  if (about.conclusion === 'cancelled') joined.missing.unshift('run cancelled');
   const verifyCount = joined.once.some((red) => red.repeatCount);
   const line = [];
-  const readable = () => line.filter((read) => !read.missing.length);
+  let finished = 0;
   for (const candidate of await lineRuns(repo, branch, run, { ...about, end })) {
-    if (readable().length === LINE_RUNS) break;
-    const inventory = (every && !readable().length) || (verifyCount && readable().length < NEWEST);
+    if (line.length === LINE_RUNS) break;
+    const inventory = (every && !finished) || (verifyCount && finished < NEWEST);
     const read = await lineRun(repo, candidate, values.store, options, inventory);
-    if (read) line.push(read);
+    line.push(read);
+    if (!read.unfinished) finished++;
   }
   // A run on a pull request names that request's head as its commit; the merge stands with the suite that count-start.yml calls.
   const commit = about.merge ?? about.head_sha;
-  const before = every ? readable()[0] : undefined;
+  const before = every ? line.find((run) => !run.unfinished) : undefined;
   const tree = before && new Set((await gh([`repos/${repo}/git/trees/${commit}?recursive=1`, '--jq', 'if .truncated then error("not the whole tree") else .tree[].path end'])).split('\n'));
   const inFile = (file, words) => existsSync(join(values.root, file)) && readFileSync(join(values.root, file), 'utf8').includes(words);
   const modified = new Set(changes.filter(([status]) => status === 'modified').map(([, file]) => file));

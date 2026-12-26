@@ -1,10 +1,10 @@
 # Reading a count
 
 **A count can't prove everything.** It doesn't see a test that was deleted, a case that was skipped beside green ones, or a part of a job
-that is gone. "0 OWN" says only that no red it could read is new.
+that is gone. "0 OWN" means the rules below left no objection. It does not prove that every test ran or that no new fault exists.
 
 A count is one whole run of `fix-line-ci.yml` on GitHub's merge of a pull request and its line. `ci-count.mjs` compares its reds with
-the line's last fifteen whole runs. What it can't clear stands under "To read": that is the change's own until somebody has shown that
+up to fifteen recent results on the line. What it can't clear stands under "To read": that is the change's own until somebody has shown that
 it isn't. The rules of the script stand at its top; this page is about the reading.
 
 ## What the count can clear
@@ -12,19 +12,27 @@ it isn't. The rules of the script stand at its top; this page is about the readi
 - **Same failure.** Compare the resolved test file, title, source expression and diagnostic, including both sides of an
   assertion, counts, status codes, long numbers and browser details. An insertion above a Vitest assertion need not change
   the count. The same preceding source lines and expression must identify one block in the same source file in the line
-  checkout. If the block repeats, the source is unavailable or the log prints no context, require the same line number.
-  The count ignores recognizable clocks, durations, local ports and UUIDs, not numbers in general. What stands under "Caused by:" has
-  to agree too: "Failed query: ..." reads the same for every reason. Other further lines of a message aren't compared, so read them.
+  checkout. For a repeated block or missing context, compare the printed frame numbers when available. The count ignores
+  recognizable clocks, durations, local ports and UUIDs, not numbers in general. For history, compare the text on each
+  recognized `Caused by:` line too. A second message line or a reason on a line by itself can escape that comparison.
+- **Node.** A failed `node --test` case goes to a reader. Different checks and different groups can print the same test name
+  and message. The count does not compare the assertion coordinates or values printed below the stack.
+- **Mixed output.** An application message between a Vitest title and its diagnostic needs a reader, even when the same
+  label appears on the line. Check the original log for the full error, stack and cause.
 - **Same attempt.** A saved result belongs to one repository, run, attempt, update time and reader format. A rerun can replace a
   failure with a pass without changing the run number. Never carry a red over from the superseded attempt.
-- **Whole result.** A watchdog stop rules out the entire line run, not just that job. Fewer than three whole runs, a missing log,
-  a missing command exit or fewer failures than the reporter counted means **no verdict**. If that happens in a run of the line, only
-  that run is left out, and the report names it. An unexplained annotation, killed
-  process, failed suite or step without a test is for a reader. A suite that didn't load doesn't prove that a changed test ran.
+- **Whole result.** A missing log or command exit, or fewer failures than the reporter counted, gives **no verdict** for the
+  pull request's own run. A stopped run cannot provide a verdict, whatever its summary jobs say. An unexplained annotation,
+  killed process, failed suite or step without a test needs a reader. A suite that didn't load doesn't prove that a test ran.
+- **History.** The report names the newest three finished suites and the runs left out. An unfinished job disqualifies its
+  suite. A watchdog stop or unreadable log supplies no evidence. The count never takes a sixteenth result to replace a gap.
+  The three newest finished suites must all be readable for a history match. An older run cannot stand in for a missing one.
+  A workflow edit also needs the newest inventory. Fewer than three readable suites means **no verdict**.
 - **A repeat.** Only a later attempt can clear a red. Playwright must name the case. For Vitest, the same job must show the
   same file passing in full with the same number of tests, none skipped. If the failed log omits the file total, the file must
   be unchanged and the newest three whole line runs must independently show the same full passing count as the repeat.
-  A green job alone, a different file or a partial collection is not enough.
+  A green job alone, a different file or a partial collection is not enough. Two failures of one title count as two even
+  when the causes differ. A single old match for each cause is not enough.
 - **Red by design.** A red under `byDesign` still needs its twin, even alongside a different error. For Vitest the unchanged twin file must still contain
   the listed words and pass in full with exactly `twinTests` cases. Review that count against a full run if the file changes.
   A short collection, skip or red in that file isn't proof. The report names both sides.
@@ -64,6 +72,9 @@ it: say what the error means for the person, and why the change can't have cause
 
 ## What a count doesn't see
 
+- Jobs called `verify` and `e2e` are treated as summaries. A test failure printed only in one of them is not counted.
+- A later serial browser test marked `did not run` is not a second failure. A single full green repeat can clear a flaky
+  new test. A duration in a test name can disappear from the title. A grouped Node name ending in `# 1` can give no verdict.
 - The browser journeys of `tests/e2e/native-configs.json`. They run after the landing, in `e2e-native.yml`.
 - The paths under `elsewhere` in `known-reds.json`, each with where it runs.
 - What landed after the commit that the status names. No conflict is no proof: two changes in different files can break together.
