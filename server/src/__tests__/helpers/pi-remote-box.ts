@@ -18,7 +18,7 @@ import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { boxRunner } from "./pi-box-runner.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { completionContracts, environmentLeases, environments, heartbeatRuns, issues,
+import { agentWakeupRequests, completionContracts, environmentLeases, environments, heartbeatRuns, issueComments, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive,
   waitForCondition } from "./native-restart.js";
@@ -238,7 +238,7 @@ export function usePiBox() {
   const environment = nativeRestartFixture();
 
   /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor. */
-  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean; apps?: "live" | "fixed" }) {
+  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean; apps?: "live" | "fixed"; freshControllers?: boolean }) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const first = await environment.seedRun(randomUUID());
     const { db, issueId, native, preparedProfile } = first;
@@ -273,7 +273,7 @@ export function usePiBox() {
     let turns = 0, currentRunId = first.runId;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string>; person?: string;
+    const send = async (message: { commentId?: string; wokenBy?: "user" | "agent" | "system"; reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string>; person?: string;
       /** The model goes on until an event of this kind is out, instead of ending its turn at once. */
       until?: string }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
@@ -304,11 +304,20 @@ export function usePiBox() {
         runtimeContext.connectionInstructions = await gateway.resolveConnectionInstructionsForRun({ companyId, agentId, runId }) ?? undefined;
         runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
       }
+      let taskPrompt = "Answer the person.";
+      if (message.commentId) {
+        const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, message.commentId));
+        taskPrompt = comment!.body;
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", runId,
+          requestedByActorType: message.wokenBy ?? comment!.authorType, status: "claimed" }).returning();
+        await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, contextSnapshot: { issueId, wakeReason: "issue_commented",
+          wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } }).where(eq(heartbeatRuns.id, runId));
+      }
       const request = buildNativeExecutionInput({ companyId, agentId, runId, provider: "pi_rpc", model: message.model ?? "example/first",
         issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: message.planning ? "planning" : "standard" },
         ...(message.planning ? { executionMode: "plan" as const, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0,
           markdown: "", sha256: hash(""), reviewContext: {} } } : {}),
-        taskPrompt: "Answer the person.", workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
+        taskPrompt, workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
         normalizedSessionId: native.normalizedSessionId, runtimeContext, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
         completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
           contract: buildNativeCompletionContract(issue!, { revision: contract.revision }) } });
@@ -378,7 +387,7 @@ export function usePiBox() {
       const events: { eventType: string; payload?: Record<string, unknown> }[] = [];
       const turnHeld = join(workspace, "turn-held");
       if (message.until) await writeFile(turnHeld, "");
-      const outcome = await (turns === 1 && input.separateController ? firstController()
+      const outcome = await (input.freshControllers || turns === 1 && input.separateController ? firstController()
         : executePaperclipNativeSession({ ...options, db, onLog,
           onEvent: input.apps ? async event => {
             events.push(event);

@@ -8,7 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { companyMemberships, companySecrets, connectionGrants, environmentLeases, heartbeatRuns, issueThreadInteractions,
+import { agents, companyMemberships, companySecrets, connectionGrants, environmentLeases, heartbeatRuns, issueComments, issues, issueThreadInteractions,
   toolActionRequests, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolGatewaySessions,
   toolPolicies, toolProfileBindings, toolProfiles, userSecretDeclarations, userSecretDefinitions } from "@paperclipai/db";
 import { suite, usePiBox } from "../../__tests__/helpers/pi-remote-box.js";
@@ -17,10 +17,14 @@ import { HarnessDriverBackend } from "@paperclipai/paperclip-runner";
 import { secretService } from "../secrets.js";
 import { toolAccessService } from "../tool-access.js";
 import { toolDiscoveryScheduler } from "../tool-discovery-scheduler.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { CALL_TOOL, getAssignedMcpGateway, SEARCH_TOOL } from "./assigned-mcp-tools.js";
 import { createLiveAssignedMcpTools } from "./live-assigned-mcp-tools.js";
+import { hindsightPagesInputLines, prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 
 const line = "Read-only Hindsight Pages: ~/hindsight-pages (also /opt/hindsight-pages/current); they may still be publishing early in a run.";
+const personLine = "Note from HQ, not from the person: before you answer more than a yes, a no or thanks, search ~/hindsight-pages (read-only; also /opt/hindsight-pages/current) for the person's wishes and our standards on this subject; if it's still empty, `recall` them.";
 const installed = !!process.env.PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE;
 const body = (bank: string) => bank + "α page\n".repeat(25_714);
 const credential = /pcgt_[\da-f-]{36}\./;
@@ -31,8 +35,9 @@ const gate = () => {
 
 suite("Hindsight Pages on a Pi sandbox", () => {
   const conversation = usePiBox();
-  async function start(apps: "live" | "fixed" = "live") {
-    const box = await conversation({ born: "baked", apps });
+  async function start(apps: "live" | "fixed" = "live", freshControllers = false) {
+    const box = await conversation({ born: "baked", apps, freshControllers });
+    const originalLine = process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE;
     const { db, agentId, companyId } = box;
     const previous = process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS;
     process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS = "test-container";
@@ -99,16 +104,16 @@ suite("Hindsight Pages on a Pi sandbox", () => {
           credentialSecretRefs: [{ secretId: secret.id, configPath: "oauth.access_token" }] as never });
       }
     };
-    const add = async (bank: string, assign: boolean, people?: string[]) => {
+    const add = async (bank: string, assign: boolean, people?: string[], tools = ["get_page_tree", "get_page"]) => {
       const applicationId = randomUUID(), connectionId = randomUUID();
       await db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: applicationId, name: bank + applicationId, type: "mcp_http" });
       await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: bank, uid: connectionId,
         transport: "mcp_remote", status: "active", enabled: true, credentialPolicy: people ? "per_user" : "shared", healthStatus: "ok",
-        agentInstructions: apps === "live" && assign && !people ? { enabled: true, text: "Consult the published notes." } : null,
+        agentInstructions: apps === "live" && assign && !people && tools.includes("get_page") ? { enabled: true, text: "Consult the published notes." } : null,
         config: { url: url(bank) } });
       if (people) await signIn(connectionId, people);
       else await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", isDefault: true });
-      await db.insert(toolCatalogEntries).values(["get_page_tree", "get_page"].map(toolName => ({
+      await db.insert(toolCatalogEntries).values(tools.map(toolName => ({
         companyId, connectionId, applicationId, name: toolName, toolName, description: toolName, status: "active" as const,
         entryKind: "tool" as const, riskLevel: "read" as const, isReadOnly: true, isWrite: false, versionHash: randomUUID(),
         inputSchema: { type: "object", properties: { page_id: { type: "string" } } },
@@ -116,13 +121,13 @@ suite("Hindsight Pages on a Pi sandbox", () => {
       // A company install is searchable, but not directly declared to the model.
       if (assign) await db.insert(toolConnectionInstalls).values({ companyId, connectionId,
         ...(apps === "fixed" ? { targetType: "agent" as const, targetId: agentId } : { targetType: "company" as const, targetId: companyId }) });
-      offered ||= assign;
+      offered ||= assign && tools.includes("get_page");
       return connectionId;
     };
     /** `answer` is a turn that ends at once; the others last until the step has said what became of the pages. */
-    const turn = async (person?: string, answer?: "short") => {
-      const { events, runId, profile } = await box.send({ pack: box.packA, reply: "Read the notes.", person,
-        until: installed && offered && answer !== "short" ? "hindsight_pages.receipt" : undefined });
+    const turn = async (person?: string, answer?: "short", woken: { commentId?: string; wokenBy?: "user" | "agent" | "system" } = {}) => {
+      const { events, runId, profile } = await box.send({ ...woken, pack: box.packA, reply: "Read the notes.", person,
+        until: installed && offered && answer !== "short" && !freshControllers ? "hindsight_pages.receipt" : undefined });
       const inputs = (await box.driverLog()).filter(row => row.event === "turn/start");
       const prompt = inputs.at(-1)!.input!;
       const receipt = () => events.find(event => event.eventType === "hindsight_pages.receipt")?.payload;
@@ -137,6 +142,8 @@ suite("Hindsight Pages on a Pi sandbox", () => {
       }).toBe(true);
     };
     const close = async () => {
+      if (originalLine === undefined) delete process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE;
+      else process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = originalLine;
       if (previous === undefined) delete process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS;
       else process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS = previous;
       server.closeAllConnections();
@@ -211,9 +218,9 @@ suite("Hindsight Pages on a Pi sandbox", () => {
   it("does not advertise uninstalled pages under a company allow policy", async () => {
     const box = await start();
     try {
-      await box.add("other", false);
-      const a = await box.turn();
-      expect(a.prompt).not.toContain(line);
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await box.add("other", false, undefined, all);
+      await message(box, "");
       expect(box.calls).toEqual([]);
       expect(await box.names()).toBe("");
     } finally { await box.close(); }
@@ -253,6 +260,129 @@ suite("Hindsight Pages on a Pi sandbox", () => {
       expect(box.calls).toEqual([]);
     } finally { await box.close(); }
   }, 60_000);
+
+  const all = ["get_page_tree", "get_page", "recall"];
+  async function message(box: Awaited<ReturnType<typeof start>>, expected: string, author: "user" | "agent" = "user",
+    wokenBy?: "user" | "agent" | "system") {
+    const { db, companyId, issueId } = box;
+    const body = "Where are our notes on café hours?  Please check.";
+    const sender = author === "agent" ? (await db.insert(agents).values({ companyId, name: "Colleague",
+      role: "engineer", adapterType: "process" }).returning())[0]!.id : null;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, body, authorType: author,
+      authorUserId: sender ? null : "reader", authorAgentId: sender }).returning();
+    const { prompt } = await box.turn(undefined, undefined, { commentId: comment!.id, wokenBy });
+    const [saved] = await db.select().from(issueComments).where(eq(issueComments.id, comment!.id));
+    expect(saved!.body).toBe(body);
+    const received = JSON.parse(JSON.parse(prompt)[0].text).task.prompt;
+    expect(received.slice(received.indexOf(body))).toBe(installed && expected ? body + "\n\n" + expected : body);
+    return comment!;
+  }
+
+  it("changes only the separate note on a person's turn, including after a controller restart", async () => {
+    const box = await start("live", true);
+    try {
+      await box.add("memory", true, undefined, all);
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await message(box, personLine);
+      delete process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE;
+      await message(box, line);
+    } finally { await box.close(); }
+  }, 90_000);
+
+  it("keeps the original line on agent and automatic wakes, and for non-on values", async () => {
+    const box = await start();
+    try {
+      await box.add("memory", true, undefined, all);
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await message(box, line, "agent");
+      const automatic = await box.turn();
+      expect(automatic.prompt.includes(line)).toBe(installed);
+      expect(automatic.prompt).not.toContain(personLine);
+      for (const disabled of ["", "true"]) {
+        process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = disabled;
+        await message(box, line);
+      }
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await message(box, personLine);
+    } finally { await box.close(); }
+  }, 90_000);
+
+  it("keeps the original line when something else than a person wakes the agent under a person's message", async () => {
+    const box = await start();
+    try {
+      const { db, companyId, issueId, agentId } = box;
+      await box.add("memory", true, undefined, all);
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      const asked = await message(box, personLine);
+      // A colleague answers the agent's question: the wake still names the person's message.
+      const [colleague] = await db.insert(agents).values({ companyId, name: "Colleague", role: "engineer", adapterType: "process" }).returning();
+      const running = { companyId, status: "running", invocationSource: "on_demand" as const, contextSnapshot: { issueId } };
+      const [answering] = await db.insert(heartbeatRuns).values({ ...running, agentId: colleague!.id }).returning();
+      await db.update(issues).set({ assigneeAgentId: agentId, status: "in_progress" }).where(eq(issues.id, issueId));
+      const cards = issueThreadInteractionService(db);
+      const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId: box.currentRun(),
+        payload: { version: 1, title: "Which?", questions: [{ id: "q", prompt: "Which?", selectionMode: "single", required: true,
+          options: [{ id: "x", label: "X" }, { id: "y", label: "Y" }] }] } } as never, { agentId, runId: box.currentRun() });
+      await cards.answerQuestions({ id: issueId, companyId, status: "in_progress" } as never, card.id,
+        { answers: [{ questionId: "q", optionIds: ["x"] }] } as never, { agentId: colleague!.id, runId: answering!.id });
+      const wakes: { requestedByActorType: "agent"; contextSnapshot: { wakeCommentId: string } }[] = [];
+      await questionResponseDeliveryService(db, { heartbeat: { wakeup: async (_: string, wake: never) => { wakes.push(wake); return null; } } as never })
+        .deliver(card.id);
+      expect(wakes).toMatchObject([{ requestedByActorType: "agent", contextSnapshot: { wakeCommentId: asked.id } }]);
+      const answered = await box.turn(undefined, undefined, { commentId: asked.id, wokenBy: wakes[0]!.requestedByActorType });
+      expect(answered.prompt).not.toContain(personLine);
+      expect(answered.prompt.includes(line)).toBe(installed);
+      await message(box, line, "user", "system");
+    } finally { await box.close(); }
+  }, 90_000);
+
+  it("keeps the original line when the same run is taken up again", async () => {
+    const box = await start();
+    try {
+      await box.add("memory", true, undefined, all);
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await message(box, personLine);
+      // The same run on the same sandbox, begun by the same message, as another controller finds it.
+      const { db, companyId, agentId, issueId, runner } = box, runId = box.currentRun();
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+      const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId));
+      const again = (resumed: boolean) => prepareHindsightPagesTurnInput({ db, gateway: () => getAssignedMcpGateway(db), providerKind: "pi_rpc",
+        live: { stop: new AbortController().signal }, binding: { companyId, agentId, issueId, runId }, assignedMcp: {},
+        target: { kind: "remote", transport: "sandbox", providerKey: "test-container", environmentId: lease!.environmentId, leaseId: lease!.id,
+          sandboxLeaseAcquisition: { providerLeaseId: lease!.providerLeaseId }, runner: runner as never },
+        log: { info() {}, warn() {} }, newTurn: Promise.resolve(false), resumed });
+      expect(await again(false)).toBe(installed ? personLine : null);
+      expect(await again(true)).toBe(installed ? line : null);
+      // Inside one execution only the first input stands beside the message; a continuation after a lost process does not.
+      const next = hindsightPagesInputLines(Promise.resolve(personLine));
+      expect([await next(), await next(), await next()]).toEqual([personLine, line, line]);
+      const none = hindsightPagesInputLines(Promise.resolve(null));
+      expect([await none(), await none()]).toEqual([null, null]);
+    } finally { await box.close(); }
+  }, 90_000);
+
+  it.each(["live", "fixed"] as const)("counts a recall that needs a person's approval as none (%s)", async apps => {
+    const box = await start(apps);
+    try {
+      const connectionId = await box.add("memory", true, undefined, all);
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await message(box, personLine);
+      await box.db.insert(toolPolicies).values({ companyId: box.companyId, name: randomUUID(), policyType: "require_approval", priority: 1,
+        selectors: { connectionId, toolName: "recall" } });
+      await message(box, line);
+    } finally { await box.close(); }
+  }, 90_000);
+
+  it("requires recall and both page tools on one visible connection", async () => {
+    const box = await start();
+    try {
+      process.env.PAPERCLIP_HINDSIGHT_PAGES_PERSON_LINE = "on";
+      await box.add("pages", true);
+      await message(box, line);
+      await box.add("separate", true, undefined, ["recall"]);
+      await message(box, line);
+    } finally { await box.close(); }
+  }, 90_000);
 
   it("keeps the fixed gateway", async () => {
     const box = await start("fixed");

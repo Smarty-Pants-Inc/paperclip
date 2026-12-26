@@ -9,7 +9,9 @@ const { spawn } = require("node:child_process");
 createServer({ allowHalfOpen: true }, call => {
   let asked = "";
   call.on("error", () => {}).setEncoding("utf8").on("data", text => { asked += text; }).on("end", () => {
-    const { command, args, cwd, env, stdin, timeoutMs } = JSON.parse(asked);
+    let request;
+    try { request = JSON.parse(asked); } catch { return void call.destroy(); } // its controller ended in the middle of asking
+    const { command, args, cwd, env, stdin, timeoutMs } = request;
     const child = spawn(command, args, { cwd, env }), done = { stdout: "", stderr: "", timedOut: false };
     for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", text => { done[name] += text; });
     child.stdin.on("error", () => {}).end(stdin);

@@ -417,7 +417,7 @@ import {
 import { usesLiveApps } from "./app-tool-contract.js";
 import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
-import { HindsightPagesStopped, prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
+import { hindsightPagesInputLines, HindsightPagesStopped, prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
@@ -15011,7 +15011,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
-        afterFirstInput, newTurn,
+        afterFirstInput, newTurn, resumed: Boolean(input.restartRecovery),
       })).catch(error => {
         // The step ended without a look at the box: even if the Stop's delivery fails, this start does not go on to a turn.
         if (error instanceof HindsightPagesStopped) throw new NativeCancellationPendingRecoveryError();
@@ -15019,7 +15019,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         return null;
       });
       void pagesLine.catch(() => undefined); // a start that ends before its first input never reads it
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+      const pagesText = hindsightPagesInputLines(pagesLine);
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesText()].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({

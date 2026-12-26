@@ -1,5 +1,9 @@
 // Fork: the first controller really exits between turns. The box lives in
 // the parent process, as does its TLS router, and survives the controller.
+import { randomUUID } from "node:crypto";
+import { createToolGatewayService } from "../../services/tool-gateway.js";
+import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { usesLiveApps } from "../../services/native-runtime/app-tool-contract.js";
 import { createServer } from "node:http";
 import { createDb } from "@paperclipai/db";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
@@ -13,6 +17,8 @@ process.once("message", async (input: {
   const api = createServer((_request, response) => response.writeHead(404).end());
   registerLocalRuntimeApiServer(api);
   const db = createDb(input.connectionString);
+  if (usesLiveApps(input.options.execution))
+    registerAssignedMcpGateway(db, createToolGatewayService(db, { toolActionSigningSecret: randomUUID() }));
   try {
     await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
     const target = input.options.runnerExecutionTarget;
