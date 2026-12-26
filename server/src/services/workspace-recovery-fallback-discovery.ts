@@ -163,6 +163,10 @@ export function interruptionOwnsRetiredAttach() {
         and source.error_code = 'native_continuation_requires_reconciliation'))
       and (sibling.status in ('active', 'escalated') or (sibling.status = 'cancelled'
         and sibling.evidence->>'supersedingRecoveryActionId' = ${issueRecoveryActions.id}::text
+        -- It has only just handed over: the check that follows isn't written yet. A sandbox that refuses at once makes this look that quick.
+        and not (${issueRecoveryActions.evidence} ? 'freshContinuationCheck') and sibling.updated_at > now() - interval '15 minutes')
+      or (sibling.status = 'cancelled'
+        and sibling.evidence->>'supersedingRecoveryActionId' = ${issueRecoveryActions.id}::text
         and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'
         -- A check during the save and one just after it belong to the same hand-off.
         and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in ('saved_work_recovery_running', 'workspace_recovery_owns_restore')
@@ -231,9 +235,13 @@ export function retainedSourceFallbackPendingCondition() {
       or jsonb_typeof(${check}->'nextCheckAt') = 'number'))`;
 }
 
+/** Fork: another owner was stopping the source's sandbox when its files were to be read. The end of that stop is written on the lease, and the files
+ * are due with it. Until then, and no longer than any other check, the task's continuation waits for them. */
+export const SOURCE_STOP_UNDER_WAY = "source_stop_under_way";
+
 /** When the pending fallback is next due, in epoch milliseconds (0 = now). */
 export function retainedSourceFallbackDueAt() {
-  return sql`case when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
+  return sql`case when ${check}->>'reason' = ${SOURCE_STOP_UNDER_WAY} and ${leaseChangedSinceCheck} then 0 when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
     and jsonb_typeof(${check}->'nextCheckAt') = 'number' then (${check}->>'nextCheckAt')::bigint else 0 end`;
 }
 

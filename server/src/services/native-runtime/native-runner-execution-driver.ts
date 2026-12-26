@@ -402,6 +402,11 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
           let activation: Promise<void> | null = null;
+          // Fork: the transport reads `failure` once, right after `activate`, but the connection is only opened when the process has
+          // started. So this promise is there from the beginning. A connection that never came about is `ready`'s to report.
+          let connectionLost!: (error: unknown) => void;
+          const failure = new Promise<never>((_resolve, reject) => { connectionLost = reject; });
+          void failure.catch(() => undefined);
           return {
             connection: {
               mode: "listen" as const,
@@ -435,6 +440,8 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                       );
                     },
                   });
+                  const { ready, failure: lost } = outbound;
+                  void ready.then(() => Promise.resolve(lost).catch(connectionLost), () => undefined);
                 },
                 { parentName: "runner.session.startup" },
               );
@@ -457,9 +464,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                 { parentName: "runner.session.startup" },
               );
             },
-            get failure() {
-              return outbound?.failure;
-            },
+            failure,
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: effectiveCheckpoint,
             quiesce: () => { outbound?.quiesce(); },

@@ -1,4 +1,7 @@
+import { and, eq } from "drizzle-orm";
+import { companySecretBindings, type Db } from "@paperclipai/db";
 import { envBindingSchema, type SecretProjectionClass, type SecretVersionSelector } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 
 interface AgentSecretBindingSyncService {
   syncSecretRefsForTarget?: (
@@ -172,4 +175,30 @@ export async function syncAgentAdapterEnvBindings(input: {
     { targetType: "agent", targetId: input.agentId },
     envValue,
   );
+}
+
+/**
+ * Returns the subset of `secretIds` currently granted to `agentId` via active
+ * `company_secret_bindings` rows in `companyId`.
+ */
+export async function loadAgentGrantedCompanySecretIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  agentId: string,
+  secretIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(secretIds.map((id) => id.trim().toLowerCase()))];
+  if (uniqueIds.length === 0) return new Set();
+  const bindingRows = await db
+    .select({ secretId: companySecretBindings.secretId })
+    .from(companySecretBindings)
+    .where(
+      and(
+        eq(companySecretBindings.companyId, companyId),
+        eq(companySecretBindings.targetType, "agent"),
+        eq(companySecretBindings.targetId, agentId),
+        inUuidArray(companySecretBindings.secretId, uniqueIds),
+      ),
+    );
+  return new Set(bindingRows.map((row) => row.secretId.toLowerCase()));
 }
