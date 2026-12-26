@@ -6919,16 +6919,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
       if (!entry || entry.comment.authorUserId !== currentUserId) return null;
       // Only the next message in line can be delivered by hand. One with a file always needs a reply of its own.
-      const offered = item.id === nextQueuedId ? queuedRowActions.delivery(item.id) : null;
+      const isNext = item.id === nextQueuedId;
+      const offered = isNext ? queuedRowActions.delivery(item.id) : null;
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       const countdown = queuedRowActions.countdown(item.id);
       return {
         always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
           onSend={() => run(item.id, "interrupt")} />
-          // Held out of the running reply, as a message with a file is: say so, or the person believes the agent has it.
-          // Only while that reply is at work: the last look at the queue can be older than the reply's end.
-          : entry.automaticHold === "next_run" && targetRunId && targetRunId === replyingRunId ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Goes into the next reply</span> : undefined,
+          // Each waiting message gets its own reply. Only the first is next, and only while the holding reply is still running.
+          : isNext && entry.automaticHold === "next_run" && targetRunId && targetRunId === replyingRunId
+            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Goes into the next reply</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
