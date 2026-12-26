@@ -7,7 +7,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { createUuid } from "../lib/uuid";
 
 type RetryRequest = { issueId: string; identifier?: string | null; idempotencyKey: string; observedRunId: string | null;
-  retryAction?: "move_forward"; modelCorrection?: TaskRetryModelCorrection };
+  retryAction?: "move_forward"; modelCorrection?: TaskRetryModelCorrection; withoutSavedFiles?: true };
 type RetryResult = Awaited<ReturnType<typeof issuesApi.retryTask>>;
 
 export const STALE_TASK_RETRY_MESSAGE = "This attempt was already replaced, so Retry did not start new work. The task now shows its current state.";
@@ -112,7 +112,7 @@ export function useTaskRetry(issue: Issue | undefined) {
     mutation.reset();
   }, [issue?.id]);
   // A failed attempt's Retry is bound to the run its control verified, not re-read from the task at press time.
-  const start = (verifiedRunId: string | null, modelCorrection?: TaskRetryModelCorrection) => {
+  const start = (verifiedRunId: string | null, modelCorrection?: TaskRetryModelCorrection, withoutSavedFiles?: true) => {
     if (!issue) return;
     setReconcile(null);
     setRequestError(null);
@@ -120,17 +120,19 @@ export function useTaskRetry(issue: Issue | undefined) {
     const retryAction = issue.interruption?.retryAction === "move_forward" ? "move_forward" as const : undefined;
     // An unanswered request keeps its key only for the same task, run, action and model choice.
     const kept = request.current;
-    if (kept?.issueId !== issue.id || kept.observedRunId !== observedRunId || kept.retryAction !== retryAction ||
+    if (kept?.issueId !== issue.id || kept.observedRunId !== observedRunId || kept.retryAction !== retryAction || kept.withoutSavedFiles !== withoutSavedFiles ||
         kept.modelCorrection?.model !== modelCorrection?.model || kept.modelCorrection?.effort !== modelCorrection?.effort) request.current = null;
     if (!request.current) requestIssue.current = issue;
     mutation.reset();
     request.current ??= { issueId: issue.id, identifier: issue.identifier, idempotencyKey: createUuid(), observedRunId,
-      ...(retryAction ? { retryAction } : {}), ...(modelCorrection ? { modelCorrection } : {}) };
+      ...(retryAction ? { retryAction } : {}), ...(modelCorrection ? { modelCorrection } : {}), ...(withoutSavedFiles ? { withoutSavedFiles } : {}) };
     setRequestKey(request.current.idempotencyKey);
     setOptimistic(true);
     setTakingLonger(false);
     mutation.mutate(request.current);
   };
-  return { retry: () => start(null), retryRun: (runId: string, modelCorrection?: TaskRetryModelCorrection) => start(runId, modelCorrection), optimistic, takingLonger, error: requestError && (requestError.key === presentationKey || requestError.replyKey === presentationKey)
+  return { retry: () => start(null), retryRun: (runId: string, modelCorrection?: TaskRetryModelCorrection) => start(runId, modelCorrection),
+    /** Fork: goes on without the saved files that this run didn't find. Every other Retry only looks for them again. */
+    goOnWithoutSavedFiles: (runId: string | null) => start(runId, undefined, true), optimistic, takingLonger, error: requestError && (requestError.key === presentationKey || requestError.replyKey === presentationKey)
     ? requestError.error : null };
 }
