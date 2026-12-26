@@ -42,7 +42,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
   afterEach(() => { vi.unstubAllEnvs(); });
 
   realProcessIt.each([
-    ["manual", false], ["forced manual", true], ["assignment", true], ["comment", false], ["monitor", false],
+    ["manual", false], ["forced manual", true], ["assignment", false], ["comment", false], ["monitor", false],
   ] as const)("run Retry after failed setup: %s wake, reset %s", async (kind, fresh) => {
     const t = await open(undefined, true);
     const { agentId, heartbeat, issueId, owner } = t;

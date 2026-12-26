@@ -7,6 +7,7 @@ import { open, stat, type FileHandle } from "node:fs/promises";
 import { addAbortSignal, PassThrough, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PutObjectInput, PutObjectReceipt } from "./types.js";
+import { createHash } from "node:crypto";
 import { withS3FailureDiagnostics } from "./s3-failure.js";
 import { cleanupStorageFailure, STORAGE_FAILURE_CLEANUP_MS } from "./failure-cleanup.js";
 import { digestFileOffThread } from "./file-crypto-pool.js";
@@ -338,6 +339,18 @@ export async function fileRangeMd5(file: string, start: number, end: number, sig
   return Buffer.from(digest.hex, "hex").toString("base64");
 }
 
+/** What a store that keeps versions must now report for this upload, if its SHA-256 went along. S3 calls an object without versions `null`. */
+export function storedWithSum(output: { VersionId?: string }, sum: string | undefined): Pick<PutObjectReceipt, "stored"> {
+  return sum && output.VersionId && output.VersionId !== "null" ? { stored: { versionId: output.VersionId, sha256: sum } } : {};
+}
+
+/** One read of the whole file before any of it is sent: every part's SHA-256, and proof that the parts are the file the caller means. */
+async function filePartSums(file: string, partBytes: number, whole: string, signal: AbortSignal) {
+  const digest = await digestFileOffThread({ file, algorithm: "sha256", partBytes }, signal);
+  if (digest.hex !== whole) throw new Error("S3 upload source file changed before it was sent");
+  return digest.parts!.map(hex => Buffer.from(hex, "hex"));
+}
+
 export async function assertSourceFileSize(file: string, contentLength: number) {
   const stats = await stat(file);
   if (!stats.isFile() || stats.size !== contentLength) throw new Error("S3 upload source file does not match its declared size");
@@ -369,10 +382,12 @@ export async function putS3MultipartFile(
     const count = Math.ceil(input.contentLength / partSize);
     // Parts of the usual size are read into reused buffers through one handle.
     if (partSize === bufferedPartSize) handle = await open(file, "r");
-    uploadId = (await sendThroughStorageOutage(() => withS3FailureDiagnostics("create_multipart_upload", () => client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, ContentType: input.contentType }), { abortSignal: controller.signal }), controller.signal), controller.signal)).UploadId;
+    const sums = input.storeSha256 ? await filePartSums(file, partSize, input.storeSha256, controller.signal) : undefined;
+    uploadId = (await sendThroughStorageOutage(() => withS3FailureDiagnostics("create_multipart_upload", () => client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, ContentType: input.contentType,
+      ...(sums ? { ChecksumAlgorithm: "SHA256" as const } : {}) }), { abortSignal: controller.signal }), controller.signal), controller.signal)).UploadId;
     if (!uploadId) throw new Error("S3 did not return a multipart upload id");
     const id = uploadId;
-    const parts: { ETag: string; PartNumber: number }[] = new Array(count);
+    const parts: { ETag: string; PartNumber: number; ChecksumSHA256?: string }[] = new Array(count);
     // Workers at or above this slot stop taking new parts. A reduction counts
     // only for requests sent after the previous one, so a burst of parallel
     // throttled parts halves the rate once rather than once per part.
@@ -389,6 +404,7 @@ export async function putS3MultipartFile(
       const start = index * partSize, length = Math.min(partSize, input.contentLength - start), end = start + length - 1;
       if (index < firstRound.length) await firstRoundEnded;
       const contentMd5 = await (firstRound[index] ?? partMd5(index));
+      const sum = sums && { ChecksumSHA256: sums[index]!.toString("base64") };
       const pooled = handle ? takeFilePartBuffer() : null;
       const reads: Promise<unknown>[] = [];
       let accepted = false, attempts = 0;
@@ -403,10 +419,10 @@ export async function putS3MultipartFile(
         const sentAfter = reductions;
         try {
           const result = await withS3FailureDiagnostics("upload_part", () => client.send(new UploadPartCommand({
-            Bucket: bucket, Key: key, UploadId: id, PartNumber: index + 1, Body: body, ContentLength: length, ContentMD5: contentMd5,
+            Bucket: bucket, Key: key, UploadId: id, PartNumber: index + 1, Body: body, ContentLength: length, ContentMD5: contentMd5, ...sum,
           }), { abortSignal: controller.signal }), controller.signal);
           if (!result.ETag) throw new Error("S3 upload part is incomplete");
-          parts[index] = { ETag: result.ETag, PartNumber: index + 1 };
+          parts[index] = { ETag: result.ETag, PartNumber: index + 1, ...sum };
           recordStoragePart();
           accepted = true;
           return;
@@ -445,9 +461,11 @@ export async function putS3MultipartFile(
     const rejected = settled.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
     if (rejected) throw controller.signal.aborted && controller.signal.reason !== undefined ? controller.signal.reason : rejected.reason;
     controller.signal.throwIfAborted();
-    await sendThroughStorageOutage(() => withS3FailureDiagnostics("complete_multipart_upload", () => client.send(new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: id, MultipartUpload: { Parts: parts } }), { abortSignal: controller.signal }), controller.signal), controller.signal);
+    const completed = await sendThroughStorageOutage(() => withS3FailureDiagnostics("complete_multipart_upload", () => client.send(new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: id, MultipartUpload: { Parts: parts } }), { abortSignal: controller.signal }), controller.signal), controller.signal);
     uploadId = undefined;
-    return { integrity: "server_verified_md5" };
+    // S3 keeps the SHA-256 of the parts' own sums, and how many there are.
+    return { integrity: "server_verified_md5",
+      ...storedWithSum(completed, sums && `${createHash("sha256").update(Buffer.concat(sums)).digest("base64")}-${count}`) };
   } catch (error) {
     const failedUpload = uploadId;
     if (failedUpload) await cleanupStorageFailure(signal => withStorageRequestStats(() => client.send(new AbortMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: failedUpload }), { abortSignal: signal })));
