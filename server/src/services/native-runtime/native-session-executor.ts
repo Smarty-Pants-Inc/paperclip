@@ -4791,7 +4791,9 @@ function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boole
   const lastTurn = commands.findLast(command => command.type === "turn.start");
   const lastTurnSeq = Number(lastTurn?.controllerSeq);
   if (!lastTurn || lastTurn.status !== "completed" || !Number.isSafeInteger(lastTurnSeq) || lastTurnSeq < 0) return false;
+  // A server that takes a running turn over sends a runner.drain of its own, as a barrier: that one asks for no close.
   return !commands.some(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(String(command.type))
+    && !(command.type === "runner.drain" && String(command.commandId).startsWith("command_resume_probe_"))
     && !(Number(command.controllerSeq) < lastTurnSeq));
 }
 
@@ -15658,10 +15660,18 @@ async function executePaperclipNativeSessionAttempt(
   // adopted, or gone) and completes the owed close before the conversation resumes. Never suspend here.
   const owingOwner = warmNativeSessions.get(restartedOwnerScope);
   const owingOwnerDiagnostics = owingOwner ? nativeSessionDiagnostics(owingOwner.session) : undefined;
+  let owingOwnerLostRunner = owingOwnerDiagnostics?.transportClosedItself() === true;
+  // Fork: a Runner that this server took over from another one is no child process here. Its end shows only in a look into the
+  // sandbox, which cannot be had while the sandbox restarts, so the next message can be faster than the transport. Look once now.
+  if (!owingOwnerLostRunner && canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed" && input.execution.session.lifecyclePolicy.mode === "warm"
+    && owingOwner && owingOwner.runId !== input.execution.binding.runId) {
+    owingOwnerLostRunner = await owingOwnerDiagnostics?.takenOverRunnerEnded() === true && warmNativeSessions.get(restartedOwnerScope) === owingOwner;
+  }
   if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
     && input.execution.session.lifecyclePolicy.mode === "warm" && owingOwner
     && owingOwner.runId !== input.execution.binding.runId
-    && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed" && owingOwnerDiagnostics?.transportClosedItself() !== true) {
+    && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed" && !owingOwnerLostRunner) {
     // The ordinary warm return: the owner's transport is still its own. Recorded so a missed stop is visible.
     logger.info({ runId: input.execution.binding.runId, ownerRunId: owingOwner.runId, released: owingOwner.released === true,
       diagnosticsBound: owingOwnerDiagnostics !== undefined }, "warm owner kept on a resumed sandbox");
@@ -15669,7 +15679,7 @@ async function executePaperclipNativeSessionAttempt(
   if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
     && input.execution.session.lifecyclePolicy.mode === "warm" && owingOwner
     && owingOwner.runId !== input.execution.binding.runId
-    && owingOwnerDiagnostics?.transportClosedItself() === true) {
+    && owingOwnerLostRunner) {
     // A resumed acquisition can omit the provider lease id; the environment then names the sandbox.
     const targetProviderLeaseId = restartedTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined;
     const ownInstructionPreparation = owingOwner.instructionPreparationRunId === input.execution.binding.runId
@@ -23107,6 +23117,10 @@ export async function verifyRemoteRunnerReattachment(input: {
     ...processIdentity,
     processGroupId: null,
     isAlive: async () => (await check()).alive,
+    /** Fork: true only when this check proves that very process gone: it is not running, or its number belongs to a later
+     * start. Any other answer, or none, proves nothing and is false. */
+    provenEnded: () => check().then(({ alive }) => !alive,
+      (error: unknown) => readRemoteRunnerRecoveryError(error)?.reason === "process_generation_changed"),
     signal: async (signal: NodeJS.Signals) => (await check(signal)).alive,
   };
 }
@@ -28178,6 +28192,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = NativeSessionDiagnostics.logging(diagnosticOwner, nativeSessionKey(input.execution));
+  if (adoptedProcess && "provenEnded" in adoptedProcess) diagnostics.runnerTakenOver(adoptedProcess.provenEnded);
   const diagnosticLease = diagnostics.activate(diagnosticOwner, input.onLog);
   input.onDiagnosticLease?.(diagnosticLease);
   // Artifact and provider-pack setup above needs only the original configured
