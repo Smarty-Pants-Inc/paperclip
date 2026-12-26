@@ -2,6 +2,7 @@ import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 import { z } from "zod";
 import { maxStringLength } from "./text.js";
+import { answerForPersonFields, itemTouchesSchema } from "./item-touches.js";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS } from "../constants.js";
 import { normalizeIssueIdentifier } from "../issue-references.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "../unrecovered-files-notice.js";
@@ -2512,6 +2513,8 @@ const createIssueThreadInteractionCommon = {
   addresseeUserId: z.string().trim().min(1).nullable().optional(),
   /** Set by the asker: only the person's own click answers this card, never a main agent answering for them. No route clears it. */
   ownClickRequired: z.boolean().optional(),
+  /** What saying yes to this card touches, by the asker. Without it the card is reserved for the person's own words. No route loosens it. */
+  touches: itemTouchesSchema.optional(),
 };
 
 // Validate dual representations on creation, not when reading historical rows.
@@ -2667,6 +2670,7 @@ export const acceptIssueThreadInteractionSchema = z
       .array(z.string().trim().min(1).max(120))
       .max(REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT)
       .optional(),
+    ...answerForPersonFields,
   })
   .superRefine((value, ctx) => {
     const seenClientKeys = new Set<string>();
@@ -2720,6 +2724,7 @@ export type ResolveConfirmationFromComment = z.infer<typeof resolveConfirmationF
 
 export const rejectIssueThreadInteractionSchema = z.object({
   reason: z.string().trim().max(4000).optional(),
+  ...answerForPersonFields,
 });
 export type RejectIssueThreadInteraction = z.infer<
   typeof rejectIssueThreadInteractionSchema
@@ -2752,6 +2757,7 @@ export const respondIssueThreadInteractionSchema = z.object({
     .pipe(z.string().max(20000))
     .nullable()
     .optional(),
+  ...answerForPersonFields,
 });
 export type RespondIssueThreadInteraction = z.infer<
   typeof respondIssueThreadInteractionSchema
@@ -2769,6 +2775,7 @@ export const submitIssueThreadInteractionVerdictsSchema = z
       )
       .min(1)
       .max(REQUEST_ITEM_VERDICTS_ITEM_LIMIT),
+    ...answerForPersonFields,
   })
   .superRefine((value, ctx) => {
     const itemIds = new Set<string>();
@@ -2791,6 +2798,7 @@ export const submitIssueThreadInteractionDecisionSchema = z
   .object({
     value: z.unknown(),
     summary: z.string().trim().min(1).max(REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS),
+    ...answerForPersonFields,
   })
   .strict()
   .superRefine((body, ctx) => {

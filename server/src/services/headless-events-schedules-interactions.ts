@@ -4,6 +4,7 @@ import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { closedPlace } from "./new-private-root.js";
+import { touchesToSave } from "./item-mark.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -391,6 +392,7 @@ export async function askOnIssue(
         idempotencyKey: input.idempotencyKey ?? null,
         sourceCommentId: comment!.id,
         title: input.question.slice(0, 140),
+        touches: touchesToSave(input.touches),
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
@@ -620,6 +622,7 @@ export async function confirmOnIssue(
         idempotencyKey: input.idempotencyKey ?? null,
         sourceCommentId: comment!.id,
         title: input.prompt.slice(0, 140),
+        touches: touchesToSave(input.touches),
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         payload: payload as IssueThreadInteractionPayload,

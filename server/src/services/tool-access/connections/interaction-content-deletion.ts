@@ -794,7 +794,8 @@ async function scrubInteractionsForRunBatch(
     await tx
       .update(issueThreadInteractions)
       .set({
-        ...(sourceTainted ? { title: null, summary: null } : {}),
+        // The asker's mark was about the text that goes: without it the card is reserved for the person's own words.
+        ...(sourceTainted ? { title: null, summary: null, touches: null } : {}),
         ...(sourceTainted && !payloadAlreadyDeleted && isPlainRecord(interaction.payload)
           ? {
               payload: scrubInteractionPayload(

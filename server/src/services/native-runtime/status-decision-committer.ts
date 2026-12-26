@@ -1796,6 +1796,7 @@ async function materializeDecisionEffect(input: {
       .update(issueThreadInteractions)
       .set({
         summary: `Canonical native attention request: ${canonical.id}`,
+        touches: null, // The mark was about the text before this line.
         updatedAt: new Date(),
       })
       .where(eq(issueThreadInteractions.id, duplicate.id));

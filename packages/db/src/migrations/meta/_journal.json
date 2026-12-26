@@ -4278,6 +4278,13 @@
       "when": 1798675200015,
       "tag": "0645_owner_agent_answers",
       "breakpoints": true
+    },
+    {
+      "idx": 646,
+      "version": "7",
+      "when": 1798675200016,
+      "tag": "0646_item_touches",
+      "breakpoints": true
     }
   ]
 }

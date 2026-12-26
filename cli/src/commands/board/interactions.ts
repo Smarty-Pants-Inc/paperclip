@@ -1,5 +1,6 @@
 import pc from "picocolors";
 import type { Command } from "commander";
+import type { ItemTouch } from "@paperclipai/shared";
 import {
   addBoardClientOptions,
   collectOption,
@@ -16,12 +17,14 @@ interface AskOptions extends BoardCommonOptions {
   choices?: string[];
   human?: boolean;
   humanOnly?: boolean;
+  touches?: string;
   agent?: string;
 }
 
 interface ConfirmOptions extends BoardCommonOptions {
   human?: boolean;
   humanOnly?: boolean;
+  touches?: string;
   wakeOnAccept?: boolean;
 }
 
@@ -48,6 +51,7 @@ export function registerBoardInteractionCommands(program: Command): void {
       .option("--choice <csv>", "Alias for --choices", collectOption, [])
       .option("--human-only", "Require human resolution (resolverPolicy=human_only)")
       .option("--human", "Alias for --human-only")
+      .option("--touches <csv>", "What saying yes touches: money, words_leaving_the_org, access, deleting, or none_of_these alone")
       .option("--agent <id>", "Target agent ID or handle")
       .action(async (id: string, question: string, opts: AskOptions) => {
         try {
@@ -64,6 +68,7 @@ export function registerBoardInteractionCommands(program: Command): void {
           const interaction = await resolved.client.ask(id, question, {
             ...(mergedChoices.length > 0 ? { choices: mergedChoices } : {}),
             ...(humanOnly ? { humanOnly: true } : {}),
+            ...(opts.touches ? { touches: splitCsvValues([opts.touches]) as ItemTouch[] } : {}),
             ...(opts.agent ? { agent: opts.agent } : {}),
             ...(claim ? { claimToken: claim.claimToken } : {}),
           });
@@ -96,6 +101,7 @@ export function registerBoardInteractionCommands(program: Command): void {
       .argument("<prompt>", "Confirmation prompt")
       .option("--human-only", "Require human resolution (resolverPolicy=human_only)")
       .option("--human", "Alias for --human-only")
+      .option("--touches <csv>", "What saying yes touches: money, words_leaving_the_org, access, deleting, or none_of_these alone")
       .option("--wake-on-accept", "Wake assignee when accepted")
       .action(async (id: string, prompt: string, opts: ConfirmOptions) => {
         try {
@@ -110,6 +116,7 @@ export function registerBoardInteractionCommands(program: Command): void {
           const humanOnly = Boolean(opts.humanOnly || opts.human);
           const interaction = await resolved.client.confirm(id, prompt, {
             ...(humanOnly ? { humanOnly: true } : {}),
+            ...(opts.touches ? { touches: splitCsvValues([opts.touches]) as ItemTouch[] } : {}),
             ...(opts.wakeOnAccept ? { wakeOnAccept: true } : {}),
             ...(claim ? { claimToken: claim.claimToken } : {}),
           });

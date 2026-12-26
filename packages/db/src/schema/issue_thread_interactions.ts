@@ -58,6 +58,8 @@ export const issueThreadInteractions = pgTable(
     resolutionSource: text("resolution_source"),
     /** Set by the asker when the card is made: only the person's own click answers it, never an agent for them. */
     ownClickRequired: boolean("own_click_required").notNull().default(false),
+    /** What saying yes touches, by the asker. Null: no mark, so a primary agent needs the person's own words for it. */
+    touches: jsonb("touches").$type<string[]>(),
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),
     result: jsonb("result").$type<IssueThreadInteractionResult>(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),

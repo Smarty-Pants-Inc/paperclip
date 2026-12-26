@@ -33,10 +33,12 @@ interface ApprovalCreateOptions extends BaseClientOptions {
   requestedByAgentId?: string;
   payload: string;
   issueIds?: string;
+  touches?: string;
 }
 
 interface ApprovalResubmitOptions extends BaseClientOptions {
   payload?: string;
+  touches?: string;
 }
 
 interface ApprovalCommentOptions extends BaseClientOptions {
@@ -116,6 +118,7 @@ export function registerApprovalCommands(program: Command): void {
       .requiredOption("--payload <json>", "Approval payload as JSON object")
       .option("--requested-by-agent-id <id>", "Requesting agent ID")
       .option("--issue-ids <csv>", "Comma-separated linked issue IDs")
+      .option("--touches <csv>", "What approving it touches: money, words_leaving_the_org, access, deleting, or none_of_these alone")
       .action(async (opts: ApprovalCreateOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
@@ -125,6 +128,7 @@ export function registerApprovalCommands(program: Command): void {
             payload: payloadJson,
             requestedByAgentId: opts.requestedByAgentId,
             issueIds: parseCsv(opts.issueIds),
+            touches: opts.touches === undefined ? undefined : parseCsv(opts.touches),
           });
           const created = await ctx.api.post<Approval>(apiPath`/api/companies/${ctx.companyId}/approvals`, payload);
           printOutput(created, { json: ctx.json });
@@ -207,11 +211,13 @@ export function registerApprovalCommands(program: Command): void {
       .description("Resubmit an approval (optionally with new payload)")
       .argument("<approvalId>", "Approval ID")
       .option("--payload <json>", "Payload JSON object")
+      .option("--touches <csv>", "What approving the new payload touches, as for create")
       .action(async (approvalId: string, opts: ApprovalResubmitOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
           const payload = resubmitApprovalSchema.parse({
             payload: opts.payload ? parseJsonObject(opts.payload, "payload") : undefined,
+            touches: opts.touches === undefined ? undefined : parseCsv(opts.touches),
           });
           const updated = await ctx.api.post<Approval>(apiPath`/api/approvals/${approvalId}/resubmit`, payload);
           printOutput(updated, { json: ctx.json });

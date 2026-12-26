@@ -22,6 +22,8 @@ export const approvals = pgTable(
     decidedForUserId: text("decided_for_user_id"),
     /** Set by the requester when the approval is made: only the person's own click decides it. */
     ownClickRequired: boolean("own_click_required").notNull().default(false),
+    /** What approving this touches, by the requester. Null: no mark, so a primary agent needs the person's own words for it. */
+    touches: jsonb("touches").$type<string[]>(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

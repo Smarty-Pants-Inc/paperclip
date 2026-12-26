@@ -711,6 +711,14 @@ export {
 } from "./onboarding-seed.js";
 
 export {
+  ITEM_TOUCHES,
+  answerForPersonFields,
+  itemTouchesSchema,
+  type AnswerForPerson,
+  type ItemTouch,
+} from "./item-touches.js";
+
+export {
   createApprovalSchema,
   resolveApprovalSchema,
   requestApprovalRevisionSchema,

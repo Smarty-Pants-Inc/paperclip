@@ -28,6 +28,7 @@ import {
 } from "./execution-continuation.js";
 import { answerStartsNoRun, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
+import { sameTouches, touchesToSave } from "./item-mark.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined } from "./source-trust.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -757,6 +758,7 @@ function isEquivalentCreateRequest(
     (row.title ?? null) === (input.title ?? null) &&
     (row.summary ?? null) === (input.summary ?? null) &&
     Boolean(row.ownClickRequired) === (input.ownClickRequired === true) &&
+    sameTouches(row.touches, input.touches) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
     isDeepStrictEqual(row.payload, input.payload)
@@ -6123,6 +6125,8 @@ function interactionService(
               createdByUserId: actor.userId ?? null,
               // The asker's own marker: only the person's own click answers it. Nothing clears it later.
               ownClickRequired: data.ownClickRequired === true,
+              // The asker's own mark, or none. No route loosens it later; a rewrite of the open card's text clears it.
+              touches: touchesToSave(data.touches),
               payload: data.payload,
             })
             .returning();

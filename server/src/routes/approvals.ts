@@ -14,6 +14,7 @@ import { approvalTasksBefore, makeRecordedApproval } from "../services/owner-ans
 import { approvalFromPlainSite, evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
+import { touchesToSave } from "../services/item-mark.js";
 import { attentionHandledDetails, attentionHandledFor, ownerPrimaryAgentHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
 import { logActivityAfterCommit } from "../services/activity-log.js";
 import { validate } from "../middleware/validate.js";
@@ -493,6 +494,7 @@ export function approvalRoutes(
       ? await approvalTasksBefore(db, companyId, uniqueIssueIds) : null;
     const approvalValues = {
       ...approvalInput,
+      touches: touchesToSave(approvalInput.touches),
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
       requestedByAgentId,
       status: "pending",
@@ -877,7 +879,7 @@ export function approvalRoutes(
     if (existing.type === "hire_agent" && req.body.payload) {
       assertMaySetReservedRuns(req, req.body.payload.runtimeConfig, existing.payload.runtimeConfig); // Fork: as on create.
     }
-    const approval = await svc.resubmit(id, req.body.payload);
+    const approval = await svc.resubmit(id, req.body.payload, req.body.touches);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: approval.companyId,
