@@ -15,6 +15,7 @@ import { publishLiveEvent } from "./live-events.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
+import { storableJson } from "./storable-json.fork.js";
 import { logger } from "../middleware/logger.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -95,7 +96,7 @@ export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDet
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
   return (details: Record<string, unknown> | null) => (
-    details ? redactCurrentUserValue(sanitizeRecord(details), currentUserRedactionOptions) : null
+    details ? storableJson(redactCurrentUserValue(sanitizeRecord(details), currentUserRedactionOptions)) : null
   );
 }
 
