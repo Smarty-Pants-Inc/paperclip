@@ -151,6 +151,18 @@ it.each([
     .toEqual([initial ? "setting" : null, next ? "setting" : null]);
 }, 90_000);
 
+it("reports that a trace without an end is kept", async () => {
+  const t = await setup("#!/bin/sh\nexit 0\n", false);
+  const { id } = await api(`/agents/${t.agent.id}/wakeup`, "POST", { source: "on_demand", triggerDetail: "manual", debug: { providerTrace: "raw" } });
+  await t.states([["succeeded", null]]);
+  await t.settled();
+  expect(await t.tracedBy("kept", id)).toEqual(["person"]);
+  const [trace] = await api(`/companies/${t.companyId}/provider-traces?runIds=${id}`);
+  const activity = await api(`/companies/${t.companyId}/activity?entityType=heartbeat_run`);
+  const { details } = activity.find((x: { action: string }) => x.action === "provider_trace.capture_requested");
+  expect([trace.expiresAt, details.retentionHours]).toEqual(["9999-12-31T23:59:59.000Z", null]);
+}, 90_000);
+
 // What the provider's command line prints when the provider is overloaded. The server then plans its own retry.
 const init = '{"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111","model":"claude-sonnet"}';
 const result = { type: "result", subtype: "success", is_error: false, session_id: "11111111-1111-4111-8111-111111111111", result: "Done" };

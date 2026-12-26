@@ -1,6 +1,7 @@
 import { isUuidLike } from "@paperclipai/shared";
 import { issueComments, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { traceRequester as requester } from "../services/agent-trace-setting.fork.js";
 import { queuedCommentIdsFromRunContext } from "./queued-comment-context.js";
 
 // A run opens at most one trace, and keeps its request however many messages wait and whoever wrote them. Its messages
@@ -11,12 +12,6 @@ type Request = { userId: string; commentId?: string; among: string[]; beside: st
 
 function record(value: unknown): Context {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Context : {};
-}
-
-function requester(context: Context) {
-  const by = context.providerTraceRequestedBy;
-  return record(context.debug).providerTrace === "raw" && typeof by === "string" && by.trim() &&
-    (context.providerTraceRequestSource == null || context.providerTraceRequestSource === "deferred_user") ? by : null;
 }
 
 function requests(context: Context, waiting: string[] = []): Request[] {
