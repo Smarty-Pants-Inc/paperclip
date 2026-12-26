@@ -633,16 +633,10 @@ async function continuedRunId(db: Db, { companyId, issueId, agentId }: Binding, 
     if (!receipt || !intent || intent.generationId !== receipt.id || intent.actorId !== run.responsibleUserId ||
       intent.sourceRunId !== run.contextSnapshot.previousRunId || intent.canonicalIntentId ||
       intent.chatActionId || intent.queuedChatRequestId || intent.acceptedConfirmationOrigin) return null;
-    if (!intent.initiatedBy) return intent.sourceRunId;
-    // Paperclip presses the person's Retry itself once a usage limit has reset (provider-limit-resume.ts). A colleague's
-    // click that joined it while it waited ends the search, like any Retry of a colleague.
-    if (intent.initiatedBy !== "provider_limit_reset") return null;
-    const [colleague] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.reason, "task_retry"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-      sql`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' = ${receipt.id}`,
-      sql`${agentWakeupRequests.requestedByActorId} is distinct from ${run.responsibleUserId}`)).limit(1);
-    return colleague ? null : intent.sourceRunId;
+    // Only the dispatched request counts. A colleague joining the person's Retry (including the one
+    // Paperclip requests at a usage reset) started no work and does not change who gets the answer.
+    if (intent.initiatedBy && intent.initiatedBy !== "provider_limit_reset") return null;
+    return intent.sourceRunId;
   }
   if (wake.requestedByActorType !== "system") return null;
   // An automatic attempt that names the failed run, for example after "model at capacity".

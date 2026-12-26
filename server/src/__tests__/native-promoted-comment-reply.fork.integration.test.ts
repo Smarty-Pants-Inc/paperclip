@@ -746,14 +746,19 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
   }, 60_000);
 
-  /** The turn that got the message fails at the usage limit. Paperclip holds its automatic attempt back before any work,
-   * which saves it as cancelled, and plans the next one for the reset. An agent of its own: a limit counts for all its tasks. */
-  async function heldAtLimit(on: keyof typeof providers = "codex") {
+  async function limitedTask(on: keyof typeof providers) {
     const [agent] = await db.insert(agents).values({ companyId, name: `Limited ${randomUUID()}`, role: "engineer",
       status: "idle", adapterType: "paperclip_runner", adapterConfig: providers[on], runtimeConfig: {}, permissions: {} }).returning();
     agentId = agent!.id;
     const issueId = await task();
     const commentId = await write(issueId);
+    return { issueId, commentId };
+  }
+
+  /** The turn that got the message fails at the usage limit. Paperclip holds its automatic attempt back before any work,
+   * which saves it as cancelled, and plans the next one for the reset. An agent of its own: a limit counts for all its tasks. */
+  async function heldAtLimit(on: keyof typeof providers = "codex") {
+    const { issueId, commentId } = await limitedTask(on);
     failures = ["limit"];
     await wake(issueId, commentId);
     await quiet();
@@ -859,6 +864,48 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     await quiet();
   }
 
+  // A click can join a pending Retry before dispatch. Both people get the same request, not two runs.
+  async function joinRetry(issueId: string, requestId: string, actorId: string) {
+    const click = await requestTaskRetry({ db, companyId, issueId, idempotencyKey: randomUUID(), actorSource: "session",
+      observedRunId: (await latestRun(issueId)).id, actorId });
+    expect(click).toMatchObject({ accepted: true, requestId });
+    await heartbeat.resumeTaskRetry(companyId, requestId);
+    await quiet();
+  }
+
+  it.each([
+    { first: "error", next: "answer" },
+    { first: "error", next: "limitWithoutReport" },
+    { first: "error", next: "limit" },
+    { first: "limitWithoutReport", next: "limitWithoutReport" },
+  ] as const)("shows one answer when a colleague joins the author's pending Retry ($first then $next)", async ({ first, next }) => {
+    const { issueId, commentId } = await limitedTask("codex");
+    failures = first === "error" ? ["error", "error"] : [first];
+    await wake(issueId, commentId);
+    await quiet();
+    expect(failures).toEqual([]);
+    const source = await latestRun(issueId);
+    expect(source.status).toBe("failed");
+    const pending = await requestTaskRetry({ db, companyId, issueId, idempotencyKey: randomUUID(), actorSource: "session",
+      observedRunId: source.id, actorId: userId });
+    expect(pending.accepted).toBe(true);
+    expect(pending.requestId).toBeTruthy();
+    if (next !== "answer") failures = [next];
+    await joinRetry(issueId, pending.requestId!, await addColleague());
+    if (next === "limit") {
+      await expectHeld(issueId);
+      await limitEnds();
+      await plannedAttempt();
+    } else if (next === "limitWithoutReport") {
+      expect(await latestRun(issueId)).toMatchObject({ status: "failed", errorCode: NATIVE_PROVIDER_USAGE_LIMIT });
+      await retryAfterReset(issueId);
+    }
+    const { id } = await latestRun(issueId);
+    expect(await openingOf(id)).toEqual([]);
+    expect(await outcome(id)).toEqual(answered);
+    expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+  }, 60_000);
+
   it.each([
     { before: "nobody clicks", on: "codex", expected: answered },
     { before: "nobody clicks", on: "pi", expected: answered },
@@ -866,15 +913,11 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     { before: "the author's Retry had met the limit", on: "codex", expected: answered },
     { before: "a colleague's Retry had met the limit", on: "codex", expected: quietly },
     { before: "the author presses Retry while Paperclip's own waits", on: "codex", expected: answered },
-    { before: "a colleague presses Retry while Paperclip's own waits", on: "codex", expected: quietly },
+    { before: "a colleague presses Retry while Paperclip's own waits", on: "codex", expected: answered },
     { before: "the message is changed", on: "codex", expected: quietly },
     { before: "the message is deleted", on: "codex", expected: quietly },
-  ] as const)("shows the answer when Paperclip presses Retry after a usage limit unless a colleague had retried ($before, $on)", async ({ before, on, expected }) => {
-    const [agent] = await db.insert(agents).values({ companyId, name: `Limited ${randomUUID()}`, role: "engineer",
-      status: "idle", adapterType: "paperclip_runner", adapterConfig: providers[on], runtimeConfig: {}, permissions: {} }).returning();
-    agentId = agent!.id;
-    const issueId = await task();
-    const commentId = await write(issueId);
+  ] as const)("shows the answer when Paperclip presses Retry after a usage limit unless a colleague started the Retry ($before, $on)", async ({ before, on, expected }) => {
+    const { issueId, commentId } = await limitedTask(on);
     const retried = before.endsWith("Retry had met the limit");
     failures = retried ? ["error", "error", "limitWithoutReport"]
       : before === "the limit is met again" ? ["limitWithoutReport", "limitWithoutReport"] : ["limitWithoutReport"];
@@ -889,11 +932,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect(await latestRun(issueId)).toMatchObject({ status: "failed", errorCode: NATIVE_PROVIDER_USAGE_LIMIT });
     if (before.endsWith("while Paperclip's own waits")) {
       const requestId = await requestAfterReset(issueId);
-      const click = await requestTaskRetry({ db, companyId, issueId, idempotencyKey: randomUUID(), actorSource: "session",
-        observedRunId: (await latestRun(issueId)).id, actorId: before.startsWith("a colleague") ? await addColleague() : userId });
-      expect(click.requestId).toBe(requestId);
-      await heartbeat.resumeTaskRetry(companyId, requestId);
-      await quiet();
+      await joinRetry(issueId, requestId, before.startsWith("a colleague") ? await addColleague() : userId);
     } else await retryAfterReset(issueId);
     const { id } = await latestRun(issueId);
     expect(await openingOf(id)).toEqual([]);
