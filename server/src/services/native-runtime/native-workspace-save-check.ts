@@ -6,8 +6,10 @@ import { logger } from "../../middleware/logger.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
-// Real checks take well under a second. A check cut at this time-out, or by a
-// stop of the run, lets the finish go on as when the check cannot run: the
+// A check costs about one `git fsck --connectivity-only` per repository: well under
+// a second for a small history, about 1.5 s for a Paperclip-sized clone, and more for
+// many deep histories, linked worktrees or a cold disk. A check cut at this time-out,
+// or by a stop of the run, lets the finish go on as when the check cannot run: the
 // save after the turn stays the authority.
 const SAVE_CHECK_TIMEOUT_MS = 15_000;
 export const WORKSPACE_SAVE_CHECK_EVENT_TYPE = "workspace.save_check";
@@ -213,6 +215,12 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     case "invalid_git_repository":
       repair = `${where[0]!.toUpperCase()}${where.slice(1)} is damaged, for example a removed worktree's .git file. Run git worktree prune in its main repository and remove the stale .git entry`
         + (root ? `.${keepRoot}` : ", or remove the directory.");
+      break;
+    case "git_object_missing":
+      // Never offer to remove the .git or the directory here: the repository's commits are real, and removing it loses them.
+      repair = `Git reports an object missing from ${where}; run git -C ${repo} fsck --connectivity-only --no-dangling to list what is missing. `
+        + "Do not remove the repository's .git or its directory: that would lose its commits. "
+        + "Restore the missing object only from a trusted copy of this repository, for example its remote, if you can.";
       break;
     case "unsafe_git_link":
       repair = `${repoPath ? `In ${where}, the .git entry or a file in the repository's Git directory` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;
