@@ -617,7 +617,7 @@ async function continuedRunId(db: Db, { companyId, issueId, agentId }: Binding, 
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, companyId),
     eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.runId, run.id)));
   if (!wake) return null;
-  // A person's Retry.
+  // A person's Retry, or the one that Paperclip presses for that person.
   const retryId = wake.idempotencyKey?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/i)?.[1];
   if (retryId) {
     const [receipt] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
@@ -630,9 +630,19 @@ async function continuedRunId(db: Db, { companyId, issueId, agentId }: Binding, 
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
     const { readTaskRetryIntent } = await import("../task-retry.js");
     const intent = readTaskRetryIntent(receipt?.payload);
-    return !receipt || !intent || intent.generationId !== receipt.id || intent.actorId !== run.responsibleUserId ||
-      intent.sourceRunId !== run.contextSnapshot.previousRunId || intent.initiatedBy || intent.canonicalIntentId ||
-      intent.chatActionId || intent.queuedChatRequestId || intent.acceptedConfirmationOrigin ? null : intent.sourceRunId;
+    if (!receipt || !intent || intent.generationId !== receipt.id || intent.actorId !== run.responsibleUserId ||
+      intent.sourceRunId !== run.contextSnapshot.previousRunId || intent.canonicalIntentId ||
+      intent.chatActionId || intent.queuedChatRequestId || intent.acceptedConfirmationOrigin) return null;
+    if (!intent.initiatedBy) return intent.sourceRunId;
+    // Paperclip presses the person's Retry itself once a usage limit has reset (provider-limit-resume.ts). A colleague's
+    // click that joined it while it waited ends the search, like any Retry of a colleague.
+    if (intent.initiatedBy !== "provider_limit_reset") return null;
+    const [colleague] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.reason, "task_retry"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      sql`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' = ${receipt.id}`,
+      sql`${agentWakeupRequests.requestedByActorId} is distinct from ${run.responsibleUserId}`)).limit(1);
+    return colleague ? null : intent.sourceRunId;
   }
   if (wake.requestedByActorType !== "system") return null;
   // An automatic attempt that names the failed run, for example after "model at capacity".

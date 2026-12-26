@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
-  assets, companies, issueAttachments, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+  assets, companies, issueAttachments, issueRecoveryActions, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { nativeRestartFixture, waitForCondition } from "./helpers/native-restart-fixture.js";
@@ -10,6 +10,7 @@ import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } 
 import { heartbeatService, type HeartbeatServiceOptions } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+import { NATIVE_PROVIDER_USAGE_LIMIT, requestProviderLimitResumeRetry } from "../services/native-runtime/provider-limit-resume.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { issueService } from "../services/issues.js";
@@ -35,6 +36,8 @@ const turnErrors = {
       provider: "openai", phase: "turn", category: "quota_exhausted", message, retryability: "requires_action",
       retryAt: new Date(Date.now() + 5 * 60_000).toISOString() } };
   },
+  /** The same limit, and the turn ends without any report. */
+  get limitWithoutReport(): typeof turnErrors.limit { return turnErrors.limit; },
 };
 type TurnError = keyof typeof turnErrors;
 
@@ -153,6 +156,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       result: async () => {
         const { runId } = session.identity();
         await beforeReport(runId);
+        if (failed.get(runId) === "limitWithoutReport") return null;
         const turn = (await session.result())!;
         if (failed.has(runId)) return { ...turn,
           terminal: { ...turn.terminal, runTerminalState: "failed" as const, turnTerminalState: "failed" as const,
@@ -839,6 +843,67 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       expect(await openingOf(runId)).toEqual([]);
       expect(await outcome(runId)).toEqual(quietly);
     }, 60_000);
+
+  /** The limit ended the last turn without a report. Paperclip then presses the person's Retry itself, once the reset
+   * that the provider named is over (provider-limit-resume.ts). */
+  async function requestAfterReset(issueId: string) {
+    const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_USAGE_LIMIT)));
+    const asked = await requestProviderLimitResumeRetry(db, { companyId, actionId: hold!.id }, new Date(Date.now() + 6 * 60_000));
+    if (!asked.requested) throw new Error(`Paperclip did not press Retry: ${JSON.stringify(asked)}`);
+    return asked.requestId;
+  }
+
+  async function retryAfterReset(issueId: string) {
+    await heartbeat.resumeTaskRetry(companyId, await requestAfterReset(issueId));
+    await quiet();
+  }
+
+  it.each([
+    { before: "nobody clicks", on: "codex", expected: answered },
+    { before: "nobody clicks", on: "pi", expected: answered },
+    { before: "the limit is met again", on: "codex", expected: answered },
+    { before: "the author's Retry had met the limit", on: "codex", expected: answered },
+    { before: "a colleague's Retry had met the limit", on: "codex", expected: quietly },
+    { before: "the author presses Retry while Paperclip's own waits", on: "codex", expected: answered },
+    { before: "a colleague presses Retry while Paperclip's own waits", on: "codex", expected: quietly },
+    { before: "the message is changed", on: "codex", expected: quietly },
+    { before: "the message is deleted", on: "codex", expected: quietly },
+  ] as const)("shows the answer when Paperclip presses Retry after a usage limit unless a colleague had retried ($before, $on)", async ({ before, on, expected }) => {
+    const [agent] = await db.insert(agents).values({ companyId, name: `Limited ${randomUUID()}`, role: "engineer",
+      status: "idle", adapterType: "paperclip_runner", adapterConfig: providers[on], runtimeConfig: {}, permissions: {} }).returning();
+    agentId = agent!.id;
+    const issueId = await task();
+    const commentId = await write(issueId);
+    const retried = before.endsWith("Retry had met the limit");
+    failures = retried ? ["error", "error", "limitWithoutReport"]
+      : before === "the limit is met again" ? ["limitWithoutReport", "limitWithoutReport"] : ["limitWithoutReport"];
+    await wake(issueId, commentId);
+    await quiet();
+    if (retried) await retry(issueId, (await latestRun(issueId)).id, before.startsWith("a colleague") ? await addColleague() : userId);
+    if (before === "the limit is met again") await retryAfterReset(issueId);
+    if (before === "the message is deleted") await issueService(db).tombstoneComment(commentId, { actorType: "user", userId });
+    if (before === "the message is changed") await db.update(issueComments).set({ body: "Different request", updatedAt: new Date() })
+      .where(eq(issueComments.id, commentId));
+    expect(failures).toEqual([]);
+    expect(await latestRun(issueId)).toMatchObject({ status: "failed", errorCode: NATIVE_PROVIDER_USAGE_LIMIT });
+    if (before.endsWith("while Paperclip's own waits")) {
+      const requestId = await requestAfterReset(issueId);
+      const click = await requestTaskRetry({ db, companyId, issueId, idempotencyKey: randomUUID(), actorSource: "session",
+        observedRunId: (await latestRun(issueId)).id, actorId: before.startsWith("a colleague") ? await addColleague() : userId });
+      expect(click.requestId).toBe(requestId);
+      await heartbeat.resumeTaskRetry(companyId, requestId);
+      await quiet();
+    } else await retryAfterReset(issueId);
+    const { id } = await latestRun(issueId);
+    expect(await openingOf(id)).toEqual([]);
+    expect(await outcome(id)).toEqual(expected);
+    if (expected === quietly) return;
+    const again = await wake(issueId, commentId);
+    await quiet();
+    expect((await outcome(again!.id)).replies).toEqual([]);
+    expect((await agentReplies(issueId)).filter(body => body === "Done.")).toHaveLength(1);
+  }, 60_000);
 
   it.each(["the failed turn", "the automatic attempt"].flatMap(poster => ["Part one.", "Part one.\nDone."].map(posted => ({ poster, posted }))))(
     "adds to what $poster posted only a text that is not there yet ('$posted')", async ({ poster, posted }) => {
