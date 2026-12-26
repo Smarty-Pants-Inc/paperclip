@@ -11,12 +11,15 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { agents, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
+import { agents, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions,
   nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { startCrossProcessWork } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
@@ -215,6 +218,40 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
     expect.soft(await answered(NEXT), "ms until the message was heard").toBeLessThan(20_000);
     await expectKept(first);
     expect(await t.holds()).toEqual([]);
+  }), 240_000);
+
+  // Seed a plain confirmation with one held message. From the press on the card onwards use the board routes and check what the Runner gives the model.
+  boxIt.each(["accept", "reject", "withdraw"] as const)("%s a card while a different start prepares, then Stop", action => onTask(async () => {
+    const { db, issueId, companyId, agentId, owner } = t;
+    await db.update(issues).set({ scope: "chat", conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" }).where(eq(issues.id, issueId));
+    const first = await firstTurn();
+    const [held] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body: "Check the north bed." }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId, sourceRunId: first.id,
+      kind: "request_confirmation", title: "Dig the north bed?", continuationPolicy: "wake_assignee", status: "pending",
+      payload: { version: 1, prompt: "Dig the north bed?" } }).returning();
+    const cardHolds = { [held!.id]: { issueId, cardId: card!.id, opening: { userId: owner } } };
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ cardHolds })}::jsonb` }).where(eq(heartbeatRuns.id, first.id));
+    const { run, draining, release } = await preparing("while the pack is unpacked");
+    const app = express();
+    app.use(express.json(), (req, _res, next) => { req.actor = { type: "board", userId: owner, source: "session", companyIds: [companyId] } as never; next(); });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(t.controller))), errorHandler);
+    const press = (how: string) => request(app).post(`/api/issues/${issueId}/interactions/${card!.id}/${how}`).send({});
+    try {
+      const response = await press(action);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      if (action === "withdraw") expect((await press("accept")).status).toBe(409);
+      const pressed = stop(run.id);
+      await expect.poll(async () => (await t.runs()).find(row => row.id === run.id)?.resultJson?.startupCancellation, { timeout: 15_000 }).toBeTruthy();
+      release();
+      expect((await pressed).status).toBe(200);
+    } finally { release(); await draining; }
+    await t.say(NEXT);
+    await expect.poll(async () => { await t.drain(); return t.heard(NEXT); }, { timeout: 90_000 }).toBe(1);
+    await t.drain();
+    expect((await t.runs()).find(row => row.id === run.id)?.resultJson?.personStop).toMatchObject({ returned: expect.arrayContaining([held!.id]) });
+    const turns = (await t.turns()).slice(1).map(turn => turn.text!.replaceAll('\\"', '"'));
+    const decisions = turns.filter(text => text.includes(card!.id)).flatMap(text => [...text.matchAll(/"status":"(accepted|rejected)"/g)].map(match => match[1]));
+    expect(decisions, await report()).toEqual(action === "withdraw" ? [] : [action === "accept" ? "accepted" : "rejected"]);
   }), 240_000);
 
   boxIt("does so too when the unpacking outlasts the press, which then says that the Stop is recorded", () => onTask(async () => {
