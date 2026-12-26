@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, asc, eq, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
@@ -580,27 +580,47 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     for (const turn of inputs) expect(turn).not.toContain(VIOLET);
   }, 240_000);
 
-  realProcessIt.each(["first", "last"])("a Stop recorded as the start falls holds its own message on release (written %s)", async order => {
+  // Pressed before the start falls, and before it would have gone on. What went back to the person who stopped is in no later turn.
+  realProcessIt.each([["first", "exit"], ["last", "exit"], ["first", "ok"], ["last", "ok"]] as const)("a Stop while the start opens gives its own message back, and only the other person's is answered (written %s, start: %s)", async (order, start) => {
     const t = await task(), second = await t.person();
-    let marked = false;
+    let pressed: Promise<void> | undefined, hers: string | undefined;
     t.edits.beforeResume = async ({ binding: { runId } }) => {
-      if (marked) return writeFile(t.mode, "ok");
-      marked = true;
-      if (order === "first") await t.write(VIOLET);
+      if (pressed) return writeFile(t.mode, "ok");
+      if (order === "first") hers = await t.write(VIOLET);
       await t.write(ORANGE, second);
-      if (order === "last") await t.write(VIOLET);
-      await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-        personStop: { requestedAt: new Date().toISOString(), userId: t.owner } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      if (order === "last") hers = await t.write(VIOLET);
+      pressed = pressStop(t, runId);
+      await expect.poll(async () => (await t.runs()).find(run => run.id === runId)?.resultJson, { timeout: 20_000 })
+        .toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
     };
-    await t.recover("exit");
+    await t.recover(start);
+    await pressed;
     t.edits.beforeResume = undefined;
     await writeFile(t.mode, "ok");
+    const back = async () => (await t.runs())[2]?.resultJson?.personStop as { userId: string; returned: string[] };
+    // Exactly her own message, word for word, before any pass of the server. Nothing of hers waits any more.
+    expect(await back()).toMatchObject({ userId: t.owner });
+    expect((await back()).returned).toEqual([hers]);
+    expect(await t.db.select({ body: issueComments.body, author: issueComments.authorUserId }).from(issueComments)
+      .where(inArray(issueComments.id, (await back()).returned))).toEqual([{ body: VIOLET, author: t.owner }]);
+    expect((await t.waiting()).map(wake => wake.requestedByActorId)).not.toContain(t.owner);
     const runs = await t.passes(true, 7);
-    expect(runs[2]?.errorCode).toBe("native_provider_process_crashed");
     expect(runs[3]).toMatchObject({ status: "succeeded", responsibleUserId: second });
-    expect((await t.inputs())[1]).toContain(ORANGE);
     expect((await t.took()).slice(3)).toEqual([[order === "first" ? 2 : 1]]);
-    expect((await t.waiting()).map(wake => wake.requestedByActorId)).toEqual([t.owner]);
+    expect(await t.waiting()).toEqual([]);
+    // Then the other person writes once more, and the agent gets the task's whole talk. Hers is in no turn, then or now.
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    const later = await t.write("Check February too.", second, { forceFreshSession: true, explicitFreshSession: true });
+    expect((await t.passes()).at(-1)).toMatchObject({ status: "succeeded", responsibleUserId: second, contextSnapshot: { wakeCommentId: later } });
+    const inputs = (await t.inputs()).slice(1);
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toContain("Check February too.");
+    for (const input of inputs) {
+      expect(input).toContain(ORANGE);
+      expect(input).not.toContain(VIOLET);
+    }
+    expect((await back()).returned).toEqual([hers]);
+    expect(await t.waiting()).toEqual([]);
     expect(sum((await t.heard()).violet)).toBe(0);
   }, 240_000);
 
