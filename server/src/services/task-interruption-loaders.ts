@@ -29,6 +29,7 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
+import { CAP_START_RETRY_KEY } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED, CROSS_ISSUE_CAP_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
@@ -183,6 +184,7 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "firstTurnDispatchCommitted" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "finalizationReasonCode" jsonb,
@@ -314,6 +316,11 @@ export async function loadLatestInterruptionRuns(
             'recoveryProviderFailure', ${nrf.failureDetail}->'recoveryProviderFailure',
             'providerEventsExist', ${nrf.failureDetail}->'providerEventsExist'))) end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      // A second start has its own retry reason. Only the scheduler's direct link carries the original limit.
+      capStartRetryReason: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled'
+        and ${heartbeatRuns.retryOfRunId} is not null
+        and ${heartbeatRuns.contextSnapshot}->>${CAP_START_RETRY_KEY} = ${heartbeatRuns.retryOfRunId}::text
+        then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->'livenessContinuationReason'`, 80)} end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while
@@ -362,6 +369,7 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'firstTurnDispatchCommitted', ${rjCol("firstTurnDispatchCommitted")} = 'true'::jsonb,
         'personStopped', coalesce(${rjCol("personStop")} is not null
           or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},

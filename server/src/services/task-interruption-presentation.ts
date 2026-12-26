@@ -130,6 +130,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   runtimeMode?: string;
   startedAt?: Date | null;
   scheduledRetryReason?: string | null;
+  capStartRetryReason?: string | null;
   createdAt?: Date | null;
   finishedAt?: Date | null;
   processPid?: number | null;
@@ -505,8 +506,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
-  // Intentional Stop is not an unsuccessful attempt unless it stranded a
-  // person-accepted confirmation card (which has no draft to re-send). This is
+  // A stopped continuation can also be an acknowledged pre-start Stop. Offer its neutral notice
+  // before resolving ordinary Stops, but let a stranded accepted card keep its own Retry.
+  const stoppedContinuation = run.status === "cancelled" && run.resultJson?.cancelledByActorType === "user"
+    && run.resultJson.firstTurnDispatchCommitted !== true
+    && (run.errorCode === CAP_START_REFUSED || isRunLimitContinuationCode(run.scheduledRetryReason) || isRunLimitContinuationCode(run.capStartRetryReason))
+    && run.agentId === issue.assigneeAgentId && issue.status === "in_progress" && !wait && !retryWait && !action;
+  // A stranded person-accepted confirmation card has no draft to re-send. This is
   // presentation only; physical containment and pending cleanup keep their
   // execution-side gates, and no automatic replay runs. Legacy runs only qualify
   // when preparation settled without starting a process (`legacyUserStop`); a
@@ -528,6 +534,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && hasAcknowledgedNativeRunStopRequest({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
   const livePiUserStop = livePiStoppedAcceptedCard;
   if (
+    stoppedContinuation ||
     legacyUserStop ||
     nativeUserStop ||
     (canOfferStoppedAcceptedCard && (legacyAcceptedCardStop || nativeAcceptedCardStop || nativeBeforeTurnUserStop || livePiUserStop))
@@ -559,13 +566,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         },
       };
     }
+    if (stoppedContinuation) {
+      const userId = run.resultJson?.cancelledByUserId;
+      return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true,
+        stoppedContinuation: { userId: typeof userId === "string" ? userId : null } };
+    }
     return base;
   }
-  // Fork: a person's Stop ended the continuation behind a per-run limit, at its start or as the run before it ended. No scheduled turn is left.
-  if (run.status === "cancelled" && run.resultJson?.cancelledByActorType === "user"
-      && (run.errorCode === CAP_START_REFUSED || isRunLimitContinuationCode(run.scheduledRetryReason))
-      && run.agentId === issue.assigneeAgentId && issue.status === "in_progress" && !wait && !retryWait && !action)
-    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true };
   // A queued-message Interrupt stops this run to deliver that exact message.
   // The stop is the user's intent and the message starts next, so show the
   // hand-off as working, not as a failed attempt.

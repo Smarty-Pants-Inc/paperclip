@@ -326,9 +326,9 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const personStopped = isObservedPersonStop(presentation, observedRun);
   const stoppedAcceptedConfirmation = isStoppedAcceptedConfirmation(presentation);
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
-  // Stop is not a failure, but it does not resolve any hold on saved messages
-  // or a person-accepted confirmation card stranded before it could be applied.
-  if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped && !stoppedAcceptedConfirmation) return null;
+  const stoppedContinuation = isStoppedContinuationWait(presentation);
+  // An ordinary Stop is silent. Keep holds, stranded cards and the stopped continuation's own notice.
+  if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped && !stoppedAcceptedConfirmation && !stoppedContinuation) return null;
   const retryRefused = isExecutionRetryRefused(presentation, observedErrorCode ?? blocker?.cause, observedResultJson);
   const baseCanRetry = canRetry && !retryRefused && presentation?.canRetry !== false && (!repairRecoveryOwned ||
     (presentation?.canRetry ?? blocker?.workspaceRecovery?.canRetry ?? false) && blocker?.workspaceRecovery?.canRetry !== false);
@@ -411,11 +411,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   }
   // Capabilities own permission; server prose is displayed, never parsed.
   const messageContinues = blocker?.canContinue === true;
-  // The task's verdict decides the recovery Retry; a hold's own canRetry does
-  // not veto it. A person's Stop is never a Retry, and only the run's own record
-  // carries the Stop mark: a caller that reads that record holds the offer, drawn
-  // disabled, until its copy shows the ending the verdict names. The server
-  // refuses a Retry of a run whose agent no longer has the task.
+  // The task owns the Retry offer, including the two exceptions for a person's Stop.
+  // Wait for the observed run's ending and never retry a former assignee's run.
   const retryRunAllowed = canRetry && presentation?.canRetry === true && !isObservedRunRefused(presentation, observedRun, assigneeAgentId);
   // Fork: in a chat that nothing holds any more, a message starts an ordinary turn, so the message is the way on. Retry
   // stays, named second, only when the attempt the server names really failed; a turn cancelled before it started has
@@ -682,7 +679,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     </div>
   );
   // Fork: a late Stop leaves a wait that no card names. Say so calmly; it is not a failure.
-  if (isStoppedContinuationWait(presentation)) {
+  if (stoppedContinuation) {
     const stoppedCopy = `${stoppedByViewer ? "You stopped this task." : "This task was stopped."} ${retryRunAllowed
       ? "Send a message or press Retry to continue." : "Send a message to continue."}`;
     return statusCopy(stoppedCopy, <div role="status" aria-label="Task status" className={cn("flex items-center gap-3 pt-4 text-sm text-muted-foreground", className)}>

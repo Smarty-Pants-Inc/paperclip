@@ -62,7 +62,7 @@ import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { hasProductAnalyticsClient, subscribeFeatureFlags } from "@/lib/analytics/product-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isStoppedContinuationWait } from "../components/execution-blocker-policy";
+import { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused } from "../components/execution-blocker-policy";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
@@ -4654,14 +4654,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!issueId && !!interruptionRunId && runWindowRead && !windowInterruptionRun,
   });
   const interruptionRun = windowInterruptionRun ?? namedInterruptionRun ?? undefined;
-  // Fork: who pressed a late Stop is on the run that the cancelled continuation follows, not on the continuation.
-  const stoppedSourceRunId = isStoppedContinuationWait(issue?.interruption) ? interruptionRun?.retryOfRunId : null;
-  const { data: stoppedByUserId } = useQuery({
-    queryKey: [...queryKeys.issues.runs(issueId ?? ""), "stopped-by", resolvedCompanyId, stoppedSourceRunId],
-    queryFn: () => activityApi.runsByIdsForIssue(issueId!, [stoppedSourceRunId!]).then(runs =>
-      (runs.find(run => run.runId === stoppedSourceRunId)?.resultJson?.personStop as { userId?: string } | undefined)?.userId ?? null),
-    enabled: !!resolvedCompanyId && !!issueId && !!stoppedSourceRunId,
-  });
   const resolvedAfterSuccess =
     issue?.interruption?.state === "resolved" && issue.interruption.observedRunStatus === "succeeded";
   // The board's own pending decision stays theirs to take once the run it follows
@@ -4904,7 +4896,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queuedMessageWait?.reason !== "workspace_repair_required" && issue?.interruption?.retryWait?.reason !== "workspace_repair_required" &&
     issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
   // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
-  // names; never a person's Stop, nor a run whose agent no longer has the task.
+  // names; respect the server's Stop exceptions and reject a former assignee's run.
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
     ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
   const observedRunRefused = isObservedRunRefused(issue?.interruption, interruptionRun, issue?.assigneeAgentId);
@@ -10019,7 +10011,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
-                  stoppedByViewer={!!currentUserId && stoppedByUserId === currentUserId}
+                  stoppedByViewer={!!currentUserId && issue.interruption?.stoppedContinuation?.userId === currentUserId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
                   blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}

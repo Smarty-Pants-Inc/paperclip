@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, environmentLeases, heartbeatRuns,
-  issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
+  issueComments, issues, issueThreadInteractions, nativeRunFinalizations, personStopReceipts, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -537,7 +537,9 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const { db, companyId } = w;
     const sweep = assignedWorkSweep(db, { enqueueWakeup: heartbeatService(db).wakeup, now: () => new Date(Date.now() + 600_000) });
     const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
-    expect.soft(await taskInterruptionPresentation(db, issue!)).toMatchObject({ state, canRetry: state === "waiting_for_user" });
+    expect.soft(await taskInterruptionPresentation(db, issue!)).toMatchObject(state === "waiting_for_user"
+      ? { state, responsibility: "user", userAction: null, canRetry: true, stoppedContinuation: { userId } }
+      : { state, canRetry: false });
     expect.soft(await sweep.checkIssue({ companyId, issueId: t.issueId })).toMatchObject({ verdict: { reason: "user_stop" } });
   }
 
@@ -590,6 +592,11 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: response.status, body: await response.json().catch(() => null) as any };
   };
+  async function pageInterruption(t: Task) {
+    const detail = await asPerson(`/issues/${t.issueId}`);
+    expect(detail.status).toBe(200);
+    return detail.body.interruption;
+  }
   const pressStop = (runId: string) => asPerson(`/heartbeat-runs/${runId}/cancel`, "POST", {});
   const readRun = async (w: World, runId: string) =>
     (await w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.id, runId))))[0]!;
@@ -660,9 +667,9 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       const source = await readRun(w, run.runId);
       expect(source.status).toBe("succeeded");
       expect(source.resultJson).not.toHaveProperty("personStop");
-      // A Stop that found the run over takes the waiting continuation back at once: the ordinary state of a stopped run.
+      // The continuation might already be cancelled, or its start check may still have to cancel it.
       if (moment === "as the run ends") expect(ended.retries).toMatchObject([{ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } }]);
-      await expectNoContinuation(w, t, run, moment === "as the run ends" ? "resolved" : undefined);
+      await expectNoContinuation(w, t, run);
     }, 120_000);
 
   it.each(eachServer)("a Stop after an earlier turn does not cancel what a later turn plans at the limit on %s (%s)", async (limit, count) => {
@@ -679,17 +686,21 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(await continuations(w, t, run)).toMatchObject([{ status: "queued" }]);
   }, 120_000);
 
-  it.each(eachServer.flatMap(([limit, count]) => ["after the turn", "once the continuation is planned"].map(moment => [moment, limit, count] as const)))(
+  it.each(eachServer.flatMap(([limit, count]) => ["after the turn", "once the continuation is planned", "as the run ends"].map(moment => [moment, limit, count] as const)))(
     "a person's waiting message still goes on after a Stop %s at the limit on %s (%s)", async (moment, limit, count) => {
     processes(count);
     const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
     const message = await asPerson(`/issues/${t.issueId}/comments`, "POST", { body: "Please also update the changelog." });
     expect(message.status).toBe(201);
     await run.turn("turn.completed");
-    const press = async () => { expect((await pressStop(run.runId)).status).toBe(200); };
+    const press = async () => {
+      const reply = moment === "as the run ends" ? await pressAsRunEnds(w, run.runId) : await pressStop(run.runId);
+      expect(reply.status).toBe(200);
+    };
     if (moment === "after the turn") await press();
     await w.end(t, run, "plain reply", undefined, true, moment === "after the turn" ? undefined : press);
     const planned = await continuations(w, t, run);
+    expect((await pageInterruption(t))?.stoppedContinuation).toBeUndefined();
     // The worker that a cancelled continuation notifies: it delivers the messages that wait on the task.
     await heartbeatService(w.db).resumeDeferredExecutionReceipts({ companyId: w.companyId });
     const [next] = await w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.issueId, t.issueId),
@@ -751,7 +762,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       if (stage === "waits in line") expect(await createPostgresRunDispatchAdapter(w.db).cancelStaleQueuedRun({ companyId: w.companyId,
         runId: planned!.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: STOOD_DOWN });
       expect(await readRun(w, planned!.id)).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
-      await expectNoContinuation(w, t, run, stage === "is scheduled" ? "resolved" : undefined);
+      await expectNoContinuation(w, t, run);
     }, 120_000);
 
   // A provider other than Pi has no Stop of one turn: Stop cancels the whole run. After the accepted result there is nothing to cancel.
@@ -939,7 +950,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       const direct = target === "the failed first attempt";
       expect(await w.promote(second)).toMatchObject(direct ? { outcome: "not_promoted" } : { outcome: "gate_suppressed", errorCode: STOOD_DOWN });
       expect(await readRun(w, second.id)).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
-      await expectStopped(w, t, direct ? "resolved" : undefined);
+      await expectStopped(w, t);
       const message = await asPerson(`/issues/${t.issueId}/comments`, "POST", { body: "Please finish the remaining notes." });
       expect(message.status).toBe(201);
       await expect.poll(async () => (await w.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId),
@@ -1011,6 +1022,50 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       expect(wakes).toMatchObject([{ status: "queued", error: null }]);
     }, 120_000);
 
+  it.each(["reassigned", "done", "cancelled", "retried"])("retires the Stop notice once the task is %s", async change => {
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, "tool calls");
+    await run.turn("turn.completed");
+    const [planned] = (await w.end(t, run)).retries;
+    expect((await pressStop(planned!.id)).status).toBe(200);
+    expect(await pageInterruption(t)).toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: null,
+      observedRunId: planned!.id, canRetry: true, stoppedContinuation: { userId } });
+    if (change === "retried") {
+      await w.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+        args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, w.worker.id));
+      const retry = await asPerson(`/issues/${t.issueId}/retry`, "POST", { observedRunId: planned!.id, idempotencyKey: randomUUID() });
+      expect(retry).toMatchObject({ status: 202, body: { accepted: true, stale: false } });
+      await expect.poll(async () => w.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.issueId, t.issueId),
+        sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry'`)), { timeout: 30_000 }).toEqual([{ status: "succeeded" }]);
+    } else {
+      await w.personUpdates(t.issueId, change === "reassigned" ? { assigneeAgentId: w.peer.id } : { status: change });
+    }
+    expect((await pageInterruption(t))?.stoppedContinuation).toBeUndefined();
+  }, 60_000);
+
+  it("keeps an accepted card's own notice and Retry when the person stops its waiting continuation", async () => {
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, "writes to other tasks");
+    await run.turn("turn.completed");
+    const [planned] = (await w.end(t, run)).retries;
+    const [card] = await w.db.insert(issueThreadInteractions).values({ companyId: w.companyId, issueId: t.issueId,
+      sourceRunId: run.runId, createdByAgentId: w.worker.id, kind: "request_confirmation", status: "accepted",
+      resolvedByUserId: userId, resolvedAt: new Date(), continuationPolicy: "wake_assignee",
+      payload: { version: 1, prompt: "Publish the release notes?" }, result: { version: 1, outcome: "accepted" } }).returning();
+    await w.db.update(heartbeatRuns).set({ contextSnapshot: { ...planned!.contextSnapshot, interactionId: card!.id,
+      interactionStatus: "accepted" } }).where(eq(heartbeatRuns.id, planned!.id));
+    expect((await pressStop(planned!.id)).status).toBe(200);
+    expect(await pageInterruption(t)).toMatchObject({ state: "failed", canRetry: true, observedRunId: planned!.id,
+      retryWait: { reason: "stopped_accepted_confirmation", message: "Your accepted confirmation was not applied because the run was stopped." } });
+  }, 60_000);
+
+  it("keeps an ordinary Stop without a limit resolved", async () => {
+    const w = await world(), t = await w.task();
+    const [queued] = await w.db.insert(heartbeatRuns).values({ companyId: w.companyId, agentId: w.worker.id, issueId: t.issueId,
+      status: "queued", invocationSource: "on_demand", contextSnapshot: { issueId: t.issueId } }).returning();
+    expect((await pressStop(queued!.id)).status).toBe(200);
+    expect(await pageInterruption(t)).toMatchObject({ state: "resolved", observedRunId: queued!.id, canRetry: false });
+  }, 60_000);
+
   it.each(eachServer)("a second Stop, and a Stop on the waiting continuation, are answered at the limit on %s (%s)", async (limit, count) => {
     processes(count);
     const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
@@ -1020,8 +1075,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(planned).toMatchObject({ status: "scheduled_retry" });
     expect(await pressStop(planned!.id)).toMatchObject({ status: 200, body: { status: "cancelled" } });
     expect(await pressStop(planned!.id)).toMatchObject({ status: 200, body: { status: "cancelled" } });
-    // The person stopped the continuation itself: the ordinary state of a stopped run.
-    await expectNoContinuation(w, t, run, "resolved");
+    await expectNoContinuation(w, t, run);
   }, 120_000);
 
   it.each(["empty pending", "missed hold", "missed turn"])("continues a quiet cap when the source mark is only a returned-input receipt, and not after a press: %s", async kind => {
