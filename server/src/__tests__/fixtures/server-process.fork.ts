@@ -3,7 +3,6 @@
 import { createServer } from "node:http";
 import { createDb, type Db } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
-import { createQueuedCommentQueue } from "../../modules/wake-queue/index.js";
 import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
@@ -12,8 +11,6 @@ import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
-import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
-import { joinSplitServers } from "../helpers/split-server.fork.js";
 
 type Reply = { reply: number; value?: unknown; error?: { code: number; message: string } };
 const answers = new Map<number, (reply: Reply) => void>();
@@ -36,19 +33,15 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
   { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
-if (crossProcessWorkEnabled()) await joinSplitServers(db, process.env.DATABASE_URL!);
 
-type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true }) => {
+process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
-    if ("press" in message) return void await createQueuedCommentQueue(db, {} as never).steerQueuedComment(...message.press);
-    if ("takesOver" in message) await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-    else await heartbeat.wakeup(...message.wake);
+    await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
   })().then(() => process.send!({ asked: message.ask }), error => process.send!({ asked: message.ask, error: String(error?.stack ?? error) }));

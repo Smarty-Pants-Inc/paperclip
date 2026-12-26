@@ -79,7 +79,7 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
-import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess, maySetReservedRuns } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
@@ -685,7 +685,6 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
-          ...(maySetReservedRuns(req) ? {} : { dropReservedRuns: true }), // Fork
           // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
           // rule could refuse this actor; the rule always lets the others through.)
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {

@@ -5,7 +5,6 @@ import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "
 import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
-import { writeModelAfterRefusal } from "./model-after-refusal.fork.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { redactSensitiveText } from "../../redaction.js";
@@ -15,8 +14,7 @@ import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
-import { planNativePersonReview } from "./native-review-person.js";
-import { retireNativeStatusRetriesContinuedBy, withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
+import { withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
@@ -699,8 +697,6 @@ async function materializeDecisionEffect(input: {
   preMaterializedEffects?: ReadonlyMap<string, NativeMaterializedStatusEffect>;
   /** Terminal heartbeat_runs rows this effect wrote. The caller emits agent.task_run for each, after its transaction commits. */
   terminalRunsToEmit?: (typeof heartbeatRuns.$inferSelect)[];
-  /** Fork: what this effect wrote into the task's history. Published after the commit. */
-  publications?: ActivityPublication[];
   /** Runs this effect took from running to terminal. The caller wakes their workspace-busy waiters after commit. */
   endedRunningRunIds?: string[];
 }): Promise<NativeMaterializedStatusEffect> {
@@ -823,7 +819,6 @@ async function materializeDecisionEffect(input: {
         interactionKind: interaction.kind,
         ownerUserId: effect.ownerUserId,
         ownerAgentId: effect.ownerAgentId ?? null,
-        ...(effect.routedByPerson ? { routedByPerson: true } : {}),
         reviewerWakeId,
       },
     };
@@ -1063,13 +1058,6 @@ async function materializeDecisionEffect(input: {
         retrySummary = reason ? Array.from(redactSensitiveText(reason).split(/\r?\n/)[0]!.trim()).slice(0, 1_500).join("")
           || "The failure reason was not recorded." : "The failure reason was not recorded.";
       } else retrySummary = "The failure reason was not recorded.";
-    }
-    // Fork: the change of model and the continuation are saved together. A task whose settings changed meanwhile is judged again.
-    if (effect.taskModel) {
-      const change = await writeModelAfterRefusal(input.tx, { issue: input.issue, runId: input.runId, change: effect.taskModel });
-      if (!change) throw new NativeStatusRaceError();
-      await input.tx.update(issues).set({ assigneeAdapterOverrides: change.overrides, updatedAt: new Date() }).where(eq(issues.id, input.issue.id));
-      input.publications?.push(...change.publications);
     }
     const wakeId = await enqueueWake({
       tx: input.tx,
@@ -1907,9 +1895,7 @@ export async function commitNativeStatusDecision(input: {
     retiredAutomaticReview: { contractId: string; governanceGate: NativeGovernanceGate | null; hasUnresolvedIssueBlockers: boolean } | null;
   };
   requireModelRejectionOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
-  requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null;
-    /** Fork: a person's Stop replaced the tool-call-limit continuation, whose own reason asks for this check. */
-    noQueuedChatRequest?: boolean };
+  requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
   /** Several servers: the finalizer token that decides, and the run's Stop the decision was built on. */
@@ -1920,13 +1906,11 @@ export async function commitNativeStatusDecision(input: {
     gateId: string;
   };
   externalChatResponseTurn?: boolean;
-  /** Fork: the refused runs right before this refused one. What this decision says replaces the turn that they were still owed. */
-  refusedRunsBefore?: string[];
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
   }
-  let reasonCode = input.decision.reasonCode;
+  const reasonCode = input.decision.reasonCode;
   if (reasonCode === "native_provider_model_rejected" && !input.requireModelRejectionOwner) {
     throw new Error("native_model_rejection_owner_required");
   }
@@ -2333,8 +2317,7 @@ export async function commitNativeStatusDecision(input: {
     )) throw new NativeStatusRaceError();
     if (input.requireModelRejectionOwner || input.requireProviderFailureOwner) {
       const owner = (input.requireProviderFailureOwner ?? input.requireModelRejectionOwner)!;
-      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
-          || input.requireProviderFailureOwner?.noQueuedChatRequest) &&
+      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE) &&
           await hasQueuedChatRequest(tx, { companyId: input.companyId, issueId: issue.id, agentId: owner.agentId })) {
         throw new NativeStatusRaceError();
       }
@@ -2504,23 +2487,12 @@ export async function commitNativeStatusDecision(input: {
         companyId: input.companyId, issueId: input.issueId, runId: input.runId,
         agentId: originRun?.agentId ?? null, assessmentId: input.assessmentId, issueStatus: issue.status,
         issueStatusVersion: Number(issue.statusVersion), issueLastStatusDecisionId: issue.lastStatusDecisionId,
-        assigneeAgentId: issue.assigneeAgentId, responsibleUserId: issue.responsibleUserId, decision: input.decision,
+        assigneeAgentId: issue.assigneeAgentId, decision: input.decision,
       });
     }
     if (renewedReview) input = { ...input, decision: renewedReview.decision };
     // A reviewer that left a review round of this task (a person's dismissal, or a withdrawal) is never asked again here.
     if (input.decision.statusAction === "in_review") input = { ...input, decision: await withoutLeftNativeReviewers(tx as unknown as Db, input) };
-    const review = originRun && input.decision.statusAction === "in_review" && (renewedReview || reasonCode === "actionable_attention_pending")
-      ? await planNativePersonReview(tx as unknown as Db, {
-          issue, agentId: originRun.agentId, runId: input.runId, assessmentId: input.assessmentId, decision: input.decision,
-          asksPerson: renewedReview?.asksPerson === true, carryingPerson: renewedReview?.carryingPerson === true,
-          retiringIds: renewedReview?.interactions.map(row => row.id) ?? [],
-        }) : null;
-    if (review) {
-      if (review.keepRound) renewedReview = null;
-      input = { ...input, decision: review.decision };
-      reasonCode = review.decision.reasonCode ?? reasonCode;
-    }
     input = { ...input, decision: await withoutStoppedRunRetry(tx as unknown as Db, input) };
     let externalChatReviewPresentation = null;
     if (
@@ -2677,11 +2649,6 @@ export async function commitNativeStatusDecision(input: {
     }
     if (!decisionRow) throw new Error("native_status_decision_not_persisted");
 
-    if (review?.comment && originRun) {
-      failAt("interaction_materialization", input.failpoint);
-      await issueService(tx as unknown as Db).addComment(input.issueId, review.comment,
-        { agentId: originRun.agentId, runId: input.runId }, undefined, tx);
-    }
     if (planWait) {
       // Posted to people: masked as the run's events are (the plan wait's own summary text today).
       await issueService(tx as unknown as Db).addComment(
@@ -2772,8 +2739,6 @@ export async function commitNativeStatusDecision(input: {
         effect,
       ]),
     );
-    if (input.refusedRunsBefore?.length && originRun?.agentId) await retireNativeStatusRetriesContinuedBy(tx as unknown as Db,
-      { companyId: input.companyId, issueId: input.issueId, agentId: originRun.agentId, sourceRunIds: input.refusedRunsBefore, claimedToo: true });
     for (const effect of input.decision.effects) {
       materialized.push(
         await materializeDecisionEffect({
@@ -2787,7 +2752,6 @@ export async function commitNativeStatusDecision(input: {
           failpoint: input.failpoint,
           preMaterializedEffects,
           terminalRunsToEmit,
-          publications,
           endedRunningRunIds,
         }),
       );
@@ -3209,6 +3173,5 @@ export async function commitNativeStatusDecision(input: {
   }
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
-  // The locked review round may have replaced the proposal with bounded repair.
-  return { ...committed, appliedDecision: input.decision };
+  return committed;
 }

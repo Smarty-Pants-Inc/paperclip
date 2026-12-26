@@ -17,7 +17,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
-import { NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS, NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
+import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
 import { inspectOnlineLegacyWorkspaceRecoveryHold } from "../services/online-legacy-workspace-recovery.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/continuation-ledger.js";
@@ -185,20 +185,15 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
 
   it.each([0, 2])("hands off an unsettled interruption exactly once at the deadline after %i bootstrap failures", async prior => {
     const f = await fail("interrupted", prior);
-    await h.db.insert(activityLog).values(Array.from({ length: 12 }, (_, index) => ({ companyId: f.companyId, actorType: "system",
+    await h.db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId: f.companyId, actorType: "system",
       actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: f.issueId,
-      details: { outcome: "queued" }, createdAt: new Date(Date.now() + (index < 6 ? -5 : 50) * 60_000) })));
+      details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
     await settleUnrecoverableExecutions(h.db);
     const pending = await f.hold();
     expect(pending.evidence.freshContinuationCheck).toMatchObject({ kind: "backoff" });
-    // The system's own check, 55 minutes on, comes before the hand-off. The task has used the continuations of the next
-    // hour too, so that check cannot continue it, and the hold goes to the board.
-    const { nextCheckAt } = pending.evidence.freshContinuationCheck as { nextCheckAt: number };
-    expect.soft(await executionControlSchedule(h.db).disposition()).toBe(nextCheckAt);
-    const due = nextCheckAt + NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS;
-    await settleUnrecoverableExecutions(h.db, new Date(pending.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS));
-    expect.soft(await f.cards()).toHaveLength(0);
-    await settleUnrecoverableExecutions(h.db, new Date(nextCheckAt - 1));
+    const due = pending.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS;
+    expect.soft(await executionControlSchedule(h.db).disposition()).toBe(due);
+    await settleUnrecoverableExecutions(h.db, new Date(due - 1));
     expect.soft(await f.cards()).toHaveLength(0);
     await settleUnrecoverableExecutions(h.db, new Date(due));
     await settleUnrecoverableExecutions(h.db, new Date(due + 1));

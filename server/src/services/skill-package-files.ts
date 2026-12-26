@@ -5,7 +5,6 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip, createGunzip } from "node:zlib";
 import { extract, pack } from "tar-stream";
-import type { SkillPackageFileMapping } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { REPOSITORY_CONTENT_DIR } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes, skillSnapshotHash, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES } from "./skill-snapshot.js";
@@ -33,23 +32,6 @@ export type SkillPackageManifest = {
   totalBytes: number;
   files: SkillPackageFile[];
 };
-
-// A historical mapping selects and renames files. Only the manifest describes the bytes and modes.
-export function mappedSkillPackageFiles(manifest: SkillPackageManifest, mappings: readonly SkillPackageFileMapping[] | null) {
-  if (!mappings) return manifest.files.map(file => {
-    assertSkillSnapshotPath(file.path);
-    return { ...file, sourcePath: file.path };
-  });
-  const byPath = new Map(manifest.files.map(file => [file.path, file]));
-  return mappings.map(({ path, sourcePath, kind, encoding }) => {
-    assertSkillSnapshotPath(path);
-    assertSkillSnapshotPath(sourcePath);
-    const file = byPath.get(sourcePath);
-    if (!file) throw new Error("Skill version references a missing package file");
-    return { ...file, path, sourcePath, kind, encoding: encoding ?? file.encoding };
-  });
-}
-
 const kinds = new Set(["skill", "markdown", "reference", "script", "asset", "other"]);
 export const packageSha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -145,8 +127,7 @@ const EXTRACT_WRITE_CONCURRENCY = 24;
 const EXTRACT_BUFFERED_ENTRY_MAX_BYTES = 4 * 1024 * 1024;
 const EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES = 16 * 1024 * 1024;
 
-export async function extractSkillPackageArchive(filename: string | Buffer, directory: string, manifest: SkillPackageManifest,
-  signal?: AbortSignal, destinations?: ReadonlyMap<string, string>) {
+export async function extractSkillPackageArchive(filename: string | Buffer, directory: string, manifest: SkillPackageManifest, signal?: AbortSignal) {
   const archive = extract();
   const expected = new Map(manifest.files.map(file => [`files/${file.path}`, file]));
   const expanded = boundedHashStream(MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_PACKAGE_FILES * 8192);
@@ -208,14 +189,7 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
       if (!file || entry.header.type !== "file" || entry.header.size !== file.size
         || entry.header.mode !== (file.executable ? 0o555 : 0o444)) throw new Error("Unexpected skill package archive entry");
       expected.delete(entry.header.name);
-      // Archive entries are never filesystem paths. Only the validated
-      // manifest and the selected version's mapping can name an output.
-      const relative = destinations ? destinations.get(file.path) : file.path;
-      if (!relative) {
-        entry.resume();
-        continue;
-      }
-      const target = path.join(directory, assertSkillSnapshotPath(relative));
+      const target = path.join(directory, file.path);
       const mode = file.executable ? 0o555 : 0o444;
       if (file.size <= EXTRACT_BUFFERED_ENTRY_MAX_BYTES) {
         await reserveWriteCapacity(file.size);
@@ -237,16 +211,16 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
             await ensureDir(path.dirname(target));
             signal?.throwIfAborted();
             const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-            let stat: BigIntStats | undefined;
+            let stat: BigIntStats;
             try {
               // Direct publication has no later copy step to restore umask-filtered bits.
               if (mode & umask) await output.chmod(mode);
               if (buffer.length > 0) await output.writeFile(buffer, { signal });
-              if (!destinations) stat = await output.stat({ bigint: true });
+              stat = await output.stat({ bigint: true });
             } finally {
               await output.close();
             }
-            if (stat) recordFileManifestVerification(target, stat, file.sha256);
+            recordFileManifestVerification(target, stat, file.sha256);
           })().catch(error => {
             if (!hasWriteError) {
               hasWriteError = true;
@@ -265,17 +239,17 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
         await ensureDir(path.dirname(target));
         const digest = boundedHashStream(file.size);
         const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-        let stat: BigIntStats | undefined;
+        let stat: BigIntStats;
         try {
           if (mode & umask) await output.chmod(mode);
           await pipeline(entry, digest.stream, output.createWriteStream({ autoClose: false }), { signal });
           const actual = digest.result();
           if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
-          if (!destinations) stat = await output.stat({ bigint: true });
+          stat = await output.stat({ bigint: true });
         } finally {
           await output.close();
         }
-        if (stat) recordFileManifestVerification(target, stat, file.sha256);
+        recordFileManifestVerification(target, stat, file.sha256);
       }
     }
     await reading;

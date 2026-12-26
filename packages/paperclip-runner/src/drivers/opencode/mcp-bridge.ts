@@ -265,7 +265,7 @@ function normalizeTools(
 
 function compileValidators(tools: readonly OpenCodeMcpToolDefinition[]): Map<string, ValidateFunction> {
   return new Map(tools.map((tool) => {
-    const admission = admitToolInputSchema(tool.inputSchema, { lazyCompile: true });
+    const admission = admitToolInputSchema(tool.inputSchema);
     if (!admission.ok) throw new Error(`OpenCode tool ${tool.name} has an invalid input schema`);
     return [tool.name, admission.validate];
   }));

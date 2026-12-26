@@ -7,10 +7,8 @@ import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
  * retried once under the new one (workspace-recovery-capture-policy).
  * 2: absolute or escaping symlinks are dropped and recorded instead of refusing the save.
  * 3: named pipes are excluded and recorded like sockets.
- * 4: a pack without its index, left by a fetch that was cut off, is saved as a plain file instead of refusing the save.
- *    An empty folder and an empty list of other object stores, left by another agent program, are passed over.
  */
-export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 4;
+export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
 
 /**
  * A portable, streaming workspace archive. This function is intentionally
@@ -134,7 +132,7 @@ export async function workspaceArchive(input: {
   };
   const git = (cwd: string, args: string[], stdin?: string) => new Promise<string>((resolve, reject) => {
     check();
-    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "pack.threads=1", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
       signal: input.signal, timeout: gitTimeoutMs(), maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
@@ -469,10 +467,6 @@ export async function workspaceArchive(input: {
   // history on every save. Connectivity proves every reachable object (refs,
   // index, saved Git state) is present; each loose object must hash to its
   // name; index-pack --verify hashes every packed object on several threads.
-  // Git reads a pack only through its .idx, and gives a received pack that name
-  // last. A pack without one was left by a fetch that was cut off: no object the
-  // connectivity check found came from it. It stays in the copy as it is, because
-  // nothing here can tell whether another store has what it holds.
   const verifyGitObjects = async (repo: string) => {
     await git(repo, ["fsck", "--connectivity-only", "--no-dangling"]);
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
@@ -495,8 +489,7 @@ export async function workspaceArchive(input: {
     }
     const packs = path.join(objects, "pack");
     const threads = Math.max(1, Math.min(8, os.availableParallelism?.() ?? os.cpus().length));
-    const names = new Set(await listing(packs));
-    for (const name of [...names].filter(name => name.endsWith(".pack") && names.has(`${name.slice(0, -5)}.idx`)).sort()) {
+    for (const name of (await listing(packs)).filter(name => name.endsWith(".pack")).sort()) {
       await git(repo, ["index-pack", "--verify", `--threads=${threads}`, path.join(packs, name)]);
     }
   };
@@ -518,8 +511,6 @@ export async function workspaceArchive(input: {
         if (!relative && (name === "pack" || name === "info" || /^[a-f0-9]{2}$/u.test(name))) { await visit(next); continue; }
         // Alternates are a separate local object store. The ordinary mirror
         // path still dissociates them; this offline path must not drop them.
-        // Another agent program leaves an empty one behind, which names no store.
-        if (relative === "info" && name === "alternates" && stat.isFile() && stat.size === 0n) continue;
         if (relative === "info" && ["alternates", "http-alternates"].includes(name)) failGitFile(repo, next, "alternate_object_store");
         if (relative === "info" && name === "commit-graphs" && stat.isDirectory()) continue;
         const object = /^[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?$/u.test(next)
@@ -527,11 +518,7 @@ export async function workspaceArchive(input: {
         if (object) {
           if (!stat.isFile()) fail("unsafe_git_link");
           files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String) });
-        } else if (!stat.isFile()) {
-          // The same program leaves an empty folder of this name. Nothing is lost without it.
-          if (name === ".claude-sandbox-noreplace" && stat.isDirectory() && !(await fs.readdir(path.join(objects, next))).length) continue;
-          failGitFile(repo, next, "not_a_regular_file");
-        }
+        } else if (!stat.isFile()) failGitFile(repo, next, "not_a_regular_file");
       }
     };
     await visit("");
