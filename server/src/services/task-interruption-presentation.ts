@@ -506,12 +506,14 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
-  // A stopped continuation can also be an acknowledged pre-start Stop. Offer its neutral notice
-  // before resolving ordinary Stops, but let a stranded accepted card keep its own Retry.
+  // Stopping the queued continuation itself returns the task to To do; stopping its source
+  // leaves it in progress. Offer the notice before resolving ordinary Stops, but let a
+  // stranded accepted card keep its own Retry.
   const stoppedContinuation = run.status === "cancelled" && run.resultJson?.cancelledByActorType === "user"
     && run.resultJson.firstTurnDispatchCommitted !== true
     && (run.errorCode === CAP_START_REFUSED || isRunLimitContinuationCode(run.scheduledRetryReason) || isRunLimitContinuationCode(run.capStartRetryReason))
-    && run.agentId === issue.assigneeAgentId && issue.status === "in_progress" && !wait && !retryWait && !action;
+    && run.agentId === issue.assigneeAgentId && (issue.status === "in_progress" || issue.status === "todo")
+    && !wait && !retryWait && !action;
   // A stranded person-accepted confirmation card has no draft to re-send. This is
   // presentation only; physical containment and pending cleanup keep their
   // execution-side gates, and no automatic replay runs. Legacy runs only qualify

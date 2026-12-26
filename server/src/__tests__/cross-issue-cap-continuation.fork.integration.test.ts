@@ -1022,6 +1022,33 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       expect(wakes).toMatchObject([{ status: "queued", error: null }]);
     }, 120_000);
 
+  async function retryStoppedRun(w: World, t: Task, observedRunId: string) {
+    await w.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+      args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, w.worker.id));
+    const retry = await asPerson(`/issues/${t.issueId}/retry`, "POST", { observedRunId, idempotencyKey: randomUUID() });
+    expect(retry).toMatchObject({ status: 202, body: { accepted: true, stale: false } });
+    await expect.poll(async () => w.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.issueId, t.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry'`)), { timeout: 30_000 }).toEqual([{ status: "succeeded" }]);
+  }
+
+  it.each(eachServer)("a Stop on the queued continuation itself offers Retry at the limit on %s (%s)", async (limit, count) => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    await run.turn("turn.completed");
+    const [planned] = (await w.end(t, run)).retries;
+    expect(await w.promote(planned!)).toMatchObject({ outcome: "promoted" });
+    expect(await pressStop(planned!.id)).toMatchObject({ status: 200, body: { id: planned!.id, status: "cancelled" } });
+
+    const detail = await asPerson(`/issues/${t.issueId}`);
+    expect(detail).toMatchObject({ status: 200, body: { status: "todo", interruption: {
+      state: "waiting_for_user", responsibility: "user", userAction: null,
+      observedRunId: planned!.id, canRetry: true, stoppedContinuation: { userId },
+    } } });
+    await retryStoppedRun(w, t, detail.body.interruption.observedRunId);
+    expect((await pageInterruption(t))?.stoppedContinuation).toBeUndefined();
+  }, 60_000);
+
   it.each(["reassigned", "done", "cancelled", "retried"])("retires the Stop notice once the task is %s", async change => {
     const w = await world(), t = await w.task(), run = await atLimit(w, t, "tool calls");
     await run.turn("turn.completed");
@@ -1030,13 +1057,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(await pageInterruption(t)).toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: null,
       observedRunId: planned!.id, canRetry: true, stoppedContinuation: { userId } });
     if (change === "retried") {
-      await w.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
-        args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, w.worker.id));
-      const retry = await asPerson(`/issues/${t.issueId}/retry`, "POST", { observedRunId: planned!.id, idempotencyKey: randomUUID() });
-      expect(retry).toMatchObject({ status: 202, body: { accepted: true, stale: false } });
-      await expect.poll(async () => w.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.issueId, t.issueId),
-        sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry'`)), { timeout: 30_000 }).toEqual([{ status: "succeeded" }]);
+      await retryStoppedRun(w, t, planned!.id);
     } else {
       await w.personUpdates(t.issueId, change === "reassigned" ? { assigneeAgentId: w.peer.id } : { status: change });
     }
