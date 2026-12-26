@@ -503,6 +503,69 @@ fn a_new_run_stopped_before_it_was_attached_does_not_open_that_conversation_eith
     }
 }
 
+/// A Runner that is started again for its run opens the conversation behind a barrier, often in the middle of a turn. A person's stop
+/// ends that start; what follows it neither starts the provider again nor gets the ended start's error.
+#[test]
+fn a_stop_while_a_running_turn_is_restored_leaves_the_conversation_to_the_next_run() {
+    for provider in ["codex", "pi_rpc"] {
+        let conversation = Conversation::new(provider, &["hold", "mute"]);
+        let mut runner = conversation.opened();
+        start_turn(&mut runner, 3);
+        follow(&mut runner, &mut Vec::new(), |events| {
+            count(events, "usage.reported") > 0
+        })
+        .unwrap();
+        runner.shutdown().unwrap();
+        drop(runner);
+
+        let mut again = conversation.runner();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        again.watch_for_stop(stop.clone());
+        let asks = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let ended = send(
+            &mut again,
+            4,
+            "runner.drain",
+            json!({"providerStartWaitMs": 60_000}),
+        )
+        .unwrap_err();
+        asks.join().unwrap();
+        assert_eq!(
+            ended.classification(),
+            Some("provider_start_stopped"),
+            "{provider}: {ended}"
+        );
+        again.watch_for_stop(std::sync::Arc::default());
+        let stopped = send(&mut again, 5, "turn.stop", json!({}))
+            .unwrap_or_else(|error| panic!("{provider}: the stop itself: {error}"));
+        assert_eq!(stopped.result["status"], "stopped", "{provider}");
+        for (sequence, command) in [(6, "runner.drain"), (7, "runner.suspend")] {
+            send(&mut again, sequence, command, json!({}))
+                .unwrap_or_else(|error| panic!("{provider} {command}: {error}"));
+        }
+        assert_eq!(conversation.saved()["lifecycle"], "prepared", "{provider}");
+        assert_eq!(conversation.provider()["processes"], 2, "{provider}");
+        again.shutdown().unwrap();
+        drop(again);
+
+        let mut next = conversation.runner();
+        send(&mut next, 8, "session.open", json!({})).unwrap();
+        start_turn(&mut next, 9);
+        let mut events = Vec::new();
+        follow(&mut next, &mut events, |events| {
+            count(events, "turn.completed") > 0
+        })
+        .unwrap();
+        let state = conversation.provider();
+        assert_eq!(state["resumed"], 1, "{provider}: the same conversation");
+        assert_eq!(state["turns"]["late-turn-2"], "completed", "{provider}");
+        next.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn a_compaction_that_pi_tells_again_is_recorded_once() {
     let conversation = Conversation::new("pi_rpc", &["finish", "compacts"]);

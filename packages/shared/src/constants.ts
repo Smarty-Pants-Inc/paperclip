@@ -1177,6 +1177,8 @@ export const RUN_STARTUP_STAGES = [
   "preparing_workspace",
   // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
   "saving_last_turn",
+  // Fork: the same, while the run waits for a computer that holds the only copy of the last answer and doesn't respond.
+  "computer_not_responding",
   "restoring_session",
   "connecting_tools",
   "starting_agent",

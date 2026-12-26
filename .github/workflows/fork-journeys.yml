@@ -183,10 +183,16 @@ jobs:
           retention-days: 14
 
   fork-journeys:
-    name: fork journeys
-    # Runs only when the journeys are due, and then passes only when every journey job passed. When they are not due
-    # (a draft, or a push the back-to-draft rule sends back for review) it is skipped like pr.yml's CI job, and a skipped
-    # check is not a success for the merge rules.
+    # Runs only when the journeys are due, and then passes only when every journey job passed. The merge rules read the
+    # newest check named "fork journeys" on the head. GitHub fills a matrix value into a job's name only when the job
+    # runs; a skipped one is called "fork ${{ matrix.result }}", as it stands here. So a run that is not due (a draft, a
+    # label that is no CI label) reports nothing under the real name: the last real result stands, and a head with none
+    # has no such check, which is not a success. Keep the word before the value: without it GitHub calls the skipped job
+    # "matrix.result".
+    name: fork ${{ matrix.result }}
+    strategy:
+      matrix:
+        result: [journeys]
     needs: [plan, journeys]
     if: ${{ always() && needs.plan.outputs.due == 'true' }}
     runs-on: ubuntu-slim
