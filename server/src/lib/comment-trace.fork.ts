@@ -14,14 +14,27 @@ function record(value: unknown): Context {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Context : {};
 }
 
+/** Only the original wake payload can tell us that a person named a comment.
+ * A waiting receipt's commentId can just be the last message in the queue. */
+export function userTraceRequest(userId: string, payload: unknown) {
+  const id = record(payload).commentId;
+  const commentId = typeof id === "string" ? id.trim() : "";
+  return {
+    debug: { providerTrace: "raw" },
+    providerTraceRequestedBy: userId,
+    ...(commentId ? { providerTraceCommentRequests: [{ userId, commentId, among: [commentId], beside: [commentId] }] } : {}),
+  };
+}
+
 function requests(context: Context, waiting: string[] = []): Request[] {
   const userId = requester(context);
   if (!userId) return [];
   // A saved list is final, even an empty one: never infer a new target after a split.
   if (Array.isArray(context.providerTraceCommentRequests)) return context.providerTraceCommentRequests
     .map(r => ({ among: r.commentId ? [r.commentId] : [], beside: [], ...r }));
+  // Older servers saved no list. Even one waiting message is not evidence of a named target.
   const own = queuedCommentIdsFromRunContext(context);
-  return [{ userId, ...(own.length === 1 ? { commentId: own[0] } : {}), among: own.length ? own : waiting, beside: [] }];
+  return [{ userId, among: own.length ? own : waiting, beside: [] }];
 }
 
 /** The same requests, each once, now that these messages wait together. */

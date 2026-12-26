@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: the permission change needs exclusive control of the event writer and drain
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -267,6 +267,67 @@ it("does not take an agent's note that the queue refuses for a split", async () 
     .where(eq(agents.id, t.agentId));
   await dispatch();
   await t.check(Object.values(ids), a);
+}, 90_000);
+
+it.each(["older button", "named comment"])("A withdraws the first of two messages after B's request: %s", async kind => {
+  const t = await setup(true);
+  const ids: Record<string, string> = {};
+  await t.queued(async () => {
+    await t.play("A1", ids);
+    if (kind === "older button") await t.press(b);
+    else await t.wake(b, ids["1"]);
+    const waiting = sql`${agentWakeupRequests.agentId} = ${t.agentId}
+      and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null`;
+    const merged = (count: number) => waitFor(async () =>
+      (await server.db.select().from(agentWakeupRequests).where(waiting)).some(r => r.coalescedCount === count));
+    await merged(1);
+    if (kind === "older button") {
+      // Before the update a waiting receipt kept B's name, the setting's source and no request list.
+      await server.db.update(agentWakeupRequests).set({
+        payload: sql`jsonb_set(${agentWakeupRequests.payload} #- '{_paperclipWakeContext,providerTraceCommentRequests}',
+          '{_paperclipWakeContext,providerTraceRequestSource}', '"agent_debug_setting"')`,
+      }).where(waiting);
+    }
+    await api(`/agents/${t.agentId}`, "PATCH", { runtimeConfig: { debug: {} } });
+    await t.play("A2", ids);
+    await merged(2);
+    await t.play("A-1", ids);
+  });
+  await dispatch();
+  await t.check([ids["2"]!], kind === "older button" ? b : null);
+}, 90_000);
+
+it.each(["activity", "metadata", "directory"])("continues without a trace or activity on a refused %s write", async fault => {
+  const t = await setup(false);
+  await drain();
+  const { id } = await t.press(a);
+  const previous = process.env.PROVIDER_TRACE_BASE_PATH;
+  try {
+    // Refuse only this new run's insert in the isolated test database, after admission.
+    if (fault === "activity") {
+      await server.db.execute(sql`alter table activity_log add constraint refuse_capture_activity
+        check (run_id <> ${id} or action <> 'provider_trace.capture_requested') not valid`.inlineParams());
+    } else if (fault === "metadata") {
+      await server.db.execute(sql`alter table provider_trace_records add constraint refuse_capture_metadata
+        check (run_id <> ${id}) not valid`.inlineParams());
+    } else {
+      const dir = join(server.root, "read-only-traces");
+      await mkdir(dir, { mode: 0o500 });
+      process.env.PROVIDER_TRACE_BASE_PATH = dir;
+    }
+    await dispatch();
+    await waitFor(async () => (await t.runs()).some(r => r.id === id && r.status === "succeeded"));
+    await waitFor(async () => (await api("/instance/task-drain")).quiescent);
+    const traces = await api(`/companies/${t.companyId}/provider-traces?runIds=${id}`);
+    const activity: Array<{ runId: string; action: string }> = await api(`/companies/${t.companyId}/activity?entityType=heartbeat_run`);
+    const entries = activity.filter(x => x.runId === id && x.action === "provider_trace.capture_requested");
+    console.info("CAPTURE_PROOF", JSON.stringify({ fault, id, traces: traces.length, entries: entries.length }));
+    expect(traces).toEqual([]);
+    expect(entries).toEqual([]);
+  } finally {
+    if (previous === undefined) delete process.env.PROVIDER_TRACE_BASE_PATH;
+    else process.env.PROVIDER_TRACE_BASE_PATH = previous;
+  }
 }, 90_000);
 
 it("reports the button's request with the run that takes it, and not on a run that never starts", async () => {

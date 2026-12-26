@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { providerTraceRecords } from "@paperclipai/db";
+import { afterTransactionCommit, providerTraceRecords } from "@paperclipai/db";
 import type {
   ProviderTraceFrame,
   ProviderTraceMetadata,
@@ -14,7 +14,8 @@ import { isObjectJournalBusyError, type ObjectJournalIOPriority } from "./object
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { loadStorageConfig } from "../storage/config.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, persistActivity, publishActivity } from "./activity-log.js";
+import { traceReported } from "./agent-trace-setting.fork.js";
 
 export const PROVIDER_TRACE_MAX_BYTES = 64 * 1024 * 1024;
 // Seam 0271: raw provider traces are kept (0) unless PAPERCLIP_PROVIDER_TRACE_RETENTION_MS sets an expiry in ms.
@@ -394,14 +395,10 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     companyId: string;
     provider: string;
     requestedBy: string;
+    activity?: { agentId: string; fromSetting: boolean };
     assertWriterAuthority?: () => Promise<void>;
   }) {
-    const existing = await db
-      .select()
-      .from(providerTraceRecords)
-      .where(eq(providerTraceRecords.runId, input.runId))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const existing = await getByRun(input.runId, input.companyId);
     if (existing) {
       if (importingProviderTraceRef(existing.traceRef)) throw new Error("provider_trace_import_in_progress");
       const now = new Date();
@@ -430,16 +427,43 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const handle = await fs.open(filePath, "wx", 0o600);
     await handle.close();
     await fs.chmod(filePath, 0o600);
-    const expiresAt = new Date(PROVIDER_TRACE_RETENTION_MS === 0 ? Date.parse("9999-12-31T23:59:59Z") : Date.now() + PROVIDER_TRACE_RETENTION_MS);
+    // Use the same transaction clock as the metadata and activity createdAt defaults.
+    const expiresAt = PROVIDER_TRACE_RETENTION_MS === 0
+      ? new Date("9999-12-31T23:59:59Z")
+      : sql`now() + ${PROVIDER_TRACE_RETENTION_MS} * interval '1 millisecond'`;
     const values = {
       runId: input.runId, companyId: input.companyId, status: "capturing", provider: input.provider,
       traceRef, requestedBy: input.requestedBy, expiresAt,
     };
     const row = await db.transaction(async tx => {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerTraceRetention);
-          return (await tx.insert(providerTraceRecords).values(values).returning())[0];
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerTraceRetention);
+      // The unique run index elects one creator. A reopen never reports again, and
+      // an older server may already have reported this run at queue admission.
+      const [created] = await tx.insert(providerTraceRecords).values(values).returning();
+      if (!created) throw new Error("provider_trace_metadata_create_failed");
+      if (input.activity && !(await traceReported(tx, { companyId: input.companyId, id: input.runId }))) {
+        const { agentId, fromSetting } = input.activity;
+        const { activity, publication } = await persistActivity(tx, {
+          companyId: input.companyId,
+          actorType: fromSetting ? "system" : "user",
+          actorId: fromSetting ? "system" : input.requestedBy,
+          agentId,
+          runId: input.runId,
+          action: "provider_trace.capture_requested",
+          entityType: "heartbeat_run",
+          entityId: input.runId,
+          details: {
+            mode: "raw",
+            ...(fromSetting ? { source: "agent_debug_setting" } : {}),
+            retentionHours: PROVIDER_TRACE_RETENTION_MS ? PROVIDER_TRACE_RETENTION_MS / 3_600_000 : null,
+            maxBytes: PROVIDER_TRACE_MAX_BYTES,
+          },
         });
-    if (!row) throw new Error("provider_trace_metadata_create_failed");
+        if (!activity) throw new Error("provider_trace_activity_create_failed");
+        afterTransactionCommit(() => publishActivity(publication));
+      }
+      return created;
+    });
     if (objectProviderTraceRef(traceRef)) {
       if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
       await objectStore().open(traceRef, filePath, input.assertWriterAuthority);

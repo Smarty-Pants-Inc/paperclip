@@ -210,6 +210,7 @@ import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { authorizeAgentInboxRead, isAgentsResponsibleUser, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { userTraceRequest } from "../lib/comment-trace.fork.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -7507,10 +7508,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           ? { resumeIntent: true }
           : {}),
         ...(req.body.debug?.providerTrace === "raw"
-          ? {
-              debug: { providerTrace: "raw" },
-              providerTraceRequestedBy: req.actor.userId ?? "local-admin",
-            }
+          ? userTraceRequest(req.actor.userId ?? "local-admin", wakePayload)
           : {}),
       },
     });
@@ -7590,9 +7588,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       contextSnapshot.forceFreshSession = true;
     }
     if (providerTraceRequested) {
-      contextSnapshot.debug = { providerTrace: "raw" };
-      contextSnapshot.providerTraceRequestedBy =
-        req.actor.userId ?? "local-admin";
+      Object.assign(contextSnapshot, userTraceRequest(req.actor.userId ?? "local-admin", body.payload));
       if (body.reason === "rerun_with_provider_trace") {
         contextSnapshot.resumeIntent = true;
       }

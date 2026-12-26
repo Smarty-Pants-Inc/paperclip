@@ -57,7 +57,7 @@ import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace,
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
-import { traceReported, traceRequester } from "./agent-trace-setting.fork.js";
+import { traceRequester } from "./agent-trace-setting.fork.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -477,10 +477,7 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
-import {
-  PROVIDER_TRACE_RETENTION_MS,
-  providerTraceStore,
-} from "./provider-trace-store.js";
+import { providerTraceStore } from "./provider-trace-store.js";
 import { getServerAdapter, runningProcesses } from "../adapters/index.js";
 
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
@@ -2822,34 +2819,6 @@ export function heartbeatService(
       delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
       if (providerTraceRequested) {
         const requestedBy = readNonEmptyString(context.providerTraceRequestedBy);
-        const fromSetting = !traceRequester(context);
-        // Reported here and not by the route, once: a requested run can end before it starts, or start again. The route
-        // of an older server may already have reported a run that waited during the update.
-        if (requestedBy && !(await traceReported(db, run))) {
-          try {
-            await logActivity(db, {
-              companyId: run.companyId,
-              actorType: fromSetting ? "system" : "user",
-              actorId: fromSetting ? "system" : requestedBy,
-              agentId: run.agentId,
-              runId: run.id,
-              action: "provider_trace.capture_requested",
-              entityType: "heartbeat_run",
-              entityId: run.id,
-              details: {
-                mode: "raw",
-                ...(fromSetting ? { source: "agent_debug_setting" } : {}),
-                retentionHours: PROVIDER_TRACE_RETENTION_MS ? PROVIDER_TRACE_RETENTION_MS / 3_600_000 : null, // null: kept
-                maxBytes: 64 * 1024 * 1024,
-              },
-            });
-          } catch (error) {
-            logger.warn(
-              { error, runId: run.id },
-              "provider trace capture audit could not be recorded",
-            );
-          }
-        }
         try {
           providerTraceCapture = await traceStore.prepare({
             assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
@@ -2859,11 +2828,12 @@ export function heartbeatService(
               readNonEmptyString(parseObject(agent.adapterConfig).provider) ??
               agent.adapterType,
             requestedBy: requestedBy ?? "local-admin",
+            activity: { agentId: run.agentId, fromSetting: !traceRequester(context) },
           });
         } catch (error) {
           logger.warn(
             { error, runId: run.id },
-            "provider trace sidecar could not be prepared",
+            "provider trace could not be opened; continuing the run without capture",
           );
         }
       }
