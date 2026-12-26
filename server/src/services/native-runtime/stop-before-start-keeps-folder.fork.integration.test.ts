@@ -3,18 +3,24 @@
 // stand-in at its plug-in's RPC edge: a test holds or refuses exactly the named transfer, and nothing else.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { chmodSync } from "node:fs";
+import { chmod, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, runIdentityContexts, issueRecoveryActions, environmentLeases } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
@@ -33,11 +39,19 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Task;
   const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
-  let letGo = () => {}, stopServer = async () => {};
+  let letGo = () => {}, stopServer = async () => {}, leave = async () => {}, joined: ReturnType<typeof createDeliveryWorkCoordinator> | null = null;
+  async function join() {
+    joined = createDeliveryWorkCoordinator({ owner: t.db, crossProcessQueues: true, canRun: () => true, onError: () => undefined });
+    const parted = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat, joined);
+    leave = async () => { leave = async () => {}; await parted(); };
+  }
   /** One case on a task of its own. With files of its own the agent's warm session is put away while the run is still being
    * prepared, before its executor. It ends here and not in a hook: the fixture closes the database before any hook of ours. */
   async function onTask(agentFiles: boolean, body: () => Promise<void>) {
     t = await refusingSandboxTask(fixture, { agentFiles });
+    // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+    joined = null;
+    if (crossProcessWorkEnabled()) await join();
     try { await body(); }
     finally {
       letGo();
@@ -46,6 +60,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       await stopServer();
       // The background work looks at every task: what a failed case left open must not run in the next one.
       await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await leave();
       await t.close();
     }
   }
@@ -79,7 +94,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
 
   /** The server's own background work, as index.ts registers it: a parked message is released by it and by nothing else. */
   async function startServer() {
-    const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    const work = joined ?? createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
     const run = () => true, { heartbeat } = t;
     const cleanup = registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
       sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } });
@@ -91,7 +106,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeResultCommitWork(work, run),
       heartbeat.registerUnsafeWorkspaceExportWork(work, run), heartbeat.registerCancelledWorkspacePreservationWork(work, run)];
     await Promise.all(passes.map(pass => pass.ready));
-    stopServer = async () => { stopServer = async () => {}; await work.stop(); };
+    stopServer = async () => { stopServer = async () => {}; if (joined) { await leave(); await join(); } else await work.stop(); };
   }
 
   /** Until the person's words were answered. How long that may take is the caller's bound. */
@@ -162,6 +177,29 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     await expectKept(first, "Only April, please.", 2);
   }), 240_000);
 
+  boxIt("leaves no hold on the task when the person stops such a start and writes nothing more", () => onTask(false, async () => {
+    await firstTurn();
+    const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
+    expect((await stop(run.id)).status).toBe(200);
+    saved();
+    await draining;
+    await expect.poll(() => owner(run.id), { timeout: 60_000 }).toBeNull();
+    const scope = { companyId: t.companyId, issueId: t.issueId };
+    for (let pass = 0; pass < 2; pass++) {
+      await t.heartbeat.reapOrphanedRuns();
+      await settleUnrecoverableExecutions(t.db, new Date());
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId, onError: error => { throw error; } });
+      await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+      await t.heartbeat.checkAssignedWorkInvariant(scope);
+      await t.heartbeat.drainActiveRunExecutions();
+    }
+    const [task] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId));
+    expect.soft(task!.status).toBe("in_progress");
+    expect.soft(await t.db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), eq(issueRecoveryActions.status, "active")))).toEqual([]);
+    expect((await t.runs()).map(each => each.status)).toEqual(["succeeded", "cancelled"]);
+  }), 240_000);
+
   boxIt.each([false, true])("keeps folder and conversation when that save got through before the person wrote on (agent files: %s)", agentFiles => onTask(agentFiles, async () => {
     const first = await firstTurn();
     const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
@@ -206,6 +244,25 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
       await expectKept(first, "Only April, please.", 2);
     }), 240_000);
+
+  // Nobody presses Stop here. The start fails while it is still being prepared: for a moment the server may not read the
+  // agent's own files, so it cannot put the warm session away. The run then still holds the sandbox, and nobody asks for it.
+  boxIt("goes on by itself when the start failed while it was still being prepared", () => onTask(true, async () => {
+    const first = await firstTurn(), agentFolder = dirname(t.agentFiles), { mode } = await stat(agentFolder);
+    letGo = () => chmodSync(agentFolder, mode);
+    await chmod(agentFolder, 0);
+    await t.say("Check April too.");
+    await t.drain();
+    const failed = (await t.runs())[1]!;
+    expect(failed, failed.error ?? "start").toMatchObject({ status: "failed", runtimeMode: "legacy", errorCode: "native_predecessor_retirement_unproven" });
+    const sandbox = async () => (await t.db.select({ status: environmentLeases.status }).from(environmentLeases)
+      .where(eq(environmentLeases.heartbeatRunId, failed.id)))[0]!.status;
+    expect(await sandbox(), "the failed run still holds the sandbox").toBe("active");
+    letGo();
+    await answered("Check April too.");
+    expect.soft(await sandbox(), "the failed run gave the sandbox back").not.toBe("active");
+    await expectKept(first, "Check April too.", 2);
+  }), 240_000);
 
   /** The half-minute pass over what an ended owner left behind, as index.ts runs it. Its report on the unsaved folders. */
   const ownershipPass = async () => (await runOwnershipReconciliationPass(t.db, { state: createOwnershipReportState(), record: true }))
@@ -295,10 +352,10 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     return async () => { await t.db.execute(sql.raw(`drop function if exists no_next_try cascade`)); };
   }
 
-  // The next turn after a start that failed or was stopped is a run of the one who writes. Another person than the one that start
-  // worked for begins anew.
-  boxIt.each(["a Stop", "a failed save, and no next try waits"] as const)(
-    "begins a new conversation for another person after the start that waited was ended by %s", ending => onTask(false, async () => {
+  // A start that a person stopped while it waited did no work: whoever writes next goes on in the task's conversation, as with any message. The
+  // next turn after a start that failed is a run of the one who writes, and another person than the one it worked for begins anew.
+  boxIt.each([["goes on", "a Stop"], ["begins a new conversation", "a failed save, and no next try waits"]] as const)(
+    "%s for another person after the start that waited was ended by %s", (what, ending) => onTask(false, async () => {
       const first = await firstTurn();
       const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
       const again = ending === "a Stop" ? null : await noNextTry();
@@ -321,9 +378,10 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       // The run opened for the one who wrote. The first person's own message can still join its turn later.
       expect.soft((await t.db.select({ person: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
         .where(and(eq(runIdentityContexts.runId, last.id), eq(runIdentityContexts.messageId, comment)))), seen).toEqual([{ person, cause: "instruction" }]);
-      expect.soft(last.nativeSessionId, seen).not.toBe(first.nativeSessionId);
-      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(2);
-      expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(0);
+      const same = what === "goes on", turns = await t.turns();
+      expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(same);
+      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(same ? 1 : 2);
+      expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(same ? turns.length - 1 : 0);
     }), 480_000);
 
   // The server's next try is that start once more: the same person's, in the same conversation. Whoever writes while it waits joins it, as

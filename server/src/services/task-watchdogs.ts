@@ -26,6 +26,7 @@ import { parseObject } from "../adapters/utils.js";
 import { logActivity } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
+import { closedPlace } from "./new-private-root.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
 
@@ -1585,6 +1586,10 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       };
     }
 
+    // A closed project takes no new review task. Every sweep would ask again, so leave the watched task as it is.
+    if (!existingWatchdogIssue && await closedPlace(db, watchdog.companyId, { taskIds: [sourceIssue.id] })) {
+      return { state: "skipped" as const, reason: "project_closed" };
+    }
     const watchdogIssue = await ensureReusableWatchdogIssue({
       watchdog,
       sourceIssue,

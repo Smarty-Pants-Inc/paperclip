@@ -9,6 +9,13 @@ export function reusableSandboxKeptAfterReplacement(lease: Pick<EnvironmentLease
   return typeof marker === "object" && marker !== null && !Array.isArray(marker);
 }
 
+/** Fork: the mark is the server's own, on the one lease it was written on. */
+export function withoutReplacementMarker<T extends Record<string, unknown> | null | undefined>(metadata: T): T {
+  if (!metadata || !Object.hasOwn(metadata, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY)) return metadata;
+  const { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: _mark, ...rest } = metadata;
+  return rest as T;
+}
+
 // Fork: cleanup is not task use. Read the marker on the row being written,
 // not a possibly older copy selected before the replacement committed.
 export function cleanupLastUsedAt(now: Date) {
@@ -22,8 +29,20 @@ export function reusableSandboxRetired(lease: Pick<EnvironmentLease, "metadata">
     && (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { disposition?: unknown }).disposition === "retire";
 }
 
+/** Fork: it was given up, and no other sandbox has taken its place. The task's next run tries it once more (tryRetiredSandboxOnceMore). */
+export const reusableSandboxAwaitsRun = (lease: Pick<EnvironmentLease, "metadata">): boolean => reusableSandboxRetired(lease)
+  && (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { replacementLeaseId?: unknown }).replacementLeaseId == null;
+
 export function reusableSandboxRetiredSql() {
   return sql`coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire', false)`;
+}
+
+/** Fork: the run that tries a retired sandbox once more. The mark stays until that run has taken the sandbox over. */
+export const reusableSandboxTriedBySql = () => sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'triedBy'`;
+
+/** Fork: a sandbox this run may take: one that nothing marked, or the retired one it tries once more. */
+export function reusableSandboxFreeForSql(runId: string | null | undefined) {
+  return sql`(${reusableSandboxNotKeptAfterReplacementSql()} or (${reusableSandboxRetiredSql()} and ${reusableSandboxTriedBySql()} = ${runId ?? ""}))`;
 }
 
 export function reusableSandboxNotKeptAfterReplacementSql() {
