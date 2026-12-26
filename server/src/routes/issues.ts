@@ -261,6 +261,7 @@ import {
   type IssueWakeDiagnosticWakeFailureClass,
   type IssueWakeDiagnosticWakeRequest,
   type IssueWakeDiagnosticsResponse,
+  type IssueRelatedWorkSummary,
   type IssueRelationIssueSummary,
   type IssueLockedStub,
   type IssueReviewPolicy,
@@ -4134,6 +4135,9 @@ export function issueRoutes(
   const documentAnnotationsSvc = documentAnnotationService(db);
   const decisionTrainingSvc = decisionTrainingService(db);
   const issueReferencesSvc = issueReferenceService(db);
+  const referencesForDiff = (id: string) => issueReferencesSvc.listIssueReferenceSummary(id, undefined, { forDiff: true });
+  const diffReferencesSince = async (id: string, before: IssueRelatedWorkSummary) =>
+    issueReferencesSvc.diffIssueReferenceSummary(before, await referencesForDiff(id));
   const issueThreadInteractionsSvc = issueThreadInteractionService(db);
   const questionResponseDeliveries = questionResponseDeliveryService(db, {
     heartbeat,
@@ -13048,8 +13052,7 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const thread = await documentAnnotationsSvc.createThread(
         issue.id,
         keyParsed.data,
@@ -13059,12 +13062,7 @@ export function issueRoutes(
       const firstComment = thread.comments[0];
       if (firstComment)
         await issueReferencesSvc.syncAnnotationComment(firstComment.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -13167,8 +13165,7 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const comment = await documentAnnotationsSvc.addComment(
         issue.id,
         keyParsed.data,
@@ -13177,12 +13174,7 @@ export function issueRoutes(
         annotationActor,
       );
       await issueReferencesSvc.syncAnnotationComment(comment.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -13437,8 +13429,7 @@ export function issueRoutes(
 
       const actor = getActorInfo(req);
       const sourceTrust = await sourceTrustForActorWrite(issue, actor);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13461,12 +13452,7 @@ export function issueRoutes(
           : null;
       await issueReferencesSvc.syncDocument(doc.id);
       await externalObjectsSvc.syncDocumentSafely(doc.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
       const remappedAnnotations = result.created
         ? []
         : await documentAnnotationsSvc.remapOpenThreadsForDocument({
@@ -13740,8 +13726,7 @@ export function issueRoutes(
       }
 
       const actor = getActorInfo(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const result = await documentsSvc.restoreIssueDocumentRevision({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13750,13 +13735,8 @@ export function issueRoutes(
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
       });
       await issueReferencesSvc.syncDocument(result.document.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
       await externalObjectsSvc.syncDocumentSafely(result.document.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
       const remappedAnnotations =
         await documentAnnotationsSvc.remapOpenThreadsForDocument({
           issueId: issue.id,
@@ -13886,8 +13866,7 @@ export function issueRoutes(
       });
       return;
     }
-    const referenceSummaryBefore =
-      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceSummaryBefore = await referencesForDiff(issue.id);
     const removed = await documentsSvc.deleteIssueDocument(
       issue.id,
       keyParsed.data,
@@ -13897,13 +13876,8 @@ export function issueRoutes(
       return;
     }
     await issueReferencesSvc.deleteDocumentSource(removed.id);
-    const referenceSummaryAfter =
-      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
     if (removed) await externalObjectsSvc.syncDocumentSafely(removed.id);
-    const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-      referenceSummaryBefore,
-      referenceSummaryAfter,
-    );
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: issue.companyId,
@@ -17321,7 +17295,7 @@ export function issueRoutes(
             })) ||
           shouldResumeInProgressScheduledRetry);
       const updateReferenceSummaryBefore = titleOrDescriptionChanged
-        ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
+        ? await referencesForDiff(existing.id)
         : null;
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
@@ -18652,7 +18626,7 @@ export function issueRoutes(
         await externalObjectsSvc.syncIssueSafely(issue.id);
       }
       const updateReferenceSummaryAfter = titleOrDescriptionChanged
-        ? await issueReferencesSvc.listIssueReferenceSummary(issue.id)
+        ? await issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, { forDiff: !!commentBody })
         : null;
       const updateReferenceDiff =
         updateReferenceSummaryBefore && updateReferenceSummaryAfter
@@ -19092,9 +19066,7 @@ export function issueRoutes(
       let goalCommentSteered = false;
       let lostReviewPathRef: string | null = null;
       if (commentBody) {
-        const commentReferenceSummaryBefore =
-          updateReferenceSummaryAfter ??
-          (await issueReferencesSvc.listIssueReferenceSummary(issue.id));
+        const commentReferenceSummaryBefore = updateReferenceSummaryAfter ?? await referencesForDiff(issue.id);
         const addCommentAndReceipt = async (tx: Db) => {
           const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
           const saved = await svc.addComment(
@@ -23036,7 +23008,7 @@ export function issueRoutes(
               issue.companyId,
               req.body.body,
             ),
-        issueReferencesSvc.listIssueReferenceSummary(issue.id),
+        referencesForDiff(issue.id),
       ]);
       const reopenRequested = req.body.reopen === true && !isConversation(issue);
       const resumeRequested = req.body.resume === true && !isConversation(issue);
@@ -23672,14 +23644,8 @@ export function issueRoutes(
           })
         : issueReferencesSvc
             .syncComment(comment.id)
-            .then(() => issueReferencesSvc.listIssueReferenceSummary(currentIssue.id))
-            .then((commentReferenceSummaryAfter) => {
-              const commentReferenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-                commentReferenceSummaryBefore,
-                commentReferenceSummaryAfter,
-              );
-              return logActivity(db, buildCommentActivity(commentReferenceDiff));
-            });
+            .then(() => diffReferencesSince(currentIssue.id, commentReferenceSummaryBefore))
+            .then(diff => logActivity(db, buildCommentActivity(diff)));
       const externalSyncPromise = externalObjectsSvc.syncCommentSafely(comment.id);
       const runActivityPromise = actor.runId
         ? heartbeat

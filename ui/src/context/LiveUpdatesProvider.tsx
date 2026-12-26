@@ -1,6 +1,6 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
 import { withLocalOperatorSocketToken } from "../lib/local-operator";
-import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
+import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, issueUpdateChangesTaskWait, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
@@ -74,6 +74,7 @@ import type {
   HeartbeatRun,
   Issue,
   IssueComment,
+  IssueSignFields,
   LiveEvent,
   RecordRequirementDto, ResponsibilityCoordinationOverview,
   ResponsibilityDetail, ResponsibilityOverview, UserProfileResponse,
@@ -2369,12 +2370,18 @@ const BOARD_TASK_CHANGES = [
 ];
 const BOARD_DECISION_PROJECTION_ACTIONS = new Set(["board.task.created", ...BOARD_TASK_CHANGES]);
 
-// Changes to a task's sign or to fields that related tasks embed in their summaries.
+// A task's last open child or blocker can change its sign without an event on the waiting task.
+const TASK_WAIT_CHANGES = new Set([
+  "issue.deleted", "issue.child_deleted", "issue.child_created", "issue.blockers_updated", "issue.checked_out",
+  "board.task.dependencies_changed", "board.task.completed", "board.task.cancelled", "board.task.reopened",
+]);
 const ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS = new Set([
-  "issue.updated",
-  "issue.deleted",
+  "issue.updated", "issue.created", "board.task.created",
+  "issue.comment_cancelled", "issue.comment_deleted", "issue.queued_comment_discarded",
+  "issue.interaction_cancelled", "issue.interaction.withdrawn",
+  "issue.recovery_action_created", "issue.execution_recovery_handed_off", "issue.execution_recovery_settled",
+  "issue.provider_limit_retry_settled", "issue.workspace_recovered", "issue.workspace_recovery_required",
   "issue.status_decision_recorded",
-  "issue.checked_out",
   "issue.released",
   "issue.recovery_action_resolved",
   "issue.recovery_generation_replaced",
@@ -2401,12 +2408,26 @@ const BOARD_COMMENT_PRODUCING_ACTIONS = new Set([
   "issue.thread_interaction_resolved",
 ]);
 
-/** A signed-in approval event omits the linked IDs. Only a task showing a sign the approval can change needs a read. */
-function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, refs: string[] | undefined, source: "issue" | "approval") {
+function taskSignChange(action: string, payload: Record<string, unknown>, parents?: string[]) {
+  if (action === "issue.tree_cancel_status_updated" || action === "issue.tree_restore_status_updated") return "tree";
+  if (action === "issue.comment_added" || action === "board.comment.posted") return payload.actorType === "user" ? "comment" : null;
+  if (TASK_WAIT_CHANGES.has(action)) return "wait";
+  if (action === "issue.updated" && (payload.taskWaitChanged ?? issueUpdateChangesTaskWait(payload.details))) return "wait";
+  if ((action === "issue.created" || action === "board.task.created") && (parents?.length || readRecord(payload.details)?.parentId)) return "wait";
+  return action.startsWith("issue.thread_interaction_") || action.startsWith("issue.monitor_")
+    || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action) ? "issue" : null;
+}
+
+/** Signed-in approvals omit linked IDs; tree operations name only the root. */
+function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, refs: string[] | undefined,
+  source: "issue" | "approval" | "wait" | "comment" | "tree") {
   const changed = refs && new Set(refs);
-  const matches = (task: { id?: string; issueId?: string; identifier?: string | null; status: string; displayStatus?: string }) =>
-    changed ? changed.has(task.id ?? task.issueId ?? "") || changed.has(task.identifier ?? "")
+  const matches = (task: IssueSignFields & { id?: string; issueId?: string; identifier?: string | null; status: string }) => {
+    if (source === "tree" || (source === "wait" && task.status === "blocked")) return true;
+    if (source === "comment" && !task.actionRequired) return false;
+    return changed ? changed.has(task.id ?? task.issueId ?? "") || changed.has(task.identifier ?? "")
       : ["blocked", "in_review", "paused"].includes(task.displayStatus ?? task.status);
+  };
   const embeds = (task: Issue) => task.blockedBy?.some(matches) || task.blocks?.some(matches)
     || task.relatedWork?.outbound?.some(item => matches(item.issue)) || task.relatedWork?.inbound?.some(item => matches(item.issue));
   queryClient.invalidateQueries({
@@ -2414,7 +2435,9 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
     predicate: ({ state }) => {
       const task = state.data as Issue | undefined;
       // Issue events already refresh their own detail, including any deferral for the visible task.
-      return !!task && (!task.companyId || task.companyId === companyId) && (matches(task) ? source === "approval" : !!embeds(task));
+      if (!task || (task.companyId && task.companyId !== companyId)) return false;
+      if (source !== "approval" && changed?.has(task.id)) return false;
+      return matches(task) || !!embeds(task);
     },
   });
 
@@ -2803,9 +2826,8 @@ function invalidateActivityQueries(
         details,
         options,
       );
-      if (action && (action.startsWith("issue.thread_interaction_") || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action))) {
-        invalidateTaskSignViews(queryClient, companyId, issueRefs, "issue");
-      }
+      const signChange = action && taskSignChange(action, payload, subtaskParents);
+      if (signChange) invalidateTaskSignViews(queryClient, companyId, issueRefs, signChange);
       const nativeStatusDecision =
         (action === "issue.updated" || action === "issue.status_decision_recorded") &&
         actorType === "system" && actorId === "native-status-committer";
@@ -3263,6 +3285,7 @@ function handleLiveEvent(
     event.type === "heartbeat.run.queued" ||
     event.type === "heartbeat.run.status"
   ) {
+    const taskId = readString(payload.issueId);
     const { patched: liveRunsPatched, unchangedActiveStatus } = applyRunLifecycleWithTransition(
       queryClient,
       expectedCompanyId,
@@ -3276,12 +3299,8 @@ function handleLiveEvent(
         toastEligible,
         inboxMineUrgency: options?.inboxMineUrgency,
       });
-      if (!liveRunsPatched) {
-        // A new run we couldn't reconstruct from the event — refetch once to add it.
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.liveRuns(expectedCompanyId),
-        });
-      }
+      if (taskId) invalidateTaskSignViews(queryClient, expectedCompanyId, [taskId], "issue");
+      if (!liveRunsPatched) queryClient.invalidateQueries({ queryKey: queryKeys.liveRuns(expectedCompanyId) });
     }
     const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
     const visibleRefs = visibleHandled
@@ -3861,7 +3880,23 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     // "WebSocket closed before connection established" dev-mode error.
     const connectTimer = window.setTimeout(connect, 0);
 
+    // Queue and claim events can name only a run. Its task arrives in the shared live list,
+    // sometimes from another tab. Refresh only tasks entering or leaving that list.
+    const liveTasks = () => new Set(queryClient.getQueryData<LiveRunForIssue[]>(queryKeys.liveRuns(liveCompanyId))
+      ?.flatMap(run => run.issueId ? [run.issueId] : []));
+    let previous = liveTasks();
+    const unsubscribeRuns = queryClient.getQueryCache().subscribe(event => {
+      if (event.type !== "updated" || event.action.type !== "success") return;
+      const key = event.query.queryKey;
+      if (key.length !== 2 || key[0] !== "live-runs" || key[1] !== liveCompanyId) return;
+      const next = liveTasks();
+      const changed = [...previous, ...next].filter(id => previous.has(id) !== next.has(id));
+      previous = next;
+      if (changed.length) invalidateTaskSignViews(invalidationBatcher.clientForEvent(false), liveCompanyId, changed, "issue");
+    });
+
     return () => {
+      unsubscribeRuns();
       closed = true;
       setConnectedScopeKey((current) => current === socketScopeKey ? null : current);
       window.clearTimeout(connectTimer);
@@ -3884,6 +3919,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     connectivity,
     socketScopeKey,
     transcripts,
+    invalidationBatcher,
   ]);
 
   return (

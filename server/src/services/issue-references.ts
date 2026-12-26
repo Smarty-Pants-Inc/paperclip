@@ -350,49 +350,33 @@ export function issueReferenceService(db: Db) {
   async function listIssueReferenceSummary(
     issueId: string,
     dbOrTx: any = db,
-    known?: { companyId: string },
+    options?: { companyId?: string; forDiff?: boolean },
   ): Promise<IssueRelatedWorkSummary> {
-      const issue = known ? { id: issueId, companyId: known.companyId } : await issueById(issueId, dbOrTx);
+      const issue = options?.companyId ? { id: issueId, companyId: options.companyId } : await issueById(issueId, dbOrTx);
       if (!issue) throw notFound("Issue not found");
 
+      const fields = {
+        relatedIssueId: issues.id,
+        relatedIssueIdentifier: issues.identifier,
+        relatedIssueTitle: issues.title,
+        relatedIssueStatus: issues.status,
+        ...(options?.forDiff ? {} : issueStatusProjectionFields(issue.companyId)),
+        relatedIssuePriority: issues.priority,
+        relatedIssueAssigneeAgentId: issues.assigneeAgentId,
+        relatedIssueAssigneeUserId: issues.assigneeUserId,
+        sourceKind: issueReferenceMentions.sourceKind,
+        sourceRecordId: issueReferenceMentions.sourceRecordId,
+        documentKey: issueReferenceMentions.documentKey,
+        matchedText: issueReferenceMentions.matchedText,
+      };
       const [outboundRows, inboundRows] = await Promise.all([
-        dbOrTx
-          .select({
-            relatedIssueId: issues.id,
-            relatedIssueIdentifier: issues.identifier,
-            relatedIssueTitle: issues.title,
-            relatedIssueStatus: issues.status,
-            ...issueStatusProjectionFields(issue.companyId),
-            relatedIssuePriority: issues.priority,
-            relatedIssueAssigneeAgentId: issues.assigneeAgentId,
-            relatedIssueAssigneeUserId: issues.assigneeUserId,
-            sourceKind: issueReferenceMentions.sourceKind,
-            sourceRecordId: issueReferenceMentions.sourceRecordId,
-            documentKey: issueReferenceMentions.documentKey,
-            matchedText: issueReferenceMentions.matchedText,
-          })
-          .from(issueReferenceMentions)
+        dbOrTx.select(fields).from(issueReferenceMentions)
           .innerJoin(issues, eq(issueReferenceMentions.targetIssueId, issues.id))
           .where(and(
             eq(issueReferenceMentions.companyId, issue.companyId),
             eq(issueReferenceMentions.sourceIssueId, issueId),
           )),
-        dbOrTx
-          .select({
-            relatedIssueId: issues.id,
-            relatedIssueIdentifier: issues.identifier,
-            relatedIssueTitle: issues.title,
-            relatedIssueStatus: issues.status,
-            ...issueStatusProjectionFields(issue.companyId),
-            relatedIssuePriority: issues.priority,
-            relatedIssueAssigneeAgentId: issues.assigneeAgentId,
-            relatedIssueAssigneeUserId: issues.assigneeUserId,
-            sourceKind: issueReferenceMentions.sourceKind,
-            sourceRecordId: issueReferenceMentions.sourceRecordId,
-            documentKey: issueReferenceMentions.documentKey,
-            matchedText: issueReferenceMentions.matchedText,
-          })
-          .from(issueReferenceMentions)
+        dbOrTx.select(fields).from(issueReferenceMentions)
           .innerJoin(issues, eq(issueReferenceMentions.sourceIssueId, issues.id))
           .where(and(
             eq(issueReferenceMentions.companyId, issue.companyId),
@@ -400,7 +384,9 @@ export function issueReferenceService(db: Db) {
           )),
       ]);
 
-      await settleActionRequired(dbOrTx, issue.companyId, [...outboundRows, ...inboundRows], (row) => row.relatedIssueId);
+      if (!options?.forDiff) {
+        await settleActionRequired(dbOrTx, issue.companyId, [...outboundRows, ...inboundRows], (row) => row.relatedIssueId);
+      }
 
       const mapRows = (rows: Array<IssueSignFields & {
         relatedIssueId: string;
