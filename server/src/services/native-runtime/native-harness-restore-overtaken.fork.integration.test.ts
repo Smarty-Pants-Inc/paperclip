@@ -1,6 +1,7 @@
-// Fork: a restore that is still downloading while a later turn saves the same session ends with the later save.
+// Fork: a restore never puts an older save of a session over a later one: not over one that lands while it is downloading,
+// and not over one that only this server has.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { and, eq, sql } from "drizzle-orm";
@@ -32,11 +33,11 @@ describeEmbeddedPostgres("a restore while the session is saved again", () => {
     const seeded = await environment.seedRun(randomUUID());
     const { db, issueId } = seeded, { runtimeRoot, companyId, agentId, successor } = environment.current;
     const home = join(runtimeRoot, randomUUID()), backupRoot = join(home, "failover-backups");
-    const scopeDigest = createHash("sha256").update(randomUUID()).digest("hex"), normalizedSessionId = randomUUID();
+    const scopeDigest = createHash("sha256").update(randomUUID()).digest("hex"), normalizedSessionId = randomUUID(), runnerInstanceId = randomUUID();
     const storage = createStorageService(createLocalDiskStorageProvider(join(home, "objects")));
     let turns = 0;
     /** The task's next run works one turn and saves the session. */
-    async function turn(target: StorageService = storage) {
+    async function turn(target: StorageService = storage, { completedAt = new Date(), of = normalizedSessionId, unstored = false } = {}) {
       const number = ++turns, runId = number === 1 ? seeded.runId : randomUUID();
       if (number > 1) {
         await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
@@ -50,18 +51,22 @@ describeEmbeddedPostgres("a restore while the session is saved again", () => {
       const root = join(backupRoot, `.pending-${randomUUID()}`);
       await mkdir(join(root, "runner"), { recursive: true });
       // More than one read of the stored object, so that a download has a middle.
-      await writeFile(join(root, SESSION), `turn ${number}\n${randomBytes(150_000).toString("hex")}\n`);
-      await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId,
-        completedAt: new Date().toISOString() }));
-      await persistNativeHarnessBackup({ db, owner, storage: target, root, scopeDigest });
+      const words = `turn ${number}\n${randomBytes(150_000).toString("hex")}\n`;
+      await writeFile(join(root, SESSION), words, { mode: 0o600 });
+      await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId: of,
+        runnerInstanceId, sourceProviderLeaseId: "box", completedAt: completedAt.toISOString(), directories: [{ name: "runner", bytes: words.length,
+          sha256: `sha256:${createHash("sha256").update(`file:session.jsonl:${0o600}:${words.length}\0${words}`).digest("hex")}` }] }));
+      const save = persistNativeHarnessBackup({ db, owner, storage: unstored ? { ...target, putFile: async () => { throw new Error("the store refused"); } } : target,
+        root, scopeDigest });
+      if (unstored) await expect(save).rejects.toThrow("the store refused"); else await save;
       /** What the server that saved does next: the saved folder becomes its own copy. */
       return { keep: () => publishNativeHarnessBackup({ db, companyId, scopeDigest, backupRoot, pendingRoot: root }),
-        leave: () => import("node:fs/promises").then(({ rm }) => rm(root, { recursive: true })) };
+        leave: () => rm(root, { recursive: true }) };
     }
     const downloads: string[] = [];
     /** The start of a run: it restores, and `during` runs in the middle of each download. */
-    const restore = (during: (download: number) => Promise<unknown>, signal?: AbortSignal) => restoreDurableNativeHarnessBackup({
-      db, companyId, scopeDigest, backupRoot, signal, storage: { ...storage, async getObject(...request) {
+    const restore = (during: (download: number) => Promise<unknown> = async () => {}, signal?: AbortSignal, replaceLocal?: boolean) => restoreDurableNativeHarnessBackup({
+      db, companyId, scopeDigest, backupRoot, signal, replaceLocal, storage: { ...storage, async getObject(...request) {
         const object = await storage.getObject(...request);
         const download = downloads.push(request[1]);
         return { ...object, stream: Readable.from((async function* () {
@@ -77,7 +82,7 @@ describeEmbeddedPostgres("a restore while the session is saved again", () => {
       where locktype = 'advisory' and granted = ${granted} and database = (select oid from pg_database where datname = current_database())`))[0]!.n;
     /** No half-made copy beside the server's own, and no working files. */
     const leftovers = async () => [...(await readdir(backupRoot)).filter(name => name !== "current"), ...await readdir(scratch)];
-    return { db, companyId, scopeDigest, storage, turn, restore, downloads, here, locks, leftovers };
+    return { db, companyId, scopeDigest, storage, backupRoot, turn, restore, downloads, here, locks, leftovers };
   }
 
   it("fetches the later save that another server made", async () => {
@@ -181,6 +186,47 @@ describeEmbeddedPostgres("a restore while the session is saved again", () => {
     await saving.finish();
     await waitForCondition("every lock to be free", async () => await s.locks(true) + await s.locks(false) === 0);
     expect(await s.here()).toBe("nothing");
+    expect(await s.leftovers()).toEqual([]);
+  });
+
+  const later = () => new Date(Date.now() + 1_000);
+
+  it("keeps this server's own later save that never got into the store", async () => {
+    const s = await session();
+    await (await s.turn()).leave();
+    await (await s.turn(undefined, { completedAt: later(), unstored: true })).keep();
+    const copy = await readFile(join(s.backupRoot, "current", "manifest.json"));
+    expect(await s.restore()).toBe(true);
+    expect(await s.here()).toBe("turn 2");
+    expect((await readFile(join(s.backupRoot, "current", "manifest.json"))).equals(copy)).toBe(true);
+    expect(await s.leftovers()).toEqual([]);
+  });
+
+  it("gives that save up for a still later one that another server stores meanwhile", async () => {
+    const s = await session();
+    await (await s.turn()).leave();
+    await (await s.turn(undefined, { completedAt: later(), unstored: true })).keep();
+    expect(await s.restore(async download => {
+      if (download === 1) await (await s.turn(undefined, { completedAt: new Date(Date.now() + 2_000) })).leave();
+    })).toBe(true);
+    expect(await s.here()).toBe("turn 3");
+    expect(await s.leftovers()).toEqual([]);
+  });
+
+  it.each(["is damaged", "lacks a file", "is earlier", "is another session's", "was in the store before", "is given up by the caller"])(
+    "still fetches the stored save when this server's own one %s", async why => {
+    const s = await session();
+    // A server whose clock runs ahead saved the first turn. The store has had it, so its later time says nothing.
+    if (why === "was in the store before") await (await s.turn(undefined, { completedAt: later() })).keep();
+    await (await s.turn()).leave();
+    const stored = why === "was in the store before" ? "turn 2" : "turn 1";
+    if (why !== "was in the store before") await (await s.turn(undefined, { unstored: true, completedAt: why === "is earlier" ? new Date(0) : later(),
+      ...(why === "is another session's" ? { of: randomUUID() } : {}) })).keep();
+    const words = join(s.backupRoot, "current", SESSION);
+    if (why === "is damaged") await writeFile(words, (await readFile(words, "utf8")).replace("turn 2", "turn X"));
+    if (why === "lacks a file") await rm(words);
+    expect(await s.restore(undefined, undefined, why === "is given up by the caller")).toBe(true);
+    expect(await s.here()).toBe(stored);
     expect(await s.leftovers()).toEqual([]);
   });
 });

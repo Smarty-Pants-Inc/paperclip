@@ -15,6 +15,8 @@ export type Controller = {
   say(words: string, by?: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** What a server does first when it starts: it takes up the runs of the server before it. */
+  recover(): Promise<Run>;
   /** The person's Stop of the run at work. */
   stop(): Promise<Run>;
   /** The idle close of the task's environment. */
@@ -96,6 +98,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      return settled();
+    },
+    async recover() {
+      await heartbeat.recoverNativeRunsAfterRestart(new Date());
       return settled();
     },
     async stop() {

@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void> }) {
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void>; refusePut?: (key: string) => boolean }) {
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
@@ -46,6 +46,7 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         else if (req.headers['content-encoding']) throw new Error('Unknown S3 fixture content framing');
         const decodedLength = req.headers['x-amz-decoded-content-length'];
         if (decodedLength !== undefined && Number(decodedLength) !== bytes.length) throw new Error('S3 decoded length mismatch');
+        if (options?.refusePut?.(key)) { res.setHeader('content-type', 'application/xml'); reply(403, '<Error><Code>AccessDenied</Code></Error>'); return; }
         const previous = objects.get(key);
         if ((req.headers['if-none-match'] !== undefined && req.headers['if-none-match'] !== '*')
           || (req.headers['if-match'] !== undefined && typeof req.headers['if-match'] !== 'string')) throw new Error('Unknown conditional S3 request');

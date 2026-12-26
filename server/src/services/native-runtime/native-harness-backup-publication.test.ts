@@ -111,7 +111,7 @@ describe("native harness backup publication", () => {
       };
       client.on("message", received); client.once("exit", failed); client.once("error", failed);
     });
-    let publication: Promise<void> | undefined;
+    let publication: Promise<unknown> | undefined;
     try {
       await message("ready");
       const response = message("result");

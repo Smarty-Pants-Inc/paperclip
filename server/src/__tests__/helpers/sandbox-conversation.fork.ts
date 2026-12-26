@@ -186,7 +186,8 @@ type Box = Awaited<ReturnType<typeof startBox>>;
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  const storage = createMaintenanceS3Boundary();
+  let refusing = false, refused = 0;
+  const storage = createMaintenanceS3Boundary({ refusePut: key => refusing && key.includes("/native-harness-backups/") && ++refused > 0 });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -201,6 +202,8 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
+  /** While it refuses, no saved conversation gets into the store. `refused` counts them. */
+  return { refuseSaves: (on: boolean) => { refusing = on; }, refused: () => refused };
 }
 
 export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>,
@@ -218,7 +221,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const pack = await sealPack(join(root, "pack"), shared, modelArgs);
 
   const boxes = new Map<string, Box>();
-  let loseNextSave = false;
+  let loseNextSave = false, atNextCopyIn: (() => Promise<unknown>) | undefined;
   // The pack check on a box whose files are still coming back: how much reading is left, and the time each try was given.
   let coldPack = 0, silentFrom = Infinity, packRoot = "";
   const packChecks: number[] = [];
@@ -248,6 +251,11 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
         if (loseNextSave && direction === "out" && file.kind === "directory") {
           loseNextSave = false;
           throw new Error("Boat signed download failed");
+        }
+        if (atNextCopyIn && direction === "in" && file.sourcePath.includes("/failover-backups/")) {
+          const during = atNextCopyIn;
+          atNextCopyIn = undefined;
+          await during();
         }
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
@@ -334,9 +342,9 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
   const controllers = new Set<ReturnType<typeof fork>>();
-  /** A server process with a data folder of its own. */
-  async function startController() {
-    const home = join(root, `controller-${controllers.size}`);
+  /** A server process with a data folder of its own, or with the folder of an earlier one. */
+  async function startController(folder = controllers.size) {
+    const home = join(root, `controller-${folder}`);
     const worker = fork(join(import.meta.dirname, "sandbox-conversation.fork.test-worker.ts"), [], {
       execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
       env: { ...process.env, PAPERCLIP_HOME: home, PAPERCLIP_RUNNER_STATE_DIR: join(home, "sessions"), NODE_EXTRA_CA_CERTS: join(root, "c"),
@@ -344,7 +352,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"),
+    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), recover: () => ask("recover"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -370,6 +378,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     packChecks: () => [...packChecks],
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
+    /** This happens while a saved conversation is next copied into a box. */
+    duringNextCopyIn: (happens: () => Promise<unknown>) => { atNextCopyIn = happens; },
+    /** Where the server with this data folder keeps its sessions. */
+    sessions: (folder = 0) => join(root, `controller-${folder}`, "sessions"),
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
     stopRunner: () => { for (const box of boxes.values()) box.halt(); },
     async loseBox() {
