@@ -647,7 +647,8 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       .spyOn(automaticRunBrake, "reserveStart")
       .mockResolvedValueOnce({ held: false, release: releaseOnError });
     const selectErrorSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
-      if (args.length === 0) {
+      // The queued-run fetch: the whole row, with its stored version.
+      if (args.length === 0 || "rowVersion" in (args[0] as object)) {
         return {
           from: (table: unknown) => {
             if (table === heartbeatRuns) {
@@ -680,7 +681,8 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       .spyOn(automaticRunBrake, "reserveStart")
       .mockResolvedValueOnce({ held: false, release: releaseOnMissing });
     const selectMissingSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
-      if (args.length === 0) {
+      // The queued-run fetch: the whole row, with its stored version.
+      if (args.length === 0 || "rowVersion" in (args[0] as object)) {
         return {
           from: (table: unknown) => {
             if (table === heartbeatRuns) {
