@@ -1393,7 +1393,7 @@ function nonEmptyRuntimeIdentity(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-const CONNECT_ON_OPEN_AGENTS: ReadonlySet<string> = new Set(["claude", "grok"]);
+const CONNECT_ON_OPEN_AGENTS: ReadonlySet<string> = new Set(["claude"]);
 
 function connectsOnOpen(agent: string, record: AcpSessionRecord): boolean {
   if (!CONNECT_ON_OPEN_AGENTS.has(agent)) return false;

@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
-import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -13,9 +13,12 @@ import { eq } from "drizzle-orm";
 import { describe, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { boxCommandServer } from "./box-commands.fork.js";
+import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { createToolGatewayService } from "../../services/tool-gateway.js";
+import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { boxRunner } from "./pi-box-runner.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { completionContracts, environmentLeases, environments, heartbeatRuns, issues,
+import { agentWakeupRequests, completionContracts, environmentLeases, environments, heartbeatRuns, issueComments, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive,
   waitForCondition } from "./native-restart.js";
@@ -23,7 +26,7 @@ import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary,
   PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeCompletionContract } from "../../services/native-runtime/completion-contracts.js";
 import { buildNativeExecutionInput } from "../../services/native-runtime/native-execution-input.js";
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork,
+import { cancelNativeSession, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork,
   sha256DirectoryTree } from "../../services/native-runtime/native-session-executor.js";
 import { buildNativeExecutionWithCheckpoint, findNativeSessionResumeRun, nativeToolContractFingerprintForTarget } from "../../services/native-runtime/native-session-resume.js";
 import { prepareNativeHeartbeatRun } from "../../services/native-runtime/prepare-native-run.js";
@@ -45,12 +48,12 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const sha = (value: string) => `sha256:${hash(value)}`;
 
 /** The mount arguments of a box with its own root, and optionally pack A baked into its image. */
-function boxArguments(bakedPack: string | null): string[] {
+function boxArguments(bakedPack: string | null, pagesRoot?: string): string[] {
   const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net"];
   const mirror = (path: string) => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const source = join(path, entry.name);
-      if (source === "/opt" || source === "/opt/paperclip-runner") continue;
+      if (source === "/opt" || source === "/opt/paperclip-runner" || (pagesRoot && (source === "/opt/hindsight-pages" || source === "/home"))) continue;
       if (entry.isSymbolicLink()) args.push("--symlink", readlinkSync(source), source);
       else if (entry.isDirectory()) args.push("--dev-bind-try", source, source);
     }
@@ -60,6 +63,13 @@ function boxArguments(bakedPack: string | null): string[] {
   if (existsSync("/opt")) mirror("/opt");
   args.push("--dir", "/opt/paperclip-runner");
   if (bakedPack) args.push("--ro-bind", bakedPack, BAKED_PACK);
+  // Never let the publisher see the host's pages, home link or process table.
+  if (pagesRoot) {
+    args.push("--tmpfs", "/opt/hindsight-pages", "--tmpfs", "/home", "--dir", "/home/user");
+    for (const file of [process.execPath, fakeCodexAppServer, defaultCapabilityRunnerdBinary()])
+      if (file.startsWith("/home/")) args.push("--ro-bind", file, file);
+    if (pagesRoot.startsWith("/home/")) args.push("--bind", pagesRoot, pagesRoot);
+  }
   return [...args, "--remount-ro", "/"];
 }
 const boxSupported = process.platform === "linux" && spawnSync("bwrap", [...boxArguments(null), "true"]).status === 0
@@ -81,7 +91,7 @@ async function sealPack(root: string, input: { label: string; models: string[]; 
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
-const { appendFileSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const label = ${JSON.stringify(input.label)}, models = ${JSON.stringify(input.models)}, workspace = ${JSON.stringify(input.workspace)};
 const transcript = ${JSON.stringify(input.transcript)};
@@ -90,6 +100,8 @@ const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify(
 log({ event: "start", command: process.argv[2] });
 if (process.env.PAPERCLIP_PI_READ_ONLY) log({ event: "read only", readOnly: process.env.PAPERCLIP_PI_READ_ONLY,
   disabled: JSON.parse(process.env.PAPERCLIP_PI_DISABLED_TOOLS), subagents: process.env.PAPERCLIP_PI_SUBAGENTS });
+// What the agent itself finds in its pages folder as its turn begins.
+const pagesSeen = () => { try { return require("node:fs").readdirSync("/home/user/hindsight-pages/pages", { recursive: true }).map(String).sort(); } catch { return []; } };
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
   "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The protocol peer calls its one thread codex-thread-1. Pi transcripts
@@ -97,8 +109,10 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", work
 const piThread = "20000000-0000-4000-8000-000000000001";
 const threads = new Map();
 let model = null, text = null;
-createInterface({ input: child.stdout }).on("line", line => {
+const relay = line => {
   const frame = JSON.parse(line.replaceAll("codex-thread-1", piThread));
+  // The model is still at work while the test holds its turn open.
+  if (frame.method === "turn/completed" && existsSync(workspace + "/turn-held")) return void setTimeout(relay, 10, line);
   if (frame.result && threads.has(frame.id)) {
     const method = threads.get(frame.id);
     threads.delete(frame.id);
@@ -116,10 +130,11 @@ createInterface({ input: child.stdout }).on("line", line => {
     log({ event: "reply", text });
   }
   process.stdout.write(JSON.stringify(frame) + "\\n");
-});
+};
+createInterface({ input: child.stdout }).on("line", relay);
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
-  if (method === "turn/start") log({ event: method, thread: params.threadId });
+  if (method === "turn/start") log({ event: method, thread: params.threadId, input: JSON.stringify(params.input), pages: pagesSeen() });
   if (method === "thread/start" || method === "thread/resume") {
     model = params.model;
     if (!models.includes(model)) {
@@ -152,7 +167,7 @@ child.on("exit", code => process.exit(code ?? 0));
 }
 
 /** A running box. Its first process joins the box's own loopback to a socket outside, as a sandbox provider's router does. */
-async function startBox(root: string, bakedPack: string | null, privatePids = false) {
+async function startBox(root: string, bakedPack: string | null, privatePids = false, pages = false) {
   const socket = join(root, "ingress.sock"), router = join(root, "router.cjs");
   const commands = privatePids ? join(root, "run.sock") : undefined;
   await writeFile(router, `
@@ -165,7 +180,7 @@ createServer(outer => {
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
 `);
   const isolation = privatePids ? ["--unshare-pid", "--proc", "/proc", "--info-fd", "3"] : [];
-  const init = spawn("bwrap", [...boxArguments(bakedPack), ...isolation, "--die-with-parent", "--", process.execPath, router],
+  const init = spawn("bwrap", [...boxArguments(bakedPack, pages ? root : undefined), ...isolation, "--die-with-parent", "--", process.execPath, router],
     { stdio: ["ignore", "pipe", "inherit", "pipe"] });
   // The router announces readiness with its in-box PID. Teardown needs
   // the outer PID of the namespace owner, from bwrap itself.
@@ -216,14 +231,14 @@ async function ingress(root: string, box: { socket: string }) {
   } };
 }
 
-type DriverEntry = { label: string; pid: number; event: string; command?: string; thread?: string; model?: string;
+type DriverEntry = { input?: string; pages?: string[]; label: string; pid: number; event: string; command?: string; thread?: string; model?: string;
   session?: string; replies?: string[]; text?: string };
 
 export function usePiBox() {
   const environment = nativeRestartFixture();
 
   /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor. */
-  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean }) {
+  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean; apps?: "live" | "fixed"; freshControllers?: boolean }) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const first = await environment.seedRun(randomUUID());
     const { db, issueId, native, preparedProfile } = first;
@@ -239,20 +254,28 @@ export function usePiBox() {
     const uploadedPack = join(remoteCwd, ".paperclip-runtime/paperclip-runner/provider-pack");
     const environmentId = randomUUID(), providerLeaseId = randomUUID();
     await db.insert(environments).values({ id: environmentId, name: `Box ${first.runId}`, driver: "sandbox" });
-    const box = await startBox(workspace, input.born === "baked" ? packA.root : null, input.privatePids);
+    const box = await startBox(workspace, input.born === "baked" ? packA.root : null, input.privatePids || !!input.apps, !!input.apps);
     const tunnel = await ingress(workspace, box);
-    const runner = boxRunner(box);
+    let credentialInCommand = false;
+    const runner = boxRunner(box, input.apps ? request => {
+      credentialInCommand ||= /pcgt_[\da-f-]{36}\./.test(JSON.stringify(request));
+    } : undefined);
     const provider = input.provider ?? "test-container";
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(workspace, "state"));
+    if (input.apps === "fixed") vi.stubEnv("PAPERCLIP_API_URL", environment.current.apiUrl);
+    const gateway = input.apps ? createToolGatewayService(db, { toolActionSigningSecret: randomUUID() }) : null;
+    if (gateway) registerAssignedMcpGateway(db, gateway);
     const runtimeContext = nativeRuntimeContextFixture();
     runtimeContext.instructions.bundle = await materializeAsset([{ path: "AGENTS.md", mode: 0o444, content: Buffer.from("Answer the person.\n") }]);
     runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const logs: string[] = [];
-    let turns = 0;
+    let turns = 0, currentRunId = first.runId;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
+    const send = async (message: { commentId?: string; wokenBy?: "user" | "agent" | "system"; reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string>; person?: string;
+      /** The model goes on until an event of this kind is out, instead of ending its turn at once. */
+      until?: string }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -265,21 +288,43 @@ export function usePiBox() {
         runnerInstanceId = prepared.runnerInstanceId;
         await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
       }
+      if (message.person) await db.update(heartbeatRuns).set({ responsibleUserId: message.person }).where(eq(heartbeatRuns.id, runId));
+      currentRunId = runId;
       const [bound] = await db.select({ id: heartbeatRuns.completionContractId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contracts = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
       const contract = contracts.find(row => row.id === bound?.id) ?? contracts[0]!;
+      const [fixed] = input.apps === "fixed" ? await buildPaperclipRuntimeMcpServers({
+        db, agent: { id: agentId, companyId, name: "Reader" }, runId,
+      }) : [];
+      if (input.apps === "fixed" && !fixed) throw new Error("Missing runtime gateway");
+      if (gateway) {
+        const digest = fixed ? fixed.connectionId.slice("assignment:".length) : hash("paperclip.live-apps.v1");
+        runtimeContext.mcp = fixed ? { assignmentSetId: "sha256:" + digest, digest, bindingId: "native-mcp:" + runId }
+          : { assignmentSetId: "paperclip.live-apps.v1", digest, bindingId: null };
+        runtimeContext.connectionInstructions = await gateway.resolveConnectionInstructionsForRun({ companyId, agentId, runId }) ?? undefined;
+        runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      }
+      let taskPrompt = "Answer the person.";
+      if (message.commentId) {
+        const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, message.commentId));
+        taskPrompt = comment!.body;
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", runId,
+          requestedByActorType: message.wokenBy ?? comment!.authorType, status: "claimed" }).returning();
+        await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, contextSnapshot: { issueId, wakeReason: "issue_commented",
+          wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } }).where(eq(heartbeatRuns.id, runId));
+      }
       const request = buildNativeExecutionInput({ companyId, agentId, runId, provider: "pi_rpc", model: message.model ?? "example/first",
         issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: message.planning ? "planning" : "standard" },
         ...(message.planning ? { executionMode: "plan" as const, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0,
           markdown: "", sha256: hash(""), reviewContext: {} } } : {}),
-        taskPrompt: "Answer the person.", workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
+        taskPrompt, workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
         normalizedSessionId: native.normalizedSessionId, runtimeContext, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
         completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
           contract: buildNativeCompletionContract(issue!, { revision: contract.revision }) } });
       // Admission takes the conversation's saved provider session from its last run, as the heartbeat does.
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const { execution, checkpoint } = buildNativeExecutionWithCheckpoint({ normalizedSessionId: native.normalizedSessionId,
-        executionTargetKind: "remote", buildExecution: () => request,
+        executionTargetKind: "remote", buildExecution: () => request, toolRefreshOnResume: input.apps === "live",
         previousRun: turns === 1 ? null : await findNativeSessionResumeRun(db, { companyId, agentId, issueId, currentRunId: runId,
           normalizedSessionId: native.normalizedSessionId, beforeCreatedAt: run!.createdAt }) });
       expect(checkpoint === null, "only the first message has no saved session").toBe(turns === 1);
@@ -292,7 +337,8 @@ export function usePiBox() {
       await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId, status: "active",
         provider, providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
       await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: execution,
-        nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind),
+        nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind, { liveApps: input.apps === "live" }),
+        nativeToolRefreshOnResume: input.apps === "live",
         ...(checkpoint ? { sessionCheckpoint: checkpoint } : {}) } }).where(eq(heartbeatRuns.id, runId));
       const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey: provider,
         environmentId, leaseId, remoteCwd, runner, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
@@ -306,9 +352,11 @@ export function usePiBox() {
         } };
       // The operator maps this environment to a pack; that map is what makes a declared successor an upgrade.
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
-      const options = { execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
+      const options = { execution, useRunnerd: true, toolRefreshOnResume: input.apps === "live", runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: message.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: message.pack.root,
-        runnerEnvironment: { PATH: process.env.PATH!, ...(message.configured ? { ...message.configured,
+        runnerEnvironment: { PATH: process.env.PATH!,
+          ...(fixed ? { PAPERCLIP_NATIVE_MCP_NAME: fixed.name, PAPERCLIP_NATIVE_MCP_URL: fixed.url, PAPERCLIP_NATIVE_MCP_TOKEN: fixed.token } : {}),
+          ...(message.configured ? { ...message.configured,
           PAPERCLIP_CONFIGURED_ENV_KEYS: JSON.stringify(Object.keys(message.configured).sort()) } : {}) }, runnerExecutionTarget: target, turnTimeoutMs: 30_000 };
       const onLog = async (stream: string, line: string) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); };
       const firstController = async () => {
@@ -336,8 +384,15 @@ export function usePiBox() {
           await exited;
         }
       };
-      const outcome = await (turns === 1 && input.separateController ? firstController()
-        : executePaperclipNativeSession({ ...options, db, onLog }))
+      const events: { eventType: string; payload?: Record<string, unknown> }[] = [];
+      const turnHeld = join(workspace, "turn-held");
+      if (message.until) await writeFile(turnHeld, "");
+      const outcome = await (input.freshControllers || turns === 1 && input.separateController ? firstController()
+        : executePaperclipNativeSession({ ...options, db, onLog,
+          onEvent: input.apps ? async event => {
+            events.push(event);
+            if (event.eventType === message.until) await rm(turnHeld, { force: true });
+          } : undefined }))
         .then(result => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
       if (!message.expectFailure) expect(outcome.result, `${String(outcome.error)}\n${logs.slice(-15).join("\n")}`).toMatchObject({ exitCode: 0, timedOut: false });
       await db.update(heartbeatRuns).set({ status: outcome.result?.exitCode === 0 ? "succeeded" : "failed", finishedAt: new Date() })
@@ -352,7 +407,7 @@ export function usePiBox() {
           .where(eq(nativeRunFinalizations.runId, runId));
       }
       const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      return { runId, ...outcome, profile: row!.runnerProfileJson as Record<string, any> };
+      return { runId, events, ...outcome, profile: row!.runnerProfileJson as Record<string, any> };
     };
     /** The idle close: the Runner is suspended, saved and gone, so the next message starts cold. */
     const park = async () => {
@@ -378,7 +433,9 @@ export function usePiBox() {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
     };
-    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, transcript, close,
+    return { db, issueId, companyId, agentId, firstRunId: first.runId, stop: () => cancelNativeSession(first.runId, "Stop"),
+      stopCurrent: () => cancelNativeSession(currentRunId, "Stop"), currentRun: () => currentRunId,
+      credentialInCommand: () => credentialInCommand, packA, packB, uploadedPack, send, park, driverLog, starts, transcript, close,
       runner, runnerState, remoteCwd, transcriptPath, native, logs };
   }
 

@@ -5,7 +5,7 @@ import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.j
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
-import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../lib/agent-directory-busy-reason.fork.js";
+import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
 /**
  * A preparation that a restart interrupted before any provider work started

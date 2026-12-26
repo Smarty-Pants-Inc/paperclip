@@ -72,3 +72,6 @@ export function createToolDiscoveryScheduler(concurrency = 2, queueLimit = 32) {
 }
 
 export const toolDiscoveryScheduler = createToolDiscoveryScheduler();
+
+/** Fork: what the server looks up for itself at a run's start waits here, so it never fills or finds full the agents' own line. */
+export const serverStepDiscoveryScheduler = createToolDiscoveryScheduler();

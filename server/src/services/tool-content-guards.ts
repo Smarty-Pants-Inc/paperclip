@@ -1,4 +1,3 @@
-import { maskPatchAnswer } from "./masked-patches.fork.js";
 import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
 import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata, ToolRedactedValueSummary } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
@@ -573,8 +572,8 @@ export const RESULT_TEXT_NOT_KEPT_SUMMARY = "[not kept: this connection holds an
 export const RESULT_TEXT_NOT_KEPT_INSTRUCTIONS = "The approved action already ran. Its result is not stored, because its connection holds another party's data: make the same call once more, with the same arguments, to receive it. The action does not run again. Process the result and answer the user in your own words.";
 
 /** The summary keeps the value's hash, size and redaction notes; its text is replaced. */
-function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T): T {
-  return { ...summary, summary: RESULT_TEXT_NOT_KEPT_SUMMARY, redactedFields: [...new Set([...summary.redactedFields, RESULT_TEXT_NOT_KEPT])] };
+function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T, text = RESULT_TEXT_NOT_KEPT_SUMMARY): T {
+  return { ...summary, summary: text, redactedFields: [...new Set([...summary.redactedFields, RESULT_TEXT_NOT_KEPT])] };
 }
 
 /**
@@ -604,26 +603,24 @@ export async function validateToolContent(input: {
    * file-upload tool. Defaults to `false`.
    */
   preserveNotionUploadGrant?: boolean;
+  /** What stands in place of the text that `keepNoText` leaves out, when the reason is not the connection's data. */
+  notKept?: string;
   /** Masks more in the returned summary's text before it is cut (a run's registered values); findings are unchanged. */
   maskSummary?: (text: string) => string;
   /** The result handed a secret over: its stored hash and size are a shape digest (`withheld_shape_digest`), not the serialization's. */
   withholdShapeDigest?: boolean;
   /** The connection holds another party's data: the returned summary keeps no text, only the hash, the size and the notes. */
   keepNoText?: boolean;
-  /** Fork: a pull request's files. In a patch only keys and the values of `maskSummary` are masked (maskPatchAnswer). */
-  patches?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
   const preserveLiveCapabilities = input.direction === "result" && sensitiveMode === "redact";
   const preserveNotionUploadGrant =
     preserveLiveCapabilities && input.preserveNotionUploadGrant === true;
-  const redact = (value: Record<string, unknown>, options?: Parameters<typeof redactEventPayload>[1]) => input.patches
-    ? maskPatchAnswer(value, (part) => redactEventPayload(part, options), input.maskSummary) : redactEventPayload(value, options);
-  const auditValue = isPlainObject(input.value) ? redact(input.value) : input.value;
+  const auditValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
   const liveValue =
     preserveLiveCapabilities && isPlainObject(input.value)
-      ? redact(input.value, {
+      ? redactEventPayload(input.value, {
           preserveTransferCapabilities: true,
           preserveNotionUploadGrant,
         })
@@ -656,9 +653,7 @@ export async function validateToolContent(input: {
   if (promptInjectionMode !== "ignore") {
     // Wrapping allows the existing recursive redactor to handle root arrays and
     // strings, without changing the tool return value or its historical hash.
-    // Fork: for patches the model checks exactly the text that the agent gets.
-    const outbound = input.patches ? stableSerialize(auditValue)
-      : redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
+    const outbound = redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
     // A verdict cannot cover text hidden from the model but still delivered to
     // the caller by the legacy return contract. Compare against the fail-closed
     // audit copy so validated short-lived transfer tokens are never sent to the
@@ -714,7 +709,7 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: ((summary) => input.keepNoText ? withoutText(summary) : summary)(
+    summary: ((summary) => input.keepNoText ? withoutText(summary, input.notKept) : summary)(
       ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
         input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary)),
     findings,

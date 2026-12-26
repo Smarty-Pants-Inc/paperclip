@@ -18,7 +18,7 @@ import {
   queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
-import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -540,7 +540,6 @@ export function activityService(db: Db) {
       const {
         _resultBundle,
         _ctxBundle,
-        _automaticSuccessorRunId: _asr,
         _driverKind: _dk,
         _executionControlDeadlineAt: _ecda,
         _lastOutputAt: _loa,
@@ -610,21 +609,15 @@ export function activityService(db: Db) {
         then ${scheduledActivityVisibility(filters.readCondition)} else true end`);
     }
     if (joinsIssues) {
-      conditions.push(sql<boolean>`(${activityLog.entityType} != 'issue' or ${filters.readCondition
-        ? sql`${issues}.feed_readable`
-        : sql`coalesce(${issues}.feed_readable, true)`})`);
+      conditions.push(or(
+        sql`${activityLog.entityType} != 'issue'`,
+        and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
+      )!);
     }
 
-    // `offset 0` keeps this lookup per row. Joined plainly, PostgreSQL misjudges the read rule's cost and joins, checks
-    // and sorts every task row of the company to keep one page. Reading the rule inside lets it remember each task's answer.
     const optionalIssuesJoinSql = joinsIssues
-      ? sql`left join lateral (
-          select ${issues.id}, ${issues.originKind}, ${issues.originId}, ${issues.responsibleUserId},
-            ${and(visibleIssueCondition(), filters.readCondition)} as feed_readable
-          from ${issues}
-          where ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}
-          offset 0
-        ) ${issues} on ${activityLog.entityType} = 'issue'`
+      ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
+          and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
       : sql``;
     return sql`(
       select inner_matched.matched_id,

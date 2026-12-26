@@ -9,7 +9,6 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { conversationRecoveryActionPredicate } from "./conversation-continuation.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
-import { pinnedColumn } from "./prepared-pins.js";
 
 const restoreHoldCausesSql = sql.join(
   NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES.map((cause) => sql.raw(`'${cause.replaceAll("'", "''")}'`)),
@@ -167,7 +166,7 @@ function prepareVerifyCandidateStatement(
   }
   const statementSuffix = shape.replaceAll(":", "_");
   return db
-    .select({ id: pinnedColumn("execution-blocker.verify-candidate", issueRecoveryActions.id) })
+    .select({ id: issueRecoveryActions.id })
     .from(issueRecoveryActions)
     .where(and(...predicates))
     .prepare(`exec_blocker_verify_${predicateId}_${statementSuffix}`);

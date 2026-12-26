@@ -2,7 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { authUsers, fastResponseRequests, issueComments, type Db } from "@paperclipai/db";
 import type { ChatBootstrapTiming } from "./chat-bootstrap-timing.js";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
-import { answerToKeep, conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 
 /**
  * Tasks read at the same time by one chat bootstrap request. Shared per-issue
@@ -62,7 +62,6 @@ type IssueCommentSlices = {
   convRecent: RawIssueCommentRow[];
   ordRecent: RawIssueCommentRow[];
   ordHuman: RawIssueCommentRow[];
-  ordAgent: RawIssueCommentRow[];
   ordFirst: RawIssueCommentRow[];
 };
 
@@ -99,7 +98,7 @@ async function readRawRecentCommentWindowsForIssues(
   const slicesByIssue = new Map<string, IssueCommentSlices>(
     uniqueIssues.map((issue) => [
       issue.id,
-      { convRecent: [], ordRecent: [], ordHuman: [], ordAgent: [], ordFirst: [] },
+      { convRecent: [], ordRecent: [], ordHuman: [], ordFirst: [] },
     ]),
   );
   const rawCommentsByIssue = new Map<string, RawIssueCommentRow[]>();
@@ -167,20 +166,6 @@ async function readRawRecentCommentWindowsForIssues(
         where ic.company_id = ${companyId}::uuid
           and ic.issue_id = ti.issue_id
           and (ic.author_type = 'user' or (ic.author_type is null and ic.author_user_id is not null))
-        order by ic.created_at desc, ic.id desc
-        limit 1
-      ) r
-    `);
-    branches.push(sql`
-      select ti.issue_id::text as target_issue_id, 'ord_agent'::text as slice_kind, 1::int as ord, r.id as comment_id
-      from unnest(${sql.param(ordinaryIds)}::uuid[]) as ti(issue_id)
-      cross join lateral (
-        select ic.id
-        from ${issueComments} ic
-        where ic.company_id = ${companyId}::uuid
-          and ic.issue_id = ti.issue_id
-          and ic.author_agent_id is not null
-          and ic.deleted_at is null
         order by ic.created_at desc, ic.id desc
         limit 1
       ) r
@@ -273,7 +258,6 @@ async function readRawRecentCommentWindowsForIssues(
     if (row.sliceKind === "conv_recent") slices.convRecent.push(row.comment);
     else if (row.sliceKind === "ord_recent") slices.ordRecent.push(row.comment);
     else if (row.sliceKind === "ord_human") slices.ordHuman.push(row.comment);
-    else if (row.sliceKind === "ord_agent") slices.ordAgent.push(row.comment);
     else if (row.sliceKind === "ord_first") slices.ordFirst.push(row.comment);
   }
 
@@ -284,7 +268,7 @@ async function readRawRecentCommentWindowsForIssues(
       ? recentReplyWindow(slices.convRecent, true)
       : [
           ...new Map(
-            [...slices.ordFirst, ...slices.ordHuman, ...answerToKeep(slices.ordHuman[0], slices.ordAgent[0]), ...recentReplyWindow(slices.ordRecent, false)].map((comment) => [
+            [...slices.ordFirst, ...slices.ordHuman, ...recentReplyWindow(slices.ordRecent, false)].map((comment) => [
               comment.id,
               comment,
             ]),

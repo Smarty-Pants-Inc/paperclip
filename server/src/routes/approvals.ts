@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -22,7 +22,7 @@ import {
   issueApprovalService,
   logActivity,
 } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, assertMaySetReservedRuns, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayResolveApproval, assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -428,20 +428,35 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
-    // Fork: approving a hire applies its runtimeConfig, so a proposal needs the same right.
-    if (approvalInput.type === "hire_agent") assertMaySetReservedRuns(req, approvalInput.payload?.runtimeConfig);
     // Linking an approval into a person's chat with their primary agent writes to it, as /issues/:id/approvals does.
     if (!primaryAgentRuleAlwaysAllows(req.actor)) {
       for (const issueId of uniqueIssueIds) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
     }
 
     const actor = getActorInfo(req);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
+    const requestedByAgentId =
+      actor.actorType === "agent"
+        ? actor.actorId
+        : (approvalInput.requestedByAgentId ?? null);
+    if (requestedByAgentId && actor.actorType !== "agent") {
+      if (!uuidRe.test(requestedByAgentId.trim())) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+      const [requestingAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, requestedByAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!requestingAgent) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+    }
     const approval = await svc.create(companyId, {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
-      // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
-      requestedByAgentId:
-        actor.actorType === "agent" ? actor.actorId : approvalInput.requestedByAgentId ?? null,
+      requestedByAgentId,
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,
@@ -706,9 +721,6 @@ export function approvalRoutes(
       return;
     }
 
-    if (existing.type === "hire_agent" && req.body.payload) {
-      assertMaySetReservedRuns(req, req.body.payload.runtimeConfig, existing.payload.runtimeConfig); // Fork: as on create.
-    }
     const approval = await svc.resubmit(id, req.body.payload);
     const actor = getActorInfo(req);
     await logActivity(db, {
