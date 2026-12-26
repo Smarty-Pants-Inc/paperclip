@@ -572,8 +572,8 @@ export const RESULT_TEXT_NOT_KEPT_SUMMARY = "[not kept: this connection holds an
 export const RESULT_TEXT_NOT_KEPT_INSTRUCTIONS = "The approved action already ran. Its result is not stored, because its connection holds another party's data: make the same call once more, with the same arguments, to receive it. The action does not run again. Process the result and answer the user in your own words.";
 
 /** The summary keeps the value's hash, size and redaction notes; its text is replaced. */
-function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T): T {
-  return { ...summary, summary: RESULT_TEXT_NOT_KEPT_SUMMARY, redactedFields: [...new Set([...summary.redactedFields, RESULT_TEXT_NOT_KEPT])] };
+function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T, text = RESULT_TEXT_NOT_KEPT_SUMMARY): T {
+  return { ...summary, summary: text, redactedFields: [...new Set([...summary.redactedFields, RESULT_TEXT_NOT_KEPT])] };
 }
 
 /**
@@ -603,6 +603,8 @@ export async function validateToolContent(input: {
    * file-upload tool. Defaults to `false`.
    */
   preserveNotionUploadGrant?: boolean;
+  /** What stands in place of the text that `keepNoText` leaves out, when the reason is not the connection's data. */
+  notKept?: string;
   /** Masks more in the returned summary's text before it is cut (a run's registered values); findings are unchanged. */
   maskSummary?: (text: string) => string;
   /** The result handed a secret over: its stored hash and size are a shape digest (`withheld_shape_digest`), not the serialization's. */
@@ -707,7 +709,7 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: ((summary) => input.keepNoText ? withoutText(summary) : summary)(
+    summary: ((summary) => input.keepNoText ? withoutText(summary, input.notKept) : summary)(
       ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
         input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary)),
     findings,

@@ -16510,7 +16510,8 @@ export function createToolGatewayService(
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
-          keepNoText: keepsNoResultText(tool),
+          keepNoText: keepsNoResultText(tool) || input.runTarget?.serverStep === true,
+          notKept: input.runTarget?.serverStep && "[not kept: the server read this for itself, so only the result's hash, size and outcome are saved]",
           value: result,
           direction: "result",
           sensitiveMode: "redact",

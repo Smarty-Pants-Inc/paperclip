@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { agents, companyMemberships, companySecrets, connectionGrants, environmentLeases, heartbeatRuns, issueComments, issues, issueThreadInteractions,
   toolActionRequests, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolGatewaySessions,
   toolPolicies, toolProfileBindings, toolProfiles, userSecretDeclarations, userSecretDefinitions } from "@paperclipai/db";
+import { activityLog, toolCallEvents, toolInvocations } from "@paperclipai/db";
 import { suite, usePiBox } from "../../__tests__/helpers/pi-remote-box.js";
 import { toolGatewayRoutes } from "../../routes/tool-gateway.js";
 import { HarnessDriverBackend } from "@paperclipai/paperclip-runner";
@@ -475,6 +476,24 @@ suite("Hindsight Pages on a Pi sandbox", () => {
         await expect.poll(turn.receipt).toMatchObject({ published: null, unavailable: "source:page_access_changed" });
         expect(box.calls).toEqual(["old"]);
         expect(await box.names()).toBe("");
+      } finally { await box.close(); }
+    }, 60_000);
+
+    it("records the length and the checksum of what it read, not its text", async () => {
+      const box = await start();
+      try {
+        await box.add("notes", true);
+        const { runId, receipt } = await box.turn();
+        await publishes({ receipt });
+        const calls = await box.db.select().from(toolInvocations).where(eq(toolInvocations.runId, runId));
+        expect(calls.map(call => call.upstreamToolName).sort()).toEqual(["get_page", "get_page_tree", "get_page_tree"]);
+        for (const call of calls) expect(call).toMatchObject({ status: "succeeded", resultHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+          resultSummary: { summary: expect.stringMatching(/^\[not kept: the server read this for itself/) } });
+        expect(calls.find(call => call.upstreamToolName === "get_page")!.resultSizeBytes).toBeGreaterThan(body("notes").length);
+        const events = await box.db.select().from(toolCallEvents).where(eq(toolCallEvents.runId, runId));
+        const activity = await box.db.select().from(activityLog).where(eq(activityLog.runId, runId));
+        expect(events.length * activity.length).toBeGreaterThan(0);
+        expect(JSON.stringify([calls, events, activity])).not.toContain("α page");
       } finally { await box.close(); }
     }, 60_000);
 
