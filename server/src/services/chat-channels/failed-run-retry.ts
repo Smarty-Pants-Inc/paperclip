@@ -310,7 +310,8 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       (run.issueId === null || run.issueId === validation.issueId) &&
       (run.contextSnapshot?.taskId === undefined || run.contextSnapshot.taskId === validation.issueId) &&
       Object.keys(validation).every(key => ["reason", "issueId"].includes(key));
-    const setupPreparation = run.errorCode === "setup_failed" && typeof run.error === "string" &&
+    const setupFailed = run.errorCode === "setup_failed" || run.errorCode === "retry_sandbox_stop_ordered";
+    const setupPreparation = setupFailed && typeof run.error === "string" &&
       run.error.trim().length > 0 && validation === undefined;
     const workspacePreparation = allowWorkspacePreparation && (workspaceValidation || setupPreparation) &&
       recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false &&
@@ -324,7 +325,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       adapterExecutionControls.has(run.id) ||
       (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) ||
       run.runtimeMode !== "legacy" ||
-      (!failedRetry && !workspacePreparation && run.errorCode !== "setup_failed") ||
+      (!failedRetry && !workspacePreparation && !setupFailed) ||
       run.status !== "failed" || !run.finishedAt ||
       (failedRetry && run.sessionIdBefore !== null) ||
       (dispatchOnlyProfile && JSON.stringify(run.runnerProfileJson) !== JSON.stringify({ adapterDispatch: { adapterType: "paperclip_runner" } })) ||

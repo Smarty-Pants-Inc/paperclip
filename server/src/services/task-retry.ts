@@ -120,7 +120,8 @@ async function readBoardMessageRetrySource(db: Db, input: {
   const sourceConditions = [
       eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.responsibleUserId, input.actorId),
-      eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.errorCode, "setup_failed"),
+      eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.runtimeMode, "legacy"),
+      inArray(heartbeatRuns.errorCode, ["setup_failed", "retry_sandbox_stop_ordered"]),
       sql`${heartbeatRuns.finishedAt} is not null`,
       sql`(${heartbeatRuns.issueId} is null or ${heartbeatRuns.issueId} = ${input.issueId}::uuid)`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
