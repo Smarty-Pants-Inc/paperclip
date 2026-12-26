@@ -8,7 +8,7 @@ import { createServer, request } from "node:http";
 import { companySkillService } from "../company-skills.js";
 import { buildSkillMentionHref } from "@paperclipai/shared";
 import { getStorageService } from "../../storage/index.js";
-import { chmod, cp, stat } from "node:fs/promises";
+import { chmod, cp, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
@@ -716,8 +716,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     for (const line of diagnostics) expect.soft(events.some(event => event.message === line.trimEnd()), line.slice(0, 80)).toBe(true);
   }, 200_000);
 
-  async function refuseDiagnosticEvents(failFirstRow: boolean) {
-    const key = t.agentId.replaceAll("-", "");
+  async function refuseDiagnosticEvents(failFirstRow: boolean, agentId = t.agentId) {
+    const key = agentId.replaceAll("-", "");
     const attempts = sql.identifier("events_" + key), writes = sql.identifier("writes_" + key);
     // Sequences count attempts even in a transaction which rolls back. Affect only this fixture's agent.
     await t.db.execute(sql`create sequence ${attempts}`);
@@ -725,12 +725,12 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await t.db.execute(sql`create function ${attempts}() returns trigger language plpgsql as $$
       begin perform nextval('events_${sql.raw(key)}'); raise exception 'diagnostic refused'; end $$`);
     await t.db.execute(sql`create trigger ${attempts} before insert on heartbeat_run_events for each row
-      when (new.agent_id = '${sql.raw(t.agentId)}' and new.payload->>'reason' = 'log_line_not_in_log') execute function ${attempts}()`);
+      when (new.agent_id = '${sql.raw(agentId)}' and new.payload->>'reason' in ('log_line_not_in_log', 'log_lines_dropped')) execute function ${attempts}()`);
     if (failFirstRow) {
       await t.db.execute(sql`create function ${writes}() returns trigger language plpgsql as $$
         begin if nextval('writes_${sql.raw(key)}') = 1 then raise exception 'run result refused'; end if; return new; end $$`);
       await t.db.execute(sql`create trigger ${writes} before update on heartbeat_runs for each row
-        when (new.agent_id = '${sql.raw(t.agentId)}' and new.result_json ? 'refusedLogLines' and old.result_json->'refusedLogLines' is null)
+        when (new.agent_id = '${sql.raw(agentId)}' and new.result_json ? 'refusedLogLines' and old.result_json->'refusedLogLines' is null)
         execute function ${writes}()`);
     }
     return {
@@ -745,6 +745,47 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const lines = Object.values(run?.resultJson?.refusedLogLines ?? {}).flat();
     expect.soft(lines.filter(line => line.ts === ts && line.stream === stream && line.chunk === chunk), id).toHaveLength(1);
   }
+
+  /** A colleague's ordinary program prints. The store refuses its first line, and that closes the log for all that follow. */
+  async function printsAfterRefusal(blocks: number, eventsRefused = false) {
+    await setup(false);
+    const { db, companyId } = t, agentId = randomUUID(), cwd = dirname(t.controller), script = join(cwd, `print-${agentId}.cjs`);
+    await writeFile(script, `const { existsSync } = require("node:fs");
+process.stdout.write("first line\\n");
+const wait = setInterval(() => {
+  if (!existsSync(${JSON.stringify(`${script}.refused`)})) return;
+  clearInterval(wait);
+  for (let i = 0; i < ${blocks}; i++) process.stdout.write("line " + i + " " + "abcdefghij ".repeat(500) + "\\n");
+  process.stdout.write("The invoice is paid.\\n");
+}, 10);
+`);
+    await db.insert(agents).values({ id: agentId, companyId, name: "Printer", role: "engineer", status: "active", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: [script], cwd }, runtimeConfig: {}, permissions: {} });
+    if (eventsRefused) await refuseDiagnosticEvents(false, agentId);
+    let refused = false;
+    beforePut = async (path, bytes) => {
+      if (refused || !path.includes(agentId) || path.endsWith("/head.json") || !bytes.includes("first line")) return;
+      refused = true;
+      await writeFile(`${script}.refused`, "");
+      return "refuse";
+    };
+    await t.heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: t.owner });
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(refused).toBe(true);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    return { run: run!, events: await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run!.id)) };
+  }
+
+  boxIt.each([false, true])("ends a run with its own result when the log refused more than it can keep, and says so (events refused too: %s)", async eventsRefused => {
+    const { run, events } = await printsAfterRefusal(400, eventsRefused);
+    expect(run, run.id).toMatchObject({ status: "succeeded", exitCode: 0, errorCode: null });
+    expect(run.stdoutExcerpt).toContain("The invoice is paid.");
+    const kept = [...events.map(event => ({ reason: event.payload?.reason, text: event.message ?? "" })),
+      ...Object.values(run.resultJson?.refusedLogLines ?? {}).flat().map(line => ({ reason: "in the result", text: line.chunk }))];
+    expect(kept.filter(({ text }) => text.startsWith("Run log is incomplete")).map(({ reason }) => reason)).toEqual([eventsRefused ? "in the result" : "log_lines_dropped"]);
+    expect(kept.some(({ text }) => text.includes("line 0 abcdefghij")), "the first lines are kept").toBe(true);
+  }, 200_000);
 
   boxIt.each([false, true])("keeps the original line and answers once after busy files and two refusals (first row refused: %s)", async failFirstRow => {
     await setup(true);

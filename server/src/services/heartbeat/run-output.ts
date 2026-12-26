@@ -237,7 +237,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   // Keep each attempt's lines together. Repeating a rolled-back write cannot duplicate them.
   const refused: { stream: Line["stream"]; chunk: Line["message"]; ts: string; span?: Line["payload"] }[] = [];
   let batch: string | undefined;
-  const saveUnsavedLines = async (canWriteResult = false) => {
+  const saveUnsavedLines = async (canWriteResult = false, runEnds = false) => {
     for (const entry of [...unsaved]) {
       if (!await entry.saved) for (const line of entry.lines) {
         const masked = identityRedactor.redact(line);
@@ -252,7 +252,13 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       }
       unsaved.delete(entry);
     }
-    if (refusedChars > MAX_UNSAVED_LINE_CHARS) throw new RunLogNotSaved("run_log_lines_not_saved");
+    if (refusedChars <= MAX_UNSAVED_LINE_CHARS) return;
+    if (!runEnds) throw new RunLogNotSaved("run_log_lines_not_saved");
+    // No later attempt can bring back the lines past the cap, and the finished work must not be lost with them. The run says so.
+    refusedChars = 0;
+    unsaved.add({ ts: new Date().toISOString(), saved: Promise.resolve(false), lines: [{ eventType: "lifecycle", stream: "system", level: "warn",
+      message: "Run log is incomplete: the store refused more lines than the run can keep", payload: { reason: "log_lines_dropped" } }] });
+    await saveUnsavedLines(canWriteResult);
   };
   // Until begin() has opened the export, only a log without native events is known to be whole.
   let completeNativeLog = async () => handle?.store !== "s3_segments" || run.runtimeMode !== "native";
@@ -755,8 +761,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
      * and digest are then null in the run's row, and the next read of the ended run writes the rest (readRecoverableRunLog).
      */
     completeNativeLog: () => completeNativeLog(),
-    // Finalize settles the writer's outstanding appends. The last attempt owes the same lines as a hand-back.
-    saveFinalLines: () => saveUnsavedLines(true),
+    // Finalize settles the writer's outstanding appends. The last attempt owes the same lines as a hand-back, but never waits for more.
+    saveFinalLines: () => saveUnsavedLines(true, true),
     get refusedLogLines() { return batch ? { [batch]: refused } : undefined; },
     /** Fork: save what this attempt has written, before another server may take the run. The log stays open for this attempt: if the
      * run ends here after all, its failure closes the log as every other one. */
