@@ -85,7 +85,7 @@ export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL =
 const REMOTE_WORKSPACE_RESTORE_PENDING = "remote_workspace_sandbox_restore_pending";
 const REMOTE_WORKSPACE_SANDBOX_RESTORING = "remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved";
 /** In-box: the mount that holds a path (the longest mount point in /proc/self/mountinfo), and whether it is FUSE. */
-const ROOT_MOUNT = String.raw`const rootMount=async root=>{const real=await require('node:fs/promises').realpath(root);let found;
+export const ROOT_MOUNT = String.raw`const rootMount=async root=>{const real=await require('node:fs/promises').realpath(root);let found;
  for(const line of (await require('node:fs/promises').readFile('/proc/self/mountinfo','utf8')).split('\n')){const f=line.split(' '),sep=f.indexOf('-'),point=(f[4]??'').replace(/\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseInt(o,8)));
   if(sep>4&&(real===point||real.startsWith(point==='/'?'/':point+'/'))&&(!found||point.length>=found.point.length))found={point,type:f[sep+1]};}return found;};
  const onFuse=mount=>/^fuse(?:blk|\.|$)/.test(mount?.type??'');`;
@@ -849,7 +849,7 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 }
 
 // The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
-// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
+// most 131,071 bytes there. With the built helper and this script the string has about 123,000.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");

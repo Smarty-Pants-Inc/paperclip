@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 
 type Lease = typeof environmentLeases.$inferSelect;
 type Binding = Pick<Lease, "id" | "companyId" | "environmentId" | "executionWorkspaceId" | "issueId" |
@@ -110,6 +110,32 @@ export function retiredReusableLeasePredecessors(current: Lease, history: Lease[
     successor = previous;
   }
   return Object.hasOwn(successor.metadata ?? {}, incomingKey) ? null : result;
+}
+
+/**
+ * Fork: the box of a warm Runner whose own lease was handed on, run by run, to the one that is active now. Null unless every row
+ * says that this Runner still does its conversation's work there: the only active lease of the box, held by a run at work that is not
+ * stopped; the complete record of the handovers; and, from that lease down to the Runner's own, runs that all name the same agent,
+ * task, conversation and Runner. A run in between that names another one, or none, is a gap.
+ */
+export async function handedOnRunnerBox(db: Pick<Db, "select">,
+  lease: { id: string; companyId: string; providerLeaseId: string | null }): Promise<string | null> {
+  if (!lease.providerLeaseId) return null;
+  const rows = await db.select({ lease: environmentLeases, run: { status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson },
+    holder: { agent: heartbeatRuns.agentId, task: heartbeatRuns.nativeIssueId, conversation: heartbeatRuns.nativeSessionId,
+      runner: heartbeatRuns.runnerInstanceId } }).from(environmentLeases)
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
+  const [now, ...others] = rows.filter(row => row.lease.status === "active");
+  if (!now?.run || others.length || now.run.status !== "running"
+    || Object.entries(now.run.resultJson ?? {}).some(([key, value]) => value != null && /stop|cancel/i.test(key))
+    || rows.some(row => row.lease.issueId !== now.lease.issueId)) return null;
+  const before = retiredReusableLeasePredecessors(now.lease, rows.filter(row => row !== now).map(row => row.lease)) ?? [];
+  const own = before.findIndex(({ id }) => id === lease.id);
+  const links = [now, ...before.slice(0, own + 1).map(({ id }) => rows.find(row => row.lease.id === id)!)];
+  if (own < 0 || links.some(({ holder }) => holder?.task !== now.lease.issueId
+    || (["agent", "task", "conversation", "runner"] as const).some(key => !holder?.[key] || holder[key] !== now.holder![key]))) return null;
+  return now.lease.providerLeaseId;
 }
 
 export const SUPERSEDED_REUSABLE_SANDBOX_KEY = "reusableSandboxLeaseSuperseded";
