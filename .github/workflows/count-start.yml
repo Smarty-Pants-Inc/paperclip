@@ -1,7 +1,7 @@
 name: Count start
 
-# Starts the full run (fix-line-ci.yml) for a pull request, on the merge GitHub makes of its head and its line. When the
-# run has ended, count-sign.yml on `master` judges it and sets the status; nothing here may set one that counts.
+# Starts the full run (fix-line-ci.yml) for a pull request, on the merge GitHub makes of its head and its line. Once
+# count-sign.yml has landed on `master`, it judges the ended run and sets the status; nothing here may set one that counts.
 # For now a person requests each run with `count-again`, even on a draft. Do not start on readiness.
 # There is no ci/count/ branch here: GitHub's token may not create a branch whose workflow files differ from the default
 # branch's, and the line's do.
@@ -35,7 +35,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
       pull-requests: write # take the label off, so that it can be set again
     env:
       GH_TOKEN: ${{ github.token }}
