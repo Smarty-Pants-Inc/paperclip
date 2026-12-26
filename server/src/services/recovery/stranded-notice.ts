@@ -86,7 +86,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
 };
 
 export const RETRY_SANDBOX_STOP_ACTION = "Paperclip asked the sandbox service to stop the previous session and keep its disk. "
-  + "Press Retry again or send a message to continue.";
+  + "Press Retry again to continue.";
 
 /** Public failure copy is classified, never a provider's diagnostic or URL. */
 export function classifiedRunFailure(run: {

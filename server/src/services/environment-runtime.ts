@@ -862,7 +862,7 @@ export class RunnerHarnessBackupUnavailableError extends Error {
 export class OutdatedSandboxTurnNotEndedError extends Error {
   constructor(providerLeaseId: string, readonly stopOrdered: boolean) {
     super(`outdated_sandbox_turn_not_ended: the last turn in sandbox "${providerLeaseId}" is not proven to have ended yet`
-      + (stopOrdered ? ". A stop was requested with the disk kept. Press Retry again or send a message to continue." : ""));
+      + (stopOrdered ? ". A stop was requested with the disk kept. Press Retry again to continue." : ""));
     this.name = "OutdatedSandboxTurnNotEndedError";
   }
 }
