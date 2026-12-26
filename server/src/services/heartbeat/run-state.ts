@@ -16,6 +16,7 @@ import { deriveTaskKey } from "./run-preparation.js";
 import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { logActivityAfterCommit, SESSION_RESET_ACTION } from "../activity-log.js";
 import { taskSessionLinkReplaceable } from "../native-runtime/native-task-session-publication.js";
 import fs from "node:fs/promises";
 import {
@@ -1104,7 +1105,6 @@ export function shouldResetTaskSessionForWake(
 
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
   if (
-    wakeReason === "issue_assigned" ||
     wakeReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON ||
     wakeReason === "execution_approval_requested" ||
     // PF-4: unscoped timer wakes are exploratory ("any new work?") and should
@@ -1125,7 +1125,6 @@ export function describeSessionResetReason(
     return "forceFreshSession was requested";
 
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (wakeReason === "issue_assigned") return "wake reason is issue_assigned";
   if (wakeReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) {
     return `wake reason is ${EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON}`;
   }
@@ -1972,6 +1971,8 @@ export function createHeartbeatRunState(db: Db) {
     expectedSession?: Pick<typeof agentTaskSessions.$inferSelect, "id" | "lastRunId">;
     /** Write only over the stub this run's own turns created, never insert: a Reset Sessions or a newer run wins. */
     ownedStubOf?: { runId: string; startedAt: Date | null };
+    /** Fork: a Runner's failed run writes only while no later run has the pointer, and doesn't bring back a session that was reset. */
+    failedNativeRun?: { runId: string; startedAt: Date | null; hadSession: boolean };
   }) {
     return db.transaction(async (tx) => {
       const [issue] = isCanonicalUuid(input.taskKey)
@@ -1982,7 +1983,11 @@ export function createHeartbeatRunState(db: Db) {
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
     const sessionRow = tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey)));
-    const existing = await (input.ownedStubOf ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);
+    const failed = input.adapterType === "paperclip_runner" && issue ? input.failedNativeRun : undefined;
+    const existing = await (input.ownedStubOf || failed ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);
+    if (failed && !existing && failed.hadSession) return null;
+    if (failed && existing && !await taskSessionLinkReplaceable(tx, existing.lastRunId, { companyId: input.companyId, agentId: input.agentId,
+      issueId: issue!.id, runId: failed.runId, startedAt: failed.startedAt })) return null;
     // The stub's turn source names its run (runner-goals.ts), as for the native task session publications.
     const owner = input.ownedStubOf;
     if (owner && (!existing || !issue || !existing.goalSourceId?.endsWith(`:${owner.runId}`)
@@ -2038,6 +2043,7 @@ export function createHeartbeatRunState(db: Db) {
       adapterType?: string | null;
       expectedRunId?: string;
       includeIssueAliases?: boolean;
+      resetByUserId?: string;
     },
   ) {
     const conditions = [
@@ -2085,6 +2091,9 @@ export function createHeartbeatRunState(db: Db) {
       const goals = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
         .where(and(...conditions, sql`${agentTaskSessions.goalStatus} is not null`, sql`${agentTaskSessions.goalStatus} <> 'complete'`)).limit(1);
       if (goals.length) await notifyExternalConversationSettlement(tx, { companyId });
+      // Fork: a person's fresh session is on record together with the reset, also when nothing was saved any more.
+      if (opts?.resetByUserId) await logActivityAfterCommit(tx, { companyId, actorType: "user", actorId: opts.resetByUserId, action: SESSION_RESET_ACTION,
+        entityType: "agent", entityId: agentId, details: { taskKey: opts.taskKey ?? null } });
       return tx.delete(agentTaskSessions).where(and(...conditions)).returning().then((rows) => rows.length);
     });
   }
@@ -2506,14 +2515,16 @@ export function createHeartbeatRunState(db: Db) {
         );
     },
 
+    /** Only a person resets. Without a name it is the board, as in a local installation. */
     resetRuntimeSession: async (
       agentId: string,
-      opts?: { taskKey?: string | null },
+      opts?: { taskKey?: string | null; userId?: string | null },
     ) => {
       const agent = await getAgent(agentId);
       if (!agent) throw notFound("Agent not found");
       const runtimeBefore = await ensureRuntimeState(agent);
       const taskKey = readNonEmptyString(opts?.taskKey);
+      const resetByUserId = opts?.userId ?? "board";
       const clearedTaskSessions = await clearTaskSessions(
         agent.companyId,
         agent.id,
@@ -2522,8 +2533,9 @@ export function createHeartbeatRunState(db: Db) {
               taskKey,
               adapterType: agent.adapterType,
               includeIssueAliases: true,
+              resetByUserId,
             }
-          : undefined,
+          : { resetByUserId },
       );
       const runtimePatch: Partial<typeof agentRuntimeState.$inferInsert> = {
         sessionId: null,
