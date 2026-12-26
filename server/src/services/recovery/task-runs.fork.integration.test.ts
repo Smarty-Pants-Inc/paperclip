@@ -66,7 +66,7 @@ describe.skipIf(!support.supported)("questions about a task's runs under the tas
     ["a person asked for a run of another task", 3, () => asks(-35, { payload: { issueId: randomUUID() } })],
     ["a person's Retry since, which failed", 1, () => started(-35, retry)],
     ["a person's Retry since, whose run the request names", 1, () => started(-35, retry, {}, { wakeupRequestId: null })],
-    ["a restart's own Retry since", 1, () => started(-35, retry, { requestedByActorType: "system" })],
+    ["a system request named task_retry since", 3, () => started(-35, retry, { requestedByActorType: "system" })],
     ["a run that a person's message continued since", 1, () => started(-35, message, { reason: "issue_commented" })],
     ["the automatic repeat of such a run since", 1, async () => {
       const runId = await started(-35, message, { reason: "transient_failure", requestedByActorType: null, requestedByActorId: null });
