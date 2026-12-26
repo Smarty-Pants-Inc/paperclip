@@ -62,9 +62,10 @@ async function readInstallation(db: Db, connection: Connection, grant: Grant, jw
   return installation;
 }
 
-// Fork: never warm the call cache from discovery. Keep one last answer per connection, not one
-// per version of its repository list. Only a positive answer defers the next check.
-const listingAnswers = new Map<string, { version: string; value: Installation | null; freshUntil: number }>();
+// Fork: discovery shares a request and the last definite answer, never the call cache.
+type ListingAnswer = Installation | null | undefined;
+type ListingEntry = { version: string; value: ListingAnswer; checkAfter: number; pending?: Promise<ListingAnswer> };
+const listingAnswers = new Map<string, ListingEntry>();
 
 /** Null means unavailable. Undefined means GitHub did not answer and we have no prior answer. */
 export async function listedGitHubAppInstallation(db: Db, connection: Connection, grant: Grant): Promise<Installation | null | undefined> {
@@ -73,22 +74,33 @@ export async function listedGitHubAppInstallation(db: Db, connection: Connection
     connection.companyId, connection.config.methodConfig, grant.id, grant.credentialSecretRefs,
   ])).digest("hex");
   const previous = listingAnswers.get(id);
-  if (previous?.version === version && previous.value && previous.freshUntil > Date.now()) return previous.value;
-  let value: Installation | null;
+  // Replace the entry on edits. A late response can then only update the old entry.
+  const entry: ListingEntry = previous?.version === version ? previous : { version, value: undefined, checkAfter: 0 };
+  if (entry.checkAfter > Date.now()) return entry.value;
+  if (!entry.pending) {
+    listingAnswers.set(id, entry);
+    entry.pending = refreshListingAnswer(db, connection, grant, entry).finally(() => { delete entry.pending; });
+  }
+  return entry.pending;
+}
+
+async function refreshListingAnswer(db: Db, connection: Connection, grant: Grant, entry: ListingEntry) {
   try {
     const answer = await readInstallation(db, connection, grant, undefined, 3_000);
-    // Do not retain a full installation response for the process lifetime.
-    value = { account: { login: answer.account?.login }, repository_selection: answer.repository_selection };
+    const owner = answer.account!.login!.toLowerCase();
+    // As in credential acquisition, the installation must match every saved repository.
+    entry.value = [...savedGitHubRepositories(connection)].some(repo => repo.split("/")[0] !== owner)
+      ? null : { account: { login: owner }, repository_selection: answer.repository_selection };
   } catch (error) {
     if (!(error instanceof HttpError) || error.status >= 500 || (error.details as { retryable?: boolean } | undefined)?.retryable) {
-      // Another listing may have received a definite answer while this one was in flight.
-      const last = listingAnswers.get(id);
-      return last?.version === version ? last.value : undefined;
+      entry.checkAfter = Date.now() + 30_000;
+      return entry.value;
     }
-    value = null;
+    entry.value = null;
   }
-  listingAnswers.set(id, { version, value, freshUntil: Date.now() + margin });
-  return value;
+  // Recheck a definite no on the next listing so a restored App can return immediately.
+  entry.checkAfter = entry.value ? Date.now() + margin : 0;
+  return entry.value;
 }
 
 type BotIdentity = { userId: string; login: string };

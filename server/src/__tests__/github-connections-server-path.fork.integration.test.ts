@@ -37,7 +37,7 @@ async function until<T>(description: string, check: () => Promise<T | null | und
   }
 }
 
-type App = { name: string; appId: string; publicKey: string; repositories: string[]; state: "ok" | "suspended" };
+type App = { name: string; appId: string; publicKey: string; repositories: string[]; state: "ok" | "suspended" | "silent"; owner?: string; requests: number };
 const text = (name: string) => `Checklist for ${name}.`;
 
 /** GitHub: the installations and tokens of api.github.com, and the hosted tool server. It logs whose token read what. */
@@ -71,13 +71,17 @@ function gitHub() {
           : call.method === "tools/list" ? { tools } : { content: [{ type: "text", text: `Made-up answer for ${repository}.` }] } });
       }
       const url = decodeURIComponent(req.url ?? ""), [, id, mint] = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(url) ?? [];
-      const app = apps.get(id ?? ""), account = { login: "acme", type: "Organization" };
+      const app = apps.get(id ?? ""), account = { login: app?.owner ?? "acme", type: "Organization" };
       if (app && !signedBy(app, bearer)) return json(res, 401, {});
       if (app && mint && app.state !== "ok") return json(res, 403, { message: "This installation has been suspended" });
       if (app && mint) {
         const token = `made-up-${randomBytes(12).toString("hex")}`;
         tokens.set(token, app);
         return json(res, 201, { token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { contents: "read", issues: "read", pull_requests: "read", metadata: "read" }, repository_selection: "selected" });
+      }
+      if (app) {
+        app.requests++;
+        if (app.state === "silent") return;
       }
       if (app) return json(res, 200, { id: Number(id), app_slug: `app-${id}`, account, repository_selection: "selected", suspended_at: app.state === "suspended" ? "2026-01-01T00:00:00Z" : null });
       if (url.startsWith("/installation/repositories")) return json(res, 200, { total_count: tokens.get(bearer)?.repositories.length ?? 0,
@@ -243,16 +247,16 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     let taskId = "";
     return {
       /** Connects an App as a person does: the whole company's, or the agent's own. */
-      async app(name: string, repositories: string[], { own = false, only = "" } = {}): Promise<Connected> {
+      async app(name: string, repositories: string[], { own = false, only = "", guidance = true } = {}): Promise<Connected> {
         const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
-        const id = String(++installations), installation: App = { name, appId: String(41_000 + installations), publicKey, repositories, state: "ok" };
+        const id = String(++installations), installation: App = { name, appId: String(41_000 + installations), publicKey, repositories, state: "ok", requests: 0 };
         github.apps.set(id, installation);
         const connected = await api<{ connectionId: string; catalog: { id: string; toolName: string }[] }>("POST", `/companies/${companyId}/tools/apps/connect`, {
           galleryKey: "github", connectionMethodKey: "app-installation", name, ...(own ? { grantKind: "agent", subjectAgentId: agentId } : { grantKind: "organization" }),
           configValues: { version: "1", appId: installation.appId, installationId: id, repositories: repositories.join(", "), permissionProfile: "read" }, credentialValues: { "credentials.privateKey": privateKey } });
         await api("POST", `/companies/${companyId}/tools/apps/${connected.connectionId}/finish`, {
           enabledCatalogEntryIds: connected.catalog.filter(entry => !only || entry.toolName === only).map(entry => entry.id), askFirstCatalogEntryIds: [],
-          agentInstructions: { enabled: true, text: text(name) }, access: own ? { agentIds: [agentId] } : "all_agents" });
+          agentInstructions: { enabled: guidance, text: text(name) }, access: own ? { agentIds: [agentId] } : "all_agents" });
         brain.named.set(connected.connectionId, name);
         return { id: connected.connectionId, installation };
       },
@@ -305,6 +309,25 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     expect.soft(first.leftOut).toEqual(["Suspended"]);
     expect(first.tools).toEqual(["Alive: get_file_contents"]);
     expect(first.reads).toEqual(["acme/alive with the token of Alive"]);
+  }, 300_000);
+
+  it("asks once per App across two searches while GitHub is silent", async () => {
+    const { app, turn } = await company("Silent");
+    // No guidance or calls: the only installation requests after setup are from the two tool searches.
+    const older = (await app("Older", ["acme/older"], { guidance: false })).installation;
+    const newer = (await app("Newer", ["acme/newer"], { guidance: false })).installation;
+    const before = [older.requests, newer.requests] as const;
+    older.state = newer.state = "silent";
+    expect((await turn()).tools).toEqual(tools("Older"));
+    expect((await turn()).tools).toEqual(tools("Older"));
+    expect([older.requests - before[0], newer.requests - before[1]]).toEqual([1, 1]);
+  }, 300_000);
+
+  it("omits an own App whose installation owner differs from its saved repositories", async () => {
+    const { app, turn } = await company("Installation owner");
+    (await app("Alive", ["acme/alive"], { own: true })).installation.owner = "Acme";
+    (await app("Renamed", ["acme/renamed"], { own: true })).installation.owner = "another";
+    expect(await turn()).toMatchObject({ texts: ["Alive"], leftOut: ["Renamed"], tools: ["Alive: get_file_contents"] });
   }, 300_000);
 
   it("gives the guidance of a suspended App again at the next turn after GitHub restores it", async () => {
