@@ -455,6 +455,47 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     }
   }, 240_000);
 
+  boxIt("answers a returned message when another person deletes the one returned with it during the second wait", async () => {
+    await setup(false);
+    const { companyId, issueId, db, owner } = t, anna = randomUUID();
+    await db.insert(authUsers).values({ id: anna, name: "Anna", email: `${anna}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: anna, principalType: "user", status: "active", membershipRole: "owner" });
+    const peer = await t.otherServer(), words = `Check invoice ${randomUUID()} in April.`;
+    await t.say("Check March.", {}, peer.wakeup);
+    const [first] = await t.drain();
+    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+    let annas!: { id: string }, second!: string;
+    expect(peer.child.kill("SIGSTOP")).toBe(true); // Its conversation stays warm across both waits.
+    try {
+      const leave = await takePlace();
+      await withFreePlaces(0, async () => {
+        for (const [author, body] of [[owner, words], [anna, "Never mind this one."]] as const) {
+          annas = await issueService(db).addComment(issueId, body, { userId: author });
+          await wakeFor("issue_commented", "issue.comment", "user", author, { commentId: annas.id, mutation: "comment" });
+        }
+      });
+      await leave();
+      const [, original] = await t.drain();
+      await pause("pause");
+      await take(db, original!.id, 660);
+      expect((await row(original!.id)).status).toBe("failed");
+      await startWorkers();
+      await pause("resume");
+      await t.heartbeat.resumeQueuedRuns();
+      await expect.poll(async () => {
+        second = (await t.runs())[2]?.id ?? "";
+        return second && (await finalization(second))?.failureDetail;
+      }, { timeout: 150_000 }).toMatchObject({ waitingForOwner: { runId: first!.id } });
+      await holdTimer(second);
+      await openDependency();
+      await issueService(db).tombstoneComment(annas.id, { actorType: "user", userId: anna });
+    } finally { peer.child.kill("SIGCONT"); }
+    await expect.poll(async () => (await finalization(first!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    await turnEnds(second);
+    expect((await row(second)).status, second).toBe("succeeded");
+    expect(await t.heard(words)).toBe(1);
+  }, 300_000);
+
   boxIt("parks the message instead of offering it again if the replacement also waits and fails", async () => {
     const { second, comment } = await runWaits("in_progress", true);
     // The claim has the receipt that got a replacement through the queue.

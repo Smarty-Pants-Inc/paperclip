@@ -11,6 +11,7 @@ import { isVerifiedDependencyInteractionResponse } from "../queued-interaction-r
 import { carriedOwnerWait } from "./native-blocker-stall-resume.fork.js";
 import { WARM_OWNER_HANDOVER_TIMEOUT_MS, waiterDidNoWork, waiterStopRecorded } from "./native-controller-recovery.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { handedBackDecision } from "./refused-waiter-handback.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Owner = typeof nativeRunFinalizations.$inferSelect;
@@ -64,6 +65,9 @@ async function requestedLiveComment(tx: Db, task: Task, run: Run): Promise<boole
     sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`);
   const own = await tx.select().from(agentWakeupRequests).where(and(ofTask, eq(agentWakeupRequests.runId, run.id),
     inArray(agentWakeupRequests.status, ["claimed", "coalesced"])));
+  // Returned messages share one receipt, in the name of the last author. What each author asked stays with the run that gave them back.
+  const returnedBy = handedBackDecision(run.id, own.find(({ id }) => id === run.wakeupRequestId)?.payload)?.sourceRunId;
+  if (returnedBy) own.push(...await tx.select().from(agentWakeupRequests).where(and(ofTask, eq(agentWakeupRequests.runId, returnedBy))));
   // A message that joined a saved wake keeps a request of its own. That one names the wake, and only the wake gets the run.
   const joined = await tx.select().from(agentWakeupRequests).where(and(ofTask, isNull(agentWakeupRequests.runId),
     eq(agentWakeupRequests.status, "coalesced"),
