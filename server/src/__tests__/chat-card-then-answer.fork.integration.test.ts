@@ -1,5 +1,5 @@
-// Fork: in a chat, a card that only asks a question does not cut the agent off. The turn goes on to its written answer and
-// waits on the card when it ends. A card that asks for permission still stops the turn at once.
+// Fork: in a chat, a card of the agent stops its turn at once, a question as well as a card that asks for permission. What the
+// agent wrote before the card is shown, and every message it read is answered once.
 // Real PostgreSQL, the real heartbeat service, executor, steering worker, card tool, answer route service and run end. Only the
 // provider session is a stand-in: it records what Pi's driver records, and stops when it is cancelled. Cross-process work is ON.
 import { randomUUID } from "node:crypto";
@@ -65,7 +65,7 @@ type Turn = {
   final(text: string): Promise<void>;
   /** Waits for the next message put into this turn and takes it in. */
   read(): Promise<string>;
-  card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => void): Promise<{ id: string; instruction?: string }>;
+  card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => unknown): Promise<{ id: string; instruction?: string }>;
   tool(name: string): Promise<void>;
 };
 class Stopped extends Error {}
@@ -156,7 +156,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
               try {
                 const result = await authority.execute({ tool: "request_human_input", callId, arguments: { idempotencyKey: callId, interactionKind: kind,
                   title, prompt: title, continuationPolicy: "wake_assignee", payload: { ...payload, ...extra } } }) as { interaction: { id: string }; instruction?: string };
-                made?.({ id: result.interaction.id, instruction: result.instruction });
+                await made?.({ id: result.interaction.id, instruction: result.instruction });
                 return { id: result.interaction.id, instruction: result.instruction };
               } finally { authority.close(); }
             }
@@ -169,7 +169,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
             const response = await request(app).post(`/api/issues/${identity.issueId}/interactions`).send({ kind: KINDS[kind], title, continuationPolicy: "wake_assignee",
               payload: { ...payload, ...extra } });
             if (response.status !== 201) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
-            made?.(response.body);
+            await made?.(response.body);
             return response.body as { id: string; instruction?: string };
           }),
         };
@@ -327,92 +327,72 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     return { ...f, send, sendInto, answer, settled, settledFrom, replies, cards, waiting, status, ended, reply, dump, lifted };
   }
 
-  it.each(["a script", "the card tool"] as const)("the agent asks a question by %s and still writes its answer; the chat then waits on the card", async by => {
+  it.each(["a script", "the card tool"] as const)("the agent asks a question by %s: its turn stops there, what it wrote before is shown, and the person's answer starts the next one", async by => {
     how = by;
     const f = await chat();
-    let instruction: string | undefined;
-    script = async turn => {
-      await turn.comment("Let me look at the beds.");
-      instruction = (await turn.card("questions", "Which colour?")).instruction;
-      await turn.final("Beans go in the north bed. I asked you about the colour.");
-    };
-    await f.send("Where do the beans go?");
-    await f.settled();
-    expect({ turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: await f.cards(), waiting: await f.waiting() }).toEqual({
-      turns: [false], replies: ["Beans go in the north bed. I asked you about the colour."], cards: [{ kind: "ask_user_questions", status: "pending" }], waiting: 0 });
-    expect(instruction).toContain("write your answer to everything the person has written");
-  }, 120_000);
-
-  it("one answer after the card covers the opening and every message put in: none is held on the card, none runs again", async () => {
-    const f = await chat();
-    const asked = Promise.withResolvers<void>(), goOn = Promise.withResolvers<void>();
+    let after = false, cardId = "", instruction: string | undefined;
     script = async turn => {
       if (turn.number > 1) { await turn.final("Blue it is."); return; }
-      asked.resolve();
-      try {
-        await turn.read(); await turn.read();
-        await turn.card("questions", "Which colour?");
-        await turn.final("Beans north, peas south, water at seven. Which colour, see the card.");
-      } finally { goOn.resolve(); }
+      await turn.comment("Beans go in the north bed.");
+      await turn.card("questions", "Which colour?", {}, card => { cardId = card.id; instruction = card.instruction; });
+      after = true;
+      await turn.final("I asked you about the colour.");
     };
-    const first = await f.send("Where do the beans go?");
-    await asked.promise;
-    const second = await f.sendInto("And the peas?");
-    const third = await f.sendInto("And when do I water?");
-    await goOn.promise;
+    const asked = await f.send("Where do the beans go?");
     await f.settled();
-    expect({ read: turns.map(turn => turn.read), replies: await f.replies(), waiting: await f.waiting() }).toEqual({
-      read: [[second, third]], replies: ["Beans north, peas south, water at seven. Which colour, see the card."], waiting: 0 });
-    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turns[0]!.runId));
-    expect({ holds: Object.keys((run!.result?.cardHolds ?? {}) as object), releases: Object.keys((run!.result?.steeredWakeReleases ?? {}) as object) }).toEqual({ holds: [], releases: [] });
-    expect((await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second, third]))).toEqual([]);
-    // The person's answer starts exactly one turn.
-    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
-    await f.answer(card!.id);
+    expect({ after, instruction, turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: await f.cards(), waiting: await f.waiting() }).toEqual({
+      after: false, instruction: undefined, turns: [true], replies: ["Beans go in the north bed."], cards: [{ kind: "ask_user_questions", status: "pending" }], waiting: 0 });
+    await f.answer(cardId);
     await f.settled();
-    expect({ turns: turns.length, replies: (await f.replies()).slice(1), waiting: await f.waiting() }).toEqual({ turns: 2, replies: ["Blue it is."], waiting: 0 });
-    // What the first reply answered isn't new input again.
-    for (const words of ["Where do the beans go?", "And the peas?", "And when do I water?"]) expect(turns[1]!.opening).not.toContain(words);
+    expect({ turns: turns.length, heard: turns[1]!.opening.includes("Blue"), last: (await f.replies()).at(-1), waiting: await f.waiting(),
+      unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, [asked]) }).toEqual({ turns: 2, heard: true, last: "Blue it is.", waiting: 0, unanswered: [] });
   }, 120_000);
 
-  it("a turn that answers twice around its card shows both answers, and each names the messages it answers", async () => {
-    const f = await chat();
+  // The setting says whether an answer that the agent had finished before its card is shown beside it. Without it, the next turn answers both.
+  it.each(["shown", "not shown"] as const)("a turn that answers, reads a message and then asks (an answer before a card is %s): what has no answer in the chat waits on the card for the next turn", async before => {
+    if (before === "shown") vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", "true");
+    const f = await chat(), shown = before === "shown" ? ["Beans go in the north bed."] : [];
     const asked = Promise.withResolvers<void>();
     script = async turn => {
+      if (turn.number > 1) { await turn.final("Beans north, peas south, in blue."); return; }
       await turn.final("Beans go in the north bed.");
       asked.resolve();
       await turn.read();
       await turn.card("questions", "Which colour?");
-      await turn.final("Peas go in the south bed. The colour is up to you.");
     };
     const first = await f.send("Where do the beans go?");
     await asked.promise;
     const second = await f.sendInto("And the peas?");
     await f.settled();
     const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turns[0]!.runId));
-    const receipts = Object.values((run!.result?.continuousReplies ?? {}) as Record<string, { questionCommentIds: string[] }>).map(receipt => receipt.questionCommentIds);
-    expect({ turns: turns.length, replies: await f.replies(), receipts, waiting: await f.waiting() }).toEqual({ turns: 1,
-      replies: ["Beans go in the north bed.", "Peas go in the south bed. The colour is up to you."], receipts: [[first], [second]], waiting: 0 });
+    expect({ turns: turns.map(turn => turn.cancelled), replies: await f.replies(), held: Object.keys((run!.result?.cardHolds ?? {}) as object).toSorted(), waiting: await f.waiting() }).toEqual({
+      turns: [true], replies: shown, held: (shown.length ? [second] : [first, second]).toSorted(), waiting: 0 });
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    await f.answer(card!.id);
+    await f.settled();
+    expect({ turns: turns.length, replies: await f.replies(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second]) }).toEqual({
+      turns: 2, replies: [...shown, "Beans north, peas south, in blue."], unanswered: [] });
   }, 120_000);
 
-  it.each(["while the agent still writes", "as the turn ends"] as const)("the person's answer that comes %s is used exactly once, in the next turn", async when => {
-    const f = await chat();
-    let cardId = "", answered = Promise.resolve();
+  it.each(["before the question has stopped the turn", "as the question stops the turn"] as const)("the person's answer that comes %s is used exactly once, in the next turn", async when => {
+    const f = await chat(), early = when === "before the question has stopped the turn";
+    let cardId = "";
     script = async turn => {
       if (turn.number > 1) { await turn.final("Blue it is."); return; }
-      cardId = (await turn.card("questions", "Which colour?")).id;
-      if (when === "while the agent still writes") { await f.answer(cardId); await turn.tool("look"); }
+      await turn.card("questions", "Which colour?", {}, async card => { cardId = card.id; if (early) await f.answer(cardId); });
       await turn.final("Beans go in the north bed.");
-      if (when === "as the turn ends") answered = f.answer(cardId);
     };
     await f.send("Where do the beans go?");
-    await waitForCondition("the first turn", () => turns.length > 0 && Boolean(cardId), 30_000);
-    await f.settled(); await answered; await f.settled();
-    expect({ turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: (await f.cards()).map(card => card.status), waiting: await f.waiting() }).toEqual({
-      turns: [false, false], replies: ["Beans go in the north bed.", "Blue it is."], cards: ["answered"], waiting: 0 });
+    await waitForCondition("the first turn", () => early ? Boolean(cardId) : Boolean(turns[0]?.cancelled), 30_000);
+    if (!early) await f.answer(cardId);
+    await f.reply("Blue it is.");
+    await f.settled();
+    // With the answer there first nothing is open any more, so that turn has nothing to stop for.
+    expect({ turns: turns.map(turn => turn.cancelled), heard: turns.map(turn => turn.opening.includes("Blue")), replies: await f.replies(), cards: (await f.cards()).map(card => card.status), waiting: await f.waiting() }).toEqual({
+      turns: [!early, false], heard: [false, true], replies: early ? ["Beans go in the north bed.", "Blue it is."] : ["Blue it is."], cards: ["answered"], waiting: 0 });
   }, 120_000);
 
-  // The usual case once a question no longer stops the turn: the person answers the card while that turn still works, and goes on writing.
+  // The person answers the card before the server has stopped the turn for it: that turn works on, and the person goes on writing.
   // On a busy server the answer is posted some seconds after the run has ended. What looks for unanswered messages in between must not find any.
   it.each([["a script", "at once"], ["the card tool", "at once"], ["a script", "three seconds late"], ["the card tool", "three seconds late"]] as const)(
     "the person answers a card (%s) while its turn works, messages go in before and after, and the turn ends well (its answer posted %s): one answer for all, then one turn for the card", async (by, posted) => {
@@ -428,7 +408,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       asked.resolve();
       try {
         await turn.read();
-        await f.answer((await turn.card("questions", "Which colour?")).id);
+        await turn.card("questions", "Which colour?", {}, card => f.answer(card.id));
       } finally { answered.resolve(); }
       await turn.read();
       await turn.final("Beans north, peas south, water at seven.");
@@ -466,45 +446,21 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     if (kind !== "suggest_tasks") expect(instruction).toContain("Do nothing under this permission before it is given.");
   }, 120_000);
 
-  it("a question and then a confirmation: the turn goes on after the first and stops at the second", async () => {
-    const f = await chat();
-    let after = false;
-    script = async turn => {
-      await turn.card("questions", "Which colour?");
-      await turn.comment("I also want to dig the north bed.");
-      await turn.card("confirmation", "Dig the north bed?");
-      after = true;
-      await turn.final("I have dug.");
-    };
-    await f.send("Plan the garden.");
-    await f.settled();
-    expect({ after, turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: await f.cards() }).toEqual({ after: false, turns: [true],
-      replies: ["I also want to dig the north bed."],
-      cards: [{ kind: "ask_user_questions", status: "pending" }, { kind: "request_confirmation", status: "pending" }] });
-  }, 120_000);
-
-  it("two question cards in one turn, the first taken back: one answer, one card waits", async () => {
+  it("two question cards in one turn, the first taken back by the script that put it up: the turn stops at the second, and one card waits", async () => {
     const f = await chat();
     script = async turn => {
-      const first = await turn.card("questions", "Which colour?");
-      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-      await issueThreadInteractionService(db).withdrawInteraction(task!, first.id, { reason: "Asked again below." }, { agentId: f.agentId, runId: turn.runId });
+      await turn.card("questions", "Which colour?", {}, async first => {
+        const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        await issueThreadInteractionService(db).withdrawInteraction(task!, first.id, { reason: "Asked again below." }, { agentId: f.agentId, runId: turn.runId });
+      });
+      await turn.comment("Beans go in the north bed.");
       await turn.card("questions", "Which colour and which size?");
-      await turn.final("Beans go in the north bed. One question is open.");
+      await turn.final("One question is open.");
     };
     await f.send("Where do the beans go?");
     await f.settled();
     expect({ turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: (await f.cards()).map(card => card.status), waiting: await f.waiting() }).toEqual({
-      turns: [false], replies: ["Beans go in the north bed. One question is open."], cards: ["cancelled", "pending"], waiting: 0 });
-  }, 120_000);
-
-  it("a turn that ends with its card and writes nothing after it shows what was written before the card", async () => {
-    const f = await chat();
-    script = async turn => { await turn.comment("Beans go in the north bed."); await turn.card("questions", "Which colour?"); };
-    await f.send("Where do the beans go?");
-    await f.settled();
-    expect({ turns: turns.map(turn => turn.cancelled), replies: await f.replies(), cards: (await f.cards()).map(card => card.status), waiting: await f.waiting() }).toEqual({
-      turns: [false], replies: ["Beans go in the north bed."], cards: ["pending"], waiting: 0 });
+      turns: [true], replies: ["Beans go in the north bed."], cards: ["cancelled", "pending"], waiting: 0 });
   }, 120_000);
 
   // Only a reply answers what the person wrote. An answer that came during the turn does not: the turn can still fall before its reply.
@@ -516,7 +472,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       asked.resolve();
       try {
         await turn.read();
-        await f.answer((await turn.card("questions", "Which colour?")).id);
+        await turn.card("questions", "Which colour?", {}, card => f.answer(card.id));
         await turn.tool("look");
       } finally { ended.resolve(); }
       throw new Error("the provider went away");
@@ -533,7 +489,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect({ turns: turns.length, waiting: await f.waiting() }).toEqual({ turns: 2, waiting: 0 });
   }, 150_000);
 
-  it("a turn that writes a note, reads two messages, asks and ends without an answer waits on its card with both messages", async () => {
+  it("a turn that writes a note, reads two messages and asks waits on its card with all three messages", async () => {
     const f = await chat();
     const asked = Promise.withResolvers<void>();
     script = async turn => {
@@ -565,7 +521,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     let returned: unknown;
     script = async turn => {
       if (turn.number > 1) { await turn.final("Blue it is."); return; }
-      await f.answer((await turn.card("questions", "Which colour?")).id);
+      await turn.card("questions", "Which colour?", {}, card => f.answer(card.id));
       // As the Stop route does: it writes the press down, gives the waiting messages back, and the turn ends.
       const pressedAt = new Date(Date.now() + 1_000).toISOString();
       await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ personStop: { requestedAt: pressedAt, userId } })}::jsonb` })
@@ -590,9 +546,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       if (turn.number > 1) { await turn.final("Blue it is."); return; }
       if (what !== "a cancel of its question and then a message") await turn.final("Beans go in the north bed.");
       else { working.resolve(); await turn.read(); }
-      cardId = (await turn.card("questions", "Which colour?")).id;
-      if (how !== "fell") await turn.read();
-      throw new Error("the provider went away");
+      // It ends inside the script that put the card up, before the card has stopped it.
+      await turn.card("questions", "Which colour?", {}, async card => { cardId = card.id; if (how !== "fell") await turn.read(); throw new Error("the provider went away"); });
     };
     await f.send("Where do the beans go?");
     if (what === "a cancel of its question and then a message") { await working.promise; await f.sendInto("And the peas?"); }
@@ -629,7 +584,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       if (turn.number > 1) { await turn.final("North, south, blue."); return; }
       working.resolve();
       await turn.read();
-      cardId = (await turn.card("questions", "Which colour?")).id;
+      await turn.card("questions", "Which colour?", {}, card => { cardId = card.id; });
     };
     const asked = [await f.send("Where do the beans go?")];
     await working.promise;
@@ -653,7 +608,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       if (turn.number > 1) { await turn.final("North, south, blue."); return; }
       working.resolve();
       await turn.read();
-      cardId = (await turn.card("questions", "Which colour?")).id;
+      await turn.card("questions", "Which colour?", {}, card => { cardId = card.id; });
     };
     const asked = [await f.send("Where do the beans go?")];
     await working.promise;
@@ -812,7 +767,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   it("the start with the person's answer is refused before the provider begins, and the person writes again: the next turn brings the answer and the message", async () => {
     const f = await chat();
     script = async turn => {
-      if (turn.number === 1) { await turn.card("questions", "Which colour?"); await turn.final("Beans go in the north bed."); return; }
+      if (turn.number === 1) { await turn.comment("Beans go in the north bed."); await turn.card("questions", "Which colour?"); return; }
       await turn.final("Blue, and peas south.");
     };
     await f.send("Where do the beans go?");
@@ -840,7 +795,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     "a card is answered while the run for a later message waits for a sandbox, and that run %s: the answer is heard, once, never beside another run, and nobody says that the card is open", async (_what, refuses, stop) => {
     const f = await chat();
     script = async turn => {
-      if (turn.number === 1) { await turn.card("questions", "Which colour?"); await turn.final("Beans go in the north bed."); return; }
+      if (turn.number === 1) { await turn.comment("Beans go in the north bed."); await turn.card("questions", "Which colour?"); return; }
       await turn.final(`Answer ${turn.number}.`);
     };
     await f.send("Where do the beans go?");
@@ -880,7 +835,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     } finally { watching = false; await watch; }
   }, 150_000);
 
-  it("on a task a question still stops the turn at once", async () => {
+  it("on a task a question stops the turn at once as well", async () => {
     const f = await chat(false);
     let after = false, instruction: string | undefined;
     script = async turn => { instruction = (await turn.card("questions", "Which colour?")).instruction; after = true; await turn.final("Done."); };
