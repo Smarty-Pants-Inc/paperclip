@@ -23,7 +23,7 @@ on:
         description: That pull request's head commit, 40 hex digits
         type: string
         default: ''
-  # count-start.yml runs this suite on a ready pull request.
+  # count-start.yml runs this suite on the label `count-again`, also on a draft.
   workflow_call:
     inputs:
       pr: { type: string, default: '' }
@@ -2210,11 +2210,11 @@ jobs:
           }
           NODE
 
-  # For a manual run only, report the failures not in scripts/ci/known-reds.json in the run summary.
-  # The pull request's copy of the script must not set a status.
+  # After a landing and for a manual run, report the failures not in scripts/ci/known-reds.json in the run summary.
+  # Not for a run from count-start.yml. No copy of the script here may set a status.
   count_own_reds:
     name: Count of own reds
-    if: ${{ always() && !cancelled() && needs.gate.result == 'success' && github.event_name == 'workflow_dispatch' }}
+    if: ${{ always() && !cancelled() && needs.gate.result == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 15
