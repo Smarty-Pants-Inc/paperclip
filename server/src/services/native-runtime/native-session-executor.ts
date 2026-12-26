@@ -32,7 +32,7 @@ import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { isProcessRunAdmissionClosed } from "../heartbeat/run-admission.js";
 import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
-import { captureLegacyDurablePrpCheckpoint, providerFailureFromError, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { captureLegacyDurablePrpCheckpoint, providerFailureFromError, providerStartFailure, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { failedRunnerSignIn, type RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
@@ -128,7 +128,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
-import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
+import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn, unansweredStarts } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -19595,12 +19595,16 @@ async function executePaperclipNativeSessionAttempt(
       // Fork: a new conversation has nothing to resume, so its missed sign-in would be started again in the same silent
       // box and never charged. A second miss ends the run; its box is not returned, and the next run gets another one.
       // A dial that the provider's edge refused, such as with 429, is no miss of the box and is tried again as before.
-      const silentBox = recoveryEvidence.recoveryMode === "bootstrap_retry" && input.execution.provider.kind === "pi_rpc"
-        && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!failedRunnerSignIn(error)
-        && silentRunnerSignIn(readRunnerIngressSignInProgress(error))
-        && missedRunnerSignIns((await input.db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations)
+      // A start in which Pi gave no answer has the same limit. The machine of its box is only too busy, and the next run may have it.
+      const startsInBox = recoveryEvidence.recoveryMode === "bootstrap_retry" && input.execution.provider.kind === "pi_rpc"
+        && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox";
+      const missedSignIn = startsInBox && !!failedRunnerSignIn(error) && silentRunnerSignIn(readRunnerIngressSignInProgress(error));
+      const providerStartUnanswered = startsInBox && providerStartFailure(providerFailureFromError(error), error)?.kind === "timeout";
+      const earlierStarts = missedSignIn || providerStartUnanswered
+        ? (await input.db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-            eq(nativeRunFinalizations.runId, input.execution.binding.runId))).catch(() => []))[0]?.history) > 0;
+            eq(nativeRunFinalizations.runId, input.execution.binding.runId))).catch(() => []))[0]?.history : null;
+      const silentBox = missedRunnerSignIns(earlierStarts) + unansweredStarts(earlierStarts) > 0;
       const disposition = silentBox
         ? { phase: "terminal_failure" as const, failureCode: "native_session_retry_exhausted" as const, nextAttemptAt: null }
         : signInStopped
@@ -19852,6 +19856,7 @@ async function executePaperclipNativeSessionAttempt(
           checkpointExists: recoveryEvidence.checkpointExists,
           ...(startupFailureSignature ? { startupFailureSignature } : {}),
           ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
+          ...(providerStartUnanswered ? { providerStartUnanswered } : {}),
         };
         const stripRunnerIngressSignIn = runnerIngressSignIn
           ? sql` - 'runnerIngressSignIn'` : sql``;
