@@ -144,8 +144,10 @@ pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const QUALIFIED_OPENCODE_VERSION: &str = "1.18.34";
 const CURSOR_CLOUD_PROXY_VERSION: &str = "cursor-cloud-v1";
 const DEFAULT_PROVIDER_TRACE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BUFFERED_MESSAGES: usize = 1_024;
 const MAX_BUFFERED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+// Fork: 1,024 upstream. While the controller takes no events a provider goes on writing until its own bound is reached, and the answer to a
+// person's Stop or message lies behind all of it. The Pi proxy's bound is 3 MiB: fewer than 21,000 lines, for none is under 150 bytes.
+const MAX_BUFFERED_MESSAGES: usize = 32 * 1024;
 const WARM_ATTACHMENT_TAIL_DRAIN_LIMIT: usize = 256;
 const WARM_ATTACHMENT_QUIET_WINDOW: Duration = Duration::from_millis(10);
 const WARM_ATTACHMENT_DRAIN_DEADLINE: Duration = Duration::from_millis(100);
