@@ -399,12 +399,12 @@ function ResizablePropertiesPanel({
     // Fork: a task page is prepared while the shell still hides it. There every measure is zero, and the pane would
     // stay zero wide. Keep the request until the row is on screen.
     const row = asideRef.current?.parentElement;
-    if (row?.checkVisibility?.() !== false) {
+    if (!row?.closest("[hidden]")) {
       consume();
       return;
     }
     const observer = new ResizeObserver(() => {
-      if (!row.checkVisibility()) return;
+      if (row.closest("[hidden]")) return;
       observer.disconnect();
       consume();
     });
