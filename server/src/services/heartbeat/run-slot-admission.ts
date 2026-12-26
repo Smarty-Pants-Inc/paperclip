@@ -1,17 +1,21 @@
-import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
   resolveExternalOverlapCheck,
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
+import { logger } from "../../middleware/logger.js";
+import { onExtraPlaceSql } from "./run-place.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { serverRunLimit } from "./server-run-limit.js";
 import { maxConcurrentRunsSql, reservedRunsSql } from "./timer-policy.js";
 
 export { serverRunLimit };
+export { claimedPlace, onExtraPlaceSql } from "./run-place.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -36,6 +40,33 @@ export function memberOwnAgentSql(companyId: SQL | typeof heartbeatRuns.companyI
     where ${p.primaryAgentId} = ${agentId} and ${p.companyId} = ${companyId})`;
 }
 
+/** Fork: true when this user is an active member who has an agent of their own, as in memberOwnAgentSql. */
+export function memberWithOwnAgentSql(companyId: SQL | AnyPgColumn, userId: SQL | AnyPgColumn) {
+  const p = userCompanyPreferences, m = companyMemberships;
+  return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
+      and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
+    where ${p.userId} = ${userId} and ${p.companyId} = ${companyId} and ${p.primaryAgentId} is not null)`;
+}
+
+const EXTRA_PLACES_ENV = "PAPERCLIP_SERVER_CARD_ANSWER_EXTRA_RUNS";
+let extraPlacesWarned = false;
+
+/**
+ * Fork: how many runs that take a person's card answer may run beside the run limits at once, on the whole server. 0, the default, is off.
+ * It is read at every pass and every claim, never kept, so a change holds from the next one on. Anything but a whole number is 0.
+ */
+export function cardAnswerExtraRuns(): number {
+  const value = process.env[EXTRA_PLACES_ENV];
+  if (value === undefined || value === "") return 0;
+  const places = Number(value);
+  if (!/[^0-9]/.test(value) && Number.isSafeInteger(places)) return places;
+  if (!extraPlacesWarned) {
+    extraPlacesWarned = true;
+    logger.warn(`${EXTRA_PLACES_ENV} is not a whole number; no run starts beside the limits`);
+  }
+  return 0;
+}
+
 // Fork: `besides` is room beside the limit. Then every running run is counted, not only as many as the limit.
 export function serverRunHasRoomSql(limit: number, besides?: SQL) {
   const most = besides ? sql.empty() : sql` limit ${limit}::bigint`;
@@ -43,7 +74,7 @@ export function serverRunHasRoomSql(limit: number, besides?: SQL) {
     select 1 from ${companies} cross join lateral (
       select 1 from ${heartbeatRuns}
       where ${heartbeatRuns.companyId} = ${companies.id} and ${heartbeatRuns.status} = 'running'
-        and not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}${most}
+        and not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)} and not ${onExtraPlaceSql()}${most}
     ) as company_running${most}
   ) as server_running)`;
 }
@@ -73,8 +104,8 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
   const limit = serverRunLimit();
   if (limit === null) return null;
   const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
-  // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
-  const ownAgent = memberOwnAgentSql(r.companyId, r.agentId);
+  // A member's own agent's runs do not count toward the limit (memberOwnAgentSql). Fork: nor does one on an extra place.
+  const ownAgent = sql`(${memberOwnAgentSql(r.companyId, r.agentId)} or ${onExtraPlaceSql()})`;
   const [row] = await db.execute<{ at_capacity: boolean; contended: boolean }>(sql`
     with recent as (select spans.* from ${companies} cross join lateral (
       (select ${r.startedAt} as began, null::timestamptz as ended from ${r}
@@ -115,6 +146,65 @@ export function reservedRunSql() {
         and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
 }
 
+/**
+ * Fork: correlated to heartbeatRuns: the run's task holds a card answer that a person gave this agent and that no run has taken yet.
+ * An answer never joins another run. It has a waiting run of its own, or it is saved behind the run that the task has already, which
+ * may wait for another reason: then that run takes it. Only an answer of an active member who has an agent of their own counts,
+ * not one that an agent gave. A claimed answer is taken. A saved one lets the task's next run pass, and none after that has started, so
+ * one that stays behind gives one pass and no more.
+ */
+function holdsPersonsAnswerSql() {
+  const r = heartbeatRuns, w = agentWakeupRequests, card = issueThreadInteractions;
+  const cardId = canonicalExecutionUuid(sql`${w.payload} ->> 'interactionId'`);
+  // A verdict on some of a list's items. The wake names the items that it brings, and each saved item says who decided it: that is the proof,
+  // also when somebody else has decided the rest since and so has closed the card.
+  const items = sql`${card.result} -> 'items'`;
+  const partial = sql`(${card.kind} = 'request_item_verdicts' and ${w.payload} ->> 'interactionStatus' = 'pending' and ${card.status} in ('pending', 'answered')
+    and jsonb_typeof(${w.payload} -> 'newlyResolvedItemIds') = 'array'
+    and exists (select 1 from jsonb_array_elements(case when jsonb_typeof(${items}) = 'array' then ${items} else '[]'::jsonb end) item
+      where item ->> 'resolvedByUserId' = ${w.requestedByActorId} and item ->> 'resolvedByAgentId' is null
+        and item ->> 'verdict' in ('approve', 'reject', 'defer')
+        and (${w.payload} -> 'newlyResolvedItemIds') ? (item ->> 'id')))`;
+  // Keep the card primary key typed and reject malformed ids without casting them.
+  return sql<boolean>`exists (select 1 from ${w} inner join ${card} on ${card.id} = ${cardId} and ${card.companyId} = ${w.companyId}
+    where ${w.companyId} = ${r.companyId} and ${w.payload} ->> 'issueId' = ${r.issueId}::text and ${card.issueId} = ${r.issueId}
+    and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${r.issueId})
+    and coalesce(${r.contextSnapshot} ->> 'issueId', ${r.issueId}::text) = ${r.issueId}::text
+    and coalesce(${r.contextSnapshot} ->> 'taskId', ${r.issueId}::text) = ${r.issueId}::text
+    and ${w.status} in ('queued', 'deferred_issue_execution') and ${w.agentId} = ${r.agentId} and ${w.requestedByActorType} = 'user'
+    and ${w.payload} ->> 'mutation' = 'interaction'
+    and ((${w.payload} ->> 'interactionStatus' = ${card.status} and ${card.status} in ('accepted', 'answered', 'rejected') and ${card.resolvedByUserId} = ${w.requestedByActorId}
+      and ${card.resolvedByAgentId} is null and ${card.resolvedAt} is not null) or ${partial})
+    and ${memberWithOwnAgentSql(w.companyId, w.requestedByActorId)}
+    and case ${w.status} when 'queued' then ${w.id} = ${r.wakeupRequestId}
+      else ${w.runId} is null and not exists (select 1 from ${r} as begun where begun.company_id = ${r.companyId} and begun.issue_id = ${r.issueId}
+        and begun.agent_id = ${r.agentId} and begun.started_at > ${w.requestedAt}) end)`;
+}
+
+/** Fork: how many runs stand on an extra place now. Not correlated: one read for a whole pass. */
+const extraPlacesTakenSql = () => sql`(select count(*) from ${companies} cross join lateral (select 1 from ${heartbeatRuns}
+    where ${heartbeatRuns.companyId} = ${companies.id} and ${heartbeatRuns.status} = 'running' and ${onExtraPlaceSql()}) as on_extra_place)`;
+
+/**
+ * Fork: correlated to heartbeatRuns: a queued run that holds a person's card answer while an extra place is free (cardAnswerExtraRuns). On such a
+ * place it runs beside the server's limit, the reserved places and its process's own limit. It is counted in none of them, so it takes nobody's
+ * place. The claim asks again under the server's admission lock. Without extra places it is false, and no card is read.
+ */
+export function extraPlaceFreeSql(places = cardAnswerExtraRuns()) {
+  if (places === 0) return sql<boolean>`false`;
+  const { notSuperseded, readyAgain } = supersessionSql();
+  return sql<boolean>`(${heartbeatRuns.status} = 'queued' and (${notSuperseded} or ${readyAgain}) and ${extraPlacesTakenSql()} < ${places}::bigint
+    and not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)} and ${holdsPersonsAnswerSql()})`;
+}
+
+/** Fork: the runs that go first: the reserved ones, and those that an extra place is free for. */
+export const priorityRunSql = () => cardAnswerExtraRuns() === 0 ? reservedRunSql() : sql<boolean>`(${reservedRunSql()} or ${extraPlaceFreeSql()})`;
+
+export async function extraPlaceFree(db: Pick<Db, "select">, runId: string) {
+  if (cardAnswerExtraRuns() === 0) return false;
+  return (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), extraPlaceFreeSql()))).length > 0;
+}
+
 function supersessionSql() {
   const r = heartbeatRuns;
   return {
@@ -138,27 +228,29 @@ export function reservedPlaceFreeSql(freeSince?: Date, limit = serverRunLimit())
   const r = heartbeatRuns;
   const { notSuperseded, readyAgain } = supersessionSql();
   const settled = freeSince ? sql` and not exists (select 1 from ${r} as ended where ended.company_id = ${agents.companyId}
-      and ended.agent_id = ${agents.id} and ended.finished_at > ${freeSince.toISOString()}::timestamptz)` : sql.empty();
+      and ended.agent_id = ${agents.id} and ended.finished_at > ${freeSince.toISOString()}::timestamptz
+      and not ${onExtraPlaceSql(sql`ended.controller_process`)})` : sql.empty();
   const bounded = limit === null ? sql.empty()
     : sql` and ${serverRunHasRoomSql(limit, sql`(select coalesce(sum(${reservedRunsSql()}), 0) from ${agents})`)}`;
   return sql<boolean>`(${r.status} = 'queued' and (${notSuperseded} or ${readyAgain}) and exists (select 1 from ${agents}
     where ${agents.id} = ${r.agentId} and ${agents.companyId} = ${r.companyId} and case when ${reservedRunsSql()} > 0
       then (select count(*) from ${r} as own where own.company_id = ${agents.companyId} and own.agent_id = ${agents.id}
-        and own.status = 'running') < ${reservedRunsSql()}${settled}${bounded} else false end))`;
+        and own.status = 'running' and not ${onExtraPlaceSql(sql`own.controller_process`)}) < ${reservedRunsSql()}${settled}${bounded} else false end))`;
 }
 
-/** Fork: of these queued runs, the ones the server run limit does not hold now. */
+/** Fork: of these queued runs, the ones the server run limit does not hold now. With `placeFreeSince`, for a report about lost starts, an
+ * answer's run counts as held: how long an extra place has been free is not known. */
 export async function readRunIdsPassingServerLimit(db: Pick<Db, "select">, runIds: string[], placeFreeSince?: Date) {
   if (runIds.length === 0) return new Set<string>();
   const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(and(inArray(heartbeatRuns.id, runIds), or(reservedRunSql(), reservedPlaceFreeSql(placeFreeSince))));
+    .where(and(inArray(heartbeatRuns.id, runIds), or(placeFreeSince ? reservedRunSql() : priorityRunSql(), reservedPlaceFreeSql(placeFreeSince))));
   return new Set(rows.map(({ id }) => id));
 }
 
-export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[]) {
+export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[], rule = reservedRunSql()) {
   if (runIds.length === 0) return new Set<string>();
   const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(and(inArray(heartbeatRuns.id, runIds), reservedRunSql()));
+    .where(and(inArray(heartbeatRuns.id, runIds), rule));
   return new Set(rows.map(({ id }) => id));
 }
 
@@ -198,7 +290,8 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
 export async function assertNoExternalOverlapAndRunSlotFree(
   tx: ExternalAdmissionTransaction,
   run: ClaimingRun,
-): Promise<void> {
+  extraPlaceOnly = false,
+): Promise<boolean> {
   const rows = await tx.execute<{
     hasHold: boolean;
     hasMuse: boolean;
@@ -232,25 +325,33 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     dotBindingId: row.dotBindingId ?? null,
     hasClaimed: Boolean(row.hasClaimed),
   });
-  if (row.agentLimit == null) return;
+  if (row.agentLimit == null) return false;
   const count = Number(row.runningCount ?? 0);
   const limit = Number(row.agentLimit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
-  await assertServerRunSlotFree(tx, run);
+  return assertServerRunSlotFree(tx, run, extraPlaceOnly);
 }
 
 export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
   if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
 }
 
-export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
-  if (serverRunLimit() === null) return;
-  // A reserved run passes whether or not there is room, so it does not wait for the admission lock.
-  if ((await readReservedRunIds(tx, [run.id])).has(run.id)) return;
+/** Fork: true when the claim must mark this start. A priority pass, a full
+ * process or a ramp exception may require an extra place, not a normal slot. */
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">, extraPlaceOnly = false): Promise<boolean> {
+  // An answer can take a process slot even with no server limit, or in a chat
+  // that passes the limits but counts against them. Mark it in both cases.
+  const unlimited = serverRunLimit() === null && !extraPlaceOnly;
+  if (unlimited && cardAnswerExtraRuns() === 0) return false;
+  const reserved = (await readReservedRunIds(tx, [run.id])).has(run.id);
+  if ((reserved || unlimited) && !(await extraPlaceFree(tx, run.id))) return false;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.
+  if (await extraPlaceFree(tx, run.id)) return true;
+  if (reserved || unlimited) return false;
   // Fork: a full server still has room for a run with a reserved place; its agent's running runs are counted in this
   // statement, under the lock.
-  if (await serverRunAtCapacity(tx, run.id)) throw new ServerRunSlotsFull("The server has no free run slots.");
+  if (extraPlaceOnly || await serverRunAtCapacity(tx, run.id)) throw new ServerRunSlotsFull("The server has no free run slots.");
+  return false;
 }

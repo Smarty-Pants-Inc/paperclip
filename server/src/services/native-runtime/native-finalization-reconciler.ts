@@ -1,3 +1,4 @@
+import { resumingRun } from "../heartbeat/run-place.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { readRunnerIngressSignInProgress } from "./native-session-executor.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
@@ -563,7 +564,7 @@ export async function claimNativeSessionResumptions(input: {
       }
       claimedAttempt = row.coordinator.attempt;
       await tx.update(heartbeatRuns).set({
-        status: "running",
+        ...resumingRun(),
         finishedAt: null,
         error: null,
         errorCode: null,

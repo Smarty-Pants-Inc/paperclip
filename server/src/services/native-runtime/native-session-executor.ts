@@ -1,3 +1,4 @@
+import { resumingRun } from "../heartbeat/run-place.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
@@ -14647,7 +14648,7 @@ async function performNativeCancellation(
           await tx
             .update(heartbeatRuns)
             .set({
-              status: "running",
+              ...resumingRun(),
               continuationAttempt: sql`${heartbeatRuns.continuationAttempt} + 1`,
               nextAction: "Accept a replacement native turn on the existing run.",
               updatedAt: new Date(),

@@ -36,14 +36,14 @@ export class LegacyControllerLeaseLostError extends Error {
 }
 
 /** Commit these fields in the same UPDATE that claims a queued run. */
-export function legacyControllerClaim(runtimeMode: string) {
+export function legacyControllerClaim(runtimeMode: string, extraPlace = false) {
   if (runtimeMode === "native") return {};
   return {
     legacyProcessSettlement: null,
     controllerBootId: legacyControllerBootId,
     // This process, so a hard-killed controller is proven gone on the shared
     // ownership path (no I/O: the claim is on the dispatch path).
-    controllerProcess: currentControllerProcessStamp(),
+    controllerProcess: { ...currentControllerProcessStamp(), ...(extraPlace ? { extraPlace } : {}) },
     controllerLeaseExpiresAt: sql`clock_timestamp() + interval '60 seconds'`,
     executionStage: "preparing",
   };
@@ -232,7 +232,9 @@ export async function revokeExpiredLegacyControllerWithState(
     const state = { executionStage: heartbeatRuns.executionStage, processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId };
     if (reclaimPreparation) {
-      const [reclaimed] = await tx.update(heartbeatRuns).set(legacyControllerClaim("legacy")).where(and(expired, legacyPreparationStage(),
+      // Fork: preparing on another controller continues the same start, not a new claim on a place.
+      const claim = legacyControllerClaim("legacy", run.controllerProcess?.extraPlace === true);
+      const [reclaimed] = await tx.update(heartbeatRuns).set(claim).where(and(expired, legacyPreparationStage(),
         sql`${reclaimPreparation} is not null`)).returning({ ...state, portablePreparationLeaseId: reclaimPreparation });
       if (reclaimed?.portablePreparationLeaseId) return [{ ...reclaimed, portablePreparationLeaseId: reclaimed.portablePreparationLeaseId }];
     }

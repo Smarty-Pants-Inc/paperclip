@@ -7,7 +7,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { memberOwnAgentSql, readReservedRunIds, reservedRunSql } from "./run-slot-admission.js";
+import { extraPlaceFree, memberOwnAgentSql, onExtraPlaceSql, priorityRunSql, readReservedRunIds, reservedRunSql } from "./run-slot-admission.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -140,7 +140,7 @@ function createProcessRunDispatch(db: Db) {
   async function atCapacity(limit: number, controllerBootId = bootId, candidateId?: string) {
     const r = heartbeatRuns, f = nativeRunFinalizations;
     const full = sql`exists (select 1 from ${r}
-      where ${r.status} = 'running' and not ${memberOwnAgentSql(r.companyId, r.agentId)}
+      where ${r.status} = 'running' and not ${memberOwnAgentSql(r.companyId, r.agentId)} and not ${onExtraPlaceSql()}
         and case ${r.runtimeMode}
           when 'legacy' then ${r.controllerBootId} = ${controllerBootId}::uuid
           when 'native' then coalesce((select ${f.controllerBootId} from ${f}
@@ -158,7 +158,7 @@ function createProcessRunDispatch(db: Db) {
   return {
     /** True when PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS limits this process's running runs. */
     capped: cap !== null,
-    async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
+    async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: (extraPlaceOnly?: boolean) => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
       // Keep the separate reservation read for the entire lifetime of a
       // configured ramp. A primary agent and a chat follow different rules
@@ -215,14 +215,23 @@ function createProcessRunDispatch(db: Db) {
         // Fork: the ramp bounds starts since boot against start + step*k, not
         // running rows, so a run that finishes early cannot free another start
         // in the same step.
-        const rampFull = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        const rampAtLimit = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        let rampFull = rampAtLimit;
+        // Fork: a run that an extra place is free for rides the ramp as a member-own run does: refused once, it is due at the next step.
+        if (rampFull && !memberOwn && await extraPlaceFree(db, scope.id)) {
+          const due = memberOwnDeadlines.get(memberOwnKey);
+          if (due === undefined) memberOwnDeadlines.set(memberOwnKey, rampStepEndsAt(now));
+          else rampFull = now < due;
+        }
         // Fork: the ramp never widens the owned cap. Runs this boot took over fill it without a start of
         // their own; a member-own run passes the cap, as it does without a ramp.
         const full = rampFull || (!memberOwn && await atCapacity(cap, bootId, combine ? scope.id : undefined));
         if (full === null) return "reserved" as const;
-        if (full) {
+        // Fork: on a full process such a run may start, but on an extra place only. The claim takes it under the server's lock.
+        const extraPlace = full && !rampFull && !memberOwn && await extraPlaceFree(db, scope.id);
+        const rememberRefusal = () => {
           if (settlements !== generation) wakeScope(hint);
-          else if (rampFull) {
+          else if (rampAtLimit) {
             // Fork: a step that passes while this check is in flight must wake
             // now, not wait for the next step.
             if (rampStep() > step!) wakeScope(hint);
@@ -237,10 +246,17 @@ function createProcessRunDispatch(db: Db) {
             }
           } else if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
           else if (!capacityRefusals.has(hint)) capacityOverflow = true;
+        };
+        if (full && !extraPlace) {
+          rememberRefusal();
           return { full: true as const, result: null };
         }
         capacityRefusals.delete(hint);
-        const result = canClaim() ? await attempt() : null;
+        // An exception to a full ramp needs the extra place even on a process with room.
+        // If another controller took it, keep the same wake (including overflow and in-flight settlement).
+        const extraPlaceOnly = extraPlace || rampAtLimit;
+        const result = canClaim() ? await attempt(extraPlaceOnly) : null;
+        if (extraPlaceOnly && result == null) rememberRefusal();
         if (result !== null && result !== undefined) {
           startsSinceBoot++;
           memberOwnDeadlines.delete(memberOwnKey);
@@ -299,7 +315,7 @@ function createProcessRunDispatch(db: Db) {
       if (at <= Date.now()) return false;
       // Peers share the configured owned-run limit. This is a placement hint only: the owner still checks
       // its own slots when it claims. A member's agent or personal chat can claim even on a full peer.
-      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id])).has(run.id)) {
+      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id], priorityRunSql())).has(run.id)) {
         // A different run can fill the freed slot before environment release. Preserve the original grace:
         // the peer cannot see the owner's in-process settling guard.
         at = Math.min(at, since + FULL_OWNER_GRACE_MS);
