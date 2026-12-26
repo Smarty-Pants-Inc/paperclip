@@ -1,6 +1,7 @@
 import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
@@ -34,6 +35,14 @@ export function memberOwnAgentSql(companyId: SQL | typeof heartbeatRuns.companyI
   return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
       and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
     where ${p.primaryAgentId} = ${agentId} and ${p.companyId} = ${companyId})`;
+}
+
+/** Fork: true when this user is an active member who has an agent of their own, as in memberOwnAgentSql. */
+export function memberWithOwnAgentSql(companyId: SQL | AnyPgColumn, userId: SQL | AnyPgColumn) {
+  const p = userCompanyPreferences, m = companyMemberships;
+  return sql<boolean>`exists (select 1 from ${p} inner join ${m} on ${m.companyId} = ${p.companyId}
+      and ${m.principalType} = 'user' and ${m.principalId} = ${p.userId} and ${m.status} = 'active'
+    where ${p.userId} = ${userId} and ${p.companyId} = ${companyId} and ${p.primaryAgentId} is not null)`;
 }
 
 // Fork: `besides` is room beside the limit. Then every running run is counted, not only as many as the limit.
@@ -198,6 +207,7 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
 export async function assertNoExternalOverlapAndRunSlotFree(
   tx: ExternalAdmissionTransaction,
   run: ClaimingRun,
+  atWork?: number,
 ): Promise<void> {
   const rows = await tx.execute<{
     hasHold: boolean;
@@ -238,6 +248,13 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
   await assertServerRunSlotFree(tx, run);
+  if (atWork !== undefined && serverRunLimit() !== null) await assertStillItsTurn(tx, run, atWork);
+}
+
+/** Fork: the line gave the place to an agent with this many runs at work. Under the lock of the server limit no other server starts one meanwhile. */
+async function assertStillItsTurn(tx: Pick<Db, "select">, run: ClaimingRun, atWork: number) {
+  const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(runningCountWhereSql(run));
+  if (Number(row?.count ?? 0) > atWork) throw new AgentRunSlotsFull(run.agentId, Number(row!.count), atWork + 1);
 }
 
 export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
