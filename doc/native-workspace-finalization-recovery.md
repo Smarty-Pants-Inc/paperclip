@@ -46,6 +46,12 @@ cleanup run. This includes descriptor reads that fail inside runtime selection. 
 preparation failure; another owner or a stale claim prevents cleanup. Settling
 that claim and recording file retention share a transaction.
 
+If Stop cancels a run with an accepted result, the finalizer can still need its
+sandbox to save the files. Cleanup leaves the prepared workspace and lease
+alone between tries, even when no controller holds the run. The final save
+wakes messages waiting for the folder. If the last attempt fails, the sandbox
+is stopped and kept, and the task shows the file recovery instructions.
+
 A person's Stop on SSH is different: releasing an SSH lease only updates a
 record. It does not stop the computer, prove the writer exited, or save any
 files. Before releasing a stopped native writer without an accepted result,
