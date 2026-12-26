@@ -211,6 +211,11 @@ export async function recordSandboxCreationResource(db: Db, input: {
   }, { companyId: input.companyId });
 }
 
+// The warning clock belongs to the operation, not to a provider or cleanup lease.
+function leaseMetadata({ creationRecoveryWarnedAtMs: _, ...metadata }: SandboxCreationOperation["metadata"]) {
+  return metadata;
+}
+
 export async function queueSandboxCreationCleanup(db: Db, input: {
   id: string; companyId: string; environmentId: string; providerLeaseId: string;
   providerMetadata?: Record<string, unknown>;
@@ -244,7 +249,7 @@ export async function queueSandboxCreationCleanup(db: Db, input: {
       companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
       heartbeatRunId, issueId: operation.issueId, executionWorkspaceId: operation.executionWorkspaceId,
       provider: operation.provider, providerLeaseId: input.providerLeaseId,
-      metadata: { ...operation.metadata, creationOperationId: operation.id, environmentId: operation.originalEnvironmentId,
+      metadata: { ...leaseMetadata(operation.metadata), creationOperationId: operation.id, environmentId: operation.originalEnvironmentId,
         providerMetadata: input.providerMetadata ?? operation.metadata.creationProviderMetadata ?? {},
         ...(operation.metadata.runnerTaskLease === true ? { runnerTaskRetiring: true } : {}),
         ...(contextId ? { runnerTaskStartupCleanup: { contextId, requiresPreparationStop: false } } : {}) },
@@ -281,7 +286,7 @@ export async function recoverSandboxCreations(db: Db,
         continue;
       }
       const [existingCompany] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, candidate.companyId)).limit(1);
-      const observation = existingCompany ? await inspect(candidate) : null;
+      const observation = existingCompany ? await inspect({ ...candidate, metadata: leaseMetadata(candidate.metadata) }) : null;
       if (existingCompany && recoverablePluginCreation(candidate) && observation?.creationLease) {
         const lease = observation.creationLease;
         // The inspect call is scoped to this creation operation. Providers may
@@ -336,23 +341,46 @@ export async function recoverSandboxCreations(db: Db,
         const lease = await environmentService(tx as unknown as Db).insertPendingCleanupLease({
           companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
           provider: operation.provider, providerLeaseId: cleanup.providerLeaseId,
-          metadata: { ...operation.metadata, creationOperationId: operation.id, failedCreateCleanup: cleanup },
+          metadata: { ...leaseMetadata(operation.metadata), creationOperationId: operation.id, failedCreateCleanup: cleanup },
           failureReason: "interrupted_sandbox_creation",
         });
         await tx.update(sandboxCreationOperations).set({ state: "cleanup_pending", leaseId: lease.id, updatedAt: new Date() })
           .where(eq(sandboxCreationOperations.id, operation.id));
       });
     } catch {
-      const retry = await db.transaction(async tx => {
+      const warning = await db.transaction(async tx => {
         const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, candidate.companyId)).for("key share");
         await notifyEnvironmentCleanup(tx, { companyId: candidate.companyId });
-        await tx.update(sandboxCreationOperations).set(company
-          ? { nextAttemptAt: new Date(Date.now() + ENVIRONMENT_CLEANUP_RETRY_MS), updatedAt: new Date() }
-          : { state: "needs_reconciliation", updatedAt: new Date(),
-            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || '{"creationReconciliationReason":"company_deleted"}'::jsonb` })
-          .where(and(eq(sandboxCreationOperations.id, candidate.id), recoverableSandboxCreationCondition()));
-        return Boolean(company);
+        const target = and(eq(sandboxCreationOperations.companyId, candidate.companyId),
+          eq(sandboxCreationOperations.id, candidate.id), recoverableSandboxCreationCondition());
+        if (!company) {
+          await tx.update(sandboxCreationOperations).set({ state: "needs_reconciliation", updatedAt: new Date(),
+            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || '{"creationReconciliationReason":"company_deleted"}'::jsonb`,
+          }).where(target);
+          return "reconcile";
+        }
+        const updatedAt = new Date();
+        const nextAttemptAt = new Date(updatedAt.getTime() + ENVIRONMENT_CLEANUP_RETRY_MS);
+        // Both servers may have inspected the same candidate. Decide under the row lock
+        // using the shared database clock, without holding a lock over provider I/O.
+        const nowMs = sql`floor(extract(epoch from clock_timestamp()) * 1000)`;
+        const [current] = await tx.select({
+          state: sandboxCreationOperations.state,
+          warnedAt: sql<unknown>`${sandboxCreationOperations.metadata}->'creationRecoveryWarnedAtMs'`,
+          now: nowMs.mapWith(Number),
+        }).from(sandboxCreationOperations).where(target).for("update");
+        const pending = current?.state === "pending";
+        const quiet = pending && typeof current.warnedAt === "number" && current.now - current.warnedAt < 24 * 60 * 60_000;
+        await tx.update(sandboxCreationOperations).set({
+          nextAttemptAt, updatedAt,
+          metadata: pending && !quiet
+            ? sql`${sandboxCreationOperations.metadata} || jsonb_build_object('creationRecoveryWarnedAtMs', ${nowMs})`
+            : undefined,
+        }).where(target);
+        return quiet ? null : "retry";
       });
+      if (!warning) continue;
+      const retry = warning === "retry";
       logger.warn({ errorKind: retry ? "sandbox_creation_recovery_failed" : "sandbox_creation_needs_reconciliation", operationId: candidate.id, companyId: candidate.companyId },
         retry ? "Sandbox creation recovery will retry at its saved deadline" : "Sandbox creation company was deleted; operator reconciliation is required");
     }
