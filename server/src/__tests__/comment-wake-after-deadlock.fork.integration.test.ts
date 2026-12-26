@@ -298,11 +298,15 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
 
   /** What the comment got: whether at once, and, after the ownership check ran, how many wakes and runs. */
   async function outcome(c: Company, issueId: string, comment: { id: string; createdAt: Date }) {
+    const deadline = comment.createdAt.getTime() + AT_ONCE_MS;
     let atOnce = false;
-    await waitForCondition("the comment is woken, or its wake is logged as lost", async () => {
-      atOnce = (await c.runsFor(issueId, comment.id)).length > 0;
-      return atOnce || lostLogged(issueId);
-    }, AT_ONCE_MS);
+    await waitForCondition("the comment's run, a lost wake, or the comment's deadline", async () => {
+      if (Date.now() > deadline) return true;
+      if ((await c.runsFor(issueId, comment.id)).length === 0) return lostLogged(issueId);
+      // The run's createdAt dates the transaction, not when the committed run became visible.
+      atOnce = Date.now() <= deadline;
+      return true;
+    }, STEP_MS);
     await ownershipCheckRanSince(c, issueId);
     // The check gives a comment 30 seconds for its own wake. This one is older than that.
     expect(Date.now() - comment.createdAt.getTime()).toBeGreaterThan(30_000);
