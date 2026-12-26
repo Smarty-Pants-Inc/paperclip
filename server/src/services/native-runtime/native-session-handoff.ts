@@ -269,9 +269,11 @@ async function handoffPacket(input: {
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
-  // Fork: the reason for a new conversation is given only when the earlier session may be named, so after its access checks.
   const hasPreviousSession = !!previous?.ids.length;
-  const why = hasPreviousSession && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF : undefined;
+  let why: string | undefined;
+  if (hasPreviousSession) {
+    if (await lastTurnWasNotSaved(db, input)) why = UNSAVED_LAST_TURN_HANDOFF;
+  }
   const text = renderNativeSessionHandoff({ why, issueId, hasPreviousSession, previousRefusal: previous?.refusal?.message,
     generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
