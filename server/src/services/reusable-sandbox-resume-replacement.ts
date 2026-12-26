@@ -15,6 +15,7 @@ import { nativeHarnessBackupKeyOpens, nativeHarnessBackupProvenUnusable, verifyR
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { WARM_EXPIRY_RECHECK_AT_KEY, WARM_EXPIRY_RECHECK_MS } from "./warm-sandbox-expiry.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxUnprotectedSql, stoppedByRetry, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
 
 export {
@@ -390,12 +391,16 @@ function predecessor(lease: EnvironmentLease, companyId: string) {
 
 /** A provider can start a stopped box and then fail its identity check. Arm the ordinary warm
  * expiry before dispatch, even if this start never gets as far as recording a replacement.
+ * Its next look waits until this start's time is over: the warm window can be long past, and a run
+ * on another task of a shared folder may be the one that starts the box.
  * Keep the disk protection; only a successful handoff retires the old lease. */
 export async function retainBeforeRetrySandboxResume(db: Db, lease: EnvironmentLease) {
   if (!stoppedByRetry(lease)) return true;
   if (!lease.heartbeatRunId || !lease.providerLeaseId || !["released", "retained"].includes(lease.status)) return false;
   const [armed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "retained", releasedAt: null, updatedAt: new Date(),
+    metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+      [WARM_EXPIRY_RECHECK_AT_KEY]: Date.now() + REUSABLE_SANDBOX_IDLE_RESUME_BUDGET_MS + WARM_EXPIRY_RECHECK_MS })}::jsonb`,
   }).where(and(predecessor(lease, lease.companyId), eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId!),
     eq(environmentLeases.status, lease.status),
     sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
