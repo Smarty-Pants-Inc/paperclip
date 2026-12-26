@@ -480,6 +480,7 @@ import {
 } from "../services/issue-hierarchy.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
   authorizationDeniedDetails,
   authorizationService,
@@ -24545,6 +24546,7 @@ export function issueRoutes(
     await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+    if (req.actor.type === "agent") assertAgentDeletesOnlyAgentsFile(attachment);
 
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });

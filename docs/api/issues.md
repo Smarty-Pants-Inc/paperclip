@@ -674,6 +674,8 @@ Optional query parameters:
 DELETE /api/attachments/{attachmentId}
 ```
 
+Deletes the file for good. An agent can delete only a file that an agent made. For a file that a person uploaded, or that came in by mail or chat, the server answers an agent with `403` and `details.code` `person_file_kept`, and changes nothing; a person can remove it.
+
 ## Tool Call Progress
 
 ```
