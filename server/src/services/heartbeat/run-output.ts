@@ -457,7 +457,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         };
         const admission = runLogStore.enqueue?.(handle, event);
         const append = admission ? null : runLogStore.append(handle, event);
-        if (!source) holdUntilSaved(ts, [{ eventType: "lifecycle", stream, level: "info", message: sanitizedChunk,
+        // A type of its own: a line is content, which a person can have deleted, and no step of the run's life.
+        if (!source) holdUntilSaved(ts, [{ eventType: "run_log.line", stream, level: "info", message: sanitizedChunk,
           payload: { reason: "log_line_not_in_log", ts } }], append ?? admission!.then(({ committed }) => committed));
         committed = append ?? (await admission!).committed;
       }

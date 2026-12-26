@@ -12,7 +12,7 @@ import { chmod, cp, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, toolApplications, toolConnections, toolInvocations, workspaceOperations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { currentProcessStartedAtMs } from "../controller-process-identity.js";
@@ -21,6 +21,8 @@ import { deploymentNotifications } from "../deployment-notifications.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { registerProviderTraceRetentionWork } from "../provider-trace-retention-work.js";
+import { getRunLogStore } from "../run-log-store.js";
+import { createConnectionContentDeletion } from "../tool-access/connections/content-deletion.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
@@ -785,6 +787,27 @@ const wait = setInterval(() => {
       ...Object.values(run.resultJson?.refusedLogLines ?? {}).flat().map(line => ({ reason: "in the result", text: line.chunk }))];
     expect(kept.filter(({ text }) => text.startsWith("Run log is incomplete")).map(({ reason }) => reason)).toEqual([eventsRefused ? "in the result" : "log_lines_dropped"]);
     expect(kept.some(({ text }) => text.includes("line 0 abcdefghij")), "the first lines are kept").toBe(true);
+  }, 200_000);
+
+  boxIt("deletes the lines a log refused with the content of the connection that the run used, and counts none as work", async () => {
+    const { run, events } = await printsAfterRefusal(4);
+    const { db, companyId } = t;
+    expect(events.filter(event => event.payload?.reason === "log_line_not_in_log").map(event => event.message).join("\n"), run.id).toContain("The invoice is paid.");
+    expect.soft(run.livenessReason, "its process, and no printed line, counts as a step of the work").toContain(", 1 tool/action event(s)");
+    const [application] = await db.insert(toolApplications).values({ companyId, name: "Ledger", type: "mcp_http" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Ledger", uid: randomUUID(),
+      transport: "mcp_remote", status: "active" }).returning();
+    await db.insert(toolInvocations).values({ companyId, connectionId: connection!.id, runId: run.id, toolName: "read_invoice", status: "succeeded" });
+    const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+    await deletion.request(connection!, { actorType: "user", actorId: t.owner });
+    // As its worker does: an open log can only be removed half a minute after it was marked.
+    await expect.poll(async () => {
+      await deletion.processPending(new AbortController().signal).catch(() => undefined);
+      return (await deletion.latestDeletion(connection!))?.status;
+    }, { timeout: 90_000, interval: 1_000 }).toBe("completed");
+    const left = [...await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)), ...await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id))];
+    expect(left).toHaveLength(events.length + 1);
+    for (const words of ["first line", "abcdefghij", "The invoice is paid."]) expect.soft(JSON.stringify(left), words).not.toContain(words);
   }, 200_000);
 
   boxIt.each([false, true])("keeps the original line and answers once after busy files and two refusals (first row refused: %s)", async failFirstRow => {

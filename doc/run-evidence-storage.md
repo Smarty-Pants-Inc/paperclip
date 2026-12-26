@@ -210,6 +210,14 @@ restarts. A newer source row still triggers comparison on the next end read.
 No stored byte or existing event row changes.
 Before any event rows are removed, every log must have been compared with its rows.
 
+No event holds the server's own lines or the output of an ordinary program. If the log
+refuses them, the attempt saves each as a `run_log.line` event before it hands the run
+on or ends it. Deleting a connection's content clears these events, unlike lifecycle
+events. If an event is refused too, the write that ends the attempt puts the line in
+`resultJson.refusedLogLines`. An attempt keeps up to 1,048,576 characters of refused
+lines. Above that it does not hand the run on. At the run's own end it keeps the result,
+and a `log_lines_dropped` lifecycle event says that the log is incomplete.
+
 Closed-log comparison is on by default. To stop it without a new build, set
 `PAPERCLIP_REPAIR_CLOSED_RUN_LOGS=false` on each API process and restart it.
 This does not disable open-log recovery, live export retries or the comparison at

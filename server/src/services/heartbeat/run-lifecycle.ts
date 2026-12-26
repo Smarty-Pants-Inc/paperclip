@@ -304,6 +304,7 @@ const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
 
 const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
+  "run_log.line",
   "adapter.invoke",
   "error",
 ];
@@ -611,6 +612,7 @@ function buildRunEventRuntimeProgress(input: {
   const normalizedEventType = input.eventType.toLowerCase();
   if (
     normalizedEventType === "lifecycle" ||
+    normalizedEventType === "run_log.line" ||
     normalizedEventType === "adapter.invoke"
   ) {
     return null;
