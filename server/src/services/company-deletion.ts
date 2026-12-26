@@ -216,7 +216,7 @@ async function claimCompanies(db: Pick<Db, "transaction">, ids: string[], claimI
     // here. A second DELETE of a company already claimed adds its own entry beside the first and never replaces it.
     // It runs after the archive, in the same transaction, so a refusal rolls the archive back. Teardown does not check
     // again: by then its agents are being terminated, which a refusal could not undo.
-    if (claimId !== null) await reserveCompanyDeletionKeptStorage(tx, rows.map((row) => row.id), claimId);
+    if (claimId !== null) await reserveCompanyDeletionKeptStorage(db, tx, rows.map((row) => row.id), claimId);
     return true;
   });
 }

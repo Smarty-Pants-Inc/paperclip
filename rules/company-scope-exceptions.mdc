@@ -1,6 +1,6 @@
 ---
 description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, the instance-admin kept-storage count and the kept-storage usage row; these grant no authority, and a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/services/tool-access/connections/kept-storage.ts,packages/db/src/schema/kept_storage_usage.ts"
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/services/tool-access/connections/kept-storage.ts,packages/db/src/schema/kept_storage_usage.ts,server/src/index.ts,scripts/seed-needs-you-demo.ts"
 alwaysApply: false
 ---
 
@@ -43,9 +43,7 @@ company scope here.
   instance's limit on them. Company scope does not fit, because the limit is one
   instance's storage budget and most kept rows belong to companies already
   deleted. Only an instance admin can read it; it returns kinds, counts, bytes
-  and timestamps only: no object keys, names or IDs. It changes no record a
-  company owns; its first call in a server process may set the instance-owned
-  usage row below from its sums, as any first checked action does.
+  and timestamps only: no object keys, names or IDs. The report is read-only.
 - **The kept-storage usage row** (`kept_storage_usage`, migration 0597, read
   by `kept-storage.ts`: `refuseOverKeptStorageLimit` and
   `reserveCompanyDeletionKeptStorage`) is one instance-owned row: the bytes of
@@ -54,22 +52,16 @@ company scope here.
   the bytes came from. Database triggers keep it in step with each company's own
   writes, at their commit; a company's task removal, attachment removal or
   company deletion compares only this row and its own records, never another
-  company's queue rows or reservations. (Until a server process has committed
-  the reconciliation below, the same transaction also sums every company's kept
-  rows and reservations into this row; no per-company figure is returned.) The figures are never returned: a
-  refusal names only what the caller's own action would add (its bytes, objects
-  and action), never the instance's totals, its limit or any other company's
-  figures. What a caller can learn is only that the instance is too full for
-  that addition. It writes nothing of another company. Until one such
-  transaction of a server process has committed, each admission, and each
-  report before its snapshot, sets the row from the sums it stands for, over
-  every company's kept queue rows and reservations, in its own transaction
-  under the limit's lock (`setKeptStorageUsageOnce`), so that a restored
-  database's row agrees with the rows it counts. The action that runs it gets
-  nothing from it: the step returns nothing to any caller, logs only the
-  instance figures, and writes only the usage row. The demo reseed
-  (`scripts/seed-needs-you-demo.ts`), which claims companies without a server,
-  runs the same step before its claim.
+  company's queue rows or reservations. A limit refusal names only what
+  the caller's action would add, never the totals or the limit.
+  Instance maintenance (`reconcileKeptStorageUsage`) sums all kept queue
+  bytes and each company's largest reservation to correct a possibly stale
+  restore. It writes only the usage row and logs only instance figures.
+  Every server starts this work independently of requests, in the background
+  at startup. Until it commits, checked removals and the report return 503;
+  after a failure, fix the cause and restart that server. The standalone demo
+  reseed (`scripts/seed-needs-you-demo.ts`) waits for the same maintenance
+  before claiming companies.
 
 ## Requirements
 

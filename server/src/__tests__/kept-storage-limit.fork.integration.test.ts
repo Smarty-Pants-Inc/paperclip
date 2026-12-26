@@ -291,11 +291,9 @@ describe("what is kept while connection content deletion is off, and its limit, 
     expect((await report()).keptBytes - before.keptBytes).toBe(20);
   }, 120_000);
 
-  it("sets a stale usage row from its sums at a server's first removal, on a pool of one connection", async () => {
-    // A second server on the same database, with a database pool of one connection (DATABASE_POOL_MAX=1). Before
-    // it acts, the usage row is set 30 bytes under its sums, as a restore of a dump copied apart leaves it. Its first
-    // action that the limit checks, the board removing a saved response, must be answered within the deadline, without
-    // a second connection, and must leave the row equal to its sums.
+  it("checks the first removals without reading the queue, after repairing a stale total on a pool of one", async () => {
+    // The queue holds another company's bytes. Each refusal must be possible with the entire queue
+    // unavailable: no write is due, and no admission (even the first after a restore) needs to read it.
     const sums = sql`select
         (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key))::bigint as kept,
         (select kept_bytes from kept_storage_usage where id)::bigint as row`;
@@ -309,16 +307,43 @@ describe("what is kept while connection content deletion is off, and its limit, 
     // The second server's storage is the first server's disk, so the check below reads the disk its removal used.
     await symlink(join(home, "storage"), join(poolHome, "storage"));
     let poolServer: Awaited<ReturnType<typeof startServerProcess>> | null = null;
+    const removeFill = await keepUpTo(LIMIT - 10);
     try {
-      poolServer = await startServerProcess(database.connectionString, poolHome, {
-        PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT), DATABASE_POOL_MAX: "1",
-      });
       const { companyId } = await company();
       const issueId = await task(companyId);
       const response = await attachment(companyId, issueId, "saved_response", 20);
+      // Simulate an old table-by-table dump *before* starting the new server. The stale row would
+      // allow all three actions. Don't prime this server with an admin report.
       await db.execute(sql`update kept_storage_usage set kept_bytes = kept_bytes - 30 where id`);
       const stale = await read();
       expect(stale.row).toBe(stale.kept - 30);
+      const fresh = await startServerProcess(database.connectionString, poolHome, {
+        PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT), DATABASE_POOL_MAX: "1",
+      });
+      poolServer = fresh;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`lock table stored_object_deletions in access exclusive mode`);
+        for (const path of [`/attachments/${response.attachmentId}`, `/issues/${issueId}`, `/companies/${companyId}`]) {
+          let answer: Awaited<ReturnType<typeof fresh.api>> | undefined;
+          void fresh.api("DELETE", path).then(
+            (result) => { answer = result; },
+            (error) => { answer = { status: 0, body: { error: String(error) } }; },
+          );
+          const deadline = Date.now() + DEADLINE_MS;
+          while (!answer) {
+            // Observe a blocked aggregate directly, not a timeout or any unrelated queue worker.
+            const blocked = await db.execute(sql`select query from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'
+                and query ilike '%sum(%' and query ilike '%stored_object_deletions%'`);
+            expect(Array.from(blocked), `queue sum during DELETE ${path}`).toEqual([]);
+            if (Date.now() > deadline) throw new Error(`No answer to DELETE ${path}`);
+          }
+          expect(answer.status, JSON.stringify(answer.body)).toBe(409);
+          expect(answer.body.code).toBe("kept_storage_limit_reached");
+        }
+      });
+      expect(await read()).toEqual({ kept: stale.kept, row: stale.kept });
+      await removeFill();
 
       const removal = poolServer.api("DELETE", `/attachments/${response.attachmentId}`)
         .catch((error: unknown) => ({ status: 0, body: { error: String(error) } as Record<string, any> }));
@@ -336,6 +361,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       expect(after.row).toBe(after.kept);
     } finally {
       await poolServer?.stop();
+      await removeFill();
       // Whatever happened above, the row is left equal to its sums for the cases after this one.
       await db.execute(sql`update kept_storage_usage set
           kept_bytes = (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
