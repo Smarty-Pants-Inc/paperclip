@@ -61,10 +61,17 @@ jobs:
         shell: bash
         run: |
           if [[ "$ACTION" != labeled ]]; then
-            runs="$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/count-start.yml/runs" \
+            earlier="$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/count-start.yml/runs" \
               -f head_sha="$HEAD_SHA" -f per_page=100 --jq '
-                .workflow_runs[] | select(.display_title == "Count #" + env.NUMBER and .status == "completed"
-                  and (.conclusion == "success" or .conclusion == "failure")) | .id')"
+                .workflow_runs[] | select(.display_title == "Count #" + env.NUMBER and .id < (env.GITHUB_RUN_ID | tonumber))
+                | "\(.id) \(if .status == "completed" then .conclusion else .status end)"' | sort -rn)"
+            # This event may just have stopped a run that somebody asked for with the label. An older result doesn't replace
+            # it, so only a newest run that came to its end lets the older ones count.
+            read -r _ newest <<< "$earlier"
+            runs=''
+            if [[ "$newest" == success || "$newest" == failure ]]; then
+              runs="$(awk '$2 == "success" || $2 == "failure" { print $1 }' <<< "$earlier")"
+            fi
             # A failed lookup or setup also ends the workflow. Look for test steps in both parts
             # of the suite, not just the two summary jobs, which run even when setup failed.
             for id in $runs; do
