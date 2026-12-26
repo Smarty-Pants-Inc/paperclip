@@ -41,6 +41,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-answered-for-person.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },
