@@ -19,7 +19,6 @@ import type {
 
 import { isNativeWorkspaceFinalizationOperationActive } from "./workspace-operations.js";
 import { exhaustedSystemRecoveryAction, readSystemRecovery } from "./system-recovery-state.js";
-import { SUPERSEDED_BY_NEW_FAILURE_NOTE } from "./native-runtime/saved-work-under-way.fork.js";
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
@@ -389,7 +388,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           .set({
             status: "cancelled",
             outcome: "cancelled",
-            resolutionNote: SUPERSEDED_BY_NEW_FAILURE_NOTE,
+            resolutionNote: "A new failure with a different identity superseded this recovery action.",
             resolvedAt: now,
             updatedAt: now,
           })
