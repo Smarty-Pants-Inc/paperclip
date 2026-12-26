@@ -92,6 +92,7 @@ import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "..
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
+import { isLostSave, isUnreadSave, savedConversationRetry } from "../native-runtime/unread-saved-conversation.fork.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -106,13 +107,14 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
+import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
+import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -646,6 +648,13 @@ function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision
   return { ...decision, chosenSource: "existing_issue_comment", sourceEventId: null, commentAction: "reuse", commentId };
 }
 
+/** Fork: the run's stored result decides over this one wherever it changed since it was read. */
+function keepStoredSinceRead(read: Run["resultJson"] | undefined, result: SQL) {
+  return sql`coalesce(nullif(${result}, 'null'::jsonb), '{}'::jsonb) || coalesce((select jsonb_object_agg(stored.key, stored.value)
+    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else '{}'::jsonb end) stored
+    where stored.value is distinct from ${JSON.stringify(read ?? {})}::jsonb -> stored.key), '{}'::jsonb)`;
+}
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -780,9 +789,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       usageBasis: adapterResult.usageBasis ?? null,
     });
     const normalizedUsage = sessionUsageResolution.normalizedUsage;
+    // Fork: a planned start still has the reason it was planned for in its row. That isn't why it ended.
+    const recordedEnd = latestRun?.scheduledRetryReason && latestRun.errorCode === latestRun.scheduledRetryReason ? null : latestRun;
     const runErrorMessage =
       outcome === "cancelled"
-        ? redactCurrentUserText(withoutSqlStatementText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled"), currentUserRedactionOptions)
+        ? redactCurrentUserText(withoutSqlStatementText(recordedEnd?.error ?? adapterResult.errorMessage ?? "Cancelled"), currentUserRedactionOptions)
         : outcome === "succeeded"
           ? null
           : redactCurrentUserText(
@@ -796,7 +807,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       outcome === "timed_out"
         ? "timeout"
         : outcome === "cancelled"
-          ? (latestRun?.errorCode ?? "cancelled")
+          ? (recordedEnd?.errorCode ?? "cancelled")
           : outcome === "failed"
             ? (adapterResult.errorCode ??
               recordedResponsibleUserDenialCode ??
@@ -1070,9 +1081,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: runEndResultSql(status, preserveWorkspaceRestoreRecoveryMetadataSql(
+            // Fork: this result was built from a read of the run before another path closed it. What was stored since then stays, such as the
+            // receipts that say which messages the turn's replies answered.
+            resultJson: runEndResultSql(status, keepStoredSinceRead(latestRun?.resultJson, preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            )),
+            ))),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
@@ -1226,8 +1239,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const sessionId = livenessRun.nativeSessionId;
         if (!finalAgentMessage && issueId && sessionId && !skipRunIssueComment && !externalChatPresentationContext &&
             livenessRun.runtimeMode === "native" && livenessRun.status === "succeeded" && isConversation(issueContext) &&
-            chatProseBesideCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
-            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
+            chatCommentaryBeforeCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
+            (await runHasOwnWaitingCard(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id }) ||
+              await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id }))) {
           finalAgentMessage = await measureRunPhase("response.resolve", () => findCommentaryBeforeOwnCard(db, {
             companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
           }));
@@ -1256,7 +1270,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
-            && chatProseBesideCardEnabled(),
+            && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
+              (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
@@ -2094,7 +2109,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
         ? redactFailureText(providerFailure.message.trim())
       : !storageUnavailable ? thrownMessage
-        : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
+        : failureErrorCode === STORAGE_UNAVAILABLE_CODE
+          ? isUnreadSave(err) ? err.message : storageUnavailableMessage(err)
+          : storageUnavailableHeldMessage(err);
     // Fork: the workspace recovery reads this cause, also now that the failure has its own code.
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode)
       || (predecessorRetirementUnproven && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) ? thrownFailureCause : null;
@@ -2315,8 +2332,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
-        const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE && nativeTerminalFailureCode === null
-          ? await scheduleBoundedRetryForRun(livenessRun, agent, STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
+        // Fork: such a start changed no file. With the folder handed on, its next try finds no hold for unsaved files. Nor does a Retry
+        // of the start that gave the conversation up.
+        if (isUnreadSave(err) || isLostSave(err)) preserveFailedWorkspace = !await releaseUnchangedFallbackWorkspace(db, livenessRun).catch(() => false);
+        const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
+          // Fork: a start that couldn't read its saved conversation has already settled its coordinator (unread-saved-conversation.fork.ts).
+          && (nativeTerminalFailureCode === null || isUnreadSave(err))
+          ? await scheduleBoundedRetryForRun(livenessRun, agent, isUnreadSave(err) ? await savedConversationRetry(livenessRun) : STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
             return null;
           })
@@ -2374,7 +2396,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               }) : undefined)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
         // The workspace may hold this run's setup files: the caller preserves it as today.
-        preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
+        preserveFailedWorkspace ||= nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
         // The predecessor fallback already asked the interaction continuation retry once.
         if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
@@ -2450,6 +2472,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
                 ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
               ...(nativeSessionOnly ? { ownedStubOf: { runId: failedRun.id, startedAt: livenessRun.startedAt } } : {}),
+              failedNativeRun: { runId: failedRun.id, startedAt: livenessRun.startedAt, hadSession: taskSession !== null },
               // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
               sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
                 sessionParams,
@@ -2539,7 +2562,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     await db.update(heartbeatRunEvents).set({ message: error })
       .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
         eq(heartbeatRunEvents.eventType, "error"),
-        inArray(heartbeatRunEvents.message, [STORAGE_UNAVAILABLE_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE])))
+        inArray(heartbeatRunEvents.message, [STORAGE_UNAVAILABLE_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE,
+          ...(isUnreadSave(cause) ? [cause.message] : [])])))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to correct the storage failure event"));
   }
 
