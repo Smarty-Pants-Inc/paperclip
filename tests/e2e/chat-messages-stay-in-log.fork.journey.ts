@@ -122,12 +122,49 @@ test("a waiting message can be edited and deleted where it stands, and a file st
     await expect(log(page).getByText("Book the large room.")).toBeVisible({ timeout: 30_000 });
     await expect(log(page).getByText("Never mind the room.")).toHaveCount(0);
 
-    await page.locator('input[type="file"]').last().setInputFiles({ name: "offer.txt", mimeType: "text/plain", buffer: Buffer.from("made-up offer") });
-    await expect(page.getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
-    await send(page, "Here is the offer.");
-    await expect(log(page).getByText("Here is the offer.")).toBeVisible({ timeout: 10_000 });
-    await expect(log(page).getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
+    const mine = (text: string) => log(page).locator('[data-conversation-message="human"]').filter({ hasText: text });
+    const sendFile = async (name: string, text: string) => {
+      await page.locator('input[type="file"]').last().setInputFiles({ name, mimeType: "text/plain", buffer: Buffer.from("made-up") });
+      await expect(page.getByText(name).last()).toBeVisible({ timeout: 20_000 });
+      await send(page, text);
+      await expect(log(page).getByText(text)).toBeVisible({ timeout: 10_000 });
+      await expect(log(page).getByText(name).last()).toBeVisible({ timeout: 20_000 });
+      // Its own button shows that the page has it from the queue.
+      await expect(mine(text).getByRole("button", { name: "Delete message" })).toHaveCount(1, { timeout: 20_000 });
+    };
+    await sendFile("offer.txt", "Here is the offer.");
     await expect(tray(page)).toHaveCount(0);
+
+    // The running reply cannot take a file. The message says so, or the person believes the agent has it. Each waiting
+    // message gets a reply of its own, so only the next one in line says it: not the file while a text waits ahead of it,
+    // and not a second file behind it.
+    const words = "Goes into the next reply";
+    const note = log(page).getByText(words, { exact: true });
+    await expect.soft(note).toHaveCount(0);
+    await log(page).getByText("Book the large room.").hover();
+    await mine("Book the large room.").getByRole("button", { name: "Delete message" }).click();
+    await expect(mine("Here is the offer.").getByText(words, { exact: true })).toBeVisible({ timeout: 20_000 });
+    await sendFile("price.txt", "Here is the price.");
+    await expect(note).toHaveCount(1);
+    await expect(mine("Here is the offer.").getByText(words, { exact: true })).toBeVisible();
+    // The Stop below is about the next message alone.
+    await log(page).getByText("Here is the price.").hover();
+    await mine("Here is the price.").getByRole("button", { name: "Delete message" }).click();
+    await expect(log(page).getByText("Here is the price.")).toHaveCount(0, { timeout: 20_000 });
+    // A stopped reply takes nothing more, so the words go with it, also while every look at the queue is one from during that reply.
+    const during = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    expect(during.targetRunId).toBeTruthy();
+    let oldLooks = 0;
+    await page.route(/\/api\/issues\/[^/]+\/queued-comments$/, async route => { await route.fulfill({ json: during }); oldLooks++; });
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    // The Stop is through when the server has no live reply and the message has its buttons again.
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${chat.id}/live-runs`))).length, { timeout: 30_000 }).toBe(0);
+    await expect.poll(() => oldLooks, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, { timeout: 20_000 });
+    await log(page).getByText("Here is the offer.").hover();
+    await expect(log(page).locator('[data-conversation-message="human"]').filter({ hasText: "Here is the offer." })
+      .getByRole("button", { name: "Delete message" })).toBeVisible({ timeout: 20_000 });
+    await expect(note).toHaveCount(0);
   } finally {
     await f.restore();
   }
