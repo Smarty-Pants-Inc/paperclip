@@ -369,26 +369,6 @@ impl State {
         Ok(())
     }
 
-    fn push_agent_message(
-        &mut self,
-        id: &str,
-        text: &Value,
-        final_answer: bool,
-    ) -> Result<(), DurableRunnerError> {
-        let (channel, phase) = if final_answer {
-            ("final", "final_answer")
-        } else {
-            ("progress", "commentary")
-        };
-        // Core selects the final chat reply by kind and channel. Emit one
-        // canonical item for new messages, preserving prior event receipts.
-        self.push(
-            "item.completed",
-            json!({"provider":self.descriptor.kind,"itemId":id,"kind":"agentMessage","status":"completed",
-                "channel":channel,"providerPhase":phase,"text":text}),
-        )
-    }
-
     fn binding(&self) -> Value {
         json!({"companyId":self.descriptor.company_id,"agentId":self.descriptor.agent_id,
             "bindingId":self.descriptor.binding_id,"bindingGeneration":self.descriptor.binding_generation,
@@ -703,11 +683,16 @@ impl ExternalCommandExecutor {
                 if state.lifecycle != "running" {
                     return Err(invalid("Dot turn is not running"));
                 }
-                op.input["text"]
+                let text = op.input["text"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 12000)
                     .ok_or_else(|| invalid("Dot progress must be bounded text"))?;
-                state.push_agent_message(&id, &op.input["text"], false)?;
+                // Keep working notes nested and bounded. A top-level progress
+                // channel would publish this text to connected chat threads.
+                state.push("item.completed", json!({
+                    "provider": state.descriptor.kind,
+                    "item": {"id": id, "type": "agentMessage", "text": text, "phase": "commentary"}
+                }))?;
                 json!({"status":"completed"})
             }
             "finish" => {
@@ -733,7 +718,20 @@ impl ExternalCommandExecutor {
                     .settle_turn("completed")
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("run.result.proposed", result.clone())?;
-                state.push_agent_message(&id, &result["summary"], true)?;
+                // Only the final reply is a full transcript item. The result
+                // summary above remains a bounded preview for long answers.
+                state.push(
+                    "item.completed",
+                    json!({
+                        "provider": state.descriptor.kind,
+                        "itemId": id,
+                        "kind": "agentMessage",
+                        "status": "completed",
+                        "channel": "final",
+                        "providerPhase": "final_answer",
+                        "text": result["summary"]
+                    }),
+                )?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})
