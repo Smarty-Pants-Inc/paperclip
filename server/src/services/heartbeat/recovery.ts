@@ -1,4 +1,5 @@
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
+import { stopSandboxesOpenedInDoubt } from "../sandbox-open-in-doubt-stop.fork.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
@@ -2043,6 +2044,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // Fork: a replaced sandbox that its own run or its held files outlived joins the rows read below.
     if (!manualRetry) await cleanUpReplacedSandboxes(db).catch(() => {
       logger.warn({ errorKind: "replaced_sandbox_cleanup_failed" }, "replaced sandbox cleanup failed; a later sweep retries");
+    });
+    // Fork: a sandbox that the server tried to open for its files, without an answer, and then could not stop.
+    if (!manualRetry) await stopSandboxesOpenedInDoubt(db, environmentRuntime).catch(() => {
+      logger.warn({ errorKind: "sandbox_open_in_doubt_stop_failed" }, "stop after an open that was never answered failed; a later sweep retries");
     });
 
     const selectPage = () => db

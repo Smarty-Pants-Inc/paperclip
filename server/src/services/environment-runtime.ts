@@ -57,7 +57,7 @@ import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForRe
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
-import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { claimedWorkspaceRecoveryLease, ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
@@ -6079,9 +6079,12 @@ export function environmentRuntimeService(
     async resumeWorkspaceRecoveryLease(input: {
       source: WorkspaceRecoverySourceIdentity; leaseId: string; environmentId: string;
       ownership: NativeWorkspaceFinalizationOwnership;
+      /** Fork: set for a source that could not be verified. It is opened in this folder, only to copy it. */
+      unverifiedCwd?: string;
     }): Promise<PluginEnvironmentLease | EnvironmentLease | null> {
-      const { lease, environment, remoteCwd } = await ownedWorkspaceRecoveryLease(db, { ...input.source,
-        leaseId: input.leaseId, environmentId: input.environmentId, ownership: input.ownership });
+      const claimed = { ...input.source, leaseId: input.leaseId, environmentId: input.environmentId, ownership: input.ownership };
+      const { lease, environment, remoteCwd } = input.unverifiedCwd === undefined ? await ownedWorkspaceRecoveryLease(db, claimed)
+        : { ...await claimedWorkspaceRecoveryLease(db, claimed), remoteCwd: input.unverifiedCwd };
       const driver = requireDriverKey(getLeaseDriverKey(lease, environment as Environment));
       if (!driver.resumeRunLease) throw new Error(`Environment driver "${driver.driver}" does not support lease resume.`);
       // Maintenance reopens the protected source only to preserve its files.
