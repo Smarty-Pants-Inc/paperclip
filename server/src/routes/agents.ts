@@ -8400,7 +8400,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
-          if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
+          // Fork: the turn's end was saved while this press waited for the run, and the run carries no mark of it. The receipt says that a person pressed.
+          const [late] = settlement === "release" || (confirmed && released) ? [] : await tx.select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "cancelled")));
+          if (late || (receipt && released)) await tx.insert(personStopReceipts).values({ runId })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
