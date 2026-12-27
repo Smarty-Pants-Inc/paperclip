@@ -4,7 +4,7 @@ import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-eviden
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { lastSaveNoticeOwed } from "./last-save-notice.fork.js";
-import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, unusedOpeningReleased, type ContinuationReadiness, type SeenSave } from "./fresh-workspace-continuation.js";
+import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, sourceAllowsOwnFolder, unusedOpeningReleased, type ContinuationReadiness, type SeenSave } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
@@ -863,7 +863,8 @@ export async function admitExplicitNativeContinuation(input: {
     const own = sourceRunIds.size === 1 && freshCandidates.every(candidate => candidate.remote)
       ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run,
         retry: Boolean(input.taskRetryRequestId), seen: input.savedFolder }) : null;
-    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) {
+    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))
+      && await sourceAllowsOwnFolder(db, last.run, own, own.writerRunId === last.run.id)) {
       givenUp = last.run; lastSaveIn = own.workspaceId; holdsFolder = own.writerRunId === last.run.id;
     }
     else readiness = retained && only ? { mode: "reuse_issue_workspace", retryIntentId: only.intent, sourceRunId: only.run.id,

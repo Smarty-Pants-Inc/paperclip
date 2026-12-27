@@ -25,6 +25,7 @@ import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspac
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -277,24 +278,33 @@ export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string
   return { ...authority, workspaceId: workspace.id };
 }
 
-/** Fork: the two reasons why the checks above found no folder to go on in although the task has its own: the failed start left no record of
- * one, or it still holds this very folder, with files that are not saved. A message waits for them there, or goes on from the last save, and
- * so does Retry. Any other reason stands: files of that start under recovery or in need of a repair, files saved the older way, work in
- * another folder, a sandbox of a start without a record that is still in use or could not be cleaned up. */
-async function ownFolderIsOnlyMissed(db: Db, source: typeof heartbeatRuns.$inferSelect, holds: { cause: string | null; evidence: Record<string, unknown> | null }[],
-  own: { workspaceId: string; writerRunId: string | null }) {
-  if (source.runnerProfileJson?.nativeWorkspaceSync != null || sourceNeedsWorkspaceRepair(null, source.resultJson)
-    || holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) || sourceNeedsWorkspaceRepair(hold.cause, null))) return false;
-  if (source.runnerProfileJson?.remoteWorkspace != null) {
-    const reference = remoteWorkspaceRunReferenceSchema.safeParse(source.runnerProfileJson.remoteWorkspace);
-    return reference.success && reference.data.workspaceId === own.workspaceId && own.writerRunId === source.id;
-  }
+/** Fork: what the failed start itself says about the task's own folder. Asked on every way into it: when a Retry or a message is let go, and
+ * again by the start that prepares the folder. A repair that its files needed is over once they are in the folder's save, or are given up, in
+ * the same step (`givesUp`) or before. Nothing else is waived: files saved the older way, work in another folder, a sandbox of a start
+ * without a record that is still in use or could not be cleaned up. */
+export async function sourceAllowsOwnFolder(db: Db, source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson" | "resultJson">,
+  own: { workspaceId: string; snapshotId: string | null }, givesUp = false) {
+  if (source.runnerProfileJson?.nativeWorkspaceSync != null) return false;
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(source.runnerProfileJson?.remoteWorkspace);
+  const saved = reference.success && reference.data.state === "saved" && reference.data.snapshotId === own.snapshotId;
+  if (!givesUp && !saved && sourceNeedsWorkspaceRepair(null, source.resultJson) && !await isAbandonedPreparedRemoteWorkspace(db, source)) return false;
+  if (source.runnerProfileJson?.remoteWorkspace != null) return reference.success && reference.data.workspaceId === own.workspaceId;
   const [open] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, source.companyId),
     eq(environmentLeases.heartbeatRunId, source.id), or(isNull(environmentLeases.releasedAt), eq(environmentLeases.cleanupStatus, "failed")))).limit(1);
   return !open;
 }
 
-/** Fork: whether this Retry was let go to go on in this very folder (explicit-native-continuation.ts), which had its own proofs. */
+/** Fork: the two reasons why the checks above found no folder to go on in although the task has its own: the failed start left no record of
+ * one, or it still holds this very folder, with files that are not saved. A message waits for them there, or goes on from the last save, and
+ * so does Retry. Any other reason stands, also files of that start under recovery or in need of a repair. */
+function ownFolderIsOnlyMissed(source: typeof heartbeatRuns.$inferSelect, holds: { cause: string | null; evidence: Record<string, unknown> | null }[],
+  own: { writerRunId: string | null }) {
+  return !sourceNeedsWorkspaceRepair(null, source.resultJson)
+    && !holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) || sourceNeedsWorkspaceRepair(hold.cause, null))
+    && (source.runnerProfileJson?.remoteWorkspace == null || own.writerRunId === source.id);
+}
+
+/** Fork: whether this Retry was let go to go on in this very folder (explicit-native-continuation.ts). That settled the holds of the failed start. */
 async function admittedToOwnFolder(db: Db, input: { companyId: string; issueId: string; retryRequestId: string; workspaceId: string }) {
   const [admitted] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
     eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,taskRetryRequestId}' = ${input.retryRequestId}
@@ -655,7 +665,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
       }
       // Fork: the task's own saved folder, if only one of two named reasons kept it out above. Every other reason stands.
       const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source, retry: true });
-      if (own && (await ownFolderIsOnlyMissed(db, source, holds, own)
+      if (own && await sourceAllowsOwnFolder(db, source, own) && (ownFolderIsOnlyMissed(source, holds, own)
         || await admittedToOwnFolder(db, { companyId: run.companyId, issueId, retryRequestId: wake.id, workspaceId: own.workspaceId }))) return asMessage();
     }
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(

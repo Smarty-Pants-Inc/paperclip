@@ -19,6 +19,8 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import { sayWhatFilesTheTurnHas } from "./last-save-notice.fork.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
+import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
+import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -342,6 +344,34 @@ describe("continuing a chat after its saved result was overtaken", () => {
       expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
     }
   });
+
+  // What the failed start itself says about the task's own folder counts for a Retry that is let go here as for one that had nothing to wait
+  // for (`retry-keeps-task-folder`). In the first case that start still holds the folder. In the others nobody does: its hold has ended.
+  it.each([
+    ["it holds the folder, and its files are given up", null, true],
+    ["it worked in another folder", { remoteWorkspace: { workspaceId: randomUUID() } }, false],
+    ["its files were saved the older way", { nativeWorkspaceSync: { state: "prepared" } }, false],
+    ["its files need a repair", { remoteWorkspace: { epoch: 1 } }, false],
+  ] as const)("takes the task's own folder at Retry only if the failed start allows it: %s", async (_what, says, own) => {
+    const f = await laterWriterSpent(false, true);
+    const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.c));
+    const reference = writer!.profile!.remoteWorkspace as { epoch: number; snapshotId: string } & Record<"workspaceId" | "leaseId" | "providerLeaseId" | "remoteCwd", string>;
+    const [folder] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    const { location } = (folder!.metadata as { remoteWorkspace: { location: { environmentId: string; leaseId: string; providerLeaseId: string; remoteCwd: string } } }).remoteWorkspace;
+    if (says) await db.transaction(tx => abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: f.companyId, workspaceId: f.workspaceId, runId: f.c, epoch: reference.epoch,
+      snapshotId: reference.snapshotId, location }));
+    if (says) await db.update(heartbeatRuns).set({ runnerProfileJson: { ...writer!.profile, ...says,
+      remoteWorkspace: { ...reference, ...("remoteWorkspace" in says ? says.remoteWorkspace : {}) } } }).where(eq(heartbeatRuns.id, f.c));
+    await f.retry();
+    const [run] = await f.successors();
+    expect(run, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toBeDefined();
+    const chosen = run!.contextSnapshot?.explicitUserContinuation;
+    if (own) expect(chosen).not.toHaveProperty("readiness");
+    else expect(chosen).toMatchObject({ previousRunId: f.c, readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
+    // The start that prepares the folder decides alike.
+    const prepared = await readFreshWorkspaceReadiness(db as never, run!);
+    if (own) expect(prepared).toBeNull(); else expect(prepared).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.c });
+  }, 60_000);
 
   // One failed start still holds the task's folder, and its save was given up. Its own late save lands between Retry's look at the folder and
   // the step that gives the files up. That step then gives nothing up. The Retry must not go on in a folder that the writer still holds: it

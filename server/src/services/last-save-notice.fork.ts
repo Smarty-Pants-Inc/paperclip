@@ -15,10 +15,11 @@ export async function retryContinuesFromLastSave(db: Db, source: WorkspaceRecove
   if (!savedFilesUnrecoverable(state)) return {};
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, source.runId)));
   if (!run) return {};
-  const { ownSavedRemoteWorkspace } = await import("./fresh-workspace-continuation.js");
+  const { ownSavedRemoteWorkspace, sourceAllowsOwnFolder } = await import("./fresh-workspace-continuation.js");
   const own = await ownSavedRemoteWorkspace(db, { companyId: source.companyId, issueId: source.issueId, agentId: run.agentId, runId: run.id, source: run, retry: true });
   const { heldSourceEpoch } = await import("./fresh-continuation-fallback.js");
-  return { [RETRY_FROM_LAST_SAVE_KEY]: own !== null && (own.writerRunId !== run.id || await heldSourceEpoch(db, run) !== null) };
+  return { [RETRY_FROM_LAST_SAVE_KEY]: own !== null && (own.writerRunId !== run.id || await heldSourceEpoch(db, run) !== null)
+    && await sourceAllowsOwnFolder(db, run, own, own.writerRunId === run.id) };
 }
 
 /** What the card says after a start that did no work, once the next Retry goes on without the task's last save, because starts could not
