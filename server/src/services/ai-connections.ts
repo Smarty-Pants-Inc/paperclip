@@ -56,6 +56,7 @@ import { secretService } from "./secrets.js";
 import { accountUsageSupported, probeAiConnectionUsage, usageMetadata } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
+import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -570,12 +571,12 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && decisionProviderForConnection(metadata.data) === "openrouter" ? "openrouter" as const : null;
-    if (!provider) throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
+    if (!metadata.success || !supportsPromptInjectionChecks(metadata.data))
+      throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
     await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
-      method: metadata.data!.method,
-      provider: metadata.data!.provider,
-      routing: metadata.data!.routing,
+      method: metadata.data.method,
+      provider: metadata.data.provider,
+      routing: metadata.data.routing,
     }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
@@ -595,7 +596,7 @@ export function aiConnectionService(db: Db) {
       )).limit(1);
       if (!install) throw forbidden("Connection is not permitted for this agent");
     }
-    return { ...row, provider };
+    return { ...row, metadata: metadata.data };
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
