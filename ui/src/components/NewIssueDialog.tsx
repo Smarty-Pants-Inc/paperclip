@@ -1,5 +1,6 @@
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
+import { useOtherPrimaryAgents } from "./SidebarPrimaryAgents";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -581,6 +582,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: newIssueOpen,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const otherPrimaryAgents = useOtherPrimaryAgents(newIssueOpen ? effectiveCompanyId : null, currentUserId);
   const activeProjects = useMemo(() => projects ?? [], [projects]);
   const { orderedProjects } = useProjectOrder({
     projects: activeProjects,
@@ -1419,15 +1421,20 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   // the queries were in flight or replacing an explicit/restored assignee.
   useEffect(() => {
     if (!newIssueOpen || !effectiveCompanyId || !defaultAssigneePendingRef.current
-      || !agents || !sessionFetched || !membersFetched || primaryAgent?.loading) return;
+      || !agents || !sessionFetched || !membersFetched || primaryAgent?.loading
+      || (currentUserId && otherPrimaryAgents.isPending)) return;
     defaultAssigneePendingRef.current = false;
     const available = new Set(assigneeOptions.map((option) => option.id));
     const recent = getCompanyRecentAssigneeSelectionIds(effectiveCompanyId).find((value) => available.has(value));
     const targets = agents.filter(isAgentTaskTarget);
+    // The server refuses work given to another person's main agent, so none is chosen for them.
+    const taken = new Set(otherPrimaryAgents.data?.map((entry) => entry.agentId));
+    const free = targets.filter((agent) => !taken.has(agent.id));
     const fallback = targets.find((agent) => agent.id === primaryAgent?.primaryAgentId)
-      ?? targets.find((agent) => agent.role === "ceo") ?? targets[0];
+      ?? free.find((agent) => agent.role === "ceo") ?? free[0];
     setAssigneeValue(recent ?? (fallback ? assigneeValueFromSelection({ assigneeAgentId: fallback.id }) : ""));
-  }, [newIssueOpen, effectiveCompanyId, agents, assigneeOptions, sessionFetched, membersFetched, primaryAgent?.loading, primaryAgent?.primaryAgentId]);
+  }, [newIssueOpen, effectiveCompanyId, agents, assigneeOptions, sessionFetched, membersFetched, primaryAgent?.loading, primaryAgent?.primaryAgentId,
+    currentUserId, otherPrimaryAgents.isPending, otherPrimaryAgents.data]);
   useEffect(() => {
     if (!newIssueOpen || !effectiveCompanyId || !defaultProjectPendingRef.current || !projects) return;
     defaultProjectPendingRef.current = false;
