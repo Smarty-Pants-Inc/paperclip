@@ -81,6 +81,7 @@ import { useCompany } from "./CompanyContext";
 import type { ToastActor, ToastInput } from "./ToastContext";
 import { useToastActions } from "./ToastContext";
 import { upsertIssueCommentInPages } from "../lib/optimistic-issue-comments";
+import { pendingIssueUpdateCount } from "../hooks/useUpdateIssueMutation";
 import {
   clearIssueExecutionRun,
   removeLiveRunById,
@@ -699,8 +700,10 @@ function invalidateVisibleIssueRunQueries(
     }
   }
 
+  // A pending update to the task reads it once it settles; a read now would undo it on screen.
+  const updatePending = pendingIssueUpdateCount(queryClient, context.issueRefs) > 0;
   for (const issueRef of context.issueRefs) {
-    queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueRef) });
+    if (!updatePending) queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueRef) });
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(issueRef) });
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueRef) });
     if (newVisibleRun) {
@@ -2070,7 +2073,10 @@ function invalidateActivityQueries(
           visibleIssueCommentActivity
             ? { refetchType: "inactive" as const }
             : undefined;
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
+        // A pending update to the task reads it once it settles; a read now would undo it on screen.
+        if (pendingIssueUpdateCount(queryClient, new Set(issueRefs)) === 0) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
+        }
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
         if (selfCommentActivity && action === "issue.comment_added" && !visibleIssueAgentActivity && !visibleIssueCommentActivity) {
           // Another browser can be the same user. At the batch flush, only the
