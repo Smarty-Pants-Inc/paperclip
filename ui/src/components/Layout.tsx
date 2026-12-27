@@ -334,7 +334,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
-    <div className="border-b border-border px-4 pb-3">
+    <div className="border-b border-border px-4 pb-3 empty:hidden">
       <Suspense fallback={null}>
         <CompanySettingsNav />
       </Suspense>

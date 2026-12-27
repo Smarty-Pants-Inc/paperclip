@@ -36,7 +36,7 @@ export function isShortSettingsAreaPath(segments: readonly string[]): boolean {
 }
 
 /** The row a page belongs to. `segments` is the address without the organization's prefix. */
-export function settingsRowFor(segments: readonly string[]): SettingsRowKey | null {
+export function settingsRowFor(segments: readonly string[], search = ""): SettingsRowKey | null {
   const [area, settings, page, sub] = lower(segments);
   if (area === "apps") return "connections";
   if (area === "activity") return "activity";
@@ -47,7 +47,8 @@ export function settingsRowFor(segments: readonly string[]): SettingsRowKey | nu
   if (!page) return "org";
   if (page === "home") return null;
   if (page === "members" || page === "access" || page === "invites") return "people";
-  if (page === "secrets") return "keys";
+  // Outside vaults are the Keys page opened from behind the Server door.
+  if (page === "secrets") return new URLSearchParams(search).get("tab") === "vaults" ? "server" : "keys";
   if (page === "server" || page === "connections" || page === "environments") return "server";
   if (page === "instance") {
     if (sub === "profile") return "you";
