@@ -14,6 +14,7 @@ import { agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { joinServers } from "../../__tests__/helpers/one-of-several-servers.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
 
@@ -272,9 +273,41 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     const later = await untilHeard();
     expect(later.at(-1), story(later)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 1]);
+    expect((await lying()).filter(path => path.includes("save-for")), "what came of the first upload").toEqual([]);
     // What was set aside is only in this sandbox, so it is kept, also after the next save.
     await expect.poll(() => saves(later.at(-1)!), { timeout: 60_000 }).toEqual(["current"]);
     const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, later.at(-1)!.id));
     expect(await Promise.all(leases.map(lease => homeLeftOutHeld(t.db, lease)))).toEqual([true]);
+  }, 300_000);
+
+  // No room for the save, or its transfer falls each time. Some of it is in the sandbox by then. The small files of a start fit.
+  const lying = async () => (await readdir(disk(), { recursive: true })).filter(path => /\.(?:crashed-before|save-for)-[^/]*$/.test(path));
+  const BROKEN = { "no room is left": "Boat command failed: tar: ./runner-state.json: Cannot write: No space left on device",
+    "nor for its own remains to be cleared": "Boat command failed: tar: ./runner-state.json: Cannot write: No space left on device",
+    "it takes too long": 'RPC call "environmentSyncIn" timed out after 300000ms', "it is refused": "Boat signed upload failed: the transfer was refused" };
+  boxIt.each(Object.keys(BROKEN) as (keyof typeof BROKEN)[])("gives way to a new one that says why, after two starts at most, when its save never gets into the sandbox: %s", async how => {
+    const first = await leftBehind(), [file] = await inSandbox("/runner/runner-state.json"), before = await readFile(file!, "utf8");
+    let uploads = 0;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction !== "in" || !to.includes(".save-for-") && !(how.startsWith("nor") && (await lying()).length)) return false;
+      uploads++;
+      await mkdir([...t.boxes.values()][0]!.outside(to), { recursive: true });
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: BROKEN[how] });
+    };
+    // The first try of each to clear, just after the fall, runs into the same full disk.
+    const tried = new Set<string>();
+    t.provider.answersCommand = args => how.startsWith("nor") && args[2] === "paperclip-runner-clear-save" && args.slice(3).some(arg => tried.size < tried.add(arg).size)
+      ? { exitCode: 1, stderr: "No space left on device" } : undefined;
+    await t.say(WORDS);
+    const later = await untilHeard();
+    expect(later.map(run => run.status), story(later)).toEqual(["failed", "failed", "succeeded"]);
+    expect(uploads).toBe(2);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(later.at(-1)!.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect((await t.turns()).at(-1)!.text).toContain("Why this conversation is new");
+    // What the Runner left and the save are as they were, and nothing of the tries is left.
+    expect(await lying()).toEqual([]);
+    expect(await readFile(file!, "utf8")).toBe(before);
+    expect(await saves(first)).toEqual(["current"]);
   }, 300_000);
 });

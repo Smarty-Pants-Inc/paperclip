@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { logger } from "../../middleware/logger.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { personStoppedTurn } from "../person-stop-result.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 
 /** Never a whole second in between: the server that still holds the conversation asks its sandbox once a second, and looks in step with that would meet its command each time. */
 const LOOK_AGAIN_MS = [300, 700, 1_100, 1_700, 2_300, 4_100, 5_300, 7_700];
@@ -148,4 +150,46 @@ export async function howTurnWasEnded(db: Pick<Db, "select">, companyId: string,
   const [tool] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
     eq(heartbeatRunEvents.eventType, "tool.execution.completed"))).limit(1);
   return { person: run?.by === "user", tools: tool !== undefined };
+}
+
+const SAVE_UPLOADS_KEY = "saveUploads";
+/** So many starts of a conversation may fall while they put the same save into the sandbox. */
+export const SAVE_UPLOAD_TRIES = 2;
+type SaveUpload = { folder: string; /** Its provider's name. */ sandbox: string | null; /** The save, by its manifest. Null once it is in place. */ save: string | null;
+  /** What came of it can still lie in the sandbox. */ lies: boolean };
+type Start = { companyId: string; agentId: string; issueId?: string | null; runId: string };
+
+/** Fork: a start that goes on from the save writes its upload down in its own run, where every server finds it. */
+export async function noteSaveUpload(db: Pick<Db, "update">, { companyId, runId }: Pick<Start, "companyId" | "runId">, { folder, ...upload }: SaveUpload): Promise<void> {
+  await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || jsonb_build_object(${SAVE_UPLOADS_KEY}::text,
+    coalesce(${heartbeatRuns.runnerProfileJson}->${SAVE_UPLOADS_KEY}, '{}'::jsonb) || ${JSON.stringify({ [folder]: upload })}::jsonb)` })
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+}
+
+/** Those of the task's newest starts. */
+async function saveUploads(db: Pick<Db, "select">, { companyId, agentId, issueId }: Start) {
+  if (!issueId) return [];
+  const runs = await db.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status, uploads: sql<Record<string, Omit<SaveUpload, "folder">> | null>`${heartbeatRuns.runnerProfileJson}->${SAVE_UPLOADS_KEY}` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(boundRunIssueIdSql(), issueId)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(32);
+  return runs.flatMap(({ uploads, ...run }) => Object.entries(uploads ?? {}).map(([folder, upload]) => ({ ...run, folder, ...upload })));
+}
+
+/** How many starts began with it and didn't end it. One that a person stopped counts too: the start after a Stop and a fall is refused elsewhere, and nobody would answer. */
+export async function saveUploadsThatFell(db: Pick<Db, "select">, start: Start, save: string): Promise<number> {
+  return (await saveUploads(db, start)).filter(upload => upload.save === save).length;
+}
+
+/** A home can hold folders that nobody may write into. */
+export async function removeSaveUploads(runner: CommandManagedRuntimeRunner, folders: string[]): Promise<boolean> {
+  const removed = await runner.execute({ command: "sh", args: ["-c", 'chmod -R u+rwX -- "$@" 2>/dev/null; rm -rf -- "$@"', "paperclip-runner-clear-save", ...folders], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
+  return removed?.exitCode === 0 && !removed.timedOut;
+}
+
+/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. */
+export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start, { sandbox, runner }: { sandbox: string | null; runner: CommandManagedRuntimeRunner }): Promise<void> {
+  const left = (await saveUploads(db, start)).filter(upload => upload.lies && upload.sandbox === sandbox && (upload.runId === start.runId || !["queued", "running"].includes(upload.status)));
+  if (!left.length) return;
+  if (!await removeSaveUploads(runner, left.map(({ folder }) => folder))) return logger.warn({ runId: start.runId, folders: left.length }, "could not clear what an upload of a save had left in the sandbox; the next start tries again");
+  for (const { runId, status: _status, ...upload } of left) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, lies: false });
 }
