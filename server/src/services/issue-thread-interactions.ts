@@ -814,8 +814,9 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
   issue?: { status: string },
+  withheld?: ReadonlySet<string>,
 ): IssueThreadInteraction {
-  return hydrateInteraction(
+  const interaction = hydrateInteraction(
     issue &&
       isTerminalIssueStatus(issue.status) &&
       row.status === "pending" &&
@@ -828,6 +829,9 @@ function hydrateInteractionForIssue(
         }
       : row,
   );
+  if (!withheld?.has(interaction.id)) return interaction;
+  return { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
+    result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as IssueThreadInteraction;
 }
 
 export function hydrateInteraction(
@@ -5185,16 +5189,15 @@ export function issueThreadInteractionService(
         .map(({ resultSha256, ...row }) => {
           // A withheld answer was not read: it gets no receipt.
           if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
-          return hydrateInteractionForIssue(row, issue);
-        })
-        .map((interaction) => withheld.has(interaction.id) ? { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
-          result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as typeof interaction : interaction);
+          return hydrateInteractionForIssue(row, issue, withheld);
+        });
       return withAcceptanceReadiness(interactions, issue);
     },
 
     listForIssues: async (
       companyId: string,
       issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+      options: { withholdHeldAnswers?: boolean } = {},
     ) => {
       const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
       const uniqueIds = [...issueById.keys()];
@@ -5211,11 +5214,13 @@ export function issueThreadInteractionService(
           asc(issueThreadInteractions.createdAt),
           asc(issueThreadInteractions.id),
         );
+      const withheld = options.withholdHeldAnswers && rows.length
+        ? await heldAnswerIds(db, { companyId, issueIds: uniqueIds }) : undefined;
       const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
-        hydratedItems.push(hydrateInteractionForIssue(row, issue));
+        hydratedItems.push(hydrateInteractionForIssue(row, issue, withheld));
       }
       const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
       for (const item of readyItems) {

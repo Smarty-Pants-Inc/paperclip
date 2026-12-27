@@ -642,27 +642,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
           ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}),
         };
       }
-      const githubReviewOpening = prepareGitHubReviewOpening({
-        identityRedactor, identityReady: async () => undefined,
-        aiValues: Promise.resolve(managedAiRuntime ? secretEnvironmentValues(cached.resolvedConfig.env, AI_AUTH_ENV_KEYS) : []),
-      });
       await publishHeldConfiguration();
       if (cached.secretManifest.length > 0) {
         context.paperclipSecrets = { manifest: cached.secretManifest };
       }
-      context.paperclipWake = {
-        ...wakeWithoutOpening(),
-        connectorSkillInstructions: cached.connectorSkillInstructions,
-        mcpAppContext: cached.mcpAppContext,
-        ...await githubReviewOpening(),
-      };
-      cached.runtimeConfig = await prepareConnectionInstructionDelivery({
-        resolve: async () => cached.connectionInstructions,
-        unavailable: cached.connectionInstructionOmissions,
-        context,
-        config: cached.runtimeConfig,
-        native: agent.adapterType === "paperclip_runner",
-      });
       const resolvedObsSnapshot = await observabilityPromise;
       const harness = agentHarnessType(agent.adapterType, cached.runtimeConfig);
       let observability = cachedObs.mode === "disabled" ? cachedObs.observability : undefined;
@@ -680,6 +663,24 @@ async function prepareHeartbeatExecutionConfigurationInner(
         identityRedactor.values.push(...observabilitySecretValues(observability));
         identityRedactor.values.sort((a, b) => b.length - a.length);
       }
+      // The first review read starts immediately, so install this turn's masks before preparing it.
+      const githubReviewOpening = prepareGitHubReviewOpening({
+        identityRedactor, identityReady: async () => undefined,
+        aiValues: Promise.resolve(managedAiRuntime ? secretEnvironmentValues(cached.resolvedConfig.env, AI_AUTH_ENV_KEYS) : []),
+      });
+      context.paperclipWake = {
+        ...wakeWithoutOpening(),
+        connectorSkillInstructions: cached.connectorSkillInstructions,
+        mcpAppContext: cached.mcpAppContext,
+        ...await githubReviewOpening(),
+      };
+      cached.runtimeConfig = await prepareConnectionInstructionDelivery({
+        resolve: async () => cached.connectionInstructions,
+        unavailable: cached.connectionInstructionOmissions,
+        context,
+        config: cached.runtimeConfig,
+        native: agent.adapterType === "paperclip_runner",
+      });
       // A cached preparation can supply deferred bundles to an already pinned run.
       // Keep its delivery hint without replacing any of that run's pins.
       const skillSnapshotPatchToApply = !hasStoredVersions ? cached.skillSnapshotPatch

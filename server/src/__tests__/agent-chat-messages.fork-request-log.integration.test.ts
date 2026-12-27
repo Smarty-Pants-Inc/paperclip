@@ -12,7 +12,8 @@ import express from "express";
 import pino from "pino";
 import { sql } from "drizzle-orm";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import * as sentry from "../sentry.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
 import { createHttpLogger } from "../middleware/logger.js";
@@ -105,6 +106,31 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     expect(failed).toHaveLength(1);
     expect(failed[0].reqBody).toBe("[REDACTED]");
     expect(text).not.toContain(canary);
+  });
+
+  it("reports a failed chat write with diagnostics only when tasks.privacy is set", async () => {
+    const f = await fixture();
+    const body = `chat-fixture-${randomUUID()}`;
+    await failCommentInsert(body, "P0001");
+    // Observe what the real error handler hands to the reporter, without replacing its implementation.
+    const reports = vi.spyOn(sentry, "captureException");
+    vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "tasks.privacy");
+    try {
+      const { response, text } = await sendOverHttp(
+        { type: "agent", companyId: f.companyId, agentId: f.agentId, runId: f.runId },
+        { body, idempotencyKey: `key-${randomUUID()}` },
+      );
+      expect(response.status).toBe(500);
+      expect(text.includes(body)).toBe(false);
+      const reportsForRun = reports.mock.calls.filter(([, reference]) => reference?.runId === f.runId);
+      expect(reportsForRun).toHaveLength(1);
+      const error = reportsForRun[0]![0] as Error;
+      expect(`${error.stack} ${JSON.stringify(error)}`.includes(body)).toBe(false);
+      expect(error).toMatchObject({ diagnostics: { routeFamily: "person_text", method: "POST", status: 500, databaseErrorCode: "P0001" } });
+    } finally {
+      reports.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each([
