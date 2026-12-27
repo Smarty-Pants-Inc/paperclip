@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests as wakes, authUsers, budgetReservations, companies, companyMemberships, createDb,
+  agents, agentWakeupRequests as wakes, authUsers, budgetReservations, channels, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
   issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
@@ -18,6 +18,7 @@ import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { HELD_ANSWER_PLACEHOLDER } from "../services/held-answer-reads.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueService } from "../services/issues.js";
 import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
@@ -2079,6 +2080,91 @@ describe("agent-facing reads of a held answer", () => {
     const personRead = await request(f.person).get(`/api/issues/${f.issueId}/${path}`);
     expect(personRead.status).toBe(200);
     expect(JSON.stringify(personRead.body)).toContain(word);
+  });
+
+  // The agent's run asks, the person answers and presses Stop, and the agent asks for the same card again on each road.
+  // The person's next message lifts the hold. A person has no reply of their own to repeat on /interactions: they read the list.
+  const key = "same-card", prompt = "Which word?";
+  const asked = { kind: "ask_user_questions", idempotencyKey: key, title: prompt, continuationPolicy: "wake_assignee",
+    payload: { version: 1, questions: [{ id: "q1", prompt, selectionMode: "single", allowOther: true, options: [{ id: "word", label: "A word", freeText: true }] }] } };
+  it.each([
+    { road: "GET ?view=thread", word: "LYCHEEA", ask: "/interactions", get: "?view=thread", summary: true },
+    { road: "GET of a task in a channel", word: "LYCHEEB", ask: "/interactions", get: "", channel: true, summary: true },
+    { road: "POST /ask", word: "LYCHEEC", ask: "/ask", again: "/ask", body: { question: prompt, idempotencyKey: key }, summary: true },
+    { road: "POST /ask without a stored summary", word: "LYCHEED", ask: "/ask", again: "/ask", body: { question: prompt, idempotencyKey: key } },
+    { road: "POST /confirm", word: "LYCHEEE", ask: "/ask", again: "/confirm", body: { prompt, idempotencyKey: key }, summary: true },
+    { road: "POST /confirm without a stored summary", word: "LYCHEEF", ask: "/ask", again: "/confirm", body: { prompt, idempotencyKey: key } },
+    { road: "POST /interactions", word: "LYCHEEG", ask: "/interactions", again: "/interactions", body: asked, personGet: "/interactions" },
+  ] as { road: string; word: string; ask: string; get?: string; channel?: boolean; again?: string; body?: object; summary?: boolean; personGet?: string }[])(
+    "$road withholds a stopped answer from the agent, not the person, until it arrived", async ({ word, ask, get, channel, again, body, summary, personGet }) => {
+    const [{ default: request }, { default: express }, { headlessChannelsSchemasRoutes }, { headlessQueuesEventsRoutes }, { errorHandler },
+      { issueThreadInteractionService }] = await Promise.all([import("supertest"), import("express"), import("../routes/headless-channels-schemas.js"),
+      import("../routes/headless-queues-events.js"), import("../middleware/index.js"), import("../services/issue-thread-interactions.js")]);
+    // The routers in the order app.ts mounts them.
+    async function app(actor: Record<string, unknown>) {
+      const server = express();
+      server.use(express.json());
+      server.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
+      server.use("/api", headlessChannelsSchemasRoutes(db));
+      server.use("/api", headlessQueuesEventsRoutes(db));
+      server.use(await routes(actor));
+      server.use(errorHandler);
+      return server;
+    }
+    const f = await stopped(word), answer = `ANSWER${word}`;
+    const { companyId, issueId, agentId, userId } = f, scope = { companyId, issueId };
+    // The task's own earlier card is not part of this case.
+    await db.delete(deliveries).where(eq(deliveries.interactionId, f.interactionId));
+    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    if (channel) {
+      const [room] = await db.insert(channels).values({ companyId, path: "words" }).returning();
+      await db.update(issues).set({ channelId: room!.id }).where(eq(issues.id, issueId));
+    }
+    const [asking] = await db.insert(runs).values({ ...scope, agentId, status: "running", responsibleUserId: userId, startedAt: new Date(),
+      contextSnapshot: { issueId } }).returning();
+    const agent = await app({ type: "agent", agentId, companyId, runId: asking!.id, source: "agent_key" });
+    const person = await app({ type: "board", userId, companyIds: [companyId], source: "session",
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false });
+    const at = `/api/issues/${issueId}`;
+    const made = await request(agent).post(`${at}${ask}`).send(ask === "/ask" ? { question: prompt, choices: ["A word"], idempotencyKey: key } : asked);
+    expect(made.status, JSON.stringify(made.body)).toBeLessThan(300);
+    const cardId = made.body.id as string;
+    // The task waits for the person, as /ask leaves it.
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await issueThreadInteractionService(db).answerQuestions({ ...scope, id: issueId }, cardId, { answers: [{ questionId: "q1", optionIds: [], otherText: answer }],
+      ...(summary ? { summaryMarkdown: `${prompt} ${answer}` } : {}) }, { userId });
+
+    async function read(reader: typeof agent, path = get) {
+      const res = path === undefined ? await request(reader).post(`${at}${again}`).send(body) : await request(reader).get(`${at}${path}`);
+      const cards = (Array.isArray(res.body) ? res.body : res.body.interactions ?? [res.body]) as { id: string; status: string }[];
+      const card = cards.find(row => row.id === cardId), whole = JSON.stringify(res.body);
+      return { http: res.status, card: card?.status, prompt: JSON.stringify(card ?? null).includes(prompt), answer: whole.includes(answer),
+        placeholder: whole.includes(HELD_ANSWER_PLACEHOLDER) };
+    }
+    const http = again === "/interactions" ? 201 : 200;
+    const open = { http, card: "answered", prompt: true, answer: true, placeholder: false };
+    const beforeStop = await read(agent);
+
+    const pressedAt = new Date().toISOString();
+    await db.update(runs).set({ status: "cancelled", finishedAt: new Date(), resultJson: { personStop: { userId, requestedAt: pressedAt } } })
+      .where(eq(runs.id, asking!.id));
+    await db.transaction(tx => returnQueuedStopInput(tx, { ...scope, agentId, id: asking!.id }, { userId, pressedAt }));
+    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, cardId)))[0]!.status;
+    expect(await delivery()).toBe("held");
+    const whileHeld = { agent: await read(agent), person: await read(person, personGet ?? get) };
+
+    // The person's next message carries the answer, and the agent's provider accepts that turn.
+    const next = await f.send(), opening = await f.start(next.id), sourceInstanceId = id();
+    expect(opening).toContain(answer);
+    for (const [sourceSeq, eventType, payload] of [
+      [1, "turn.submitted", { text: JSON.stringify({ task: { prompt: opening } }) }], [2, "turn.accepted", {}]] as const) {
+      const prpEvent = { turnId: "next-turn", payload };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId: next.id, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    expect(await delivery()).toBe("delivered");
+    expect({ beforeStop, whileHeld, afterArrival: await read(agent) }).toEqual({ beforeStop: open,
+      whileHeld: { agent: { ...open, answer: false, placeholder: true }, person: { ...open, http: 200 } }, afterArrival: open });
   });
 });
 

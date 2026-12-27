@@ -78,6 +78,7 @@ import {
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { withholdHeldAnswers } from "./held-answer-reads.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -288,10 +289,11 @@ export async function askOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
@@ -535,10 +537,11 @@ export async function confirmOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
